@@ -1,9 +1,10 @@
 //! Isolated integration tests for `scripts/install-local.sh` and `scripts/uninstall-local.sh`.
 //!
 //! Every test runs strictly inside a fresh [`tempfile::TempDir`] with overridden `HOME`,
-//! `BIN_DIR`, `XDG_*`, `OMARCHY_PATH`, and a controlled `PATH` containing recording stub scripts
-//! for `systemctl`, `hyprctl`, `omarchy-restart-shell`, and `omarchy-shell` so the host desktop
-//! session and user home directory are never touched.
+//! `BIN_DIR`, `XDG_*`, `OMARCHY_PATH`, and a completely hermetic `PATH` containing only
+//! whitelisted coreutils/`jq` symlinks plus recording stub scripts for `systemctl`, `hyprctl`,
+//! `omarchy-restart-shell`, and `omarchy-shell` so the host desktop session and user home
+//! directory are never touched.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,8 +35,16 @@ fn write_file(path: &Path, content: &str) {
     fs::write(path, content).expect("write file");
 }
 
+fn file_mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("read file metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
 /// Captures a deterministic snapshot of every path under `root` (relative path -> kind/content)
-/// so `--dry-run` tests can prove zero filesystem mutations occurred.
+/// so `--dry-run` and pre-flight failure tests can prove zero filesystem mutations occurred.
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, String> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
         let mut entries: Vec<_> = fs::read_dir(dir)
@@ -84,13 +93,17 @@ struct TestSandbox {
 
 impl TestSandbox {
     fn new() -> Self {
+        Self::with_dir_names("local-bin", "data")
+    }
+
+    fn with_dir_names(bin_dir_name: &str, data_dir_name: &str) -> Self {
         let temp = tempfile::tempdir().expect("create isolated tempdir");
         let root = temp.path();
 
         let home = root.join("home");
-        let bin_dir = root.join("local-bin");
+        let bin_dir = root.join(bin_dir_name);
         let config_home = root.join("config");
-        let data_home = root.join("data");
+        let data_home = root.join(data_dir_name);
         let state_home = root.join("state");
         let omarchy_path = root.join("omarchy-share");
         let fake_bin = root.join("fake-bin");
@@ -350,10 +363,16 @@ fn dry_run_makes_zero_filesystem_modifications_and_invokes_no_stubs() {
 }
 
 #[test]
-fn install_local_full_flow_and_idempotency() {
+fn install_local_full_flow_cutover_order_and_idempotency() {
     let sb = TestSandbox::new();
 
-    // Pre-existing stale bundled extension (must be cleaned up on sync)
+    // Pre-existing regular binary at `$BIN_DIR/omarchy-startmenu` must be replaced by symlink.
+    write_executable(
+        &sb.bin_dir.join("omarchy-startmenu"),
+        "#!/usr/bin/env bash\necho legacy standalone startmenu\n",
+    );
+
+    // Pre-existing stale bundled extension (must be cleaned up on atomic swap)
     write_file(
         &sb.data_home
             .join("runeshell/extensions/stale.removed/init.luau"),
@@ -387,8 +406,11 @@ fn install_local_full_flow_and_idempotency() {
         .expect("serialize initial shell.json"),
     );
 
-    // Pre-existing bar-off toggle
-    write_file(&sb.bar_off_path(), "1\n");
+    // Pre-existing broken symlink for bar-off toggle must still be removed cleanly
+    fs::create_dir_all(sb.bar_off_path().parent().expect("bar-off parent"))
+        .expect("create toggles dir");
+    std::os::unix::fs::symlink("/nonexistent/bar-off-target", sb.bar_off_path())
+        .expect("create broken bar-off symlink");
 
     // Pre-existing Hyprland bindings.lua with unrelated user bindings and old startmenu block
     write_file(
@@ -416,15 +438,11 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 1. Binary installed with executable bit & symlink omarchy-startmenu -> runeshell
+    // 1. Binary installed with 0755 & pre-existing regular omarchy-startmenu replaced by symlink
     let installed_bin = sb.bin_dir.join("runeshell");
     let startmenu_link = sb.bin_dir.join("omarchy-startmenu");
     assert!(installed_bin.is_file());
-    let mode = fs::metadata(&installed_bin)
-        .expect("bin metadata")
-        .permissions()
-        .mode();
-    assert_ne!(mode & 0o111, 0, "installed binary must be executable");
+    assert_eq!(file_mode(&installed_bin), 0o755);
     assert_eq!(
         fs::read(&installed_bin).expect("read installed bin"),
         fs::read(&sb.dummy_binary).expect("read dummy bin")
@@ -433,14 +451,15 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         fs::symlink_metadata(&startmenu_link)
             .expect("symlink metadata")
             .file_type()
-            .is_symlink()
+            .is_symlink(),
+        "pre-existing regular file at omarchy-startmenu should be replaced by a symlink"
     );
     assert_eq!(
         fs::read_link(&startmenu_link).expect("read_link"),
         installed_bin
     );
 
-    // 2. Bundled extensions synced, stale removed, user override untouched, types installed
+    // 2. Bundled extensions synced atomically, stale removed, user override untouched, types installed
     let ext_dest = sb.data_home.join("runeshell/extensions");
     assert!(ext_dest.join("omarchy.clock/manifest.toml").is_file());
     assert!(
@@ -452,6 +471,15 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         !ext_dest.join("stale.removed").exists(),
         "stale bundled extension should have been removed"
     );
+    // Ensure no leftover staging/backup directories remain under `$XDG_DATA_HOME/runeshell`
+    let data_entries: Vec<_> = fs::read_dir(sb.data_home.join("runeshell"))
+        .expect("read data_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !data_entries.iter().any(|n| n.starts_with("extensions.")),
+        "leftover staging/backup dirs found: {data_entries:?}"
+    );
     assert_eq!(
         fs::read_to_string(&user_override).expect("read user override"),
         "-- user override\nreturn {}\n"
@@ -462,18 +490,20 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         fs::read(repo_root().join("types/runeshell.d.luau")).expect("read repo types")
     );
 
-    // 3. Systemd unit rendered cleanly without leftover placeholders
-    let unit_text =
-        fs::read_to_string(sb.unit_path("runeshell.service")).expect("read rendered unit");
+    // 3. Systemd unit rendered cleanly with quoted paths & 0644 mode
+    let unit_path = sb.unit_path("runeshell.service");
+    let unit_text = fs::read_to_string(&unit_path).expect("read rendered unit");
+    assert_eq!(file_mode(&unit_path), 0o644);
     assert!(!unit_text.contains("@BIN@"));
     assert!(!unit_text.contains("@EXTENSIONS_DIR@"));
-    assert!(unit_text.contains(&format!("ExecStart={} daemon", installed_bin.display())));
+    assert!(unit_text.contains(&format!("ExecStart=\"{}\" daemon", installed_bin.display())));
     assert!(unit_text.contains(&format!(
-        "Environment=RUNESHELL_EXTENSIONS_DIR={}",
+        "Environment=\"RUNESHELL_EXTENSIONS_DIR={}\"",
         ext_dest.display()
     )));
 
-    // 4. shell.json updated preserving existing disabledPlugins & bar.layout
+    // 4. shell.json updated preserving existing disabledPlugins, bar.layout, and 0644 mode
+    assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
     assert_eq!(
         shell_val["disabledPlugins"],
@@ -485,10 +515,11 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         "local.omarchy-startmenu"
     );
 
-    // 5. bar-off toggle removed
-    assert!(!sb.bar_off_path().exists());
+    // 5. Broken bar-off symlink removed
+    assert!(fs::symlink_metadata(sb.bar_off_path()).is_err());
 
-    // 6. bindings.lua replaced old startmenu block with runeshell block, preserving user binding
+    // 6. bindings.lua replaced old startmenu block with runeshell block & preserved 0644 mode
+    assert_eq!(file_mode(&sb.bindings_lua_path()), 0o644);
     let bindings_text = fs::read_to_string(sb.bindings_lua_path()).expect("read bindings.lua");
     assert!(bindings_text.contains("o.bind(\"SUPER + RETURN\", \"Terminal\", \"ghostty\")"));
     assert!(!bindings_text.contains("-- omarchy-startmenu: super-space start"));
@@ -504,47 +535,51 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         "unexpected bindings.lua:\n{bindings_text}"
     );
 
-    // 7. External command invocations verified
+    // 7. External command order: Quickshell bar drops (`omarchy-restart-shell`) BEFORE
+    //    `runeshell.service` is started, and `enable` (no `--now`) + `restart` avoids double-start.
     let calls = sb.invocations();
+    let pos_disable_old = calls
+        .iter()
+        .position(|c| c == "systemctl --user disable --now omarchy-startmenu.service")
+        .unwrap_or_else(|| panic!("missing disable omarchy-startmenu.service in {calls:?}"));
+    let pos_restart_omarchy = calls
+        .iter()
+        .position(|c| c == "omarchy-restart-shell")
+        .unwrap_or_else(|| panic!("missing omarchy-restart-shell in {calls:?}"));
+    let pos_daemon_reload = calls
+        .iter()
+        .position(|c| c == "systemctl --user daemon-reload")
+        .unwrap_or_else(|| panic!("missing daemon-reload in {calls:?}"));
+    let pos_enable = calls
+        .iter()
+        .position(|c| c == "systemctl --user enable runeshell.service")
+        .unwrap_or_else(|| {
+            panic!("missing `enable runeshell.service` (without --now) in {calls:?}")
+        });
+    let pos_restart = calls
+        .iter()
+        .position(|c| c == "systemctl --user restart runeshell.service")
+        .unwrap_or_else(|| panic!("missing restart runeshell.service in {calls:?}"));
     assert!(
-        calls
-            .iter()
-            .any(|c| c == "systemctl --user disable --now omarchy-startmenu.service"),
-        "missing disable omarchy-startmenu.service in {calls:?}"
-    );
-    assert!(
-        calls.iter().any(|c| c == "systemctl --user daemon-reload"),
-        "missing daemon-reload in {calls:?}"
-    );
-    assert!(
-        calls
+        !calls
             .iter()
             .any(|c| c == "systemctl --user enable --now runeshell.service"),
-        "missing enable runeshell.service in {calls:?}"
+        "must not pass --now to enable before restart (avoids double-starting service): {calls:?}"
     );
     assert!(
-        calls
-            .iter()
-            .any(|c| c == "systemctl --user restart runeshell.service"),
-        "missing restart runeshell.service in {calls:?}"
+        pos_disable_old < pos_restart_omarchy
+            && pos_restart_omarchy < pos_daemon_reload
+            && pos_daemon_reload < pos_enable
+            && pos_enable < pos_restart,
+        "cutover order violated; got calls: {calls:?}"
     );
-    assert!(
-        calls.iter().any(|c| c == "omarchy-restart-shell"),
-        "missing omarchy-restart-shell in {calls:?}"
-    );
-    assert!(
-        calls.iter().any(|c| c == "hyprctl reload"),
-        "missing hyprctl reload in {calls:?}"
-    );
-    assert!(
-        calls.iter().any(|c| c == "hyprctl configerrors"),
-        "missing hyprctl configerrors in {calls:?}"
-    );
+    assert!(calls.iter().any(|c| c == "hyprctl reload"));
+    assert!(calls.iter().any(|c| c == "hyprctl configerrors"));
 
     // 8. Idempotency: running install-local.sh a second time yields identical files
     let first_shell = fs::read_to_string(sb.shell_json_path()).expect("read shell.json 1");
     let first_bindings = fs::read_to_string(sb.bindings_lua_path()).expect("read bindings 1");
-    let first_unit = fs::read_to_string(sb.unit_path("runeshell.service")).expect("read unit 1");
+    let first_unit = fs::read_to_string(&unit_path).expect("read unit 1");
 
     let out2 = sb.run_script(
         "install-local.sh",
@@ -566,14 +601,70 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         first_bindings
     );
     assert_eq!(
-        fs::read_to_string(sb.unit_path("runeshell.service")).expect("read unit 2"),
+        fs::read_to_string(&unit_path).expect("read unit 2"),
         first_unit
     );
 }
 
 #[test]
-fn install_local_initializes_shell_json_from_omarchy_default_when_absent() {
+fn install_local_handles_spaces_and_special_chars_in_paths() {
+    let sb = TestSandbox::with_dir_names("my local bin 100%", "my share data %dir");
+
+    let out = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "install-local.sh with spaces/% failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let installed_bin = sb.bin_dir.join("runeshell");
+    let ext_dest = sb.data_home.join("runeshell/extensions");
+    assert!(installed_bin.is_file());
+    assert!(ext_dest.join("omarchy.clock/manifest.toml").is_file());
+
+    // Systemd unit quotes paths and escapes `%` -> `%%`.
+    let unit_text =
+        fs::read_to_string(sb.unit_path("runeshell.service")).expect("read rendered unit");
+    let expected_systemd_bin = installed_bin.display().to_string().replace('%', "%%");
+    let expected_systemd_ext = ext_dest.display().to_string().replace('%', "%%");
+    assert!(
+        unit_text.contains(&format!("ExecStart=\"{expected_systemd_bin}\" daemon")),
+        "missing escaped ExecStart in:\n{unit_text}"
+    );
+    assert!(
+        unit_text.contains(&format!(
+            "Environment=\"RUNESHELL_EXTENSIONS_DIR={expected_systemd_ext}\""
+        )),
+        "missing escaped Environment in:\n{unit_text}"
+    );
+
+    // bindings.lua shell-quotes `$bin_path` because it contains spaces and `%`.
+    let bindings_text = fs::read_to_string(sb.bindings_lua_path()).expect("read bindings.lua");
+    let expected_line = format!(
+        "o.rebind(\"SUPER + SPACE\", \"Start menu\", \"'{}' ipc call shell toggle-launcher\")",
+        installed_bin.display()
+    );
+    assert!(
+        bindings_text.contains(&expected_line),
+        "expected shell-quoted path in bindings.lua:\n{bindings_text}"
+    );
+    // Newly created shell.json & bindings.lua get mode 0644 (not mktemp's 0600).
+    assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
+    assert_eq!(file_mode(&sb.bindings_lua_path()), 0o644);
+}
+
+#[test]
+fn install_local_initializes_shell_json_from_omarchy_default_when_absent_and_falls_back_to_omarchy_shell()
+ {
     let sb = TestSandbox::new();
+    // Remove omarchy-restart-shell stub to exercise fallback to `omarchy-shell shell rescanPlugins`.
+    fs::remove_file(sb.fake_bin.join("omarchy-restart-shell"))
+        .expect("remove omarchy-restart-shell stub");
 
     write_file(
         &sb.omarchy_path.join("config/omarchy/shell.json"),
@@ -601,6 +692,7 @@ fn install_local_initializes_shell_json_from_omarchy_default_when_absent() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
     assert_eq!(shell_val["disabledPlugins"], json!(["omarchy.bar"]));
     assert_eq!(shell_val["bar"]["layout"]["left"][0]["id"], "omarchy.menu");
@@ -608,10 +700,69 @@ fn install_local_initializes_shell_json_from_omarchy_default_when_absent() {
         shell_val["bar"]["layout"]["left"][1]["id"],
         "omarchy.workspaces"
     );
+
+    let calls = sb.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "omarchy-shell shell rescanPlugins"),
+        "expected fallback to omarchy-shell shell rescanPlugins during install, got {calls:?}"
+    );
 }
 
 #[test]
-fn uninstall_local_restores_full_default_omarchy_stack_and_respects_purge_config() {
+fn missing_jq_fails_cleanly_without_mutating_files() {
+    let sb = TestSandbox::new();
+    fs::remove_file(sb.fake_bin.join("jq")).expect("remove jq from hermetic PATH");
+
+    write_file(
+        &sb.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "disabledPlugins": ["omarchy.bar"]
+        }))
+        .expect("serialize shell.json"),
+    );
+    write_executable(&sb.bin_dir.join("runeshell"), "#!/usr/bin/env bash\n");
+
+    let before_bin = snapshot_tree(&sb.bin_dir);
+    let before_config = snapshot_tree(&sb.config_home);
+    let before_data = snapshot_tree(&sb.data_home);
+    let before_state = snapshot_tree(&sb.state_home);
+
+    let install_out = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        Some("test-hypr-sig"),
+    );
+    assert!(!install_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&install_out.stderr).contains("jq"),
+        "expected jq error message, got: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert_eq!(snapshot_tree(&sb.bin_dir), before_bin);
+    assert_eq!(snapshot_tree(&sb.config_home), before_config);
+    assert_eq!(snapshot_tree(&sb.data_home), before_data);
+    assert_eq!(snapshot_tree(&sb.state_home), before_state);
+    assert!(sb.invocations().is_empty());
+
+    let uninstall_out = sb.run_script("uninstall-local.sh", &[], Some("test-hypr-sig"));
+    assert!(!uninstall_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&uninstall_out.stderr).contains("jq"),
+        "expected jq error message, got: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+    assert_eq!(snapshot_tree(&sb.bin_dir), before_bin);
+    assert_eq!(snapshot_tree(&sb.config_home), before_config);
+    assert_eq!(snapshot_tree(&sb.data_home), before_data);
+    assert_eq!(snapshot_tree(&sb.state_home), before_state);
+    assert!(sb.invocations().is_empty());
+}
+
+#[test]
+fn uninstall_local_restores_full_default_omarchy_stack_string_and_object_entries_and_purge_config()
+{
     let sb = TestSandbox::new();
 
     // Seed an installed runeshell + legacy omarchy-startmenu state.
@@ -634,12 +785,21 @@ fn uninstall_local_restores_full_default_omarchy_stack_and_respects_purge_config
         .join("runeshell/extensions/user.custom/init.luau");
     write_file(&user_cfg_file, "-- keep unless --purge-config\n");
 
+    // Broken symlinks for legacy plugin & bar-off toggle should also be removed cleanly.
     let legacy_plugin_dir = sb
         .config_home
         .join("omarchy/plugins/local.omarchy-startmenu");
-    write_file(&legacy_plugin_dir.join("manifest.json"), "{}\n");
-    write_file(&sb.bar_off_path(), "1\n");
+    fs::create_dir_all(legacy_plugin_dir.parent().expect("plugins parent"))
+        .expect("create plugins dir");
+    std::os::unix::fs::symlink("/nonexistent/plugin-target", &legacy_plugin_dir)
+        .expect("create broken legacy plugin symlink");
 
+    fs::create_dir_all(sb.bar_off_path().parent().expect("toggles parent"))
+        .expect("create toggles dir");
+    std::os::unix::fs::symlink("/nonexistent/bar-off-target", sb.bar_off_path())
+        .expect("create broken bar-off symlink");
+
+    // Mix of object-form AND string-form `"local.omarchy-startmenu"` entries across layout zones.
     write_file(
         &sb.shell_json_path(),
         &serde_json::to_string_pretty(&json!({
@@ -654,6 +814,10 @@ fn uninstall_local_restores_full_default_omarchy_stack_and_respects_purge_config
                     ],
                     "center": [
                         { "id": "omarchy.clock", "format": "HH:mm" }
+                    ],
+                    "right": [
+                        "local.omarchy-startmenu",
+                        "omarchy.power"
                     ]
                 }
             }
@@ -686,27 +850,29 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Binaries, units, data, state, legacy plugin, and bar-off removed
+    // Binaries, units, data, state, legacy plugin symlink, and bar-off symlink removed
     assert!(!sb.bin_dir.join("runeshell").exists());
     assert!(fs::symlink_metadata(sb.bin_dir.join("omarchy-startmenu")).is_err());
     assert!(!sb.unit_path("runeshell.service").exists());
     assert!(!sb.unit_path("omarchy-startmenu.service").exists());
     assert!(!sb.data_home.join("runeshell").exists());
     assert!(!sb.state_home.join("runeshell").exists());
-    assert!(!legacy_plugin_dir.exists());
-    assert!(!sb.bar_off_path().exists());
+    assert!(fs::symlink_metadata(&legacy_plugin_dir).is_err());
+    assert!(fs::symlink_metadata(sb.bar_off_path()).is_err());
 
     // User config preserved without --purge-config
     assert!(user_cfg_file.is_file());
 
-    // bindings.lua stripped BOTH blocks and kept user binding cleanly
+    // bindings.lua stripped BOTH blocks, kept user binding cleanly, and preserved 0644 mode
+    assert_eq!(file_mode(&sb.bindings_lua_path()), 0o644);
     let bindings_text = fs::read_to_string(sb.bindings_lua_path()).expect("read bindings.lua");
     assert_eq!(
         bindings_text,
         "-- User binding before\no.bind(\"SUPER + RETURN\", \"Terminal\", \"ghostty\")\n"
     );
 
-    // shell.json restored default Omarchy bar & menu while preserving other disabledPlugins
+    // shell.json restored BOTH object-form and string-form entries and preserved 0644 mode
+    assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
     assert_eq!(
         shell_val["disabledPlugins"],
@@ -719,6 +885,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         "omarchy.workspaces"
     );
     assert_eq!(shell_val["bar"]["layout"]["center"][0]["format"], "HH:mm");
+    assert_eq!(
+        shell_val["bar"]["layout"]["right"],
+        json!(["omarchy.menu", "omarchy.power"])
+    );
 
     // External tool calls verified
     let calls = sb.invocations();
@@ -746,8 +916,16 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         "missing omarchy-restart-shell in {calls:?}"
     );
 
-    // 2. Fallback to `omarchy-shell shell rescanPlugins` when `omarchy-restart-shell` is absent
-    //    AND `--purge-config` removes `$XDG_CONFIG_HOME/runeshell`
+    // 2. Fallback to `omarchy-shell shell rescanPlugins` when `omarchy-restart-shell` is absent,
+    //    emptying a `bindings.lua` containing ONLY managed blocks, AND `--purge-config`.
+    write_file(
+        &sb.bindings_lua_path(),
+        "\
+-- runeshell: bindings start
+o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell toggle-launcher\")
+-- runeshell: bindings end
+",
+    );
     fs::remove_file(sb.fake_bin.join("omarchy-restart-shell"))
         .expect("remove omarchy-restart-shell stub");
     sb.clear_log();
@@ -762,6 +940,11 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         !sb.config_home.join("runeshell").exists(),
         "--purge-config should remove $XDG_CONFIG_HOME/runeshell"
     );
+    assert_eq!(
+        fs::read_to_string(sb.bindings_lua_path()).expect("read emptied bindings.lua"),
+        ""
+    );
+    assert_eq!(file_mode(&sb.bindings_lua_path()), 0o644);
     let fallback_calls = sb.invocations();
     assert!(
         fallback_calls
@@ -772,7 +955,7 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
 }
 
 #[test]
-fn hyprctl_configerrors_causes_nonzero_exit_for_install_and_uninstall() {
+fn hyprctl_configerrors_fails_loudly_and_uninstall_still_restores_default_omarchy_bar() {
     let sb = TestSandbox::new();
 
     write_file(
@@ -796,15 +979,51 @@ fn hyprctl_configerrors_causes_nonzero_exit_for_install_and_uninstall() {
         "unexpected install stderr: {install_stderr}"
     );
 
+    // Seed installed shell.json, legacy plugin, and bar-off toggle before uninstalling with
+    // `hyprctl configerrors` active: uninstall MUST still restore Omarchy's default bar &
+    // restart Omarchy shell so the user is never stranded without a bar, then exit non-zero.
+    write_file(
+        &sb.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "disabledPlugins": ["omarchy.bar", "omarchy.osd"],
+            "bar": {
+                "layout": {
+                    "left": [{ "id": "local.omarchy-startmenu" }]
+                }
+            }
+        }))
+        .expect("serialize shell.json"),
+    );
+    let legacy_plugin = sb
+        .config_home
+        .join("omarchy/plugins/local.omarchy-startmenu");
+    write_file(&legacy_plugin.join("manifest.json"), "{}\n");
+    write_file(&sb.bar_off_path(), "1\n");
+    sb.clear_log();
+
     let uninstall_out = sb.run_script("uninstall-local.sh", &[], Some("test-hypr-sig"));
     assert!(
         !uninstall_out.status.success(),
-        "uninstall-local.sh must fail when hyprctl configerrors is non-empty"
+        "uninstall-local.sh must exit non-zero when hyprctl configerrors is non-empty"
     );
     let uninstall_stderr = String::from_utf8_lossy(&uninstall_out.stderr);
     assert!(
         uninstall_stderr.contains("Hyprland config errors")
             && uninstall_stderr.contains("invalid dispatcher on line 42"),
         "unexpected uninstall stderr: {uninstall_stderr}"
+    );
+
+    // Despite the Hyprland error, the default Omarchy bar & shell MUST have been restored!
+    let shell_val = sb.read_shell_json();
+    assert_eq!(shell_val["disabledPlugins"], json!(["omarchy.osd"]));
+    assert_eq!(shell_val["bar"]["layout"]["left"][0]["id"], "omarchy.menu");
+    assert!(!legacy_plugin.exists());
+    assert!(!sb.bar_off_path().exists());
+    assert!(
+        sb.invocations()
+            .iter()
+            .any(|c| c == "omarchy-restart-shell"),
+        "uninstall must still restart Omarchy shell on hyprctl configerrors, got: {:?}",
+        sb.invocations()
     );
 }

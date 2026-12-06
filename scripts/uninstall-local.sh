@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 usage() {
   cat <<'EOF'
@@ -72,12 +73,14 @@ CLEANUP_PATHS=()
 cleanup() {
   local p
   for p in "${CLEANUP_PATHS[@]}"; do
-    if [[ -n "$p" && -e "$p" ]]; then
+    if [[ -n "$p" && ( -e "$p" || -L "$p" ) ]]; then
       rm -rf "$p"
     fi
   done
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   printf '%s\n' "$*"
@@ -86,6 +89,23 @@ log() {
 dry() {
   printf '[dry-run] %s\n' "$*"
 }
+
+# Preserve existing permissions when overwriting a regular file; otherwise default to 0644.
+set_temp_mode() {
+  local target="$1"
+  local tmp="$2"
+  if [[ -f "$target" && ! -L "$target" ]]; then
+    chmod --reference="$target" "$tmp"
+  else
+    chmod 0644 "$tmp"
+  fi
+}
+
+# Pre-flight validation before mutating any files or stopping services.
+if ((!dry_run)) && [[ -f "$shell_json" ]] && ! command -v jq >/dev/null 2>&1; then
+  printf 'error: `jq` is required to update %s\n' "$shell_json" >&2
+  exit 1
+fi
 
 # 1. Stop, disable, and remove systemd user units.
 if ((dry_run)); then
@@ -116,16 +136,19 @@ else
   if ((purge_config)); then
     log "Purging user config directory $config_dir"
     rm -rf "$config_dir"
-  elif [[ -e "$config_dir" ]]; then
+  elif [[ -e "$config_dir" || -L "$config_dir" ]]; then
     log "Preserving user config directory $config_dir (pass --purge-config to remove)"
   fi
 fi
 
 # 3. Revert Hyprland bindings.lua (strip both runeshell and legacy omarchy-startmenu blocks).
+#    Record any Hyprland config errors and defer failing until after Omarchy's default bar &
+#    shell have been restored so the user is never stranded without a bar.
 runeshell_start_marker="-- runeshell: bindings start"
 runeshell_end_marker="-- runeshell: bindings end"
 legacy_start_marker="-- omarchy-startmenu: super-space start"
 legacy_end_marker="-- omarchy-startmenu: super-space end"
+hypr_failed=0
 
 if ((dry_run)); then
   dry "Would strip runeshell and omarchy-startmenu blocks from $bindings_file (if present)"
@@ -152,6 +175,7 @@ else
       }
     ' "$bindings_file" > "$tmp_bind"
 
+    set_temp_mode "$bindings_file" "$tmp_bind"
     if ! cmp -s "$bindings_file" "$tmp_bind"; then
       mv "$tmp_bind" "$bindings_file"
     fi
@@ -159,11 +183,15 @@ else
 
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
     log "Reloading Hyprland configuration"
-    hyprctl reload >/dev/null
-    errors="$(hyprctl configerrors 2>/dev/null || true)"
-    if [[ -n "${errors//[[:space:]]/}" ]]; then
-      printf 'Hyprland config errors after reverting SUPER + SPACE:\n%s\n' "$errors" >&2
-      exit 1
+    if ! hyprctl reload >/dev/null; then
+      printf 'warning: `hyprctl reload` exited non-zero\n' >&2
+      hypr_failed=1
+    else
+      errors="$(hyprctl configerrors 2>/dev/null || true)"
+      if [[ -n "${errors//[[:space:]]/}" ]]; then
+        printf 'Hyprland config errors after reverting SUPER + SPACE:\n%s\n' "$errors" >&2
+        hypr_failed=1
+      fi
     fi
   fi
 fi
@@ -176,10 +204,6 @@ if ((dry_run)); then
   dry "Would restart Omarchy shell (omarchy-restart-shell, or fallback to omarchy-shell shell rescanPlugins)"
 else
   if [[ -f "$shell_json" ]]; then
-    if ! command -v jq >/dev/null 2>&1; then
-      printf 'error: `jq` is required to update %s\n' "$shell_json" >&2
-      exit 1
-    fi
     log "Restoring default Omarchy bar and menu in $shell_json"
     tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
     CLEANUP_PATHS+=("$tmp_shell")
@@ -188,11 +212,13 @@ else
       (if (.disabledPlugins | type) == "array" then
         .disabledPlugins |= map(select(. != "omarchy.bar"))
       else . end)
-      | (if (.bar.layout | type) == "object" then
+      | (if (.bar | type) == "object" and (.bar.layout | type) == "object" then
         .bar.layout |= with_entries(
           if (.value | type) == "array" then
             .value |= map(
-              if (. | type) == "object" and .id == "local.omarchy-startmenu" then
+              if . == "local.omarchy-startmenu" then
+                "omarchy.menu"
+              elif (. | type) == "object" and .id == "local.omarchy-startmenu" then
                 .id = "omarchy.menu"
               else . end
             )
@@ -201,17 +227,18 @@ else
       else . end)
     ' "$shell_json" > "$tmp_shell"
 
+    set_temp_mode "$shell_json" "$tmp_shell"
     if ! cmp -s "$shell_json" "$tmp_shell"; then
       mv "$tmp_shell" "$shell_json"
     fi
   fi
 
-  if [[ -e "$legacy_plugin_dir" ]]; then
+  if [[ -e "$legacy_plugin_dir" || -L "$legacy_plugin_dir" ]]; then
     log "Removing legacy Omarchy plugin $legacy_plugin_dir"
     rm -rf "$legacy_plugin_dir"
   fi
 
-  if [[ -e "$bar_off_toggle" ]]; then
+  if [[ -e "$bar_off_toggle" || -L "$bar_off_toggle" ]]; then
     log "Removing bar-off toggle $bar_off_toggle"
     rm -f "$bar_off_toggle"
   fi
@@ -227,6 +254,9 @@ fi
 
 if ((dry_run)); then
   dry "Dry run complete; no changes were made."
+elif ((hypr_failed)); then
+  printf 'error: default Omarchy shell was restored, but Hyprland reported configuration errors above.\n' >&2
+  exit 1
 else
   log "RuneShell uninstalled and default Omarchy shell restored."
 fi

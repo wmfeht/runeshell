@@ -32,12 +32,12 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=notify
-ExecStart=@BIN@ daemon
+ExecStart="@BIN@" daemon
 Restart=on-failure
 RestartSec=1s
 TimeoutStartSec=15s
 TimeoutStopSec=5s
-Environment=RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@
+Environment="RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@"
 Environment=RUST_LOG=runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info
 
 [Install]

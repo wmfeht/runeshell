@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 usage() {
   cat <<'EOF'
@@ -101,12 +102,14 @@ CLEANUP_PATHS=()
 cleanup() {
   local p
   for p in "${CLEANUP_PATHS[@]}"; do
-    if [[ -n "$p" && -e "$p" ]]; then
+    if [[ -n "$p" && ( -e "$p" || -L "$p" ) ]]; then
       rm -rf "$p"
     fi
   done
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   printf '%s\n' "$*"
@@ -114,6 +117,45 @@ log() {
 
 dry() {
   printf '[dry-run] %s\n' "$*"
+}
+
+# Escape a string for insertion inside a systemd double-quoted directive (`"..."`):
+# backslash, double-quote, and systemd `%` specifier.
+escape_systemd_quoted() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//%/%%}"
+  printf '%s' "$s"
+}
+
+# POSIX shell-quote a path only when it contains whitespace or shell metacharacters.
+shell_quote_if_needed() {
+  local s="$1"
+  if [[ "$s" =~ ^[A-Za-z0-9_./:@+-]+$ ]]; then
+    printf '%s' "$s"
+  else
+    printf "'%s'" "${s//\'/\'\\\'\'}"
+  fi
+}
+
+# Escape a string for insertion inside a Lua double-quoted string literal (`"..."`).
+escape_lua_string() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+# Preserve existing permissions when overwriting a regular file; otherwise default to 0644.
+set_temp_mode() {
+  local target="$1"
+  local tmp="$2"
+  if [[ -f "$target" && ! -L "$target" ]]; then
+    chmod --reference="$target" "$tmp"
+  else
+    chmod 0644 "$tmp"
+  fi
 }
 
 # 1. Build release binary unless --skip-build or --binary was passed.
@@ -126,7 +168,7 @@ if [[ -z "$binary_override" && "$skip_build" -eq 0 ]]; then
   fi
 fi
 
-# Validate required source assets when performing a real install.
+# Validate required source assets & tools before mutating any files.
 if ((!dry_run)); then
   if [[ ! -f "$source_binary" ]]; then
     printf 'error: runeshell binary not found at %s\n' "$source_binary" >&2
@@ -162,8 +204,8 @@ else
   ln -sfn "$bin_path" "$startmenu_link"
 fi
 
-# 3. Sync bundled extensions (removing stale bundled files without touching user overrides)
-#    and install Luau type definitions.
+# 3. Atomically sync bundled extensions (removing stale bundled files without touching
+#    user overrides) and install Luau type definitions.
 if ((dry_run)); then
   dry "Would sync bundled extensions: $extensions_src -> $extensions_dest (preserving $config_home/runeshell/extensions)"
   dry "Would install Luau types: $types_src -> $types_dest (0644)"
@@ -173,8 +215,22 @@ else
   tmp_ext="$(mktemp -d "$data_dir/extensions.tmp.XXXXXX")"
   CLEANUP_PATHS+=("$tmp_ext")
   cp -a "$extensions_src/." "$tmp_ext/"
-  rm -rf "$extensions_dest"
-  mv "$tmp_ext" "$extensions_dest"
+  chmod 0755 "$tmp_ext"
+
+  if [[ -e "$extensions_dest" || -L "$extensions_dest" ]]; then
+    backup_parent="$(mktemp -d "$data_dir/extensions.bak.XXXXXX")"
+    mv -T "$extensions_dest" "$backup_parent/prev"
+    if mv -T "$tmp_ext" "$extensions_dest"; then
+      rm -rf "$backup_parent"
+    else
+      mv -T "$backup_parent/prev" "$extensions_dest" 2>/dev/null || true
+      rm -rf "$backup_parent" 2>/dev/null || true
+      printf 'error: failed to swap bundled extensions into %s\n' "$extensions_dest" >&2
+      exit 1
+    fi
+  else
+    mv -T "$tmp_ext" "$extensions_dest"
+  fi
 
   log "Installing Luau type definitions to $types_dest"
   install -Dm644 "$types_src" "$types_dest"
@@ -196,7 +252,9 @@ else
   install -d "$unit_dir"
   tmp_unit="$(mktemp "$unit_dir/runeshell.service.tmp.XXXXXX")"
   CLEANUP_PATHS+=("$tmp_unit")
-  RENDER_BIN="$bin_path" RENDER_EXT_DIR="$extensions_dest" awk '
+  systemd_bin="$(escape_systemd_quoted "$bin_path")"
+  systemd_ext_dir="$(escape_systemd_quoted "$extensions_dest")"
+  RENDER_BIN="$systemd_bin" RENDER_EXT_DIR="$systemd_ext_dir" awk '
     function replace_all(str, needle, repl,    idx, out, nlen) {
       out = ""
       nlen = length(needle)
@@ -212,114 +270,119 @@ else
       print line
     }
   ' "$service_template" > "$tmp_unit"
-  chmod 0644 "$tmp_unit"
+  set_temp_mode "$unit_dest" "$tmp_unit"
   if [[ ! -f "$unit_dest" ]] || ! cmp -s "$unit_dest" "$tmp_unit"; then
     mv "$tmp_unit" "$unit_dest"
   fi
 fi
 
-# 6. Disable Quickshell's omarchy.bar in shell.json and clear bar-off toggle.
+# 6. Disable Quickshell's omarchy.bar in shell.json, clear bar-off toggle, and restart Omarchy
+#    shell BEFORE starting runeshell.service so Quickshell drops its bar first.
 if ((dry_run)); then
   if [[ ! -f "$shell_json" ]]; then
     dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
   fi
   dry "Would ensure \"omarchy.bar\" is present in .disabledPlugins in $shell_json"
   dry "Would remove $bar_off_toggle if present"
+  dry "Would run: omarchy-restart-shell (or fallback to omarchy-shell shell rescanPlugins)"
 else
   log "Updating $shell_json to disable Quickshell omarchy.bar"
   install -d "$(dirname "$shell_json")"
-  if [[ ! -f "$shell_json" ]]; then
-    if [[ -f "$default_shell" ]]; then
-      install -Dm644 "$default_shell" "$shell_json"
-    else
-      printf '{}\n' > "$shell_json"
-    fi
-  fi
   tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
   CLEANUP_PATHS+=("$tmp_shell")
-  jq '
+
+  jq_filter='
     def dedup: reduce .[] as $item ([]; if index($item) then . else . + [$item] end);
     .disabledPlugins = (
       ((if (.disabledPlugins | type) == "array" then .disabledPlugins else [] end) + ["omarchy.bar"])
       | dedup
     )
-  ' "$shell_json" > "$tmp_shell"
-  if ! cmp -s "$shell_json" "$tmp_shell"; then
+  '
+
+  if [[ -f "$shell_json" ]]; then
+    jq "$jq_filter" "$shell_json" > "$tmp_shell"
+  elif [[ -f "$default_shell" ]]; then
+    jq "$jq_filter" "$default_shell" > "$tmp_shell"
+  else
+    jq "$jq_filter" <<< '{}' > "$tmp_shell"
+  fi
+  set_temp_mode "$shell_json" "$tmp_shell"
+  if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then
     mv "$tmp_shell" "$shell_json"
   fi
 
-  if [[ -e "$bar_off_toggle" ]]; then
+  if [[ -e "$bar_off_toggle" || -L "$bar_off_toggle" ]]; then
     log "Removing bar-off toggle $bar_off_toggle"
     rm -f "$bar_off_toggle"
   fi
-fi
 
-# 7. Reload systemd user daemon and enable/restart runeshell.service.
-if ((dry_run)); then
-  dry "Would run: systemctl --user daemon-reload"
-  dry "Would run: systemctl --user enable --now runeshell.service"
-  dry "Would run: systemctl --user restart runeshell.service"
-else
-  log "Enabling and restarting runeshell.service"
-  systemctl --user daemon-reload
-  systemctl --user enable --now runeshell.service
-  systemctl --user restart runeshell.service
-fi
-
-# 8. Restart Omarchy shell so Quickshell drops its bar cleanly.
-if ((dry_run)); then
-  dry "Would run: omarchy-restart-shell (if available)"
-else
   if command -v omarchy-restart-shell >/dev/null 2>&1; then
     log "Restarting Omarchy shell"
     omarchy-restart-shell >/dev/null 2>&1 || true
+  elif command -v omarchy-shell >/dev/null 2>&1; then
+    log "Rescanning Omarchy shell plugins"
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
   fi
 fi
 
-# 9. Wire Hyprland SUPER + SPACE in bindings.lua.
+# 7. Reload systemd user daemon, enable runeshell.service, and restart once cleanly.
+if ((dry_run)); then
+  dry "Would run: systemctl --user daemon-reload"
+  dry "Would run: systemctl --user enable runeshell.service"
+  dry "Would run: systemctl --user restart runeshell.service"
+else
+  log "Enabling and starting runeshell.service"
+  systemctl --user daemon-reload
+  systemctl --user enable runeshell.service
+  systemctl --user restart runeshell.service
+fi
+
+# 8. Wire Hyprland SUPER + SPACE in bindings.lua.
 old_start_marker="-- omarchy-startmenu: super-space start"
 old_end_marker="-- omarchy-startmenu: super-space end"
 start_marker="-- runeshell: bindings start"
 end_marker="-- runeshell: bindings end"
 
-escaped_bin="${bin_path//\\/\\\\}"
-escaped_bin="${escaped_bin//\"/\\\"}"
+quoted_bin="$(shell_quote_if_needed "$bin_path")"
+lua_rebind_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-launcher")"
 
 if ((dry_run)); then
-  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $bin_path ipc call shell toggle-launcher"
+  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher"
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
   log "Wiring SUPER + SPACE in $bindings_file"
   install -d "$(dirname "$bindings_file")"
-  touch "$bindings_file"
 
   tmp_bind="$(mktemp "$bindings_file.tmp.XXXXXX")"
   CLEANUP_PATHS+=("$tmp_bind")
 
-  awk \
-    -v s1="$old_start_marker" -v e1="$old_end_marker" \
-    -v s2="$start_marker" -v e2="$end_marker" '
-    $0 == s1 { skipping = 1; next }
-    $0 == e1 { if (skipping == 1) { skipping = 0; next } }
-    $0 == s2 { skipping = 2; next }
-    $0 == e2 { if (skipping == 2) { skipping = 0; next } }
-    !skipping { lines[++n] = $0 }
-    END {
-      while (n > 0 && lines[n] == "") n--
-      for (i = 1; i <= n; i++) print lines[i]
-      if (n > 0) print ""
-    }
-  ' "$bindings_file" > "$tmp_bind"
+  if [[ -f "$bindings_file" ]]; then
+    awk \
+      -v s1="$old_start_marker" -v e1="$old_end_marker" \
+      -v s2="$start_marker" -v e2="$end_marker" '
+      $0 == s1 { skipping = 1; next }
+      $0 == e1 { if (skipping == 1) { skipping = 0; next } }
+      $0 == s2 { skipping = 2; next }
+      $0 == e2 { if (skipping == 2) { skipping = 0; next } }
+      !skipping { lines[++n] = $0 }
+      END {
+        while (n > 0 && lines[n] == "") n--
+        for (i = 1; i <= n; i++) print lines[i]
+        if (n > 0) print ""
+      }
+    ' "$bindings_file" > "$tmp_bind"
+  fi
 
   cat >> "$tmp_bind" <<EOF
 $start_marker
-o.rebind("SUPER + SPACE", "Start menu", "$escaped_bin ipc call shell toggle-launcher")
+o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
 $end_marker
 EOF
 
-  if ! cmp -s "$bindings_file" "$tmp_bind"; then
+  set_temp_mode "$bindings_file" "$tmp_bind"
+  if [[ ! -f "$bindings_file" ]] || ! cmp -s "$bindings_file" "$tmp_bind"; then
     mv "$tmp_bind" "$bindings_file"
   fi
 
