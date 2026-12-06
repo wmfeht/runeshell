@@ -654,6 +654,7 @@ fn shape_section(
                 f64::from(current),
                 Range::new(0.0, 8.0, 1.0),
                 "px",
+                false,
                 move |s, v, _| {
                     let px = v.round().clamp(0.0, 8.0) as u32;
                     s.set_surface_border_width(surface, Some(px));

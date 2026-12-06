@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use rune::{
     App, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
-    OverlaySpec, WindowHandle,
+    OverlaySpec,
 };
 use startmenu_omarchy::{OmarchyPaths, OpenWindow};
 use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 
+use crate::settings::SettingsWindowHandle;
 use crate::state::{DEFAULT_TOP_INSET, EmbeddedCallbacks, HostKind, MenuState, on_key, poll};
 use crate::view;
 
@@ -23,6 +24,7 @@ pub struct EmbeddedLauncherConfig {
     pub initial_route: String,
     pub top_inset: f32,
     pub external_theme_sync: bool,
+    pub external_windows_sync: bool,
     pub manage_global_fonts: bool,
     pub callbacks: EmbeddedCallbacks,
 }
@@ -34,6 +36,7 @@ impl Default for EmbeddedLauncherConfig {
             initial_route: "root".to_owned(),
             top_inset: DEFAULT_TOP_INSET,
             external_theme_sync: true,
+            external_windows_sync: true,
             manage_global_fonts: false,
             callbacks: EmbeddedCallbacks::default(),
         }
@@ -46,7 +49,7 @@ pub struct LauncherOverlayHandle {
     overlay: OverlayHandle<MenuState>,
     visible: Arc<AtomicBool>,
     callbacks: EmbeddedCallbacks,
-    settings_window: Arc<Mutex<Option<WindowHandle>>>,
+    settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
 }
 
 impl LauncherOverlayHandle {
@@ -203,7 +206,11 @@ pub fn mount_overlay(app: &mut App<()>, config: EmbeddedLauncherConfig) -> Launc
     .on_key(on_key)
     .poll(poll);
 
-    let mut initial_state = MenuState::load(config.paths, &config.initial_route);
+    let mut initial_state = MenuState::load_embedded(
+        config.paths,
+        &config.initial_route,
+        config.external_windows_sync,
+    );
     initial_state.set_top_inset(config.top_inset);
     let settings_window = initial_state.settings_window_slot();
 

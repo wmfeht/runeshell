@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use rune::{
     App, AppHandle, AppSpec, DisplayTarget, KeyEvent, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlaySpec, Tx, WindowHandle, el,
+    OverlaySpec, Tx, el,
 };
 use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
@@ -20,12 +20,14 @@ use runeshell_ipc::{
 };
 use runeshell_luau::ExtensionManager;
 use runeshell_services::{
-    HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ShellSnapshot,
+    HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ServiceSlice, ShellSnapshot,
+    SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
     settings::{
-        SettingsChangedHook, SettingsPage, ShellSettingsHost, open_settings_window_with_host,
+        SettingsChangedHook, SettingsPage, SettingsWindowHandle, ShellSettingsHost,
+        open_settings_window_with_host,
     },
     state::EmbeddedCallbacks,
 };
@@ -46,6 +48,15 @@ use crate::surface::{
 
 /// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
 pub const LAUNCHER_SURFACE_ID: &str = "launcher";
+
+/// Reactive [`ServiceSlice`]s that require pushing updates into the embedded Start Menu overlay
+/// (explicitly excluding 1s [`ServiceSlice::Clock`] ticks so the launcher never wakes on clock ticks).
+const LAUNCHER_SYNC_SLICES: &[ServiceSlice] = &[
+    ServiceSlice::Theme,
+    ServiceSlice::Geometry,
+    ServiceSlice::Config,
+    ServiceSlice::Hyprland,
+];
 
 /// Factory producing a per-monitor bar [`ShellComponent`] for each connected Wayland output.
 pub type BarComponentFactory = Arc<dyn Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync>;
@@ -196,8 +207,9 @@ pub struct ShellController {
     tooltips: Mutex<Option<Arc<TooltipManager>>>,
     popups: Mutex<PopupCoordinator>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
-    settings_window: Arc<Mutex<Option<WindowHandle>>>,
+    settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
     runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
+    last_launcher_slices: Mutex<Option<SliceRevisions>>,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
 }
 
@@ -293,6 +305,22 @@ impl ShellController {
             .map(str::to_owned)
     }
 
+    /// Returns the effective active popout owner rendered by `StatusBar`, highlighting the
+    /// launcher trigger button whenever the in-process embedded Start Menu is open.
+    #[must_use]
+    pub fn effective_active_popout_owner(&self) -> Option<String> {
+        self.active_popout_owner().or_else(|| {
+            self.is_launcher_visible()
+                .then(|| LAUNCHER_SURFACE_ID.to_owned())
+        })
+    }
+
+    /// Returns the shared [`RuntimeShellSettings`] handle for inspection or live updates.
+    #[must_use]
+    pub fn runtime_settings(&self) -> Arc<Mutex<RuntimeShellSettings>> {
+        Arc::clone(&self.runtime_settings)
+    }
+
     /// Returns `true` if the embedded Start Menu launcher is currently visible.
     #[must_use]
     pub fn is_launcher_visible(&self) -> bool {
@@ -345,7 +373,7 @@ impl ShellController {
     /// Synchronizes all surfaces and the embedded launcher after a Unified Settings mutation.
     pub(crate) fn sync_after_settings_change(&self, snapshot: &ShellSnapshot) {
         self.sync_all_surfaces(snapshot);
-        self.sync_launcher_from_snapshot(snapshot);
+        self.sync_launcher_from_snapshot_inner(snapshot, true);
     }
 
     /// Triggers an in-process menu refresh on the embedded Start Menu overlay.
@@ -366,25 +394,69 @@ impl ShellController {
     }
 
     /// Pushes live theme, Hyprland active border, `top_inset`, and open windows into the embedded
-    /// [`LauncherOverlayHandle`].
+    /// [`LauncherOverlayHandle`], gated by [`SliceRevisions`] so unrelated ticks (such as 1s
+    /// [`ServiceSlice::Clock`] updates) do zero disk I/O or IPC work.
     pub fn sync_launcher_from_snapshot(&self, snapshot: &ShellSnapshot) {
+        self.sync_launcher_from_snapshot_inner(snapshot, false);
+    }
+
+    fn sync_launcher_from_snapshot_inner(&self, snapshot: &ShellSnapshot, force: bool) {
         let Some(launcher) = self.launcher_handle() else {
             return;
         };
 
-        let top_inset = self.compute_launcher_top_inset(snapshot);
-        launcher.set_top_inset(top_inset);
-
-        let disk = LiveOmarchyDisk::read_live();
-        let (omarchy_slug, omarchy_colors_toml) = match disk {
-            Some(d) => (d.slug, d.colors_toml),
-            None => (None, None),
+        let (theme_or_geom_changed, inset_changed, hyprland_changed) = {
+            let mut guard = self
+                .last_launcher_slices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = *guard;
+            *guard = Some(snapshot.slices);
+            if force {
+                (true, true, true)
+            } else if let Some(prev_slices) = prev {
+                (
+                    snapshot
+                        .slices
+                        .any_changed(&prev_slices, &[ServiceSlice::Theme, ServiceSlice::Geometry]),
+                    snapshot.slices.any_changed(
+                        &prev_slices,
+                        &[ServiceSlice::Config, ServiceSlice::Geometry],
+                    ),
+                    snapshot
+                        .slices
+                        .any_changed(&prev_slices, &[ServiceSlice::Hyprland]),
+                )
+            } else {
+                (true, true, true)
+            }
         };
-        let border = hyprland_border_from_geometry(&snapshot.geometry);
-        launcher.apply_shell_theme(omarchy_slug, omarchy_colors_toml, border, None);
 
-        if let Some(client) = self.hub.hyprland_client().cloned() {
-            let launcher_for_wins = launcher.clone();
+        if inset_changed {
+            let top_inset = self.compute_launcher_top_inset(snapshot);
+            launcher.set_top_inset(top_inset);
+        }
+
+        if theme_or_geom_changed {
+            let border = hyprland_border_from_geometry(&snapshot.geometry);
+            let launcher_for_theme = launcher.clone();
+            self.hub.spawn_blocking(move || {
+                let disk = LiveOmarchyDisk::read_live();
+                let (omarchy_slug, omarchy_colors_toml) = match disk {
+                    Some(d) => (d.slug, d.colors_toml),
+                    None => (None, None),
+                };
+                launcher_for_theme.apply_shell_theme(
+                    omarchy_slug,
+                    omarchy_colors_toml,
+                    border,
+                    None,
+                );
+            });
+        }
+
+        if hyprland_changed && let Some(client) = self.hub.hyprland_client().cloned() {
+            let launcher_for_wins = launcher;
             self.hub.spawn_blocking(move || {
                 if let Ok(clients) = client.clients() {
                     let open_windows = convert_hyprland_clients_to_open_windows(&clients);
@@ -549,7 +621,12 @@ impl ShellController {
             .clone();
         let visible_surfaces = self.visible_set();
         let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
-        let active_popout_owner = self.active_popout_owner();
+        let active_popout_owner = self.effective_active_popout_owner();
+        let passthrough_enabled = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fullscreen_passthrough;
 
         let monitor_name = monitor
             .map(|m| m.connector_name.clone())
@@ -564,7 +641,11 @@ impl ShellController {
             .is_some_and(|name| self.is_monitor_fullscreen(name));
         let drag_active = self.bar_drag_active.load(Ordering::Acquire);
         let effective_input = if spec.placement.is_bar() {
-            effective_bar_input(spec.input, under_fullscreen, drag_active)
+            effective_bar_input(
+                spec.input,
+                under_fullscreen && passthrough_enabled,
+                drag_active,
+            )
         } else {
             spec.input
         };
@@ -911,11 +992,23 @@ impl ShellController {
             .contains(connector)
     }
 
-    fn adjusted_placement(
+    /// Applies live [`RuntimeShellSettings`] floating margins and (when enabled) display cutout
+    /// notch height adaptation to a [`SurfacePlacement`].
+    #[must_use]
+    pub fn adjusted_placement(
         &self,
         placement: SurfacePlacement,
         monitor_name: Option<&str>,
     ) -> SurfacePlacement {
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let placement = placement.with_floating_margins(rt.floating_margin_x, rt.floating_margin_y);
+        if !rt.display_cutouts_enabled {
+            return placement;
+        }
         let Some(connector) = monitor_name else {
             return placement;
         };
@@ -936,6 +1029,24 @@ impl ShellController {
         }
     }
 
+    /// Computes the effective pointer input policy for a bar surface given live
+    /// [`RuntimeShellSettings::fullscreen_passthrough`] and fullscreen state.
+    #[must_use]
+    pub fn effective_bar_input_for_monitor(
+        &self,
+        base_input: OverlayInput,
+        monitor_name: Option<&str>,
+    ) -> OverlayInput {
+        let passthrough = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fullscreen_passthrough;
+        let under_fullscreen = monitor_name.is_some_and(|name| self.is_monitor_fullscreen(name));
+        let drag_active = self.bar_drag_active.load(Ordering::Acquire);
+        effective_bar_input(base_input, under_fullscreen && passthrough, drag_active)
+    }
+
     fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
         let prefs = self
             .prefs
@@ -945,7 +1056,12 @@ impl ShellController {
         let visible_surfaces = self.visible_set();
         let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
         let drag_active = self.bar_drag_active.load(Ordering::Acquire);
-        let active_popout_owner = self.active_popout_owner();
+        let passthrough_enabled = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fullscreen_passthrough;
+        let active_popout_owner = self.effective_active_popout_owner();
         let outputs_map = self.outputs();
         let fallback_axes = *self
             .fallback_output_axes
@@ -1044,8 +1160,11 @@ impl ShellController {
                     surface.handle.resize(size);
                 }
 
-                let desired_input =
-                    effective_bar_input(surface.spec.input, under_fullscreen, drag_active);
+                let desired_input = effective_bar_input(
+                    surface.spec.input,
+                    under_fullscreen && passthrough_enabled,
+                    drag_active,
+                );
                 let input_changed = {
                     let mut last_input = surface
                         .last_input
@@ -1800,6 +1919,7 @@ impl ShellHost {
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            last_launcher_slices: Mutex::new(None),
             extensions: self.extensions,
         });
 
@@ -1920,9 +2040,20 @@ impl ShellHost {
                         }
                     }),
                     on_focus_window: Some(Arc::new(move |address: &str| {
-                        hub_focus
-                            .hyprland_client()
-                            .is_some_and(|client| client.focus_window(address).is_ok())
+                        let Some(client) = hub_focus.hyprland_client().cloned() else {
+                            return false;
+                        };
+                        let addr = address.to_owned();
+                        hub_focus.spawn_blocking(move || {
+                            if let Err(err) = client.focus_window(&addr) {
+                                tracing::debug!(
+                                    address = %addr,
+                                    error = %err,
+                                    "failed to focus Hyprland window"
+                                );
+                            }
+                        });
+                        true
                     })),
                     on_open_settings: Some(Arc::new(move |page: Option<&str>| {
                         if let Some(ctrl) = ctrl_settings.upgrade() {
@@ -1936,6 +2067,7 @@ impl ShellHost {
                 EmbeddedLauncherConfig {
                     top_inset,
                     external_theme_sync: true,
+                    external_windows_sync: true,
                     manage_global_fonts: false,
                     callbacks,
                     ..EmbeddedLauncherConfig::default()
@@ -1960,9 +2092,9 @@ impl ShellHost {
             }
         }
         controller.sync_all_surfaces(&initial_snap);
-        controller.sync_launcher_from_snapshot(&initial_snap);
+        controller.sync_launcher_from_snapshot_inner(&initial_snap, true);
 
-        // Wire reactive ServiceHub broadcasts to all mounted overlays and the embedded launcher.
+        // Wire reactive ServiceHub broadcasts to mounted bar/panel surfaces.
         {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe(move |snapshot| {
@@ -1970,8 +2102,15 @@ impl ShellHost {
                     tt.set_style(snapshot.theme.look.clone(), 1.0, 0.0);
                 }
                 ctrl.sync_all_surfaces(snapshot);
-                ctrl.sync_launcher_from_snapshot(snapshot);
             });
+        }
+        // Wire embedded launcher updates selectively (excluding 1s Clock ticks).
+        {
+            let ctrl = Arc::clone(&controller);
+            self.hub
+                .subscribe_slices(LAUNCHER_SYNC_SLICES, move |snapshot| {
+                    ctrl.sync_launcher_from_snapshot(snapshot);
+                });
         }
         self.hub.start();
 
@@ -2090,6 +2229,21 @@ impl ShellController {
         components: Vec<Box<dyn ShellComponent>>,
         embed_launcher: bool,
     ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_with_cutouts(
+            hub,
+            components,
+            embed_launcher,
+            DisplayCutouts::default(),
+        )
+    }
+
+    /// Builds a headless [`ShellController`] with an explicit [`DisplayCutouts`] table.
+    pub(crate) fn headless_for_test_with_cutouts(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        cutouts: DisplayCutouts,
+    ) -> (App<()>, Arc<Self>) {
         let mut app =
             App::new(AppSpec::new("TestShell", (1.0, 1.0), || (), |_, _| el())).windowless();
         let app_handle = app.handle();
@@ -2108,7 +2262,7 @@ impl ShellController {
             bar_off_path: PathBuf::from("/tmp/runeshell-test-bar-off"),
             fullscreen_monitors: Mutex::new(BTreeSet::new()),
             bar_drag_active: AtomicBool::new(false),
-            cutouts: DisplayCutouts::default(),
+            cutouts,
             socket_label: "test.sock".to_owned(),
             socket_path_display: "/tmp/test.sock".to_owned(),
             tooltips: Mutex::new(Some(Arc::new(TooltipManager::headless()))),
@@ -2116,6 +2270,7 @@ impl ShellController {
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            last_launcher_slices: Mutex::new(None),
             extensions: None,
         });
 

@@ -25,6 +25,10 @@ use startmenu_style::LauncherSettings;
 
 use crate::host::ShellController;
 
+/// Top-level `shell.json` extra object key storing inline settings for extensions not currently
+/// placed in `bar.layout` so edits in Settings → Widgets & Extensions persist losslessly.
+pub const EXTENSION_SETTINGS_EXTRA_KEY: &str = "extensionSettings";
+
 /// Live runtime toggles shared between [`ShellController`] and [`ShellControllerSettingsHost`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeShellSettings {
@@ -65,10 +69,13 @@ pub struct ShellControllerSettingsHost {
     runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
     socket_path_display: String,
     omarchy_paths: OmarchyPaths,
+    shell_json_path: PathBuf,
+    shell_toml_path: PathBuf,
 }
 
 impl ShellControllerSettingsHost {
-    /// Creates a live settings bridge bound to `controller`.
+    /// Creates a live settings bridge bound to `controller` using default resolved Omarchy/RuneShell
+    /// `shell.json` and `shell.toml` paths.
     #[must_use]
     pub fn new(
         controller: Weak<ShellController>,
@@ -84,12 +91,78 @@ impl ShellControllerSettingsHost {
             runtime_settings,
             socket_path_display,
             omarchy_paths: OmarchyPaths::discover(),
+            shell_json_path: resolve_shell_json_path(),
+            shell_toml_path: resolve_shell_toml_path(),
         }
+    }
+
+    /// Overrides the target `shell.json` and `shell.toml` persistence paths (ideal for isolated
+    /// configs and deterministic headless integration tests).
+    #[must_use]
+    pub fn with_config_paths(mut self, shell_json: PathBuf, shell_toml: PathBuf) -> Self {
+        self.shell_json_path = shell_json;
+        self.shell_toml_path = shell_toml;
+        self
+    }
+
+    /// Overrides `OmarchyPaths` (e.g. `pins.toml` location) for deterministic tests.
+    #[must_use]
+    pub fn with_omarchy_paths(mut self, paths: OmarchyPaths) -> Self {
+        self.omarchy_paths = paths;
+        self
     }
 
     fn controller(&self) -> Option<Arc<ShellController>> {
         self.controller.upgrade()
     }
+}
+
+fn apply_extra_extension_patch(
+    cfg: &mut ShellConfig,
+    widget_id: &str,
+    patch: &Map<String, Value>,
+) -> Map<String, Value> {
+    let root = cfg
+        .extra
+        .entry(EXTENSION_SETTINGS_EXTRA_KEY.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !root.is_object() {
+        *root = Value::Object(Map::new());
+    }
+    let Some(root_map) = root.as_object_mut() else {
+        return Map::new();
+    };
+    let entry = root_map
+        .entry(widget_id.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    let Some(entry_map) = entry.as_object_mut() else {
+        return Map::new();
+    };
+    for (k, v) in patch {
+        if k == "id" {
+            continue;
+        }
+        if v.is_null() {
+            entry_map.shift_remove(k);
+        } else {
+            entry_map.insert(k.clone(), v.clone());
+        }
+    }
+    entry_map.clone()
+}
+
+fn read_extra_extension_settings<'a>(
+    cfg: &'a ShellConfig,
+    widget_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    cfg.extra
+        .get(EXTENSION_SETTINGS_EXTRA_KEY)?
+        .as_object()?
+        .get(widget_id)?
+        .as_object()
 }
 
 impl ShellSettingsHost for ShellControllerSettingsHost {
@@ -98,9 +171,8 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
     }
 
     fn update_shell_config(&self, next: ShellConfig) -> Result<(), String> {
-        let path = resolve_shell_json_path();
-        next.save_atomic(&path)
-            .map_err(|err| format!("failed to save {}: {err}", path.display()))?;
+        next.save_atomic(&self.shell_json_path)
+            .map_err(|err| format!("failed to save {}: {err}", self.shell_json_path.display()))?;
         self.hub.reload_config();
         if let Some(ctrl) = self.controller() {
             let snap = self.hub.snapshot();
@@ -114,31 +186,30 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
         widget_id: &str,
         patch: &Map<String, Value>,
     ) -> Result<bool, String> {
-        let updated = self
-            .hub
-            .update_widget_config(widget_id, patch)
-            .map_err(|err| format!("failed to update widget `{widget_id}`: {err}"))?;
+        let mut next = self.hub.snapshot().config;
+        let merged_map = if next.update_entry_inline(widget_id, patch) {
+            next.bar
+                .layout
+                .find_entry(widget_id)
+                .map_or_else(|| patch.clone(), |(_, e)| e.settings.clone())
+        } else {
+            apply_extra_extension_patch(&mut next, widget_id, patch)
+        };
+
+        next.save_atomic(&self.shell_json_path)
+            .map_err(|err| format!("failed to save {}: {err}", self.shell_json_path.display()))?;
+        self.hub.reload_config();
+
         if let Some(ext_mgr) = &self.extensions
             && let Ok(mut mgr) = ext_mgr.lock()
         {
-            let merged = self
-                .hub
-                .snapshot()
-                .config
-                .bar
-                .layout
-                .find_entry(widget_id)
-                .map_or_else(
-                    || Value::Object(patch.clone()),
-                    |(_, e)| Value::Object(e.settings.clone()),
-                );
-            let _ = mgr.on_config_changed(widget_id, merged);
+            let _ = mgr.on_config_changed(widget_id, Value::Object(merged_map));
         }
         if let Some(ctrl) = self.controller() {
             let snap = self.hub.snapshot();
             ctrl.sync_after_settings_change(&snap);
         }
-        Ok(updated)
+        Ok(true)
     }
 
     fn shell_style(&self) -> ShellStyleConfig {
@@ -146,9 +217,8 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
     }
 
     fn update_shell_style(&self, next: ShellStyleConfig) -> Result<(), String> {
-        let path = resolve_shell_toml_path();
-        next.save_atomic(&path)
-            .map_err(|err| format!("failed to save {}: {err}", path.display()))?;
+        next.save_atomic(&self.shell_toml_path)
+            .map_err(|err| format!("failed to save {}: {err}", self.shell_toml_path.display()))?;
         self.hub.reload_config();
         if let Some(ctrl) = self.controller() {
             let snap = self.hub.snapshot();
@@ -170,7 +240,24 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
                     .collect();
             }
         }
-        startmenu_app::settings::bridge::default_sample_extensions()
+        let mut samples = startmenu_app::settings::bridge::default_sample_extensions();
+        for ext in &mut samples {
+            if let Some(extra_vals) = read_extra_extension_settings(&cfg, &ext.id) {
+                for (k, v) in extra_vals {
+                    ext.values.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some((_, entry)) = cfg.bar.layout.find_entry(&ext.id) {
+                for (k, v) in &entry.settings {
+                    ext.values.insert(k.clone(), v.clone());
+                }
+            }
+            if cfg.is_plugin_disabled(&ext.id) {
+                ext.enabled = false;
+                ext.status = ExtensionHealth::Disabled;
+            }
+        }
+        samples
     }
 
     fn set_extension_enabled(&self, ext_id: &str, enabled: bool) -> Result<(), String> {
@@ -180,8 +267,7 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
         } else if !cfg.disabled_plugins.iter().any(|id| id == ext_id) {
             cfg.disabled_plugins.push(ext_id.to_owned());
         }
-        let path = resolve_shell_json_path();
-        cfg.save_atomic(&path)
+        cfg.save_atomic(&self.shell_json_path)
             .map_err(|err| format!("failed to persist disabledPlugins: {err}"))?;
         self.hub.reload_config();
 
@@ -264,11 +350,11 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
         let mut config_paths = vec![
             (
                 "shell.json".to_owned(),
-                resolve_shell_json_path().display().to_string(),
+                self.shell_json_path.display().to_string(),
             ),
             (
                 "shell.toml".to_owned(),
-                resolve_shell_toml_path().display().to_string(),
+                self.shell_toml_path.display().to_string(),
             ),
             (
                 "pins.toml".to_owned(),
@@ -499,6 +585,11 @@ pub fn convert_luau_extension_summary(
     shell_config: &ShellConfig,
 ) -> ExtensionSettingsDescriptor {
     let mut values = summary.manifest.defaults.clone();
+    if let Some(extra_vals) = read_extra_extension_settings(shell_config, &summary.id) {
+        for (k, v) in extra_vals {
+            values.insert(k.clone(), v.clone());
+        }
+    }
     if let Some((_, entry)) = shell_config.bar.layout.find_entry(&summary.id) {
         for (k, v) in &entry.settings {
             values.insert(k.clone(), v.clone());

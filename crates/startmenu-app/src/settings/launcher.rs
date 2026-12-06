@@ -159,6 +159,7 @@ fn layout_section(
             f64::from(state.diagnostics.top_inset_px),
             Range::new(0.0, 120.0, 1.0),
             "px",
+            disabled,
             |s, v, _| {
                 s.set_launcher_top_inset(false, v as f32);
             },

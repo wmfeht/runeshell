@@ -54,13 +54,13 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = monitors_section(state, look, &matches) {
+    if let Some(card) = monitors_section(state, look, &needle, &matches) {
         out.push(section_heading(look, "MONITOR WORKSPACE BLOCKS", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = ipc_hokum_section(state, look, &matches) {
+    if let Some(card) = ipc_hokum_section(state, look, &needle, &matches) {
         out.push(section_heading(look, "IPC & HOKUM INTEGRATIONS", first));
         out.push(card);
     }
@@ -79,6 +79,7 @@ fn idle_section(state: &SettingsState, look: &Look, matches: &impl Fn(&str) -> b
             state.shell_config.idle.screensaver as f64,
             Range::new(0.0, 3600.0, 15.0),
             "s",
+            false,
             |s, v, _| {
                 let lock = s.shell_config.idle.lock;
                 s.set_idle_timeouts(v.round().max(0.0) as u64, lock);
@@ -103,6 +104,7 @@ fn idle_section(state: &SettingsState, look: &Look, matches: &impl Fn(&str) -> b
             state.shell_config.idle.lock as f64,
             Range::new(0.0, 7200.0, 30.0),
             "s",
+            false,
             |s, v, _| {
                 let screensaver = s.shell_config.idle.screensaver;
                 s.set_idle_timeouts(screensaver, v.round().max(0.0) as u64);
@@ -125,9 +127,19 @@ fn idle_section(state: &SettingsState, look: &Look, matches: &impl Fn(&str) -> b
 fn monitors_section(
     state: &SettingsState,
     look: &Look,
+    needle: &str,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
-    if !matches("monitor monitors workspace blocks connectors displays") {
+    let static_match = matches("monitor monitors workspace blocks connectors displays");
+    let dynamic_match = !needle.is_empty()
+        && state
+            .diagnostics
+            .monitor_workspace_blocks
+            .iter()
+            .any(|(b, m)| {
+                b.to_ascii_lowercase().contains(needle) || m.to_ascii_lowercase().contains(needle)
+            });
+    if !static_match && !dynamic_match {
         return None;
     }
     let kit = &look.kit;
@@ -153,6 +165,12 @@ fn monitors_section(
             .iter()
             .enumerate()
         {
+            if !static_match
+                && !block.to_ascii_lowercase().contains(needle)
+                && !connector.to_ascii_lowercase().contains(needle)
+            {
+                continue;
+            }
             rows.push(Some(option_row(
                 look,
                 RowSpec::new(
@@ -171,13 +189,21 @@ fn monitors_section(
 fn ipc_hokum_section(
     state: &SettingsState,
     look: &Look,
+    needle: &str,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
     let kit = &look.kit;
     let c = &kit.c;
     let mut rows = Vec::new();
 
-    if matches("ipc socket runeshell.sock unix path") {
+    if matches("ipc socket runeshell.sock unix path")
+        || (!needle.is_empty()
+            && state
+                .diagnostics
+                .ipc_socket
+                .to_ascii_lowercase()
+                .contains(needle))
+    {
         rows.push(Some(option_row(
             look,
             RowSpec::new(
@@ -209,7 +235,14 @@ fn ipc_hokum_section(
         )));
     }
 
-    if matches("hokum notifications audio bluetooth control center status") {
+    if matches("hokum notifications audio bluetooth control center status dbus")
+        || (!needle.is_empty()
+            && state
+                .diagnostics
+                .hokum_status
+                .to_ascii_lowercase()
+                .contains(needle))
+    {
         let tone = if state
             .diagnostics
             .hokum_status

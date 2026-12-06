@@ -1746,7 +1746,8 @@ pub fn badge_pill(look: &Look, label: impl Into<String>, tone: BadgeTone) -> El 
 }
 
 /// Dynamic single-line text input backed by `SettingsState::text_edits` for schema-driven string
-/// fields and list editors.
+/// fields and list editors. Always renders authoritative `current_value` whenever not focused so
+/// reloads, resets, and row deletions never display stale cached text.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -1765,7 +1766,10 @@ pub fn keyed_text_field(
     let kit = &look.kit;
     let c = &kit.c;
     let fallback = TextEdit::new(current_value);
-    let edit = state.text_edits.get(&field_key).unwrap_or(&fallback);
+    let edit = match state.text_edits.get(&field_key) {
+        Some(cached) if cached.focused => cached,
+        _ => &fallback,
+    };
     let focused = edit.focused;
 
     let key_edit = field_key.clone();
@@ -1788,9 +1792,14 @@ pub fn keyed_text_field(
         .shrink()
         .min_w(0.0)
         .on_edit(move |s: &mut SettingsState| {
-            s.text_edits
+            let entry = s
+                .text_edits
                 .entry(key_edit.clone())
-                .or_insert_with(|| TextEdit::new(&initial_for_edit))
+                .or_insert_with(|| TextEdit::new(&initial_for_edit));
+            if !entry.focused && entry.text != initial_for_edit {
+                entry.replace_text(initial_for_edit.clone());
+            }
+            entry
         })
         .on_input_change(move |s: &mut SettingsState, tx: &mut Tx| {
             let text_val = s
@@ -1830,9 +1839,66 @@ pub fn keyed_text_field(
         .child(input)
 }
 
+/// Transient draft text input backed by `SettingsState::draft_edits` (retains typed text across
+/// blur until explicitly committed by an adjacent "Add" button or cleared on reload/reset).
+#[must_use]
+pub fn keyed_draft_text_field(
+    state: &SettingsState,
+    look: &Look,
+    draft_key: String,
+    label: String,
+    placeholder: String,
+    width: f32,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let fallback = TextEdit::new("");
+    let edit = state.draft_edits.get(&draft_key).unwrap_or(&fallback);
+    let focused = edit.focused;
+
+    let key_edit = draft_key.clone();
+    let input = text_input(edit, kit.ty.ui_compact)
+        .single_line()
+        .key(format!("settings-text-{draft_key}"))
+        .label(label)
+        .placeholder(placeholder, c.text_weak)
+        .color(c.text_base)
+        .caret(c.text_accent, kit.selection())
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_edit(move |s: &mut SettingsState| {
+            s.draft_edits
+                .entry(key_edit.clone())
+                .or_insert_with(|| TextEdit::new(""))
+        });
+
+    row()
+        .w(width)
+        .h(32.0)
+        .px(10.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(
+            1.0,
+            if focused {
+                c.border_focus
+            } else {
+                control_border(look)
+            },
+        )
+        .child(input)
+}
+
 /// Dynamic numeric `- value +` stepper control (used for border widths, margins, timeouts, and
 /// schema-driven Int/Float fields without requiring static function pointers).
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reusable numeric stepper mirroring number_field_el with disabled support"
+)]
 pub fn keyed_number_stepper(
     look: &Look,
     key: String,
@@ -1840,13 +1906,14 @@ pub fn keyed_number_stepper(
     value: f64,
     range: Range,
     unit: &str,
+    disabled: bool,
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
     let kit = &look.kit;
     let c = &kit.c;
     let clamped = range.clamp(value);
-    let can_dec = clamped > range.min() + EPSILON;
-    let can_inc = clamped < range.max() - EPSILON;
+    let can_dec = !disabled && clamped > range.min() + EPSILON;
+    let can_inc = !disabled && clamped < range.max() - EPSILON;
     let on_change = Rc::new(on_change);
     let on_dec = Rc::clone(&on_change);
     let on_inc = Rc::clone(&on_change);
@@ -1878,8 +1945,15 @@ pub fn keyed_number_stepper(
         move |s, tx| on_inc(s, inc_val, tx),
     );
 
-    row()
+    let (readout_fill, readout_border, readout_ink) = if disabled {
+        (c.surface_disabled, c.border_disabled, c.text_muted)
+    } else {
+        (look.fill.muted, control_border(look), c.text_base)
+    };
+
+    let control = row()
         .key(format!("{key}-stepper"))
+        .disabled(disabled)
         .gap(6.0)
         .items_center()
         .child(dec_btn)
@@ -1890,15 +1964,22 @@ pub fn keyed_number_stepper(
                 .px(8.0)
                 .center()
                 .radius(look.round(8.0))
-                .fill(look.fill.muted)
-                .border(1.0, control_border(look))
-                .child(text(display).font(kit.ty.ui_compact).color(c.text_base)),
+                .fill(readout_fill)
+                .border(1.0, readout_border)
+                .child(text(display).font(kit.ty.ui_compact).color(readout_ink)),
         )
-        .child(inc_btn)
+        .child(inc_btn);
+
+    if disabled {
+        control.layer_opacity(DISABLED_OPACITY)
+    } else {
+        control
+    }
 }
 
 /// Dynamic slider + value readout backed by `SettingsState::slider_fields` for bounded schema
-/// `Int`/`Float` controls.
+/// `Int`/`Float` controls. Always renders authoritative `value` unless actively dragging so
+/// external updates, reloads, and resets never display stale cached values.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -1917,10 +1998,10 @@ pub fn keyed_slider_control(
     let kit = &look.kit;
     let c = &kit.c;
     let clamped = range.clamp(value);
-    let current = state
-        .slider_fields
-        .get(&key)
-        .map_or(clamped, |sf| sf.slider.value());
+    let current = match state.slider_fields.get(&key) {
+        Some(sf) if sf.slider.dragging() => sf.slider.value(),
+        _ => clamped,
+    };
     let frac = range.fraction(current) as f32;
     let knob = 16.0_f32;
     let track_h = 4.0_f32;
@@ -1963,6 +2044,9 @@ pub fn keyed_slider_control(
                 let entry = s.slider_fields.entry(key_drag.clone()).or_insert_with(|| {
                     SliderFieldState::new(clamped, range, unit_for_drag.clone())
                 });
+                if !entry.slider.dragging() {
+                    entry.sync(clamped);
+                }
                 if entry.slider.width <= 1.0 {
                     entry.slider.set_width(track_w);
                 }
@@ -1981,6 +2065,9 @@ pub fn keyed_slider_control(
                 let entry = s.slider_fields.entry(key_step.clone()).or_insert_with(|| {
                     SliderFieldState::new(clamped, range, unit_for_step.clone())
                 });
+                if !entry.slider.dragging() {
+                    entry.sync(clamped);
+                }
                 if entry.slider.step(steps) {
                     let v = entry.slider.value();
                     entry.set_from_slider(v);
@@ -1991,6 +2078,9 @@ pub fn keyed_slider_control(
                 let entry = s.slider_fields.entry(key_limit.clone()).or_insert_with(|| {
                     SliderFieldState::new(clamped, range, unit_for_limit.clone())
                 });
+                if !entry.slider.dragging() {
+                    entry.sync(clamped);
+                }
                 if entry.slider.jump_to_end(max) {
                     let v = entry.slider.value();
                     entry.set_from_slider(v);

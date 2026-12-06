@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{
     AppHandle, Key, KeyEvent, Modifier, Mods, OverlayHandle, PhysicalInput, PhysicalKeyCode,
-    PointerPress, TextEdit, Tx, WindowHandle,
+    PointerPress, TextEdit, Tx,
 };
 use startmenu_omarchy::{
     AppBadge, DisplayRow, GuardResults, MenuItem, MenuKind, MenuTree, OmarchyPaths, OpenWindow,
@@ -20,7 +20,7 @@ use startmenu_style::{
     PinnedLayout,
 };
 
-use crate::settings::{self, SettingsChangedHook};
+use crate::settings::{self, SettingsChangedHook, SettingsWindowHandle};
 
 pub const QUERY_FIELD_KEY: &str = "startmenu-query";
 pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
@@ -298,7 +298,7 @@ pub struct MenuState {
     pub top_inset: f32,
     pub status_hint: Option<String>,
 
-    settings_window: Arc<Mutex<Option<WindowHandle>>>,
+    settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
     theme_snapshot: Option<LiveThemeSnapshot>,
     theme_watcher_started: bool,
     external_windows_sync: bool,
@@ -318,6 +318,18 @@ impl MenuState {
     /// Creates an initialized menu state from disk (Omarchy JSONC + live Quattro theme + Strata icons).
     #[must_use]
     pub fn load(paths: OmarchyPaths, initial_route: &str) -> Self {
+        Self::load_embedded(paths, initial_route, false)
+    }
+
+    /// Creates an initialized menu state for embedded hosting, optionally disabling background
+    /// `hyprctl clients -j` subprocess forks when the embedding shell pushes open windows via
+    /// [`Self::apply_open_windows`].
+    #[must_use]
+    pub fn load_embedded(
+        paths: OmarchyPaths,
+        initial_route: &str,
+        external_windows_sync: bool,
+    ) -> Self {
         let theme_snapshot = LiveThemeSnapshot::read_live();
         let look = theme_snapshot
             .as_ref()
@@ -387,7 +399,7 @@ impl MenuState {
             settings_window: Arc::new(Mutex::new(None)),
             theme_snapshot,
             theme_watcher_started: false,
-            external_windows_sync: false,
+            external_windows_sync,
             watcher_stop: Arc::new(AtomicBool::new(false)),
             providers_loaded: HashSet::new(),
             bg_tx,
@@ -397,8 +409,16 @@ impl MenuState {
         state.spawn_background_guards();
         state.spawn_background_apps();
         state.spawn_background_recent();
-        state.spawn_background_windows();
+        if !external_windows_sync {
+            state.spawn_background_windows();
+        }
         state
+    }
+
+    /// Returns `true` when open windows are synced externally (suppressing `hyprctl` forks).
+    #[must_use]
+    pub const fn is_external_windows_sync(&self) -> bool {
+        self.external_windows_sync
     }
 
     /// Attaches the daemon, embedded, or preview host control handle and starts live Omarchy theme
@@ -435,7 +455,7 @@ impl MenuState {
     /// Returns the shared settings window handle slot so an embedding host can close any open
     /// Settings window on daemon shutdown.
     #[must_use]
-    pub fn settings_window_slot(&self) -> Arc<Mutex<Option<WindowHandle>>> {
+    pub fn settings_window_slot(&self) -> Arc<Mutex<Option<SettingsWindowHandle>>> {
         Arc::clone(&self.settings_window)
     }
 
@@ -531,7 +551,29 @@ impl MenuState {
             .as_ref()
             .and_then(|s| s.hyprland_border.as_ref());
         self.look = Look::resolve_with_hyprland(&settings, omarchy_raw, live_border, true);
-        if let Some(snap) = LiveThemeSnapshot::read_live() {
+        if matches!(
+            self.host,
+            Some(HostKind::Embedded {
+                external_theme_sync: true,
+                ..
+            })
+        ) {
+            let serialized = toml::to_string_pretty(&settings).ok();
+            match &mut self.theme_snapshot {
+                Some(snap) => {
+                    snap.settings_toml = serialized;
+                }
+                None => {
+                    self.theme_snapshot = Some(LiveThemeSnapshot {
+                        omarchy_slug: None,
+                        omarchy_colors_toml: None,
+                        settings_toml: serialized,
+                        strata_seed_toml: None,
+                        hyprland_border: None,
+                    });
+                }
+            }
+        } else if let Some(snap) = LiveThemeSnapshot::read_live() {
             self.theme_snapshot = Some(snap);
         }
     }
@@ -3962,6 +4004,30 @@ mod tests {
             omacast_rect[1] > 100.0,
             "Omacast layout must remain vertically centered, got y={}",
             omacast_rect[1]
+        );
+
+        // Verify `load_embedded(..., true)` disables `hyprctl` background window forks from startup,
+        // and `apply_settings` under `external_theme_sync: true` updates `theme_snapshot` in-place
+        // without re-reading disk.
+        let embedded_loaded = MenuState::load_embedded(OmarchyPaths::discover(), "root", true);
+        assert!(embedded_loaded.is_external_windows_sync());
+
+        let mut in_place_state = rt_omacast.state;
+        in_place_state.apply_settings(LauncherSettings {
+            launcher_layout: LauncherLayout::StartMenu,
+            ..LauncherSettings::default()
+        });
+        assert_eq!(in_place_state.look.theme_id, "nord");
+        assert_eq!(
+            in_place_state.look.launcher_layout,
+            LauncherLayout::StartMenu
+        );
+        assert!(
+            in_place_state
+                .theme_snapshot
+                .as_ref()
+                .and_then(|s| s.settings_toml.as_deref())
+                .is_some()
         );
     }
 }

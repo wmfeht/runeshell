@@ -984,6 +984,10 @@ fn shell_controller_enforces_launcher_and_popout_mutual_exclusion_and_ipc_routin
     });
     assert!(ctrl.visible_set().contains("quick-panel"));
     assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+    assert_eq!(
+        ctrl.effective_active_popout_owner().as_deref(),
+        Some("omarchy.clock")
+    );
 
     let toggle_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Toggle {
         id: crate::LAUNCHER_SURFACE_ID.to_owned(),
@@ -991,6 +995,11 @@ fn shell_controller_enforces_launcher_and_popout_mutual_exclusion_and_ipc_routin
     assert!(matches!(toggle_resp, runeshell_ipc::Response::Ok { .. }));
     assert!(ctrl.is_launcher_visible());
     assert!(ctrl.visible_set().contains(crate::LAUNCHER_SURFACE_ID));
+    assert_eq!(
+        ctrl.effective_active_popout_owner().as_deref(),
+        Some(crate::LAUNCHER_SURFACE_ID),
+        "StatusBar must highlight launcher trigger while embedded launcher is open"
+    );
     assert!(
         !ctrl.visible_set().contains("quick-panel"),
         "opening launcher must close quick-panel"
@@ -1051,6 +1060,166 @@ fn shell_controller_enforces_launcher_and_popout_mutual_exclusion_and_ipc_routin
     });
     assert!(matches!(close_resp, runeshell_ipc::Response::Ok { .. }));
     assert!(!ctrl.is_launcher_visible());
+    assert_eq!(ctrl.effective_active_popout_owner(), None);
+}
+
+#[test]
+fn shell_controller_settings_host_persists_placed_unplaced_extensions_style_and_runtime_toggles() {
+    use startmenu_app::settings::ShellSettingsHost;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+    let pins_file = dir.path().join("pins.toml");
+
+    let mut initial_cfg = runeshell_services::ShellConfig::default();
+    initial_cfg
+        .bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    initial_cfg
+        .save_atomic(&shell_json)
+        .expect("write initial shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        shell_toml.clone(),
+        theme_dir,
+    );
+    let cutouts = DisplayCutouts::from_json(r#"{ "eDP-1": { "height": 38, "edge": "top" } }"#)
+        .expect("parse cutouts");
+
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_cutouts(
+        hub.clone(),
+        Vec::new(),
+        true,
+        cutouts,
+    );
+
+    let mut omarchy_paths = startmenu_omarchy::OmarchyPaths::discover();
+    omarchy_paths.pins_file = pins_file;
+
+    let host = crate::ShellControllerSettingsHost::new(
+        std::sync::Arc::downgrade(&ctrl),
+        hub.clone(),
+        None,
+        ctrl.runtime_settings(),
+        "/tmp/test.sock".to_owned(),
+    )
+    .with_config_paths(shell_json.clone(), shell_toml.clone())
+    .with_omarchy_paths(omarchy_paths);
+
+    // 1. Persists shell.toml style overrides to the explicit TempDir path.
+    let mut style = host.shell_style();
+    style.font.base_size = 16.0;
+    style.popups.border_width = Some(3);
+    host.update_shell_style(style).expect("update shell style");
+    let reloaded_style =
+        runeshell_services::ShellStyleConfig::load_from_path(&shell_toml).expect("read shell.toml");
+    assert_eq!(reloaded_style.font.base_size, 16.0);
+    assert_eq!(reloaded_style.popups.border_width, Some(3));
+
+    // 2. Persists inline settings for BOTH a placed widget (`omarchy.clock`) AND an unplaced
+    //    extension (`omarchy.elsewhen`) without silently dropping unplaced edits!
+    host.update_extension_setting("omarchy.clock", "format", serde_json::json!("HH:mm:ss"))
+        .expect("update placed extension");
+    host.update_extension_setting("omarchy.elsewhen", "hour24", serde_json::json!(false))
+        .expect("update unplaced extension");
+
+    let reloaded_cfg =
+        runeshell_services::ShellConfig::load_from_path(&shell_json).expect("read shell.json");
+    assert_eq!(
+        reloaded_cfg
+            .bar
+            .layout
+            .find_entry("omarchy.clock")
+            .and_then(|(_, e)| e.get("format")),
+        Some(&serde_json::json!("HH:mm:ss"))
+    );
+    let listed = host.list_extensions();
+    let clock_ext = listed
+        .iter()
+        .find(|e| e.id == "omarchy.clock")
+        .expect("clock ext");
+    assert_eq!(
+        clock_ext.values.get("format"),
+        Some(&serde_json::json!("HH:mm:ss"))
+    );
+    let elsewhen_ext = listed
+        .iter()
+        .find(|e| e.id == "omarchy.elsewhen")
+        .expect("elsewhen ext");
+    assert_eq!(
+        elsewhen_ext.values.get("hour24"),
+        Some(&serde_json::json!(false))
+    );
+
+    // 3. `set_extension_enabled` persists `disabledPlugins` to the explicit TempDir `shell.json`.
+    host.set_extension_enabled("omarchy.elsewhen", false)
+        .expect("disable extension");
+    let after_disable =
+        runeshell_services::ShellConfig::load_from_path(&shell_json).expect("read shell.json");
+    assert!(after_disable.is_plugin_disabled("omarchy.elsewhen"));
+
+    // 4. RuntimeShellSettings propagate into ShellController placement & fullscreen passthrough!
+    let base_bar = SurfacePlacement::Bar {
+        edge: ScreenEdge::Top,
+        height: 26.0,
+        floating_margin_x: 8.0,
+        floating_margin_y: 6.0,
+    };
+    // With display cutouts enabled (default), eDP-1 bar height is raised to 38px.
+    let with_cutout = ctrl.adjusted_placement(base_bar, Some("eDP-1"));
+    assert_eq!(
+        with_cutout,
+        SurfacePlacement::Bar {
+            edge: ScreenEdge::Top,
+            height: 38.0,
+            floating_margin_x: 10.0,
+            floating_margin_y: 8.0,
+        }
+    );
+
+    // Disabling display cutouts & changing floating margins takes effect immediately!
+    host.set_display_cutouts_enabled(false)
+        .expect("disable cutouts");
+    host.set_floating_bar(true, 20.0, 14.0)
+        .expect("set floating margins");
+    let adjusted_no_cutout = ctrl.adjusted_placement(base_bar, Some("eDP-1"));
+    assert_eq!(
+        adjusted_no_cutout,
+        SurfacePlacement::Bar {
+            edge: ScreenEdge::Top,
+            height: 26.0,
+            floating_margin_x: 20.0,
+            floating_margin_y: 14.0,
+        }
+    );
+    assert!(ctrl.is_bar_floating());
+
+    // Fullscreen passthrough honors `RuntimeShellSettings::fullscreen_passthrough`.
+    ctrl.set_monitor_fullscreen("eDP-1", true);
+    assert_eq!(
+        ctrl.effective_bar_input_for_monitor(OverlayInput::All, Some("eDP-1")),
+        OverlayInput::None
+    );
+    host.set_fullscreen_passthrough(false)
+        .expect("disable fullscreen passthrough");
+    assert_eq!(
+        ctrl.effective_bar_input_for_monitor(OverlayInput::All, Some("eDP-1")),
+        OverlayInput::All
+    );
+
+    // Launcher custom top inset overrides automatic bar+gaps_out calculation.
+    host.set_launcher_top_inset(false, 48.0)
+        .expect("set custom top inset");
+    assert_eq!(ctrl.compute_launcher_top_inset(&hub.snapshot()), 48.0);
 }
 
 #[test]

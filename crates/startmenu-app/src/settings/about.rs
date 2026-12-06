@@ -42,7 +42,14 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     let mut blocks = Vec::new();
     let mut first = true;
 
-    if matches("about runeshell omarchy startmenu version strata rune luau") {
+    if matches("about runeshell omarchy startmenu version strata rune luau")
+        || (!needle.is_empty()
+            && state
+                .diagnostics
+                .version_info
+                .to_ascii_lowercase()
+                .contains(&needle))
+    {
         let logo = el()
             .size(54.0, 54.0)
             .min_w(54.0)
@@ -151,12 +158,24 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         }
     }
 
-    if matches("configuration paths files shell.json shell.toml settings.toml pins.toml shortcut") {
+    let paths_static_match =
+        matches("configuration paths files shell.json shell.toml settings.toml pins.toml shortcut");
+    let paths_dynamic_match = !needle.is_empty()
+        && state.diagnostics.config_paths.iter().any(|(k, v)| {
+            k.to_ascii_lowercase().contains(&needle) || v.to_ascii_lowercase().contains(&needle)
+        });
+    if paths_static_match || paths_dynamic_match {
         blocks.push(section_heading(look, "CONFIGURATION PATHS", first));
         first = false;
 
         let mut path_rows: Vec<Option<El>> = Vec::new();
         for (idx, (label, path)) in state.diagnostics.config_paths.iter().enumerate() {
+            if !paths_static_match
+                && !label.to_ascii_lowercase().contains(&needle)
+                && !path.to_ascii_lowercase().contains(&needle)
+            {
+                continue;
+            }
             path_rows.push(Some(option_row(
                 look,
                 RowSpec::new(
@@ -171,39 +190,41 @@ pub fn build(state: &SettingsState) -> Vec<El> {
             )));
         }
 
-        if let Some(settings_path) = &state.settings_path {
+        if paths_static_match {
+            if let Some(settings_path) = &state.settings_path {
+                path_rows.push(Some(option_row(
+                    look,
+                    RowSpec::new(
+                        "about-launcher-settings-path",
+                        "Launcher settings file",
+                        "Saved automatically as you change launcher appearance options.",
+                    ),
+                    text(settings_path.display().to_string())
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .truncate_middle(),
+                )));
+            }
+
             path_rows.push(Some(option_row(
                 look,
                 RowSpec::new(
-                    "about-launcher-settings-path",
-                    "Launcher settings file",
-                    "Saved automatically as you change launcher appearance options.",
+                    "about-shortcut",
+                    "Open from Start Menu",
+                    "Press Ctrl+, while the launcher is open, or run `runeshell ipc call shell settings`.",
                 ),
-                text(settings_path.display().to_string())
-                    .font(kit.ty.small)
-                    .color(c.text_muted)
-                    .truncate_middle(),
+                row().items_center().child(spacer()).child(
+                    text("Ctrl ,")
+                        .font(kit.ty.small_medium)
+                        .color(c.text_muted)
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(look.round(5.0))
+                        .fill(look.fill.muted)
+                        .border(1.0, panel_border(look)),
+                ),
             )));
         }
-
-        path_rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "about-shortcut",
-                "Open from Start Menu",
-                "Press Ctrl+, while the launcher is open, or run `runeshell ipc call shell settings`.",
-            ),
-            row().items_center().child(spacer()).child(
-                text("Ctrl ,")
-                    .font(kit.ty.small_medium)
-                    .color(c.text_muted)
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(look.round(5.0))
-                    .fill(look.fill.muted)
-                    .border(1.0, panel_border(look)),
-            ),
-        )));
 
         if let Some(card) = group_card(look, path_rows) {
             blocks.push(card);

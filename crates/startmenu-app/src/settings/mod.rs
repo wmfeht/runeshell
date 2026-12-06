@@ -50,6 +50,37 @@ pub const SETTINGS_WIDTH: f32 = 960.0;
 pub const SETTINGS_HEIGHT: f32 = 720.0;
 const RAIL_WIDTH: f32 = 250.0;
 
+/// Handle to an open Unified Shell Settings window paired with its [`AppHandle`] so re-opening
+/// Settings for a specific [`SettingsPage`] refreshes host state and navigates live without
+/// spawning a second window (`WI-08`).
+#[derive(Clone)]
+pub struct SettingsWindowHandle {
+    pub window: WindowHandle,
+    pub app: AppHandle<SettingsState>,
+}
+
+impl SettingsWindowHandle {
+    /// Returns `true` while the underlying Rune window is still live.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.window.is_ready()
+    }
+
+    /// Focuses the existing window, refreshes live host snapshots, and navigates to `page`.
+    pub fn focus_page(&self, page: SettingsPage) {
+        self.app.update(move |state, _| {
+            state.refresh_from_host();
+            state.navigate_to(page);
+        });
+        self.window.open();
+    }
+
+    /// Closes the Settings window cleanly.
+    pub fn close(&self) {
+        self.window.close();
+    }
+}
+
 /// Callback invoked whenever a [`LauncherSettings`] field changes so the running launcher updates live.
 pub type SettingsChangedHook = Arc<dyn Fn(&LauncherSettings) + Send + Sync>;
 
@@ -204,13 +235,14 @@ pub struct SettingsState {
     pub selected_extension_id: Option<String>,
     pub expanded_tracebacks: BTreeSet<String>,
     pub text_edits: HashMap<String, TextEdit>,
+    pub draft_edits: HashMap<String, TextEdit>,
     pub slider_fields: HashMap<String, SliderFieldState>,
 
     pub save_error: Option<String>,
     pub status_banner: Option<String>,
     pub(crate) app_handle: Option<AppHandle<Self>>,
     window_handle: Option<WindowHandle>,
-    slot: Option<Arc<Mutex<Option<WindowHandle>>>>,
+    slot: Option<Arc<Mutex<Option<SettingsWindowHandle>>>>,
     standalone: bool,
     on_changed: Option<SettingsChangedHook>,
 }
@@ -314,6 +346,7 @@ impl SettingsState {
             selected_extension_id,
             expanded_tracebacks: BTreeSet::new(),
             text_edits: HashMap::new(),
+            draft_edits: HashMap::new(),
             slider_fields: HashMap::new(),
             save_error: None,
             status_banner: None,
@@ -476,13 +509,24 @@ impl SettingsState {
     }
 
     /// Appends `widget_id` to `zone` in `bar.layout` and persists via `self.host`.
-    pub fn add_widget_to_zone(&mut self, zone: BarZone, widget_id: &str) {
+    ///
+    /// Rejects blank/whitespace IDs and IDs already placed in any zone, returning `false` when
+    /// skipped so the bar layout never accumulates duplicate or empty entries.
+    pub fn add_widget_to_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        let trimmed = widget_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.shell_config.bar.layout.find_entry(trimmed).is_some() {
+            return false;
+        }
         let mut next = self.shell_config.clone();
         next.bar
             .layout
             .zone_mut(zone)
-            .push(WidgetEntry::new(widget_id));
+            .push(WidgetEntry::new(trimmed));
         self.commit_shell_config(next);
+        true
     }
 
     /// Removes the widget at `index` from `zone` in `bar.layout` and persists via `self.host`.
@@ -545,10 +589,19 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    /// Clears cached unfocused text inputs, draft inputs, and non-dragging sliders so reloads and
+    /// resets immediately display fresh authoritative host values.
+    pub fn clear_cached_editors(&mut self) {
+        self.text_edits.retain(|_, ed| ed.focused);
+        self.draft_edits.clear();
+        self.slider_fields.retain(|_, sf| sf.slider.dragging());
+    }
+
     /// Hot-reloads a single `.luau` extension via `self.host`.
     pub fn reload_extension(&mut self, ext_id: &str) {
         let msg = format!("Reloaded {ext_id}");
         self.record_host_result(self.host.reload_extension(ext_id), Some(msg));
+        self.clear_cached_editors();
         self.refresh_from_host();
     }
 
@@ -630,6 +683,7 @@ impl SettingsState {
             self.host.reload_all(),
             Some("Reloaded all extensions & configuration".to_owned()),
         );
+        self.clear_cached_editors();
         self.refresh_from_host();
     }
 
@@ -642,6 +696,7 @@ impl SettingsState {
             self.host.reset_defaults(page),
             Some("Restored default settings".to_owned()),
         );
+        self.clear_cached_editors();
         self.refresh_from_host();
     }
 
@@ -803,7 +858,7 @@ fn resolve_look(
 /// Opens (or focuses if already open) the Settings window inside an active Rune loop using the
 /// default [`StandaloneSettingsHost`].
 pub fn open_settings_window(
-    slot: &Arc<Mutex<Option<WindowHandle>>>,
+    slot: &Arc<Mutex<Option<SettingsWindowHandle>>>,
     on_changed: SettingsChangedHook,
 ) {
     open_settings_window_with_host(
@@ -815,11 +870,11 @@ pub fn open_settings_window(
 }
 
 /// Opens (or focuses if already open) the Unified Shell Settings window inside an active Rune loop
-/// wired to `host` and optionally targeting `initial_page`.
+/// wired to `host` and targeting `initial_page` (navigating live if already open).
 ///
 /// Must be called on the Rune UI thread.
 pub fn open_settings_window_with_host(
-    slot: &Arc<Mutex<Option<WindowHandle>>>,
+    slot: &Arc<Mutex<Option<SettingsWindowHandle>>>,
     on_changed: SettingsChangedHook,
     host: Arc<dyn ShellSettingsHost>,
     initial_page: SettingsPage,
@@ -828,7 +883,7 @@ pub fn open_settings_window_with_host(
         && let Some(existing) = guard.as_ref()
     {
         if existing.is_ready() {
-            existing.open();
+            existing.focus_page(initial_page);
             return;
         }
         *guard = None;
@@ -856,6 +911,8 @@ pub fn open_settings_window_with_host(
     .args(std::iter::empty::<String>());
 
     let app_handle = app.handle();
+    let app_for_slot = app_handle.clone();
+    let app_for_created = app_handle.clone();
     state.app_handle = Some(app_handle.clone());
     let slot_for_created = Arc::clone(slot);
     let spec = WindowSpec::from_app("runeshell-settings", app)
@@ -867,13 +924,19 @@ pub fn open_settings_window_with_host(
                 s.sync_font_families(tx);
             });
             if let Ok(mut guard) = slot_for_created.lock() {
-                *guard = Some(window);
+                *guard = Some(SettingsWindowHandle {
+                    window,
+                    app: app_for_created.clone(),
+                });
             }
         });
 
     let handle = rune::open_window(spec);
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(handle);
+        *guard = Some(SettingsWindowHandle {
+            window: handle,
+            app: app_for_slot,
+        });
     }
 }
 
@@ -1650,7 +1713,7 @@ mod tests {
 
         // Add widget to Center, reorder in Right, move from Right to Tray, and remove.
         let initial_center_len = state.shell_config.bar.layout.center.len();
-        state.add_widget_to_zone(BarZone::Center, "omarchy.weather");
+        assert!(state.add_widget_to_zone(BarZone::Center, "custom.widget"));
         assert_eq!(
             state.shell_config.bar.layout.center.len(),
             initial_center_len + 1
@@ -1663,8 +1726,26 @@ mod tests {
                 .center
                 .last()
                 .map(|e| e.id.as_str()),
-            Some("omarchy.weather")
+            Some("custom.widget")
         );
+
+        // Duplicate IDs (same zone or another zone) and blank/whitespace IDs are rejected.
+        assert!(!state.add_widget_to_zone(BarZone::Center, "custom.widget"));
+        assert!(!state.add_widget_to_zone(BarZone::Left, "custom.widget"));
+        assert!(!state.add_widget_to_zone(BarZone::Left, ""));
+        assert!(!state.add_widget_to_zone(BarZone::Left, "   \t "));
+        assert_eq!(
+            state.shell_config.bar.layout.center.len(),
+            initial_center_len + 1
+        );
+
+        // Empty-zone mutations are safe no-ops.
+        assert!(state.shell_config.bar.layout.tray.is_empty());
+        state.remove_widget_from_zone(BarZone::Tray, 0);
+        state.move_widget_in_zone(BarZone::Tray, 0, -1);
+        state.move_widget_in_zone(BarZone::Tray, 0, 1);
+        state.move_widget_to_zone(BarZone::Tray, 0, BarZone::Right);
+        assert!(state.shell_config.bar.layout.tray.is_empty());
 
         // Reorder within Left (`local.omarchy-startmenu`, `omarchy.workspaces` -> swapped).
         state.move_widget_in_zone(BarZone::Left, 0, 1);
@@ -1698,6 +1779,19 @@ mod tests {
                 .bar
                 .layout
                 .right
+                .iter()
+                .any(|e| e.id == "omarchy.tray")
+        );
+
+        // Moving the last item out of Tray empties Tray cleanly.
+        state.move_widget_to_zone(BarZone::Tray, 0, BarZone::CenterEnd);
+        assert!(state.shell_config.bar.layout.tray.is_empty());
+        assert!(
+            state
+                .shell_config
+                .bar
+                .layout
+                .center_end
                 .iter()
                 .any(|e| e.id == "omarchy.tray")
         );
@@ -2006,5 +2100,151 @@ mod tests {
             updated.values.get("cities"),
             Some(&json!([{ "name": "Tokyo", "tz": "Asia/Tokyo" }]))
         );
+    }
+
+    #[test]
+    fn disabled_steppers_block_clicks_cached_editors_clear_on_reload_and_dynamic_search_aligns() {
+        let diag = ShellDiagnostics {
+            floating_bar: false,
+            top_inset_auto: true,
+            ipc_socket: "/run/user/1000/custom-runeshell-xyz.sock".to_owned(),
+            hokum_status: "Ready (CustomDnd)".to_owned(),
+            monitor_workspace_blocks: vec![("2".to_owned(), "HDMI-CUSTOM-9".to_owned())],
+            version_info: "runeshell-custom-build-999".to_owned(),
+            config_paths: vec![(
+                "custom-file".to_owned(),
+                "/etc/custom-runeshell/special.toml".to_owned(),
+            )],
+            ..ShellDiagnostics::default()
+        };
+
+        let ext = ExtensionSettingsDescriptor {
+            id: "demo.ext".to_owned(),
+            name: "Demo Ext".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "UniqueNebulaDescription".to_owned(),
+            enabled: true,
+            status: ExtensionHealth::Active,
+            error_traceback: None,
+            schema: vec![
+                SettingFieldDescriptor {
+                    key: "title".to_owned(),
+                    label: "Title".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldType::String {
+                        placeholder: None,
+                        secret: false,
+                    },
+                },
+                SettingFieldDescriptor {
+                    key: "level".to_owned(),
+                    label: "Level".to_owned(),
+                    description: None,
+                    section: None,
+                    kind: SettingFieldType::Int {
+                        min: Some(0),
+                        max: Some(100),
+                        step: Some(5),
+                        unit: Some("%".to_owned()),
+                    },
+                },
+            ],
+            values: {
+                let mut m = Map::new();
+                m.insert("title".to_owned(), json!("Authoritative"));
+                m.insert("level".to_owned(), json!(25));
+                m
+            },
+        };
+
+        let host = Arc::new(StandaloneSettingsHost::with_state(
+            ShellConfig::default(),
+            ShellStyleConfig::default(),
+            vec![ext],
+            diag,
+        ));
+        let mut state = SettingsState::with_host(
+            LauncherSettings::default(),
+            None,
+            None,
+            true,
+            None,
+            Arc::clone(&host) as Arc<dyn ShellSettingsHost>,
+            SettingsPage::Bar,
+        );
+
+        // 1. Disabled stepper on Bar floating margin (`floating_bar == false`) does not mutate on click.
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let inc_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bar-floating-margin-x-inc"))
+            .map(|e| e.rect)
+            .expect("floating margin inc button");
+        let before_mx = rt.state.diagnostics.floating_margin_x;
+        rt.pointer_down(
+            inc_rect[0] + inc_rect[2] * 0.5,
+            inc_rect[1] + inc_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            inc_rect[0] + inc_rect[2] * 0.5,
+            inc_rect[1] + inc_rect[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.diagnostics.floating_margin_x, before_mx);
+
+        // 2. Stale unfocused text_edits / non-dragging slider_fields are cleared on reload_all.
+        rt.state
+            .text_edits
+            .insert("ext-demo.ext-title".to_owned(), TextEdit::new("StaleText"));
+        rt.state.draft_edits.insert(
+            "strlist-draft-demo.ext-tags".to_owned(),
+            TextEdit::new("stale-draft"),
+        );
+        rt.state.slider_fields.insert(
+            "ext-demo.ext-level".to_owned(),
+            SliderFieldState::new(90.0, Range::new(0.0, 100.0, 5.0), "%"),
+        );
+        rt.state.reload_all();
+        assert!(!rt.state.text_edits.contains_key("ext-demo.ext-title"));
+        assert!(rt.state.draft_edits.is_empty());
+        assert!(!rt.state.slider_fields.contains_key("ext-demo.ext-level"));
+
+        // 3. Dynamic search alignment: every matching dynamic query renders non-empty page content!
+        let checks = [
+            (SettingsPage::SystemIntegrations, "custom-runeshell-xyz"),
+            (SettingsPage::SystemIntegrations, "customdnd"),
+            (SettingsPage::SystemIntegrations, "hdmi-custom-9"),
+            (SettingsPage::About, "custom-build-999"),
+            (SettingsPage::About, "special.toml"),
+            (SettingsPage::WidgetsExtensions, "uniquenebuladescription"),
+        ];
+        state = rt.state;
+        for (page, query) in checks {
+            state.navigate_to(page);
+            state.search_query = TextEdit::new(query);
+            assert!(
+                state.page_matches_search(page),
+                "expected {page:?} to match `{query}`"
+            );
+            let mut menu_layer = Vec::new();
+            let built = match page {
+                SettingsPage::SystemIntegrations => system::build(&state),
+                SettingsPage::About => about::build(&state),
+                SettingsPage::WidgetsExtensions => extensions::build(&state, &mut menu_layer),
+                _ => Vec::new(),
+            };
+            assert!(
+                !built.is_empty(),
+                "page {page:?} matched search `{query}` but build() returned empty content"
+            );
+        }
     }
 }

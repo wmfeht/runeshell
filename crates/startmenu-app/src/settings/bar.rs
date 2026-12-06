@@ -194,6 +194,7 @@ fn placement_section(
             f64::from(state.diagnostics.floating_margin_x),
             Range::new(0.0, 48.0, 2.0),
             "px",
+            disabled,
             |s, v, _| {
                 let floating = s.diagnostics.floating_bar;
                 let my = s.diagnostics.floating_margin_y;
@@ -222,6 +223,7 @@ fn placement_section(
             f64::from(state.diagnostics.floating_margin_y),
             Range::new(0.0, 32.0, 2.0),
             "px",
+            disabled,
             |s, v, _| {
                 let floating = s.diagnostics.floating_bar;
                 let mx = s.diagnostics.floating_margin_x;
@@ -334,19 +336,22 @@ fn zone_builder_sections(
 
         let mut zone_rows: Vec<Option<El>> = Vec::new();
 
-        // Zone header row with count pill and "+ Add widget" picker.
+        // Zone header row with count pill and "+ Add widget" picker (filtered to unplaced widgets).
         let add_options: Vec<ChoiceOption> = installed_ids
             .iter()
+            .filter(|(ext_id, _)| state.shell_config.bar.layout.find_entry(ext_id).is_none())
             .map(|(ext_id, ext_name)| {
                 let target_id = ext_id.clone();
                 ChoiceOption::new(format!("{ext_name} ({ext_id})"), false, move |s, _| {
-                    s.add_widget_to_zone(zone, &target_id);
+                    let _ = s.add_widget_to_zone(zone, &target_id);
                 })
             })
             .collect();
 
-        let add_control = if add_options.is_empty() {
+        let add_control = if installed_ids.is_empty() {
             badge_pill(look, "No extensions", BadgeTone::Muted)
+        } else if add_options.is_empty() {
+            badge_pill(look, "All placed", BadgeTone::Muted)
         } else {
             choice_menu(
                 state,

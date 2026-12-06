@@ -14,9 +14,9 @@ use super::bridge::{
 };
 use super::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, action_button, badge_pill,
-    choice_menu, group_card, icon_button, keyed_number_stepper, keyed_slider_control,
-    keyed_text_field, option_row, panel_border, section_heading, segmented_toggles_owned,
-    switch_control, switch_row,
+    choice_menu, group_card, icon_button, keyed_draft_text_field, keyed_number_stepper,
+    keyed_slider_control, keyed_text_field, option_row, panel_border, section_heading,
+    segmented_toggles_owned, switch_control, switch_row,
 };
 
 /// Searchable base keywords for the Widgets & Extensions page.
@@ -368,6 +368,7 @@ pub fn build_extension_schema_sections(
     let ext_matches_directly = needle.is_empty()
         || ext.id.to_ascii_lowercase().contains(needle)
         || ext.name.to_ascii_lowercase().contains(needle)
+        || ext.description.to_ascii_lowercase().contains(needle)
         || SEARCH_KEYWORDS.contains(needle);
 
     let mut rows: Vec<Option<El>> = Vec::new();
@@ -451,6 +452,7 @@ pub fn render_schema_field(
                     val,
                     range,
                     unit_str,
+                    false,
                     move |s, v, _| {
                         s.update_extension_setting(
                             &ext_id_owned,
@@ -495,6 +497,7 @@ pub fn render_schema_field(
                     val,
                     range,
                     unit_str,
+                    false,
                     move |s, v, _| {
                         s.update_extension_setting(&ext_id_owned, &field_key_owned, json!(v));
                     },
@@ -673,15 +676,13 @@ fn render_string_list_row(
     let draft_key_add = draft_key.clone();
     let items_for_add = items;
 
-    let draft_input = keyed_text_field(
+    let draft_input = keyed_draft_text_field(
         state,
         look,
         draft_key,
         format!("Add to {}", field.label),
         "Add item…".to_owned(),
-        "",
         190.0,
-        |_, _, _| {},
     );
     let add_btn = action_button(
         look,
@@ -692,14 +693,14 @@ fn render_string_list_row(
         false,
         move |s, _| {
             let trimmed = s
-                .text_edits
+                .draft_edits
                 .get(&draft_key_add)
                 .map(|ed| ed.text.trim().to_owned())
                 .unwrap_or_default();
             if trimmed.is_empty() {
                 return;
             }
-            if let Some(ed) = s.text_edits.get_mut(&draft_key_add) {
+            if let Some(ed) = s.draft_edits.get_mut(&draft_key_add) {
                 ed.clear();
             }
             let mut next = items_for_add.clone();
@@ -807,6 +808,7 @@ fn render_object_list_row(
 
         let ext_rm = ext_id.to_owned();
         let field_rm = field.key.clone();
+        let obj_prefix = format!("objlist-{ext_id}-{}-", field.key);
         let mut after_rm = objects.clone();
         after_rm.remove(idx);
 
@@ -817,6 +819,7 @@ fn render_object_list_row(
             IconName::Trash,
             false,
             move |s, _| {
+                s.text_edits.retain(|k, _| !k.starts_with(&obj_prefix));
                 let arr = after_rm.iter().cloned().map(Value::Object).collect();
                 s.update_extension_setting(&ext_rm, &field_rm, Value::Array(arr));
             },
