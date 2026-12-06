@@ -4,7 +4,9 @@
 //! atomic temp-file + rename saves (like [`crate::config::ShellConfig::save_atomic`]) and symlink
 //! swaps (like Omarchy live theme switching) are detected reliably with ~0% idle CPU.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,7 +138,7 @@ pub fn spawn_debounced_watcher(
     })
     .map_err(|err| ServiceError::Watch(err.to_string()))?;
 
-    let mut watched_dirs = BTreeSet::new();
+    let mut watched_dirs: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
     sync_watches(&mut watcher, &targets, &mut watched_dirs);
 
     let on_change = Arc::new(on_change);
@@ -201,18 +203,37 @@ pub fn config_watch_targets(paths: &[PathBuf]) -> Vec<WatchTarget> {
 fn sync_watches(
     watcher: &mut RecommendedWatcher,
     targets: &[WatchTarget],
-    watched_dirs: &mut BTreeSet<PathBuf>,
+    watched_dirs: &mut BTreeMap<PathBuf, (u64, u64)>,
 ) {
+    // Prune any previously watched paths that vanished or changed inode (symlink swap / recreate).
+    let stale_paths: Vec<PathBuf> = watched_dirs
+        .iter()
+        .filter_map(|(dir, &recorded_id)| match dir_identity(dir) {
+            Some(current_id) if current_id == recorded_id => None,
+            _ => Some(dir.clone()),
+        })
+        .collect();
+    for dir in stale_paths {
+        let _ = watcher.unwatch(&dir);
+        watched_dirs.remove(&dir);
+    }
+
     for target in targets {
         let Some(dir) = target.watch_dir() else {
             continue;
         };
-        if watched_dirs.contains(&dir) {
+        let Some(current_id) = dir_identity(&dir) else {
             continue;
+        };
+        if watched_dirs.get(&dir) == Some(&current_id) {
+            continue;
+        }
+        if watched_dirs.remove(&dir).is_some() {
+            let _ = watcher.unwatch(&dir);
         }
         match watcher.watch(&dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched_dirs.insert(dir);
+                watched_dirs.insert(dir, current_id);
             }
             Err(err) => {
                 tracing::debug!(
@@ -223,6 +244,20 @@ fn sync_watches(
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(dir).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(dir)
+        .ok()
+        .filter(|meta| meta.is_dir())
+        .map(|_| (0, 0))
 }
 
 fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {

@@ -67,6 +67,13 @@ fn service_hub_selective_subscribers_and_async_runtime_helpers() {
         theme_dir,
     );
 
+    // Offline constructor never probes live Hyprland, launcher, or Hokum.
+    assert!(hub.hyprland_client().is_none());
+    let snap0 = hub.snapshot();
+    assert!(!snap0.hyprland.connected);
+    assert!(!snap0.launcher.available);
+    assert!(!snap0.hokum.available);
+
     // Async runtime handle + spawn_task + spawn_blocking work cleanly.
     let task_result = hub.runtime_handle().block_on(async {
         let a = hub.spawn_task(async { 21usize }).await.expect("spawn_task");
@@ -184,5 +191,89 @@ fn service_hub_inotify_reloads_theme_and_config_live() {
         .expect("inotify theme reload");
     assert_eq!(new_theme_id, "mirai");
 
-    hub.stop();
+    // Transient mid-write state (`theme.name` updated while `colors.toml` temporarily removed)
+    // must NOT flash the fallback theme.
+    fs::remove_file(theme_dir.join("theme/colors.toml")).expect("remove colors temporarily");
+    fs::write(theme_dir.join("theme.name"), "nordic\n").expect("write next slug");
+    assert!(
+        theme_rx.recv_timeout(Duration::from_millis(180)).is_err(),
+        "transient None from read_from must not trigger fallback reload"
+    );
+    assert_eq!(hub.snapshot().theme.id, "mirai");
+
+    // Once `colors.toml` arrives, the new theme loads cleanly.
+    fs::write(
+        theme_dir.join("theme/colors.toml"),
+        "mode = \"dark\"\nbackground = \"#10151c\"\ndark_background = \"#0c1016\"\nforeground = \"#d8dee9\"\naccent = \"#88c0d0\"\n",
+    )
+    .expect("write nordic colors");
+    let next_theme_id = theme_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reload after colors.toml appears");
+    assert_eq!(next_theme_id, "nordic");
+
+    // Dropping the hub without explicit `stop()` shuts down background workers cleanly.
+    let running_flag = Arc::clone(&hub.inner.running);
+    assert!(running_flag.load(Ordering::Acquire));
+    drop(hub);
+    assert!(
+        !running_flag.load(Ordering::Acquire),
+        "OwnedRuntime::drop should clear running flag"
+    );
+}
+
+#[test]
+fn concurrent_update_widget_config_calls_do_not_clobber_each_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("cfg/shell.json");
+    let shell_toml = dir.path().join("cfg/shell.toml");
+    let theme_dir = dir.path().join("current");
+
+    write_file_atomic(
+        &shell_json,
+        br#"{
+          "bar": {
+            "layout": {
+              "center": [{ "id": "omarchy.clock" }]
+            }
+          }
+        }"#,
+    )
+    .expect("seed json");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::OmarchyLive,
+        true,
+        shell_json.clone(),
+        shell_toml,
+        theme_dir,
+    );
+
+    let threads: Vec<_> = (0..8)
+        .map(|idx| {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let mut patch = Map::new();
+                patch.insert(format!("key_{idx}"), json!(idx));
+                assert!(
+                    hub.update_widget_config("omarchy.clock", &patch)
+                        .expect("update_widget_config")
+                );
+            })
+        })
+        .collect();
+
+    for handle in threads {
+        handle.join().expect("writer thread");
+    }
+
+    let on_disk = ShellConfig::load_from_path(&shell_json).expect("reload disk json");
+    let (_, clock) = on_disk
+        .bar
+        .layout
+        .find_entry("omarchy.clock")
+        .expect("clock entry");
+    for idx in 0..8 {
+        assert_eq!(clock.get(&format!("key_{idx}")), Some(&json!(idx)));
+    }
 }

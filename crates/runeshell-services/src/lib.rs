@@ -12,7 +12,7 @@ pub mod tz;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -229,9 +229,11 @@ struct SubscriberEntry {
     listener: Subscriber,
 }
 
-/// Owns the shared background Tokio runtime and shuts it down non-blockingly on drop.
+/// Owns the shared background Tokio runtime and stops watchers/tasks + shuts down the runtime
+/// non-blockingly when the last [`ServiceHub`] handle is dropped.
 struct OwnedRuntime {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    inner: Mutex<Weak<ServiceHubInner>>,
 }
 
 impl OwnedRuntime {
@@ -246,14 +248,30 @@ impl OwnedRuntime {
         (
             Self {
                 runtime: Mutex::new(Some(rt)),
+                inner: Mutex::new(Weak::new()),
             },
             handle,
         )
+    }
+
+    fn attach(&self, inner: &Arc<ServiceHubInner>) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(inner);
     }
 }
 
 impl Drop for OwnedRuntime {
     fn drop(&mut self) {
+        if let Some(inner) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+        {
+            inner.stop();
+        }
         if let Some(rt) = self
             .runtime
             .lock()
@@ -326,11 +344,28 @@ struct ServiceHubInner {
     running: Arc<AtomicBool>,
     runtime_handle: tokio::runtime::Handle,
     config_paths: ConfigPaths,
+    config_write_lock: Mutex<()>,
     watchers: Mutex<Vec<WatchGuard>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl ServiceHubInner {
+    fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+        self.watchers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn snapshot(&self) -> ShellSnapshot {
         self.state
             .read()
@@ -500,24 +535,29 @@ impl ServiceHub {
         let launcher = LauncherClient::discover();
         let hokum = HokumClient::discover();
         let initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
+        let inner = Arc::new(ServiceHubInner {
+            state: RwLock::new(initial),
+            subscribers: Mutex::new(Vec::new()),
+            hyprland,
+            launcher,
+            hokum,
+            running: Arc::new(AtomicBool::new(false)),
+            runtime_handle: handle,
+            config_paths: ConfigPaths::default_live(),
+            config_write_lock: Mutex::new(()),
+            watchers: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
+        });
+        owned_rt.attach(&inner);
         Self {
-            inner: Arc::new(ServiceHubInner {
-                state: RwLock::new(initial),
-                subscribers: Mutex::new(Vec::new()),
-                hyprland,
-                launcher,
-                hokum,
-                running: Arc::new(AtomicBool::new(false)),
-                runtime_handle: handle,
-                config_paths: ConfigPaths::default_live(),
-                watchers: Mutex::new(Vec::new()),
-                tasks: Mutex::new(Vec::new()),
-            }),
+            inner,
             _runtime: Arc::new(owned_rt),
         }
     }
 
-    /// Creates a [`ServiceHub`] pinned to explicit config/theme paths (ideal for headless tests).
+    /// Creates an offline [`ServiceHub`] pinned to explicit config/theme paths without probing
+    /// live host Hyprland, launcher, or Hokum sockets/binaries (ideal for deterministic headless
+    /// tests even when run inside a live Hyprland session).
     #[must_use]
     pub fn with_explicit_paths(
         theme_source: ThemeSource,
@@ -527,20 +567,14 @@ impl ServiceHub {
         theme_dir: PathBuf,
     ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
-        let hyprland = HyprlandClient::discover();
-        let launcher = LauncherClient::discover();
-        let hokum = HokumClient::discover();
-        let (hypr_snap, geometry) = match &hyprland {
-            Some(c) => (c.snapshot(), c.geometry()),
-            None if demo_if_disconnected => (
-                HyprlandSnapshot::preview_demo(),
-                HyprlandGeometry::default(),
-            ),
-            None => (
-                HyprlandSnapshot::disconnected(),
-                HyprlandGeometry::default(),
-            ),
+        let launcher = LauncherClient::from_paths(None, false, None);
+        let hokum = HokumClient::from_paths(None, None);
+        let hypr_snap = if demo_if_disconnected {
+            HyprlandSnapshot::preview_demo()
+        } else {
+            HyprlandSnapshot::disconnected()
         };
+        let geometry = HyprlandGeometry::default();
         let config = ShellConfig::load_from_path(&shell_json).unwrap_or_default();
         let style = ShellStyleConfig::load_from_path(&shell_toml).unwrap_or_default();
         let theme = ShellTheme::load_from_dir(&theme_source, &theme_dir);
@@ -559,23 +593,26 @@ impl ServiceHub {
             revision: 1,
         };
 
+        let inner = Arc::new(ServiceHubInner {
+            state: RwLock::new(initial),
+            subscribers: Mutex::new(Vec::new()),
+            hyprland: None,
+            launcher,
+            hokum,
+            running: Arc::new(AtomicBool::new(false)),
+            runtime_handle: handle,
+            config_paths: ConfigPaths {
+                shell_json: Some(shell_json),
+                shell_toml: Some(shell_toml),
+                theme_dir: Some(theme_dir),
+            },
+            config_write_lock: Mutex::new(()),
+            watchers: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
+        });
+        owned_rt.attach(&inner);
         Self {
-            inner: Arc::new(ServiceHubInner {
-                state: RwLock::new(initial),
-                subscribers: Mutex::new(Vec::new()),
-                hyprland,
-                launcher,
-                hokum,
-                running: Arc::new(AtomicBool::new(false)),
-                runtime_handle: handle,
-                config_paths: ConfigPaths {
-                    shell_json: Some(shell_json),
-                    shell_toml: Some(shell_toml),
-                    theme_dir: Some(theme_dir),
-                },
-                watchers: Mutex::new(Vec::new()),
-                tasks: Mutex::new(Vec::new()),
-            }),
+            inner,
             _runtime: Arc::new(owned_rt),
         }
     }
@@ -701,13 +738,17 @@ impl ServiceHub {
                 fs_watch::DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
-                    let current_disk = LiveOmarchyDisk::read_from(&theme_dir);
+                    // Ignore transient `None` mid-write (e.g. `theme.name` written before
+                    // `theme/colors.toml` is readable) to avoid flashing the fallback theme.
+                    let Some(current_disk) = LiveOmarchyDisk::read_from(&theme_dir) else {
+                        return;
+                    };
                     let changed = {
                         let mut guard = last_disk
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard != current_disk {
-                            *guard = current_disk;
+                        if guard.as_ref() != Some(&current_disk) {
+                            *guard = Some(current_disk);
                             true
                         } else {
                             false
@@ -799,21 +840,7 @@ impl ServiceHub {
 
     /// Signals background service tasks and filesystem watchers to terminate.
     pub fn stop(&self) {
-        self.inner.running.store(false, Ordering::Release);
-        for task in self
-            .inner
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-        {
-            task.abort();
-        }
-        self.inner
-            .watchers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.inner.stop();
     }
 
     /// Re-queries Hyprland state and broadcasts if changed.
@@ -839,6 +866,8 @@ impl ServiceHub {
     /// Patches inline settings for `widget_id` in [`ShellConfig`], saves `shell.json` atomically,
     /// and notifies [`ServiceSlice::Config`] subscribers.
     ///
+    /// Concurrent callers are serialized so simultaneous patches never clobber one another.
+    ///
     /// # Errors
     /// Returns [`ServiceError`] if saving `shell.json` atomically fails.
     pub fn update_widget_config(
@@ -846,6 +875,11 @@ impl ServiceHub {
         widget_id: &str,
         patch: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<bool, ServiceError> {
+        let _write_guard = self
+            .inner
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self.snapshot().config;
         if !next.update_entry_inline(widget_id, patch) {
             return Ok(false);

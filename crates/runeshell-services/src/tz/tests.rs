@@ -57,6 +57,10 @@ fn lists_and_resolves_iana_timezones_with_dst_awareness() {
         format_in_zone("Asia/Tokyo", winter, "%Y-%m-%d %H:%M"),
         Some("2025-01-15 21:00".to_owned())
     );
+    // Malformed strftime specifiers return None instead of panicking.
+    assert_eq!(format_in_zone("Asia/Tokyo", winter, "%Q"), None);
+    assert_eq!(format_in_zone("Asia/Tokyo", winter, "%"), None);
+    assert_eq!(format_in_zone("Asia/Tokyo", winter, "%Y %#"), None);
 }
 
 #[test]

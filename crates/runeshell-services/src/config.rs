@@ -617,14 +617,12 @@ pub fn parse_gaps_out_option(value: &serde_json::Value) -> Option<f32> {
         .get("custom")
         .or_else(|| value.get("str"))
         .and_then(serde_json::Value::as_str)
-    {
-        // Hyprland formats CSS spacing as `"top right bottom left"` (or comma-separated).
-        let token = raw
+        && let Some(token) = raw
             .split(|c: char| c.is_whitespace() || c == ',')
-            .find(|s| !s.is_empty())?;
-        if let Ok(parsed) = token.parse::<f32>() {
-            return Some(parsed);
-        }
+            .find(|s| !s.is_empty())
+        && let Ok(parsed) = token.parse::<f32>()
+    {
+        return Some(parsed);
     }
     parse_option_f32(value)
 }

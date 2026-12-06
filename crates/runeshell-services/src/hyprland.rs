@@ -530,8 +530,7 @@ impl HyprlandClient {
             while running.load(Ordering::Acquire) {
                 match AsyncUnixStream::connect(&event_socket).await {
                     Ok(stream) => {
-                        let mut reader = AsyncBufReader::new(stream);
-                        let mut line = String::new();
+                        let mut lines = AsyncBufReader::new(stream).lines();
                         let mut batch = HyprlandEventBatch::default();
                         let mut first_event_at: Option<tokio::time::Instant> = None;
                         let debounce_sleep = tokio::time::sleep(Duration::from_secs(3600));
@@ -541,12 +540,11 @@ impl HyprlandClient {
                             if !running.load(Ordering::Acquire) {
                                 break;
                             }
-                            line.clear();
                             let pending = batch.count > 0;
                             tokio::select! {
-                                res = reader.read_line(&mut line) => {
+                                res = lines.next_line() => {
                                     match res {
-                                        Ok(0) => {
+                                        Ok(None) => {
                                             if batch.count > 0 {
                                                 let flushed = std::mem::take(&mut batch);
                                                 let cb = Arc::clone(&on_batch);
@@ -554,7 +552,7 @@ impl HyprlandClient {
                                             }
                                             break;
                                         }
-                                        Ok(_) => {
+                                        Ok(Some(line)) => {
                                             if let Some(event_name) = relevant_event_name(&line) {
                                                 let now = tokio::time::Instant::now();
                                                 let started = *first_event_at.get_or_insert(now);

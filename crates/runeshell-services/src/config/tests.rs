@@ -288,8 +288,8 @@ fn parses_hyprland_geometry_from_getoption_json_responses() {
     );
     assert_eq!(geom.active_border_size, Some(2));
 
-    // Integer gaps_out + missing options fall back to defaults cleanly.
-    let int_gaps = json!({ "option": "general:gaps_out", "int": 4, "set": true });
+    // Integer gaps_out + empty custom string falls through to `int`, and missing options default cleanly.
+    let int_gaps = json!({ "option": "general:gaps_out", "custom": "", "int": 4, "set": true });
     let partial = HyprlandGeometry::from_options(None, Some(&int_gaps), None, None, None);
     assert!((partial.corner_radius - 0.0).abs() < 1e-6);
     assert!((partial.gaps_out - 4.0).abs() < 1e-6);

@@ -1,6 +1,8 @@
 //! IANA timezone lookups (`chrono-tz`) and pure-Rust solar/lunar ephemeris for world-clock
 //! extensions (`elsewhen`).
 
+use std::fmt::Write as _;
+
 use chrono::{DateTime, Offset, TimeZone, Utc};
 use chrono_tz::{OffsetComponents, OffsetName, TZ_VARIANTS, Tz};
 use serde::{Deserialize, Serialize};
@@ -97,15 +99,17 @@ pub fn relative_offset_secs(
 }
 
 /// Formats `unix_secs` in `iana` using a `chrono::strftime` format string.
+///
+/// Returns `None` if `iana` is unknown, `unix_secs` is out of range, or `fmt` contains invalid
+/// strftime specifiers.
 #[must_use]
 pub fn format_in_zone(iana: &str, unix_secs: i64, fmt: &str) -> Option<String> {
     let tz = parse_zone(iana)?;
     let utc = DateTime::<Utc>::from_timestamp(unix_secs, 0)?;
-    Some(
-        tz.from_utc_datetime(&utc.naive_utc())
-            .format(fmt)
-            .to_string(),
-    )
+    let local = tz.from_utc_datetime(&utc.naive_utc());
+    let mut out = String::new();
+    write!(out, "{}", local.format(fmt)).ok()?;
+    Some(out)
 }
 
 /// Instantaneous solar coordinates and topocentric elevation/azimuth for an observer.
