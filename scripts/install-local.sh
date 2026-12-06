@@ -135,7 +135,8 @@ shell_quote_if_needed() {
   if [[ "$s" =~ ^[A-Za-z0-9_./:@+-]+$ ]]; then
     printf '%s' "$s"
   else
-    printf "'%s'" "${s//\'/\'\\\'\'}"
+    local sq="'\\''"
+    printf "'%s'" "${s//\'/$sq}"
   fi
 }
 

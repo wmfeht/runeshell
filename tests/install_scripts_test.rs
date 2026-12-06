@@ -608,7 +608,7 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
 
 #[test]
 fn install_local_handles_spaces_and_special_chars_in_paths() {
-    let sb = TestSandbox::with_dir_names("my local bin 100%", "my share data %dir");
+    let sb = TestSandbox::with_dir_names("my o'brien bin 100%", "my share data %dir");
 
     let out = sb.run_script(
         "install-local.sh",
@@ -617,7 +617,7 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     );
     assert!(
         out.status.success(),
-        "install-local.sh with spaces/% failed:\nstdout: {}\nstderr: {}",
+        "install-local.sh with spaces/quotes/% failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -643,15 +643,15 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
         "missing escaped Environment in:\n{unit_text}"
     );
 
-    // bindings.lua shell-quotes `$bin_path` because it contains spaces and `%`.
+    // bindings.lua POSIX single-quotes `$bin_path` (`'` -> `'\''`) and Lua-escapes `\` -> `\\`.
     let bindings_text = fs::read_to_string(sb.bindings_lua_path()).expect("read bindings.lua");
+    let expected_lua_bin = installed_bin.display().to_string().replace('\'', "'\\\\''");
     let expected_line = format!(
-        "o.rebind(\"SUPER + SPACE\", \"Start menu\", \"'{}' ipc call shell toggle-launcher\")",
-        installed_bin.display()
+        "o.rebind(\"SUPER + SPACE\", \"Start menu\", \"'{expected_lua_bin}' ipc call shell toggle-launcher\")",
     );
     assert!(
         bindings_text.contains(&expected_line),
-        "expected shell-quoted path in bindings.lua:\n{bindings_text}"
+        "expected POSIX+Lua-escaped path in bindings.lua:\nexpected: {expected_line}\nactual:\n{bindings_text}"
     );
     // Newly created shell.json & bindings.lua get mode 0644 (not mktemp's 0600).
     assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
