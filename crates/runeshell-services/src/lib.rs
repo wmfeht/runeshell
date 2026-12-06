@@ -2,11 +2,19 @@
 
 pub mod clock;
 pub mod config;
+pub mod fcitx5;
 pub mod fs_watch;
 pub mod hokum;
 pub mod hyprland;
+pub mod idle;
+pub mod io_host;
 pub mod launcher;
+pub mod media;
+pub mod network;
+pub mod pipewire;
+pub mod power;
 pub mod theme;
+pub mod tray;
 pub mod tz;
 
 use std::future::Future;
@@ -23,14 +31,31 @@ pub use config::{
     BarBackground, BarConfig, BarLayout, BarPosition, BarZone, HyprlandGeometry, IdleConfig,
     ShellConfig, ShellStyleConfig, WidgetEntry,
 };
+pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{WatchGuard, WatchTarget};
 pub use hokum::{HokumClient, HokumSection, HokumSnapshot};
 pub use hyprland::{
     HyprlandClient, HyprlandClientInfo, HyprlandDevices, HyprlandEventBatch, HyprlandKeyboard,
     HyprlandMonitor, HyprlandMouse, HyprlandSnapshot, HyprlandWindow, HyprlandWorkspace,
 };
+pub use idle::{IdleService, IdleSnapshot};
+pub use io_host::{
+    HttpHostRequest, HttpHostResponse, ProcessRunResult, ProcessRunSpec, ProcessSpawnSpec,
+    TcpSocketManager, UnixSocketManager,
+};
 pub use launcher::{LauncherClient, LauncherSnapshot};
+pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
+pub use network::{
+    ConnectivityState, IfaceByteCounters, NetworkDeviceInfo, NetworkKind, NetworkService,
+    NetworkSnapshot, NetworkStats, WifiAccessPoint,
+};
+pub use pipewire::{MicPeakSnapshot, PipeWireNode, PipeWireService, PipeWireSnapshot};
+pub use power::{
+    BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
+    PowerProfileSnapshot, PowerService, PowerSnapshot,
+};
 pub use theme::{LiveOmarchyDisk, ShellTheme, ThemeSource};
+pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
 pub use tz::{
     DaylightKind, DaylightTimes, LunarPhase, LunarPhaseName, SolarPosition, TimezoneInfo,
 };
@@ -67,6 +92,14 @@ pub enum ServiceError {
     Watch(String),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("D-Bus service error: {0}")]
+    Dbus(String),
+    #[error("HTTP request error: {0}")]
+    Http(String),
+    #[error("invalid service arguments: {0}")]
+    InvalidArgs(String),
+    #[error("unsupported service method: {0}")]
+    Unsupported(String),
 }
 
 /// Identifies a single reactive data domain inside [`ShellSnapshot`].
@@ -80,11 +113,18 @@ pub enum ServiceSlice {
     Launcher,
     Config,
     Geometry,
+    Tray,
+    Media,
+    Network,
+    Power,
+    PipeWire,
+    Idle,
+    Fcitx5,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 14] = [
         Self::Hyprland,
         Self::Theme,
         Self::Clock,
@@ -92,6 +132,13 @@ impl ServiceSlice {
         Self::Launcher,
         Self::Config,
         Self::Geometry,
+        Self::Tray,
+        Self::Media,
+        Self::Network,
+        Self::Power,
+        Self::PipeWire,
+        Self::Idle,
+        Self::Fcitx5,
     ];
 }
 
@@ -105,6 +152,13 @@ pub struct SliceRevisions {
     pub launcher: u64,
     pub config: u64,
     pub geometry: u64,
+    pub tray: u64,
+    pub media: u64,
+    pub network: u64,
+    pub power: u64,
+    pub pipewire: u64,
+    pub idle: u64,
+    pub fcitx5: u64,
 }
 
 impl SliceRevisions {
@@ -119,6 +173,13 @@ impl SliceRevisions {
             launcher: 1,
             config: 1,
             geometry: 1,
+            tray: 1,
+            media: 1,
+            network: 1,
+            power: 1,
+            pipewire: 1,
+            idle: 1,
+            fcitx5: 1,
         }
     }
 
@@ -132,6 +193,13 @@ impl SliceRevisions {
             ServiceSlice::Launcher => &mut self.launcher,
             ServiceSlice::Config => &mut self.config,
             ServiceSlice::Geometry => &mut self.geometry,
+            ServiceSlice::Tray => &mut self.tray,
+            ServiceSlice::Media => &mut self.media,
+            ServiceSlice::Network => &mut self.network,
+            ServiceSlice::Power => &mut self.power,
+            ServiceSlice::PipeWire => &mut self.pipewire,
+            ServiceSlice::Idle => &mut self.idle,
+            ServiceSlice::Fcitx5 => &mut self.fcitx5,
         };
         *slot = slot.saturating_add(1);
     }
@@ -147,6 +215,13 @@ impl SliceRevisions {
             ServiceSlice::Launcher => self.launcher,
             ServiceSlice::Config => self.config,
             ServiceSlice::Geometry => self.geometry,
+            ServiceSlice::Tray => self.tray,
+            ServiceSlice::Media => self.media,
+            ServiceSlice::Network => self.network,
+            ServiceSlice::Power => self.power,
+            ServiceSlice::PipeWire => self.pipewire,
+            ServiceSlice::Idle => self.idle,
+            ServiceSlice::Fcitx5 => self.fcitx5,
         }
     }
 
@@ -180,6 +255,13 @@ pub struct ShellSnapshot {
     pub config: ShellConfig,
     pub style: ShellStyleConfig,
     pub geometry: HyprlandGeometry,
+    pub tray: TraySnapshot,
+    pub media: MediaSnapshot,
+    pub network: NetworkSnapshot,
+    pub power: PowerSnapshot,
+    pub pipewire: PipeWireSnapshot,
+    pub idle: IdleSnapshot,
+    pub fcitx5: Fcitx5Snapshot,
     pub slices: SliceRevisions,
     pub revision: u64,
 }
@@ -206,6 +288,9 @@ impl ShellSnapshot {
         let theme = ShellTheme::load(&theme_source);
         let config = ShellConfig::load_default();
         let style = ShellStyleConfig::load_default();
+        let idle = IdleService::offline().snapshot();
+        let fcitx5 = Fcitx5Service::offline().snapshot();
+        let power = PowerService::offline().snapshot();
         Self {
             hyprland,
             clock: ClockSnapshot::now(),
@@ -216,6 +301,13 @@ impl ShellSnapshot {
             config,
             style,
             geometry,
+            tray: TraySnapshot::default(),
+            media: MediaSnapshot::default(),
+            network: NetworkSnapshot::default(),
+            power,
+            pipewire: PipeWireSnapshot::default(),
+            idle,
+            fcitx5,
             slices: SliceRevisions::initial(),
             revision: 1,
         }
@@ -341,6 +433,14 @@ struct ServiceHubInner {
     hyprland: Option<HyprlandClient>,
     launcher: LauncherClient,
     hokum: HokumClient,
+    tray: TrayService,
+    media: MediaService,
+    network: NetworkService,
+    power: PowerService,
+    pipewire: PipeWireService,
+    idle: IdleService,
+    fcitx5: Fcitx5Service,
+    offline_mode: bool,
     running: Arc<AtomicBool>,
     runtime_handle: tokio::runtime::Handle,
     config_paths: ConfigPaths,
@@ -534,13 +634,31 @@ impl ServiceHub {
         let hyprland = HyprlandClient::discover();
         let launcher = LauncherClient::discover();
         let hokum = HokumClient::discover();
-        let initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
+        let tray = TrayService::offline();
+        let media = MediaService::offline();
+        let network = NetworkService::offline();
+        let power = PowerService::offline();
+        let pipewire = PipeWireService::offline();
+        let idle = IdleService::offline();
+        let fcitx5 = Fcitx5Service::offline();
+        let mut initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
+        initial.power = power.snapshot();
+        initial.idle = idle.snapshot();
+        initial.fcitx5 = fcitx5.snapshot();
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(initial),
             subscribers: Mutex::new(Vec::new()),
             hyprland,
             launcher,
             hokum,
+            tray,
+            media,
+            network,
+            power,
+            pipewire,
+            idle,
+            fcitx5,
+            offline_mode: false,
             running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
             config_paths: ConfigPaths::default_live(),
@@ -556,8 +674,8 @@ impl ServiceHub {
     }
 
     /// Creates an offline [`ServiceHub`] pinned to explicit config/theme paths without probing
-    /// live host Hyprland, launcher, or Hokum sockets/binaries (ideal for deterministic headless
-    /// tests even when run inside a live Hyprland session).
+    /// live host Hyprland, D-Bus, PipeWire, launcher, or Hokum sockets/binaries (ideal for
+    /// deterministic headless tests even when run inside a live Hyprland session).
     #[must_use]
     pub fn with_explicit_paths(
         theme_source: ThemeSource,
@@ -569,6 +687,17 @@ impl ServiceHub {
         let (owned_rt, handle) = OwnedRuntime::new();
         let launcher = LauncherClient::from_paths(None, false, None);
         let hokum = HokumClient::from_paths(None, None);
+        let state_root = shell_json
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(".offline-state");
+        let tray = TrayService::offline();
+        let media = MediaService::offline();
+        let network = NetworkService::with_sys_net_root(state_root.join("sys-net"));
+        let power = PowerService::with_usage_path(state_root.join("battery/usage.json"));
+        let pipewire = PipeWireService::offline();
+        let idle = IdleService::with_flag_path(state_root.join("indicators/stay-awake"));
+        let fcitx5 = Fcitx5Service::with_profile_path(state_root.join("fcitx5/profile"));
         let hypr_snap = if demo_if_disconnected {
             HyprlandSnapshot::preview_demo()
         } else {
@@ -589,6 +718,13 @@ impl ServiceHub {
             config,
             style,
             geometry,
+            tray: tray.snapshot(),
+            media: media.snapshot(),
+            network: network.snapshot(),
+            power: power.snapshot(),
+            pipewire: pipewire.snapshot(),
+            idle: idle.snapshot(),
+            fcitx5: fcitx5.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -599,6 +735,14 @@ impl ServiceHub {
             hyprland: None,
             launcher,
             hokum,
+            tray,
+            media,
+            network,
+            power,
+            pipewire,
+            idle,
+            fcitx5,
+            offline_mode: true,
             running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
             config_paths: ConfigPaths {
@@ -812,29 +956,168 @@ impl ServiceHub {
         }
 
         // 6. Hokum initial theme sync (non-blocking) & DND watcher
-        {
-            let hokum = self.inner.hokum.clone();
-            let theme = self.snapshot().theme;
-            self.spawn_blocking(move || {
-                if let Err(err) = hokum.sync_theme(&theme) {
-                    tracing::warn!(error = %err, "failed to sync initial Hokum theme");
-                }
-            });
-        }
-        {
-            let inner = Arc::clone(&self.inner);
-            self.inner
-                .hokum
-                .spawn_dnd_watcher(Arc::clone(&self.inner.running), move |next| {
-                    inner.mutate_slice(ServiceSlice::Hokum, |snap| {
-                        if snap.hokum != next {
-                            snap.hokum = next;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+        if !self.inner.offline_mode {
+            {
+                let hokum = self.inner.hokum.clone();
+                let theme = self.snapshot().theme;
+                self.spawn_blocking(move || {
+                    if let Err(err) = hokum.sync_theme(&theme) {
+                        tracing::warn!(error = %err, "failed to sync initial Hokum theme");
+                    }
                 });
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                self.inner
+                    .hokum
+                    .spawn_dnd_watcher(Arc::clone(&self.inner.running), move |next| {
+                        inner.mutate_slice(ServiceSlice::Hokum, |snap| {
+                            if snap.hokum != next {
+                                snap.hokum = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    });
+            }
+
+            // 7. Native D-Bus & system host services (skipped in `with_explicit_paths` offline mode)
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .tray
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            inner.mutate_slice(ServiceSlice::Tray, |snap| {
+                                if snap.tray != next {
+                                    snap.tray = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        });
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .media
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            inner.mutate_slice(ServiceSlice::Media, |snap| {
+                                if snap.media != next {
+                                    snap.media = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        });
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .network
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            inner.mutate_slice(ServiceSlice::Network, |snap| {
+                                if snap.network != next {
+                                    snap.network = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        });
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .power
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            inner.mutate_slice(ServiceSlice::Power, |snap| {
+                                if snap.power != next {
+                                    snap.power = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        });
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .pipewire
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            let active_apps = next.active_playback_apps.clone();
+                            inner.mutate_slice(ServiceSlice::PipeWire, |snap| {
+                                if snap.pipewire != next {
+                                    snap.pipewire = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if let Some(media_next) = inner.media.set_active_audio_apps(active_apps)
+                            {
+                                inner.mutate_slice(ServiceSlice::Media, |snap| {
+                                    if snap.media != media_next {
+                                        snap.media = media_next;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                        });
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task = self.inner.idle.start(
+                    &rt,
+                    Arc::clone(&self.inner.running),
+                    true,
+                    move |next| {
+                        inner.mutate_slice(ServiceSlice::Idle, |snap| {
+                            if snap.idle != next {
+                                snap.idle = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    },
+                );
+                self.record_task(task);
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task = self.inner.fcitx5.start(
+                    &rt,
+                    Arc::clone(&self.inner.running),
+                    true,
+                    move |next| {
+                        inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                            if snap.fcitx5 != next {
+                                snap.fcitx5 = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    },
+                );
+                self.record_task(task);
+            }
         }
     }
 
@@ -1074,6 +1357,599 @@ impl ServiceHub {
         self.inner.hokum.send_test_notification()
     }
 
+    /// Returns `true` when constructed via [`Self::with_explicit_paths`] (offline/headless mode).
+    #[must_use]
+    pub fn is_offline(&self) -> bool {
+        self.inner.offline_mode
+    }
+
+    /// Returns a handle to the [`TrayService`].
+    #[must_use]
+    pub fn tray(&self) -> &TrayService {
+        &self.inner.tray
+    }
+
+    /// Returns a handle to the [`MediaService`].
+    #[must_use]
+    pub fn media(&self) -> &MediaService {
+        &self.inner.media
+    }
+
+    /// Returns a handle to the [`NetworkService`].
+    #[must_use]
+    pub fn network(&self) -> &NetworkService {
+        &self.inner.network
+    }
+
+    /// Returns a handle to the [`PowerService`].
+    #[must_use]
+    pub fn power(&self) -> &PowerService {
+        &self.inner.power
+    }
+
+    /// Returns a handle to the [`PipeWireService`].
+    #[must_use]
+    pub fn pipewire(&self) -> &PipeWireService {
+        &self.inner.pipewire
+    }
+
+    /// Returns a handle to the [`IdleService`].
+    #[must_use]
+    pub fn idle(&self) -> &IdleService {
+        &self.inner.idle
+    }
+
+    /// Returns a handle to the [`Fcitx5Service`].
+    #[must_use]
+    pub fn fcitx5(&self) -> &Fcitx5Service {
+        &self.inner.fcitx5
+    }
+
+    fn run_async<F, T>(&self, fut: F) -> T
+    where
+        F: Future<Output = T> + Send,
+        T: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let handle = self.inner.runtime_handle.clone();
+            std::thread::scope(|s| s.spawn(move || handle.block_on(fut)).join())
+                .expect("runeshell async service dispatch thread panicked")
+        } else {
+            self.inner.runtime_handle.block_on(fut)
+        }
+    }
+
+    /// Dispatches a JSON domain call matching `runeshell-luau::ServiceDomain` (`hyprland`,
+    /// `launcher`, `hokum`, `tray`, `mpris`, `network`, `upower`, `power_profiles`, `pipewire`,
+    /// `idle`, `fcitx5`).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if the domain or method is unsupported, arguments are invalid, or
+    /// the underlying host service fails.
+    pub fn query_domain(
+        &self,
+        domain_name: &str,
+        method: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let domain = domain_name.trim().to_ascii_lowercase();
+        let method = method.trim();
+        match domain.as_str() {
+            "hyprland" => self.query_hyprland(method, &args),
+            "launcher" => self.query_launcher(method, &args),
+            "hokum" => self.query_hokum(method, &args),
+            "tray" => self.query_tray(method, &args),
+            "mpris" | "media" => self.query_media(method, &args),
+            "network" => self.query_network(method, &args),
+            "upower" | "power" => self.query_upower(method, &args),
+            "power_profiles" | "power-profiles" => self.query_power_profiles(method, &args),
+            "pipewire" => self.query_pipewire(method, &args),
+            "idle" => self.query_idle(method, &args),
+            "fcitx5" => self.query_fcitx5(method, &args),
+            _ => Err(ServiceError::Unsupported(format!(
+                "unknown service domain: {domain_name}"
+            ))),
+        }
+    }
+
+    fn query_hyprland(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let snap = self.snapshot().hyprland;
+        match method {
+            "workspaces" => Ok(serde_json::to_value(&snap.workspaces)?),
+            "monitors" => Ok(serde_json::to_value(&snap.monitors)?),
+            "active_window" => Ok(serde_json::to_value(&snap.active_window)?),
+            "clients" => {
+                let Some(client) = &self.inner.hyprland else {
+                    return Ok(serde_json::Value::Array(Vec::new()));
+                };
+                Ok(serde_json::to_value(client.clients()?)?)
+            }
+            "devices" => {
+                let Some(client) = &self.inner.hyprland else {
+                    return Ok(serde_json::to_value(HyprlandDevices::default())?);
+                };
+                Ok(serde_json::to_value(client.devices()?)?)
+            }
+            "dispatch" => {
+                let dispatcher = arg_str(args, 0, "dispatcher").ok_or_else(|| {
+                    ServiceError::InvalidArgs("hyprland.dispatch requires dispatcher".to_owned())
+                })?;
+                let rest = arg_str(args, 1, "arg").unwrap_or_default();
+                let cmd = if rest.is_empty() {
+                    dispatcher
+                } else {
+                    format!("{dispatcher} {rest}")
+                };
+                let client = self
+                    .inner
+                    .hyprland
+                    .as_ref()
+                    .ok_or(ServiceError::HyprlandUnavailable)?;
+                client.dispatch(&cmd)?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "focus_window" => {
+                let addr = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("hyprland.focus_window requires address".to_owned())
+                })?;
+                let client = self
+                    .inner
+                    .hyprland
+                    .as_ref()
+                    .ok_or(ServiceError::HyprlandUnavailable)?;
+                client.focus_window(&addr)?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "get_option" => {
+                let key = arg_str(args, 0, "key").ok_or_else(|| {
+                    ServiceError::InvalidArgs("hyprland.get_option requires key".to_owned())
+                })?;
+                let client = self
+                    .inner
+                    .hyprland
+                    .as_ref()
+                    .ok_or(ServiceError::HyprlandUnavailable)?;
+                client.get_option(&key)
+            }
+            "switch_xkb_layout" => {
+                let device = arg_str(args, 0, "device").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "hyprland.switch_xkb_layout requires device".to_owned(),
+                    )
+                })?;
+                let cmd = arg_str(args, 1, "cmd").unwrap_or_else(|| "next".to_owned());
+                let client = self
+                    .inner
+                    .hyprland
+                    .as_ref()
+                    .ok_or(ServiceError::HyprlandUnavailable)?;
+                client.switch_xkb_layout(&device, &cmd)?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "eval" => {
+                let expr = arg_str(args, 0, "cmd").ok_or_else(|| {
+                    ServiceError::InvalidArgs("hyprland.eval requires command".to_owned())
+                })?;
+                let client = self
+                    .inner
+                    .hyprland
+                    .as_ref()
+                    .ok_or(ServiceError::HyprlandUnavailable)?;
+                Ok(serde_json::Value::String(client.eval(&expr)?))
+            }
+            _ => Err(ServiceError::Unsupported(format!("hyprland.{method}"))),
+        }
+    }
+
+    fn query_launcher(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "toggle" | "summon" => {
+                let route = arg_str(args, 0, "route").unwrap_or_else(|| "root".to_owned());
+                let out = self.toggle_launcher(&route)?;
+                Ok(serde_json::Value::String(out))
+            }
+            "settings" => {
+                self.open_launcher_settings()?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "is_visible" => Ok(serde_json::Value::Bool(false)),
+            "close" => Ok(serde_json::Value::Bool(true)),
+            _ => Err(ServiceError::Unsupported(format!("launcher.{method}"))),
+        }
+    }
+
+    fn query_hokum(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(serde_json::to_value(self.snapshot().hokum)?),
+            "is_dnd" => Ok(serde_json::Value::Bool(self.snapshot().hokum.dnd)),
+            "toggle_dnd" => Ok(serde_json::Value::Bool(self.toggle_dnd()?)),
+            "set_dnd" => {
+                let want = arg_bool(args, 0, "enabled").ok_or_else(|| {
+                    ServiceError::InvalidArgs("hokum.set_dnd requires boolean".to_owned())
+                })?;
+                if self.snapshot().hokum.dnd != want {
+                    let next = self.toggle_dnd()?;
+                    return Ok(serde_json::Value::Bool(next));
+                }
+                Ok(serde_json::Value::Bool(want))
+            }
+            "notify" => {
+                self.send_test_notification()?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            _ => Err(ServiceError::Unsupported(format!("hokum.{method}"))),
+        }
+    }
+
+    fn query_tray(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(self.inner.tray.snapshot().to_json()),
+            "items" => Ok(self.inner.tray.snapshot().items_json()),
+            "activate" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.activate requires id".to_owned())
+                })?;
+                let x = arg_i32(args, 1, "x").unwrap_or(0);
+                let y = arg_i32(args, 2, "y").unwrap_or(0);
+                self.run_async(self.inner.tray.activate(&id, x, y))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "secondary_activate" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.secondary_activate requires id".to_owned())
+                })?;
+                let x = arg_i32(args, 1, "x").unwrap_or(0);
+                let y = arg_i32(args, 2, "y").unwrap_or(0);
+                self.run_async(self.inner.tray.secondary_activate(&id, x, y))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "scroll" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.scroll requires id".to_owned())
+                })?;
+                let delta = arg_i32(args, 1, "delta").unwrap_or(0);
+                let orient =
+                    arg_str(args, 2, "orientation").unwrap_or_else(|| "vertical".to_owned());
+                self.run_async(self.inner.tray.scroll(&id, delta, &orient))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "open_dbusmenu" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.open_dbusmenu requires id".to_owned())
+                })?;
+                let tree = self.run_async(self.inner.tray.open_dbusmenu(&id))?;
+                Ok(serde_json::to_value(tree)?)
+            }
+            "click_menu_item" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.click_menu_item requires id".to_owned())
+                })?;
+                let menu_id = arg_i32(args, 1, "menu_id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.click_menu_item requires menu_id".to_owned())
+                })?;
+                self.run_async(self.inner.tray.click_menu_item(&id, menu_id))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "context_menu_fallback" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("tray.context_menu_fallback requires id".to_owned())
+                })?;
+                let x = arg_i32(args, 1, "x").unwrap_or(0);
+                let y = arg_i32(args, 2, "y").unwrap_or(0);
+                self.run_async(self.inner.tray.context_menu_fallback(&id, x, y))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            _ => Err(ServiceError::Unsupported(format!("tray.{method}"))),
+        }
+    }
+
+    fn query_media(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(serde_json::to_value(self.inner.media.snapshot())?),
+            "players" => Ok(serde_json::to_value(self.inner.media.snapshot().players)?),
+            "active" => Ok(serde_json::to_value(self.inner.media.snapshot().active)?),
+            "select" | "select_player" => {
+                let key = arg_str(args, 0, "key").ok_or_else(|| {
+                    ServiceError::InvalidArgs("mpris.select requires player key".to_owned())
+                })?;
+                let next = self.inner.media.select_player(&key)?;
+                self.inner.mutate_slice(ServiceSlice::Media, |snap| {
+                    snap.media = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next.active)?)
+            }
+            "source_next" => {
+                let next = self.inner.media.source_next();
+                self.inner.mutate_slice(ServiceSlice::Media, |snap| {
+                    snap.media = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next.active)?)
+            }
+            "source_previous" => {
+                let next = self.inner.media.source_previous();
+                self.inner.mutate_slice(ServiceSlice::Media, |snap| {
+                    snap.media = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next.active)?)
+            }
+            "play_pause" => {
+                self.run_async(self.inner.media.play_pause())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "play" => {
+                self.run_async(self.inner.media.play())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "pause" => {
+                self.run_async(self.inner.media.pause())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "next" => {
+                self.run_async(self.inner.media.next())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "previous" => {
+                self.run_async(self.inner.media.previous())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            _ => Err(ServiceError::Unsupported(format!("mpris.{method}"))),
+        }
+    }
+
+    fn query_network(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "status" | "state" => Ok(serde_json::to_value(self.inner.network.snapshot())?),
+            "wifi_list" => Ok(serde_json::to_value(
+                self.inner.network.snapshot().access_points,
+            )?),
+            "scan" => {
+                self.run_async(self.inner.network.request_scan())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "check_connectivity" => {
+                let conn = self.run_async(self.inner.network.check_connectivity())?;
+                Ok(serde_json::to_value(conn)?)
+            }
+            "set_radio" => {
+                let enabled = arg_bool(args, 0, "enabled").ok_or_else(|| {
+                    ServiceError::InvalidArgs("network.set_radio requires boolean".to_owned())
+                })?;
+                self.run_async(self.inner.network.set_wireless_enabled(enabled))?;
+                Ok(serde_json::Value::Bool(enabled))
+            }
+            "stats" => {
+                let iface = arg_str(args, 0, "iface");
+                let stats = self.inner.network.sample_stats(iface.as_deref())?;
+                Ok(serde_json::to_value(stats)?)
+            }
+            "connect" => {
+                let ssid = arg_str(args, 0, "ssid").ok_or_else(|| {
+                    ServiceError::InvalidArgs("network.connect requires ssid".to_owned())
+                })?;
+                let password = arg_str(args, 1, "password");
+                let bssid = arg_str(args, 2, "bssid");
+                let band = arg_str(args, 3, "band");
+                let out = self.run_async(self.inner.network.wifi_connect(
+                    &ssid,
+                    password.as_deref(),
+                    bssid.as_deref(),
+                    band.as_deref(),
+                ))?;
+                Ok(serde_json::Value::String(out))
+            }
+            "disconnect" => {
+                let iface = arg_str(args, 0, "iface");
+                self.run_async(self.inner.network.disconnect(iface.as_deref()))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "forget" => {
+                let ssid = arg_str(args, 0, "ssid").ok_or_else(|| {
+                    ServiceError::InvalidArgs("network.forget requires ssid".to_owned())
+                })?;
+                let out = self.run_async(self.inner.network.wifi_forget(&ssid))?;
+                Ok(serde_json::Value::String(out))
+            }
+            "set_band" => {
+                let band = arg_str(args, 0, "band").ok_or_else(|| {
+                    ServiceError::InvalidArgs("network.set_band requires band".to_owned())
+                })?;
+                let out = self.run_async(self.inner.network.set_band(&band))?;
+                Ok(serde_json::Value::String(out))
+            }
+            "set_dns" => {
+                let mode = arg_str(args, 0, "mode").ok_or_else(|| {
+                    ServiceError::InvalidArgs("network.set_dns requires mode".to_owned())
+                })?;
+                let custom = arg_str(args, 1, "custom");
+                let out = self.run_async(self.inner.network.set_dns(&mode, custom.as_deref()))?;
+                Ok(serde_json::Value::String(out))
+            }
+            "open_captive_portal" => {
+                let out = self.run_async(self.inner.network.open_captive_portal())?;
+                Ok(serde_json::Value::String(out))
+            }
+            _ => Err(ServiceError::Unsupported(format!("network.{method}"))),
+        }
+    }
+
+    fn query_upower(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(serde_json::to_value(self.inner.power.snapshot())?),
+            "usage_24h" => Ok(serde_json::to_value(self.inner.power.snapshot().usage_24h)?),
+            "set_charge_limit" => {
+                let enabled = arg_bool(args, 0, "enabled").ok_or_else(|| {
+                    ServiceError::InvalidArgs("upower.set_charge_limit requires enabled".to_owned())
+                })?;
+                let percent = arg_i32(args, 1, "percent").and_then(|v| u8::try_from(v).ok());
+                let out = self.run_async(self.inner.power.set_charge_limit(enabled, percent))?;
+                let snap_next = self.inner.power.snapshot();
+                self.inner.mutate_slice(ServiceSlice::Power, |snap| {
+                    snap.power = snap_next;
+                    true
+                });
+                Ok(serde_json::Value::String(out))
+            }
+            "top_up_once" => {
+                let out = self.run_async(self.inner.power.top_up_once())?;
+                Ok(serde_json::Value::String(out))
+            }
+            _ => Err(ServiceError::Unsupported(format!("upower.{method}"))),
+        }
+    }
+
+    fn query_power_profiles(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "active" => Ok(serde_json::Value::String(
+                self.inner.power.snapshot().power_profiles.active_profile,
+            )),
+            "list" => Ok(serde_json::to_value(
+                self.inner.power.snapshot().power_profiles.profiles,
+            )?),
+            "set" => {
+                let profile = arg_str(args, 0, "profile").ok_or_else(|| {
+                    ServiceError::InvalidArgs("power_profiles.set requires profile name".to_owned())
+                })?;
+                self.run_async(self.inner.power.set_power_profile(&profile))?;
+                let snap_next = self.inner.power.snapshot();
+                self.inner.mutate_slice(ServiceSlice::Power, |snap| {
+                    snap.power = snap_next;
+                    true
+                });
+                Ok(serde_json::Value::String(profile))
+            }
+            _ => Err(ServiceError::Unsupported(format!(
+                "power_profiles.{method}"
+            ))),
+        }
+    }
+
+    fn query_pipewire(
+        &self,
+        method: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let snap = self.inner.pipewire.snapshot();
+        match method {
+            "state" => Ok(serde_json::to_value(snap)?),
+            "nodes" => Ok(serde_json::to_value(snap.nodes)?),
+            "peak_level" => Ok(serde_json::to_value(snap.mic_peak)?),
+            "mv7plus" => Ok(serde_json::json!({
+                "connected": snap.mv7plus_connected,
+                "node_id": snap.mv7plus_node_id,
+            })),
+            "active_playback_apps" => Ok(serde_json::to_value(snap.active_playback_apps)?),
+            _ => Err(ServiceError::Unsupported(format!("pipewire.{method}"))),
+        }
+    }
+
+    fn query_idle(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(serde_json::to_value(self.inner.idle.snapshot())?),
+            "is_inhibited" => Ok(serde_json::Value::Bool(
+                self.inner.idle.snapshot().is_inhibited(),
+            )),
+            "set_inhibited" => {
+                let enabled = arg_bool(args, 0, "inhibited")
+                    .or_else(|| arg_bool(args, 0, "enabled"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs("idle.set_inhibited requires boolean".to_owned())
+                    })?;
+                let next = self.run_async(self.inner.idle.set_inhibited(enabled))?;
+                self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
+                    snap.idle = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "toggle" => {
+                let next = self.run_async(self.inner.idle.toggle())?;
+                self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
+                    snap.idle = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            _ => Err(ServiceError::Unsupported(format!("idle.{method}"))),
+        }
+    }
+
+    fn query_fcitx5(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "state" => Ok(serde_json::to_value(self.inner.fcitx5.snapshot())?),
+            "cycle" | "next_input_method" => {
+                let next = self.run_async(self.inner.fcitx5.next_input_method())?;
+                self.inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                    snap.fcitx5 = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "toggle" => {
+                let next = self.run_async(self.inner.fcitx5.toggle())?;
+                self.inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                    snap.fcitx5 = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_im" => {
+                let im = arg_str(args, 0, "im").ok_or_else(|| {
+                    ServiceError::InvalidArgs("fcitx5.set_im requires input method name".to_owned())
+                })?;
+                let next = self.run_async(self.inner.fcitx5.set_current_im(&im))?;
+                self.inner.mutate_slice(ServiceSlice::Fcitx5, |snap| {
+                    snap.fcitx5 = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            _ => Err(ServiceError::Unsupported(format!("fcitx5.{method}"))),
+        }
+    }
+
     fn record_watcher(&self, guard: WatchGuard) {
         self.inner
             .watchers
@@ -1089,6 +1965,36 @@ impl ServiceHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(task);
     }
+}
+
+fn arg_value<'a>(
+    args: &'a serde_json::Value,
+    pos: usize,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    match args {
+        serde_json::Value::Array(arr) => arr.get(pos),
+        serde_json::Value::Object(map) => map.get(key),
+        serde_json::Value::Null => None,
+        other if pos == 0 => Some(other),
+        _ => None,
+    }
+}
+
+fn arg_str(args: &serde_json::Value, pos: usize, key: &str) -> Option<String> {
+    arg_value(args, pos, key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn arg_bool(args: &serde_json::Value, pos: usize, key: &str) -> Option<bool> {
+    arg_value(args, pos, key).and_then(serde_json::Value::as_bool)
+}
+
+fn arg_i32(args: &serde_json::Value, pos: usize, key: &str) -> Option<i32> {
+    arg_value(args, pos, key)
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
 }
 
 fn duration_until_next_second() -> Duration {
