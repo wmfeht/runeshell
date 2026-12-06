@@ -18,10 +18,10 @@ use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
     sd_notify_stopping, write_response,
 };
-use runeshell_luau::ExtensionManager;
+use runeshell_luau::{ExtensionManager, LuauError};
 use runeshell_services::{
-    HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ServiceSlice, ShellSnapshot,
-    SliceRevisions,
+    BarPosition, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ServiceSlice,
+    ShellSnapshot, SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
@@ -37,8 +37,14 @@ use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 use crate::APP_ID;
 use crate::cutout::DisplayCutouts;
 use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
+use crate::luau_host::{
+    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
+    RealHostBridge, spawn_extension_hot_reload, wire_service_events_to_bridge,
+    wire_service_events_to_extensions,
+};
 use crate::overlay_host::{
-    LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest, display_target_for_output,
+    BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCardSpec,
+    PopupCoordinator, TooltipManager, TooltipRequest, display_target_for_output,
 };
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
@@ -205,12 +211,15 @@ pub struct ShellController {
     socket_label: String,
     socket_path_display: String,
     tooltips: Mutex<Option<Arc<TooltipManager>>>,
-    popups: Mutex<PopupCoordinator>,
+    popups: Arc<Mutex<PopupCoordinator>>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
     settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
     runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
     last_launcher_slices: Mutex<Option<SliceRevisions>>,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    luau_bridge: Option<Arc<RealHostBridge>>,
+    hot_reload: Mutex<Option<ExtensionHotReloadGuard>>,
+    service_events: Mutex<Option<ExtensionEventGuard>>,
 }
 
 impl ShellController {
@@ -516,7 +525,9 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter_map(|kind| match kind {
-                MountedSurfaceKind::Component(s) if !s.spec.placement.is_bar() => {
+                MountedSurfaceKind::Component(s)
+                    if !s.spec.placement.is_bar() && s.id != LUAU_HUD_SURFACE_ID =>
+                {
                     Some(Arc::clone(s))
                 }
                 _ => None,
@@ -885,7 +896,30 @@ impl ShellController {
         }
 
         let snap = self.hub.snapshot();
+        self.emit_extension_event(
+            "bar.visibility",
+            serde_json::json!({ "visible": !hidden, "hidden": hidden }),
+        );
         self.sync_all_surfaces(&snap);
+    }
+
+    /// Enqueues a reactive topic event to `.luau` extensions via the serialized FIFO bridge
+    /// worker (or a blocking task fallback when no [`RealHostBridge`] is attached) so events are
+    /// never dropped on `try_lock()` contention and never deadlock on the caller's thread.
+    fn emit_extension_event(&self, topic: &'static str, payload: serde_json::Value) {
+        if let Some(bridge) = &self.luau_bridge {
+            bridge.enqueue_event(topic, payload);
+            return;
+        }
+        if let Some(ext_mgr) = &self.extensions {
+            let ext_clone = Arc::clone(ext_mgr);
+            self.hub.spawn_blocking(move || {
+                let mut mgr = ext_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = mgr.on_event(topic, payload);
+            });
+        }
     }
 
     /// Toggles global `bar-off` state and persists it to disk. Returns the new hidden state.
@@ -1047,7 +1081,218 @@ impl ShellController {
         effective_bar_input(base_input, under_fullscreen && passthrough, drag_active)
     }
 
-    fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
+    /// Returns the shared [`PopupCoordinator`] synchronized with [`ShellController`] and
+    /// `LuauPanelSurface`.
+    #[must_use]
+    pub fn popup_coordinator(&self) -> Arc<Mutex<PopupCoordinator>> {
+        Arc::clone(&self.popups)
+    }
+
+    /// Returns `true` if a Rust component surface with `id` is currently mounted.
+    #[must_use]
+    pub fn has_component_surface(&self, id: &str) -> bool {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|k| matches!(k, MountedSurfaceKind::Component(_)))
+    }
+
+    /// Opens an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`, closing the
+    /// embedded Start Menu launcher first for mutual exclusion.
+    pub fn open_luau_popout(
+        &self,
+        owner_id: &str,
+        panel_id: Option<&str>,
+        is_card: bool,
+        monitor: Option<&str>,
+    ) {
+        self.hide_embedded_launcher_only();
+        let now = Instant::now();
+        if let Some(tt) = self.tooltip_manager() {
+            let _ = tt.dismiss(now, false);
+        }
+
+        let snap = self.hub.snapshot();
+        let bar_edge = match snap.config.bar.position {
+            BarPosition::Top => BarEdge::Top,
+            BarPosition::Bottom => BarEdge::Bottom,
+            BarPosition::Left => BarEdge::Left,
+            BarPosition::Right => BarEdge::Right,
+        };
+        let font_scale = snap.style.font_scale();
+        let bar_thickness = if bar_edge.is_horizontal() {
+            (26.0 * font_scale).round()
+        } else {
+            (28.0 * font_scale).round()
+        };
+        let gaps_out = if snap.geometry.gaps_out.is_finite() {
+            snap.geometry.gaps_out.max(0.0)
+        } else {
+            8.0
+        };
+
+        let outputs = self.outputs();
+        let matched_output = monitor.and_then(|name| {
+            outputs
+                .values()
+                .find(|info| info.connector_name == name)
+                .cloned()
+        });
+        let monitor_global_id = matched_output.as_ref().map(|o| o.global_name);
+        let monitor_size = matched_output
+            .as_ref()
+            .map(OutputInfo::logical_size)
+            .unwrap_or_else(|| monitor_logical_size(&snap.hyprland));
+        let card_size = preferred_luau_panel_size(owner_id, panel_id, is_card);
+        let fallback_anchor = LogicalRect {
+            x: (monitor_size.0 * 0.5 - 20.0).max(0.0),
+            y: match bar_edge {
+                BarEdge::Bottom => (monitor_size.1 - bar_thickness).max(0.0),
+                _ => 0.0,
+            },
+            width: 40.0,
+            height: bar_thickness,
+        };
+
+        let kind = if is_card {
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: owner_id.to_owned(),
+                namespace: format!("runeshell-popup-{owner_id}"),
+                section: BarSection::Right,
+                anchor_rect: fallback_anchor,
+                size: card_size,
+                max_height: Some(card_size.1),
+                bar_edge,
+                bar_thickness,
+                gaps_out,
+                monitor_size,
+                monitor_global_id,
+                fit_height: true,
+                outside_click_dismiss: true,
+            })
+        } else {
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: owner_id.to_owned(),
+                namespace: format!("runeshell-panel-{owner_id}"),
+                section: BarSection::Center,
+                anchor_rect: fallback_anchor,
+                card_size,
+                bar_edge,
+                bar_thickness,
+                gaps_out,
+                monitor_size,
+                monitor_global_id,
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            })
+        };
+
+        self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .request_popout(kind, false, now);
+
+        if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+            let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, true);
+        } else {
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Toggles an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`. Returns `true`
+    /// if the popout is now open, or `false` if it was closed.
+    pub fn toggle_luau_popout(
+        &self,
+        owner_id: &str,
+        panel_id: Option<&str>,
+        is_card: bool,
+        monitor: Option<&str>,
+    ) -> bool {
+        if self.active_popout_owner().as_deref() == Some(owner_id) {
+            self.close_luau_popout(Some(owner_id));
+            false
+        } else {
+            self.open_luau_popout(owner_id, panel_id, is_card, monitor);
+            true
+        }
+    }
+
+    /// Closes the active Luau popout (optionally only when owned by `expected_owner`) and hides
+    /// `"luau-panel"` if mounted.
+    pub fn close_luau_popout(&self, expected_owner: Option<&str>) {
+        let dismissed = {
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match expected_owner {
+                Some(owner) => popups.dismiss_if_owner(owner),
+                None => popups.dismiss().is_some(),
+            }
+        };
+        if !dismissed && expected_owner.is_some() {
+            return;
+        }
+        if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+            let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+        } else {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Requests a floating bar tooltip on behalf of a `.luau` extension.
+    pub fn show_extension_tooltip(&self, owner_id: &str, text: String) {
+        let Some(tt) = self.tooltip_manager() else {
+            return;
+        };
+        let snap = self.hub.snapshot();
+        let monitor_size = monitor_logical_size(&snap.hyprland);
+        let anchor_rect = LogicalRect {
+            x: (monitor_size.0 * 0.5 - 20.0).max(0.0),
+            y: 0.0,
+            width: 40.0,
+            height: (26.0 * snap.style.font_scale()).round(),
+        };
+        let _ = tt.hover_enter(
+            TooltipRequest {
+                owner_id: owner_id.to_owned(),
+                text,
+                anchor_rect,
+                bar_edge: BarEdge::Top,
+                monitor_size,
+                monitor_global_id: None,
+            },
+            Instant::now(),
+        );
+    }
+
+    /// Dismisses a floating bar tooltip requested by a `.luau` extension.
+    pub fn hide_extension_tooltip(&self, owner_id: Option<&str>) {
+        let Some(tt) = self.tooltip_manager() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(owner) = owner_id {
+            let _ = tt.hover_leave(owner, now);
+        } else {
+            let _ = tt.dismiss(now, false);
+        }
+    }
+
+    /// Dispatches an IPC action to `target` (`shell`, `launcher`, `omarchy.bar`, `settings`,
+    /// mounted Rust surfaces, or `.luau` extension IPC targets).
+    pub fn dispatch_target(
+        self: &Arc<Self>,
+        target: &str,
+        action: &str,
+        args: &[String],
+    ) -> Response {
+        self.dispatch_target_action(target, action, args)
+    }
+
+    /// Pushes the latest [`ShellSnapshot`] into all mounted component surfaces and updates struts.
+    pub fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
         let prefs = self
             .prefs
             .lock()
@@ -1221,9 +1466,11 @@ impl ShellController {
                 Ok(changed)
             }
             MountedSurfaceKind::Component(surface) => {
-                // Mutual exclusion: opening any non-bar surface (e.g. `quick-panel`) closes the
-                // embedded Start Menu launcher first (`release_keys(); hide()`).
-                if show && !surface.spec.placement.is_bar() {
+                // Mutual exclusion: opening any interactive non-bar surface (e.g. `quick-panel`,
+                // `luau-panel`) closes the embedded Start Menu launcher first (`release_keys();
+                // hide()`), while passive HUD overlays (`luau-hud`, e.g. `key-visualizer`) never
+                // dismiss an open Start Menu.
+                if show && !surface.spec.placement.is_bar() && surface.id != LUAU_HUD_SURFACE_ID {
                     self.hide_embedded_launcher_only();
                 }
 
@@ -1399,16 +1646,24 @@ impl ShellController {
                         monitor_global_id,
                         now,
                     );
-                let snap = self.hub.snapshot();
-                self.sync_all_surfaces(&snap);
+                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, true);
+                } else {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                }
             }
             ShellAction::DismissPopout => {
                 self.popups
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .dismiss();
-                let snap = self.hub.snapshot();
-                self.sync_all_surfaces(&snap);
+                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+                } else {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                }
             }
             ShellAction::ShowTooltip {
                 owner_id,
@@ -1444,6 +1699,25 @@ impl ShellController {
                 }
             }
             ShellAction::Quit => {
+                if let Some(mut guard) = self
+                    .hot_reload
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    guard.stop();
+                }
+                if let Some(guard) = self
+                    .service_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    guard.stop();
+                }
+                if let Some(bridge) = &self.luau_bridge {
+                    bridge.shutdown();
+                }
                 if let Ok(mut guard) = self.settings_window.lock()
                     && let Some(win) = guard.take()
                 {
@@ -1760,31 +2034,105 @@ impl ShellController {
             };
         }
 
-        let Some(MountedSurfaceKind::Component(surface)) = self
-            .surfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(target)
-            .cloned()
-        else {
-            return Response::err(format!("unknown target `{target}`"));
+        if target == "settings" {
+            return match action {
+                "open" | "show" | "toggle" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok(match page {
+                        Some(p) => format!("opened shell settings ({p})"),
+                        None => "opened shell settings".to_owned(),
+                    })
+                }
+                other if SettingsPage::parse(other).is_some() => {
+                    self.open_unified_settings(Some(other));
+                    Response::ok(format!("opened shell settings ({other})"))
+                }
+                other => Response::err(format!("unknown settings action `{other}`")),
+            };
+        }
+
+        let resolved_surface = {
+            let guard = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.get(target) {
+                Some(MountedSurfaceKind::Component(surface)) => Some(Arc::clone(surface)),
+                None if target == "status-bar" => guard.values().find_map(|kind| match kind {
+                    MountedSurfaceKind::Component(s) if s.spec.placement.is_bar() => {
+                        Some(Arc::clone(s))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            }
         };
 
-        let action_owned = action.to_owned();
-        let args_owned = args.to_vec();
-        let (tx_reply, rx_reply) = std::sync::mpsc::channel();
-        surface.handle.update(move |host, _| {
-            let outcome = host
-                .component
-                .on_ipc(&action_owned, &args_owned, &host.dispatcher);
-            let _ = tx_reply.send(outcome);
-        });
+        if let Some(surface) = resolved_surface {
+            let action_owned = action.to_owned();
+            let args_owned = args.to_vec();
+            let (tx_reply, rx_reply) = std::sync::mpsc::channel();
+            surface.handle.update(move |host, _| {
+                let outcome = host
+                    .component
+                    .on_ipc(&action_owned, &args_owned, &host.dispatcher);
+                let _ = tx_reply.send(outcome);
+            });
 
-        match rx_reply.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(Ok(msg)) => Response::ok(msg),
-            Ok(Err(err)) => Response::err(err),
-            Err(_) => Response::err(format!("timed out dispatching `{action}` to `{target}`")),
+            return match rx_reply.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(Ok(msg)) => Response::ok(msg),
+                Ok(Err(err)) => Response::err(err),
+                Err(_) => Response::err(format!("timed out dispatching `{action}` to `{target}`")),
+            };
         }
+
+        if let Some(ext_mgr) = &self.extensions {
+            let json_args: Vec<serde_json::Value> = args
+                .iter()
+                .map(|a| serde_json::Value::String(a.clone()))
+                .collect();
+            let outcome = {
+                let mut mgr = ext_mgr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mgr.on_ipc(target, action, json_args)
+            };
+            return match outcome {
+                Ok(val) => {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                    if val.is_null() {
+                        Response::ok("ok")
+                    } else {
+                        Response::ok_data("ok", val)
+                    }
+                }
+                Err(LuauError::IpcTargetNotFound(_)) => {
+                    Response::err(format!("unknown target `{target}`"))
+                }
+                Err(err) => Response::err(err.to_string()),
+            };
+        }
+
+        Response::err(format!("unknown target `{target}`"))
+    }
+}
+
+fn preferred_luau_panel_size(owner_id: &str, panel_id: Option<&str>, is_card: bool) -> (f32, f32) {
+    match (owner_id, panel_id) {
+        ("omarchy.clock", _) => (560.0, 560.0),
+        ("omarchy.weather", _) => (480.0, 460.0),
+        ("omarchy.elsewhen", _) => (340.0, 680.0),
+        ("omarchy.media", _) => (320.0, 340.0),
+        ("omarchy.tray", Some("dbusmenu")) => (232.0, 420.0),
+        ("omarchy.tray", _) => (300.0, 420.0),
+        ("io.github.ilkaydnc.omargb", _) => (400.0, 640.0),
+        ("felixzsh.key-visualizer", _) => (250.0, 480.0),
+        ("omarchy.monitor", _) => (380.0, 760.0),
+        ("omarchy.mv7plus", _) => (380.0, 740.0),
+        _ if is_card => (320.0, 380.0),
+        _ => (380.0, 680.0),
     }
 }
 
@@ -1798,6 +2146,8 @@ pub struct ShellHost {
     cutouts: Option<DisplayCutouts>,
     embedded_launcher: bool,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    luau_bridge: Option<Arc<RealHostBridge>>,
+    popups: Option<Arc<Mutex<PopupCoordinator>>>,
 }
 
 impl ShellHost {
@@ -1813,6 +2163,8 @@ impl ShellHost {
             cutouts: None,
             embedded_launcher: true,
             extensions: None,
+            luau_bridge: None,
+            popups: None,
         }
     }
 
@@ -1823,10 +2175,26 @@ impl ShellHost {
         self
     }
 
-    /// Attaches a live `.luau` [`ExtensionManager`] surfaced in the Unified Settings window.
+    /// Attaches a live `.luau` [`ExtensionManager`] surfaced in the Unified Settings window,
+    /// wired to reactive [`ServiceHub`] events, IPC dispatch, and `inotify` live hot-reload.
     #[must_use]
     pub fn with_extension_manager(mut self, extensions: Arc<Mutex<ExtensionManager>>) -> Self {
         self.extensions = Some(extensions);
+        self
+    }
+
+    /// Attaches a [`RealHostBridge`] that will be late-bound to the running [`ShellController`]
+    /// on daemon start and shut down cleanly on exit.
+    #[must_use]
+    pub fn with_luau_bridge(mut self, bridge: Arc<RealHostBridge>) -> Self {
+        self.luau_bridge = Some(bridge);
+        self
+    }
+
+    /// Shares a pre-created [`PopupCoordinator`] between [`ShellController`] and `LuauPanelSurface`.
+    #[must_use]
+    pub fn with_popup_coordinator(mut self, popups: Arc<Mutex<PopupCoordinator>>) -> Self {
+        self.popups = Some(popups);
         self
     }
 
@@ -1894,6 +2262,9 @@ impl ShellHost {
         let cutouts = self.cutouts.unwrap_or_else(DisplayCutouts::load_default);
         let initial_snap = self.hub.snapshot();
 
+        let popups = self
+            .popups
+            .unwrap_or_else(|| Arc::new(Mutex::new(PopupCoordinator::new())));
         let controller = Arc::new(ShellController {
             app: app_handle.clone(),
             hub: self.hub.clone(),
@@ -1915,13 +2286,23 @@ impl ShellHost {
                 &app_handle,
                 Some(initial_snap.theme.look.clone()),
             )))),
-            popups: Mutex::new(PopupCoordinator::new()),
+            popups,
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
             last_launcher_slices: Mutex::new(None),
-            extensions: self.extensions,
+            extensions: self.extensions.clone(),
+            luau_bridge: self.luau_bridge.clone(),
+            hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
         });
+
+        if let Some(bridge) = &self.luau_bridge {
+            bridge.attach_controller(Arc::downgrade(&controller));
+            if let Some(ext_mgr) = &self.extensions {
+                bridge.attach_extensions(Arc::downgrade(ext_mgr));
+            }
+        }
 
         let dispatcher = {
             let ctrl = Arc::clone(&controller);
@@ -2033,8 +2414,12 @@ impl ShellHost {
                 let ctrl_settings = Arc::downgrade(&controller);
                 let hub_focus = self.hub.clone();
                 EmbeddedCallbacks {
-                    on_visibility_changed: Arc::new(move |_| {
+                    on_visibility_changed: Arc::new(move |visible| {
                         if let Some(ctrl) = ctrl_vis.upgrade() {
+                            ctrl.emit_extension_event(
+                                "launcher.visibility",
+                                serde_json::json!({ "visible": visible }),
+                            );
                             let snap = ctrl.hub.snapshot();
                             ctrl.sync_all_surfaces(&snap);
                         }
@@ -2101,8 +2486,43 @@ impl ShellHost {
                 if let Some(tt) = ctrl.tooltip_manager() {
                     tt.set_style(snapshot.theme.look.clone(), 1.0, 0.0);
                 }
+                if snapshot.hyprland.connected {
+                    let fs_mons: BTreeSet<String> = snapshot
+                        .hyprland
+                        .fullscreen_monitors
+                        .iter()
+                        .filter(|(_, is_fs)| **is_fs)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    ctrl.sync_fullscreen_monitors(fs_mons);
+                }
                 ctrl.sync_all_surfaces(snapshot);
             });
+        }
+        // Wire reactive ServiceHub domain slices and `inotify` hot-reload to Luau extensions.
+        if let Some(ext_mgr) = &self.extensions {
+            if let Some(bridge) = &self.luau_bridge {
+                wire_service_events_to_bridge(&self.hub, Arc::clone(bridge));
+            } else {
+                let svc_guard = wire_service_events_to_extensions(
+                    &self.hub,
+                    Arc::clone(ext_mgr),
+                    Arc::downgrade(&controller),
+                );
+                *controller
+                    .service_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(svc_guard);
+            }
+            let hot_reload = spawn_extension_hot_reload(
+                self.hub.clone(),
+                Arc::clone(ext_mgr),
+                Arc::downgrade(&controller),
+            );
+            *controller
+                .hot_reload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = hot_reload;
         }
         // Wire embedded launcher updates selectively (excluding 1s Clock ticks).
         {
@@ -2127,6 +2547,25 @@ impl ShellHost {
 
         let run_result = app.try_run();
 
+        if let Some(mut guard) = controller
+            .hot_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            guard.stop();
+        }
+        if let Some(guard) = controller
+            .service_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            guard.stop();
+        }
+        if let Some(bridge) = &controller.luau_bridge {
+            bridge.shutdown();
+        }
         if let Ok(mut guard) = controller.settings_window.lock()
             && let Some(win) = guard.take()
         {
@@ -2266,12 +2705,15 @@ impl ShellController {
             socket_label: "test.sock".to_owned(),
             socket_path_display: "/tmp/test.sock".to_owned(),
             tooltips: Mutex::new(Some(Arc::new(TooltipManager::headless()))),
-            popups: Mutex::new(PopupCoordinator::new()),
+            popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
             last_launcher_slices: Mutex::new(None),
             extensions: None,
+            luau_bridge: None,
+            hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
         });
 
         let dispatcher = {

@@ -36,6 +36,17 @@ destroyworkspace = "destroyworkspace"
 openwindow = "openwindow"
 closewindow = "closewindow"
 configreloaded = "configreloaded"
+shure = "shure"
+Shure = "Shure"
+edn = "edn"
+mak = "mak"
+ags = "ags"
+tese = "tese"
+
+[default.extend-identifiers]
+grat_step = "grat_step"
+inh = "inh"
+numer = "numer"
 
 [files]
 extend-exclude = ["target/", "Cargo.lock"]

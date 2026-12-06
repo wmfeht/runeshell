@@ -10,6 +10,7 @@ use crate::host_bridge::{
     ServiceDomain, TimerSpec, UiCommand,
 };
 use crate::manifest::Capability;
+use crate::runtime::InterruptBudget;
 
 pub(crate) const TOPIC_HANDLERS_KEY: &str = "__runeshell_topic_handlers";
 pub(crate) const IPC_HANDLERS_KEY: &str = "__runeshell_ipc_handlers";
@@ -29,9 +30,14 @@ struct ApiContext {
     defaults: Arc<serde_json::Map<String, serde_json::Value>>,
     host: Arc<dyn HostBridge>,
     bindings: Arc<Mutex<ExtensionBindings>>,
+    interrupt_budget: Arc<InterruptBudget>,
 }
 
 impl ApiContext {
+    fn with_host_io<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _pause = self.interrupt_budget.pause();
+        f()
+    }
     fn require_cap(&self, cap: Capability, api: &str) -> mlua::Result<()> {
         if self.capabilities.contains(&cap) {
             Ok(())
@@ -164,6 +170,26 @@ pub fn register_shell_module(
     host: Arc<dyn HostBridge>,
     bindings: Arc<Mutex<ExtensionBindings>>,
 ) -> mlua::Result<Table> {
+    register_shell_module_with_budget(
+        lua,
+        ext_id,
+        capabilities,
+        defaults,
+        host,
+        bindings,
+        InterruptBudget::new(),
+    )
+}
+
+pub(crate) fn register_shell_module_with_budget(
+    lua: &Lua,
+    ext_id: &str,
+    capabilities: &[Capability],
+    defaults: &serde_json::Map<String, serde_json::Value>,
+    host: Arc<dyn HostBridge>,
+    bindings: Arc<Mutex<ExtensionBindings>>,
+    interrupt_budget: Arc<InterruptBudget>,
+) -> mlua::Result<Table> {
     lua.set_named_registry_value(TOPIC_HANDLERS_KEY, lua.create_table()?)?;
     lua.set_named_registry_value(IPC_HANDLERS_KEY, lua.create_table()?)?;
 
@@ -173,6 +199,7 @@ pub fn register_shell_module(
         defaults: Arc::new(defaults.clone()),
         host,
         bindings,
+        interrupt_budget,
     };
 
     let shell = lua.create_table()?;
@@ -248,7 +275,9 @@ fn build_config_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         t.set(
             "get",
             lua.create_function(move |lua, ()| {
-                let val = c.host.config_get(&c.ext_id).map_err(host_err)?;
+                let val = c
+                    .with_host_io(|| c.host.config_get(&c.ext_id))
+                    .map_err(host_err)?;
                 let merged = merge_config(&c.defaults, val);
                 to_lua_json(lua, &merged)
             })?,
@@ -261,8 +290,7 @@ fn build_config_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |lua, patch: Value| {
                 let json_patch = from_lua_json(lua, patch)?;
                 let updated = c
-                    .host
-                    .config_update_self(&c.ext_id, json_patch)
+                    .with_host_io(|| c.host.config_update_self(&c.ext_id, json_patch))
                     .map_err(host_err)?;
                 let merged = merge_config(&c.defaults, updated);
                 to_lua_json(lua, &merged)
@@ -479,8 +507,10 @@ fn build_clipboard_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |lua, text: String| {
                 c.require_cap(Capability::Clipboard, "shell.clipboard.copy")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::ClipboardCopy { text })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::ClipboardCopy { text })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -493,8 +523,7 @@ fn build_clipboard_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |lua, ()| {
                 c.require_cap(Capability::Clipboard, "shell.clipboard.read")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::ClipboardRead)
+                    .with_host_io(|| c.host.ui_command(&c.ext_id, UiCommand::ClipboardRead))
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -538,8 +567,7 @@ fn build_ipc_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         }
                     }
                     let res = c
-                        .host
-                        .ipc_call(&c.ext_id, &target, &action, json_args)
+                        .with_host_io(|| c.host.ipc_call(&c.ext_id, &target, &action, json_args))
                         .map_err(host_err)?;
                     to_lua_json(lua, &res)
                 },
@@ -642,7 +670,8 @@ fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "read",
             lua.create_function(move |_, path: String| {
                 c.require_cap(Capability::Fs, "shell.fs.read")?;
-                c.host.fs_read(&c.ext_id, &path).map_err(host_err)
+                c.with_host_io(|| c.host.fs_read(&c.ext_id, &path))
+                    .map_err(host_err)
             })?,
         )?;
     }
@@ -652,7 +681,9 @@ fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "read_bytes",
             lua.create_function(move |lua, path: String| {
                 c.require_cap(Capability::Fs, "shell.fs.read_bytes")?;
-                let bytes = c.host.fs_read_bytes(&c.ext_id, &path).map_err(host_err)?;
+                let bytes = c
+                    .with_host_io(|| c.host.fs_read_bytes(&c.ext_id, &path))
+                    .map_err(host_err)?;
                 lua.create_buffer(&bytes)
             })?,
         )?;
@@ -664,8 +695,7 @@ fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |_, (path, data): (String, Value)| {
                 c.require_cap(Capability::Fs, "shell.fs.write_atomic")?;
                 let bytes = lua_value_to_bytes(data, "shell.fs.write_atomic")?;
-                c.host
-                    .fs_write_atomic(&c.ext_id, &path, &bytes)
+                c.with_host_io(|| c.host.fs_write_atomic(&c.ext_id, &path, &bytes))
                     .map_err(host_err)
             })?,
         )?;
@@ -833,7 +863,9 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                             )));
                         }
                     };
-                    let out = c.host.process_run(&c.ext_id, req).map_err(host_err)?;
+                    let out = c
+                        .with_host_io(|| c.host.process_run(&c.ext_id, req))
+                        .map_err(host_err)?;
                     to_lua_value(lua, &out)
                 },
             )?,
@@ -933,7 +965,9 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     }
                 };
                 let subscribe_topic = req.line_topic.clone();
-                let pid = c.host.process_spawn(&c.ext_id, req).map_err(host_err)?;
+                let pid = c
+                    .with_host_io(|| c.host.process_spawn(&c.ext_id, req))
+                    .map_err(host_err)?;
                 if let Some(topic) = subscribe_topic {
                     c.subscribe(lua, topic, None)?;
                 }
@@ -968,7 +1002,9 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         env: BTreeMap::new(),
                         line_topic: Some(topic.clone()),
                     };
-                    let pid = c.host.process_spawn(&c.ext_id, req).map_err(host_err)?;
+                    let pid = c
+                        .with_host_io(|| c.host.process_spawn(&c.ext_id, req))
+                        .map_err(host_err)?;
                     c.subscribe(lua, topic, cb)?;
                     Ok(pid)
                 },
@@ -998,15 +1034,16 @@ fn build_http_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     .transpose()?
                     .flatten();
                 let resp = c
-                    .host
-                    .http_get(
-                        &c.ext_id,
-                        HttpRequest {
-                            url,
-                            headers,
-                            timeout_ms,
-                        },
-                    )
+                    .with_host_io(|| {
+                        c.host.http_get(
+                            &c.ext_id,
+                            HttpRequest {
+                                url,
+                                headers,
+                                timeout_ms,
+                            },
+                        )
+                    })
                     .map_err(host_err)?;
                 to_lua_value(lua, &resp)
             })?,
@@ -1018,9 +1055,11 @@ fn build_http_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "download_cached",
             lua.create_function(move |_, (url, ttl_secs): (String, Option<u64>)| {
                 c.require_cap(Capability::Http, "shell.http.download_cached")?;
-                c.host
-                    .http_download_cached(&c.ext_id, &url, ttl_secs.unwrap_or(3600))
-                    .map_err(host_err)
+                c.with_host_io(|| {
+                    c.host
+                        .http_download_cached(&c.ext_id, &url, ttl_secs.unwrap_or(3600))
+                })
+                .map_err(host_err)
             })?,
         )?;
     }
@@ -1044,8 +1083,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     .transpose()?
                     .flatten()
                     .unwrap_or(true);
-                c.host
-                    .socket_tcp_connect(&c.ext_id, &host, port, nodelay)
+                c.with_host_io(|| c.host.socket_tcp_connect(&c.ext_id, &host, port, nodelay))
                     .map_err(host_err)
             })?,
         )?;
@@ -1058,8 +1096,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |_, (handle, data): (String, Value)| {
                 c.require_cap(Capability::SocketTcp, &api)?;
                 let bytes = lua_value_to_bytes(data, &api)?;
-                c.host
-                    .socket_tcp_send_bytes(&c.ext_id, &handle, &bytes)
+                c.with_host_io(|| c.host.socket_tcp_send_bytes(&c.ext_id, &handle, &bytes))
                     .map_err(host_err)
             })?,
         )?;
@@ -1073,13 +1110,14 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 move |lua, (handle, max_bytes, timeout_ms): (String, Option<usize>, Option<u64>)| {
                     c.require_cap(Capability::SocketTcp, &api)?;
                     let bytes = c
-                        .host
-                        .socket_tcp_recv_bytes(
-                            &c.ext_id,
-                            &handle,
-                            max_bytes.unwrap_or(65_536),
-                            timeout_ms,
-                        )
+                        .with_host_io(|| {
+                            c.host.socket_tcp_recv_bytes(
+                                &c.ext_id,
+                                &handle,
+                                max_bytes.unwrap_or(65_536),
+                                timeout_ms,
+                            )
+                        })
                         .map_err(host_err)?;
                     lua.create_buffer(&bytes)
                 },
@@ -1108,8 +1146,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "connect",
             lua.create_function(move |_, path: String| {
                 c.require_cap(Capability::SocketUnix, "shell.socket.unix.connect")?;
-                c.host
-                    .socket_unix_connect(&c.ext_id, &path)
+                c.with_host_io(|| c.host.socket_unix_connect(&c.ext_id, &path))
                     .map_err(host_err)
             })?,
         )?;
@@ -1122,8 +1159,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |_, (handle, data): (String, Value)| {
                 c.require_cap(Capability::SocketUnix, &api)?;
                 let bytes = lua_value_to_bytes(data, &api)?;
-                c.host
-                    .socket_unix_send_bytes(&c.ext_id, &handle, &bytes)
+                c.with_host_io(|| c.host.socket_unix_send_bytes(&c.ext_id, &handle, &bytes))
                     .map_err(host_err)
             })?,
         )?;
@@ -1137,13 +1173,14 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 move |lua, (handle, max_bytes, timeout_ms): (String, Option<usize>, Option<u64>)| {
                     c.require_cap(Capability::SocketUnix, &api)?;
                     let bytes = c
-                        .host
-                        .socket_unix_recv_bytes(
-                            &c.ext_id,
-                            &handle,
-                            max_bytes.unwrap_or(65_536),
-                            timeout_ms,
-                        )
+                        .with_host_io(|| {
+                            c.host.socket_unix_recv_bytes(
+                                &c.ext_id,
+                                &handle,
+                                max_bytes.unwrap_or(65_536),
+                                timeout_ms,
+                            )
+                        })
                         .map_err(host_err)?;
                     lua.create_buffer(&bytes)
                 },
@@ -1177,8 +1214,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     .transpose()?
                     .flatten()
                     .unwrap_or(true);
-                c.host
-                    .socket_tcp_connect(&c.ext_id, &host, port, nodelay)
+                c.with_host_io(|| c.host.socket_tcp_connect(&c.ext_id, &host, port, nodelay))
                     .map_err(host_err)
             })?,
         )?;
@@ -1189,8 +1225,7 @@ fn build_socket_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "unix_connect",
             lua.create_function(move |_, path: String| {
                 c.require_cap(Capability::SocketUnix, "shell.socket.unix_connect")?;
-                c.host
-                    .socket_unix_connect(&c.ext_id, &path)
+                c.with_host_io(|| c.host.socket_unix_connect(&c.ext_id, &path))
                     .map_err(host_err)
             })?,
         )?;
@@ -1261,20 +1296,23 @@ fn invoke_service(
 ) -> mlua::Result<Value> {
     let api = format!("shell.{}.{}", domain.as_str(), method);
     ctx.require_cap(domain.required_capability(), &api)?;
-    let res = match domain {
-        ServiceDomain::Hyprland => ctx.host.hyprland_call(&ctx.ext_id, method, params),
-        ServiceDomain::Launcher => ctx.host.launcher_call(&ctx.ext_id, method, params),
-        ServiceDomain::Hokum => ctx.host.hokum_call(&ctx.ext_id, method, params),
-        ServiceDomain::Tray => ctx.host.tray_call(&ctx.ext_id, method, params),
-        ServiceDomain::Mpris => ctx.host.mpris_call(&ctx.ext_id, method, params),
-        ServiceDomain::Network => ctx.host.network_call(&ctx.ext_id, method, params),
-        ServiceDomain::UPower => ctx.host.upower_call(&ctx.ext_id, method, params),
-        ServiceDomain::PowerProfiles => ctx.host.power_profiles_call(&ctx.ext_id, method, params),
-        ServiceDomain::PipeWire => ctx.host.pipewire_call(&ctx.ext_id, method, params),
-        ServiceDomain::Idle => ctx.host.idle_call(&ctx.ext_id, method, params),
-        ServiceDomain::Fcitx5 => ctx.host.fcitx5_call(&ctx.ext_id, method, params),
-    }
-    .map_err(host_err)?;
+    let res = ctx
+        .with_host_io(|| match domain {
+            ServiceDomain::Hyprland => ctx.host.hyprland_call(&ctx.ext_id, method, params),
+            ServiceDomain::Launcher => ctx.host.launcher_call(&ctx.ext_id, method, params),
+            ServiceDomain::Hokum => ctx.host.hokum_call(&ctx.ext_id, method, params),
+            ServiceDomain::Tray => ctx.host.tray_call(&ctx.ext_id, method, params),
+            ServiceDomain::Mpris => ctx.host.mpris_call(&ctx.ext_id, method, params),
+            ServiceDomain::Network => ctx.host.network_call(&ctx.ext_id, method, params),
+            ServiceDomain::UPower => ctx.host.upower_call(&ctx.ext_id, method, params),
+            ServiceDomain::PowerProfiles => {
+                ctx.host.power_profiles_call(&ctx.ext_id, method, params)
+            }
+            ServiceDomain::PipeWire => ctx.host.pipewire_call(&ctx.ext_id, method, params),
+            ServiceDomain::Idle => ctx.host.idle_call(&ctx.ext_id, method, params),
+            ServiceDomain::Fcitx5 => ctx.host.fcitx5_call(&ctx.ext_id, method, params),
+        })
+        .map_err(host_err)?;
     to_lua_json(lua, &res)
 }
 

@@ -3328,11 +3328,15 @@ name = "runeshell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rune",
  "runeshell-components",
  "runeshell-core",
  "runeshell-ipc",
+ "runeshell-luau",
  "runeshell-services",
  "serde_json",
+ "startmenu-app",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3359,6 +3363,7 @@ dependencies = [
  "anyhow",
  "calloop",
  "calloop-wayland-source",
+ "chrono",
  "rune",
  "rune-kit",
  "runeshell-ipc",
@@ -3371,6 +3376,7 @@ dependencies = [
  "startmenu-style",
  "strata-kit",
  "tempfile",
+ "tokio",
  "tracing",
  "wayland-client",
  "wayland-protocols-wlr",

@@ -1334,3 +1334,681 @@ fn converts_hyprland_geometry_clients_monitor_blocks_and_luau_extension_summarie
         Some(&serde_json::json!("dddd HH:mm"))
     );
 }
+
+#[test]
+fn real_host_bridge_wires_config_theme_tz_ui_timers_fs_and_launcher_service() {
+    use runeshell_luau::{
+        HostBridge, OverlayInputMode, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+
+    let mut initial_cfg = runeshell_services::ShellConfig::default();
+    initial_cfg
+        .bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    initial_cfg
+        .save_atomic(&shell_json)
+        .expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        shell_toml,
+        theme_dir,
+    );
+
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let hud_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_HUD_SURFACE_ID,
+            namespace: "runeshell-luau-hud",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::None,
+            input: OverlayInput::None,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![panel_stub, hud_stub], true);
+
+    let bridge = std::sync::Arc::new(
+        crate::RealHostBridge::new(hub.clone())
+            .with_shell_json_path(shell_json.clone())
+            .with_xdg_paths(XdgPaths {
+                home: dir.path().display().to_string(),
+                config_home: dir.path().join("config").display().to_string(),
+                state_home: dir.path().join("state").display().to_string(),
+                cache_home: dir.path().join("cache").display().to_string(),
+                data_home: dir.path().join("data").display().to_string(),
+                runtime_dir: Some(dir.path().join("runtime").display().to_string()),
+            }),
+    );
+    bridge.attach_controller(std::sync::Arc::downgrade(&ctrl));
+
+    // 1. Theme tokens include all required keys expected by `.luau` extensions.
+    let tokens = bridge.theme_tokens().expect("theme tokens");
+    for key in [
+        "accent", "bar.bg", "bar.fg", "popup.bg", "popup.fg", "urgent", "is_light", "name", "id",
+    ] {
+        assert!(
+            tokens.get(key).is_some(),
+            "missing theme token key `{key}` in {tokens}"
+        );
+    }
+
+    // 2. config_update_self persists both placed (`omarchy.clock`) and unplaced (`omarchy.weather`).
+    let updated_clock = bridge
+        .config_update_self("omarchy.clock", serde_json::json!({ "format": "HH:mm" }))
+        .expect("update placed clock");
+    assert_eq!(
+        updated_clock.get("format"),
+        Some(&serde_json::json!("HH:mm"))
+    );
+    let updated_weather = bridge
+        .config_update_self("omarchy.weather", serde_json::json!({ "unit": "metric" }))
+        .expect("update unplaced weather");
+    assert_eq!(
+        updated_weather.get("unit"),
+        Some(&serde_json::json!("metric"))
+    );
+    let weather_read = bridge.config_get("omarchy.weather").expect("get weather");
+    assert_eq!(weather_read.get("unit"), Some(&serde_json::json!("metric")));
+
+    // 3. `ui_command` controls Luau panel popout, HUD overlay visibility/input mode, & clipboard.
+    let open_res = bridge
+        .ui_command(
+            "omarchy.clock",
+            UiCommand::TogglePanel {
+                panel_id: Some("omarchy.clock".to_owned()),
+                monitor: None,
+            },
+        )
+        .expect("toggle panel open");
+    assert_eq!(open_res.get("open"), Some(&serde_json::json!(true)));
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+
+    let close_res = bridge
+        .ui_command(
+            "omarchy.clock",
+            UiCommand::TogglePanel {
+                panel_id: Some("omarchy.clock".to_owned()),
+                monitor: None,
+            },
+        )
+        .expect("toggle panel close");
+    assert_eq!(close_res.get("open"), Some(&serde_json::json!(false)));
+    assert_eq!(ctrl.active_popout_owner(), None);
+    assert!(!ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+
+    bridge
+        .ui_command(
+            "felixzsh.key-visualizer",
+            UiCommand::SetInputMode {
+                mode: OverlayInputMode::Regions,
+            },
+        )
+        .expect("set hud input mode");
+    bridge
+        .ui_command(
+            "felixzsh.key-visualizer",
+            UiCommand::SetOverlay {
+                visible: false,
+                monitor: None,
+            },
+        )
+        .expect("hide hud");
+    assert!(!ctrl.visible_set().contains(crate::LUAU_HUD_SURFACE_ID));
+
+    bridge
+        .ui_command(
+            "omarchy.network",
+            UiCommand::ClipboardCopy {
+                text: "192.168.1.42".to_owned(),
+            },
+        )
+        .expect("clipboard copy");
+    let clip = bridge
+        .ui_command("omarchy.network", UiCommand::ClipboardRead)
+        .expect("clipboard read");
+    assert_eq!(clip, serde_json::json!("192.168.1.42"));
+
+    // 4. Launcher ServiceDomain routes directly to in-process ShellController!
+    assert_eq!(
+        bridge
+            .service_call(
+                "local.omarchy-startmenu",
+                ServiceDomain::Launcher,
+                "is_visible",
+                serde_json::Value::Null,
+            )
+            .expect("launcher is_visible"),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        bridge
+            .service_call(
+                "local.omarchy-startmenu",
+                ServiceDomain::Launcher,
+                "toggle",
+                serde_json::json!("root"),
+            )
+            .expect("launcher toggle"),
+        serde_json::json!(true)
+    );
+    assert!(ctrl.is_launcher_visible());
+    bridge
+        .service_call(
+            "local.omarchy-startmenu",
+            ServiceDomain::Launcher,
+            "close",
+            serde_json::Value::Null,
+        )
+        .expect("launcher close");
+    assert!(!ctrl.is_launcher_visible());
+
+    // 5. Timezone & astronomy queries work end-to-end.
+    let tz_info = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "zone_info",
+            serde_json::json!({ "zone": "Asia/Tokyo", "unix_secs": 1_700_000_000 }),
+        )
+        .expect("zone_info");
+    assert_eq!(
+        tz_info.get("utc_offset_secs"),
+        Some(&serde_json::json!(32_400))
+    );
+    let zones = bridge
+        .tz_query("omarchy.elsewhen", "list_zones", serde_json::Value::Null)
+        .expect("list_zones");
+    assert!(zones.as_array().is_some_and(|arr| arr.len() > 100));
+    let local = bridge
+        .tz_query("omarchy.elsewhen", "local_zone", serde_json::Value::Null)
+        .expect("local_zone");
+    assert!(local.as_str().is_some_and(|s| !s.is_empty()));
+    let solar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "solar_position",
+            serde_json::json!({ "unix_secs": 1_700_000_000, "lat": 35.6762, "lon": 139.6503 }),
+        )
+        .expect("solar_position");
+    assert!(solar.get("altitude_deg").is_some());
+    let daylight = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "daylight_times",
+            serde_json::json!({ "unix_secs": 1_700_000_000, "lat": 35.6762, "lon": 139.6503 }),
+        )
+        .expect("daylight_times");
+    assert!(daylight.get("daylight_secs").is_some());
+    let lunar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "lunar_phase",
+            serde_json::json!({ "unix_secs": 1_700_000_000 }),
+        )
+        .expect("lunar_phase");
+    assert!(lunar.get("illumination").is_some());
+    let subsolar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "subsolar_point",
+            serde_json::json!({ "unix_secs": 1_700_000_000 }),
+        )
+        .expect("subsolar_point");
+    assert!(subsolar.get("lat").is_some() && subsolar.get("lon").is_some());
+
+    // 6. Filesystem atomic write + read + exists + timer schedule/cancel + shutdown cleanup.
+    let note_path = dir.path().join("state/test.txt");
+    bridge
+        .fs_write_atomic(
+            "omarchy.weather",
+            &note_path.display().to_string(),
+            b"sunny",
+        )
+        .expect("fs_write_atomic");
+    assert!(
+        bridge
+            .fs_exists("omarchy.weather", &note_path.display().to_string())
+            .expect("fs_exists")
+    );
+    assert_eq!(
+        bridge
+            .fs_read("omarchy.weather", &note_path.display().to_string())
+            .expect("fs_read"),
+        "sunny"
+    );
+
+    let tid = bridge
+        .timer_schedule(
+            "omarchy.clock",
+            TimerSpec::WallClock {
+                step_ms: 60_000,
+                topic: "clock.tick".to_owned(),
+            },
+        )
+        .expect("schedule timer");
+    assert_eq!(bridge.active_timer_count(), 1);
+    assert!(
+        bridge
+            .timer_cancel("omarchy.clock", &tid)
+            .expect("cancel timer")
+    );
+    assert_eq!(bridge.active_timer_count(), 0);
+
+    let tid2 = bridge
+        .timer_schedule(
+            "omarchy.clock",
+            TimerSpec::EveryMs {
+                interval_ms: 60_000,
+                topic: "clock.poll".to_owned(),
+            },
+        )
+        .expect("schedule second timer");
+    assert!(!tid2.is_empty());
+    assert_eq!(bridge.active_timer_count(), 1);
+    bridge.shutdown();
+    assert_eq!(bridge.active_timer_count(), 0);
+}
+
+#[test]
+fn wired_service_events_do_not_deadlock_on_reentrant_config_update_or_domain_mutation() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{ExtensionManager, HostBridge, MonitorCtx, ViewNode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("test.reentrant"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+
+    let ext_root = dir.path().join("extensions");
+    let ext_dir = ext_root.join("test.reentrant");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.reentrant"
+name = "Reentrant"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["idle", "ipc"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    shell.idle.on_change()
+    shell.ipc.register("test.reentrant")
+    return {
+        label = "init",
+        config_events = 0,
+        idle_events = 0,
+    }
+end
+
+function M.on_action(state, action_id, _payload)
+    if action_id == "mutate_both" then
+        shell.config.update_self({ label = "updated" })
+        shell.idle.toggle()
+    end
+end
+
+function M.on_ipc(state, action, _args)
+    if action == "mutate_ipc" then
+        shell.config.update_self({ label = "from_ipc" })
+        shell.idle.toggle()
+        return { ok = true }
+    end
+    return nil
+end
+
+function M.on_config_changed(state, new_cfg)
+    state.config_events += 1
+    if type(new_cfg.label) == "string" then
+        state.label = new_cfg.label
+    end
+end
+
+function M.on_event(state, topic, _payload)
+    if topic == "idle.changed" then
+        state.idle_events += 1
+    end
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(string.format("%s:%d:%d", state.label, state.config_events, state.idle_events))
+end
+
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        shell_toml,
+        theme_dir,
+    );
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()).with_shell_json_path(shell_json));
+    let extensions = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(ext_root),
+        None,
+    )));
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    let load_errs = extensions.lock().expect("lock").discover_and_load();
+    assert!(load_errs.is_empty(), "load errors: {load_errs:?}");
+
+    // Wire BOTH `wire_service_events_to_bridge` AND `wire_service_events_to_extensions` to prove
+    // neither path can ever self-deadlock on same-thread `extensions.lock()` re-entry.
+    crate::wire_service_events_to_bridge(&hub, Arc::clone(&bridge));
+    let svc_guard = crate::wire_service_events_to_extensions(
+        &hub,
+        Arc::clone(&extensions),
+        Arc::downgrade(&ctrl),
+    );
+
+    // 1. Trigger re-entrant config + idle mutation inside `on_action` while `extensions` is locked!
+    {
+        let mut mgr = extensions.lock().expect("lock extensions");
+        mgr.on_action("test.reentrant", "mutate_both", serde_json::Value::Null)
+            .expect("on_action must complete without self-deadlock");
+    }
+
+    // 2. Trigger re-entrant config + idle mutation inside `on_ipc` while `extensions` is locked!
+    {
+        let mut mgr = extensions.lock().expect("lock extensions");
+        let res = mgr
+            .on_ipc("test.reentrant", "mutate_ipc", Vec::new())
+            .expect("on_ipc must complete without self-deadlock");
+        assert_eq!(res.get("ok"), Some(&serde_json::json!(true)));
+    }
+
+    // Wait briefly for the serialized FIFO worker(s) to deliver the queued config & idle events.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut rendered = String::new();
+    while Instant::now() < deadline {
+        {
+            let mut mgr = extensions.lock().expect("lock extensions");
+            if let Some(ViewNode::Text { text, .. }) =
+                mgr.render_bar("test.reentrant", &MonitorCtx::default())
+            {
+                rendered = text;
+                if rendered.starts_with("from_ipc:") {
+                    let parts: Vec<&str> = rendered.split(':').collect();
+                    let cfg_n: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let idle_n: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if cfg_n >= 2 && idle_n >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        rendered.starts_with("from_ipc:"),
+        "expected async config + idle events to settle on from_ipc, got `{rendered}`"
+    );
+    let parts: Vec<&str> = rendered.split(':').collect();
+    let cfg_n: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let idle_n: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    assert!(cfg_n >= 2, "expected >=2 config events, got `{rendered}`");
+    assert!(idle_n >= 2, "expected >=2 idle events, got `{rendered}`");
+
+    svc_guard.stop();
+    bridge.shutdown();
+    hub.stop();
+}
+
+#[test]
+fn timer_and_fs_watch_scheduled_before_attach_fire_after_late_binding() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{ExtensionManager, HostBridge, MonitorCtx, ViewNode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let watched_file = dir.path().join("watched.txt");
+    std::fs::write(&watched_file, "v0").expect("seed watched file");
+
+    let ext_root = dir.path().join("extensions");
+    let ext_dir = ext_root.join("test.late_bind");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.late_bind"
+name = "Late Bind"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["timer", "fs"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        format!(
+            r#"
+local M = {{}}
+
+function M.init(_ctx)
+    shell.timer.after_ms(60, "late.timer")
+    shell.fs.watch({path:?}, "late.file")
+    return {{ timer_fired = false, file_fired = false }}
+end
+
+function M.on_event(state, topic, _payload)
+    if topic == "late.timer" then
+        state.timer_fired = true
+    elseif topic == "late.file" then
+        state.file_fired = true
+    end
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(tostring(state.timer_fired) .. ":" .. tostring(state.file_fired))
+end
+
+return M
+"#,
+            path = watched_file.display().to_string()
+        ),
+    )
+    .expect("write init.luau");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    // Construct bridge & load extension BEFORE attaching controller or extensions!
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+    let mut mgr_raw = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(ext_root),
+        None,
+    );
+    let errs = mgr_raw.discover_and_load();
+    assert!(errs.is_empty(), "load errors: {errs:?}");
+    assert_eq!(bridge.active_timer_count(), 1);
+    assert_eq!(bridge.active_fs_watch_count(), 1);
+
+    // Now wrap and late-bind extensions + controller AFTER `init()` already scheduled both!
+    let extensions = Arc::new(Mutex::new(mgr_raw));
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    // Modify watched file after attach.
+    std::fs::write(&watched_file, "v1").expect("update watched file");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut rendered = String::new();
+    while Instant::now() < deadline {
+        {
+            let mut mgr = extensions.lock().expect("lock extensions");
+            if let Some(ViewNode::Text { text, .. }) =
+                mgr.render_bar("test.late_bind", &MonitorCtx::default())
+            {
+                rendered = text;
+                if rendered == "true:true" {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        rendered, "true:true",
+        "both timer and fs_watch scheduled prior to attach must fire after late-binding"
+    );
+
+    bridge.shutdown();
+    hub.stop();
+}
+
+#[test]
+fn showing_luau_hud_preserves_open_embedded_launcher_and_component_ipc_is_non_blocking() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{HostBridge, UiCommand};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let hud_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_HUD_SURFACE_ID,
+            namespace: "runeshell-luau-hud",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::None,
+            input: OverlayInput::None,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: "quick-panel",
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 34.0,
+                align: Align::End,
+                inset: 12.0,
+                size: (320.0, 360.0),
+            },
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: true,
+        },
+    });
+
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![hud_stub, panel_stub], true);
+
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    // Open embedded Start Menu launcher.
+    assert!(ctrl.show_launcher_route("root"));
+    assert!(ctrl.is_launcher_visible());
+
+    // Showing `luau-hud` (e.g. `key-visualizer` waking on keypress) MUST preserve open launcher!
+    let res = bridge
+        .ui_command(
+            "felixzsh.key-visualizer",
+            UiCommand::SetOverlay {
+                visible: true,
+                monitor: None,
+            },
+        )
+        .expect("show luau-hud");
+    assert_eq!(res.get("visible"), Some(&serde_json::json!(true)));
+    assert!(ctrl.visible_set().contains(crate::LUAU_HUD_SURFACE_ID));
+    assert!(
+        ctrl.is_launcher_visible(),
+        "showing passive luau-hud overlay must NOT close an open embedded Start Menu launcher"
+    );
+
+    // Calling IPC targeting a mounted component surface (`quick-panel`) must offload cleanly
+    // instead of blocking for 1s on `surface.handle.update` + `recv_timeout` (no Rune loop running).
+    let start = Instant::now();
+    let ipc_res = bridge
+        .ipc_call("omarchy.clock", "quick-panel", "toggle", Vec::new())
+        .expect("component IPC must return queued immediately");
+    assert_eq!(ipc_res.get("queued"), Some(&serde_json::json!(true)));
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "component IPC must not block caller thread waiting for Rune UI loop"
+    );
+
+    bridge.shutdown();
+    hub.stop();
+}

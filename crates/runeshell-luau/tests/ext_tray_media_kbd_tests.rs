@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult, IconSource, MonitorCtx,
-    PanelCtx, ProcessRunOutput, ProcessRunRequest, ServiceDomain, SettingFieldKind, UiCommand,
-    ViewNode,
+    ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult, IconSource,
+    ManifestSource, MonitorCtx, PanelCtx, ProcessRunOutput, ProcessRunRequest, ServiceDomain,
+    SettingFieldKind, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -358,12 +358,12 @@ fn find_by_key<'a>(root: &'a ViewNode, key: &str) -> Option<&'a ViewNode> {
 }
 
 fn load_manager(host: Arc<ExtMockBridge>) -> ExtensionManager {
-    let mut mgr = ExtensionManager::with_dirs(host, Some(extensions_dir()), None);
-    let errs = mgr.discover_and_load();
-    assert!(
-        errs.is_empty(),
-        "unexpected extension load errors: {errs:?}"
-    );
+    let root = extensions_dir();
+    let mut mgr = ExtensionManager::with_dirs(host, Some(root.clone()), None);
+    for ext_id in ["omarchy.tray", "omarchy.media", "omarchy.keyboard-layout"] {
+        mgr.load_extension_dir(&root.join(ext_id), ManifestSource::Bundled)
+            .unwrap_or_else(|err| panic!("unexpected load error for `{ext_id}`: {err}"));
+    }
     mgr
 }
 

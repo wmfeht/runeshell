@@ -76,10 +76,16 @@ anyhow.workspace = true
 runeshell-components.workspace = true
 runeshell-core.workspace = true
 runeshell-ipc.workspace = true
+runeshell-luau.workspace = true
 runeshell-services.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rune.workspace = true
+startmenu-app.workspace = true
+tempfile.workspace = true
 
 # Keep dev builds light when linking Rune + wgpu, matching Strata and startmenu-concept.
 [profile.dev]

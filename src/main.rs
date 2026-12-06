@@ -1,18 +1,36 @@
-//! CLI and daemon entrypoint for `runeshell` — a prototype Rune-based Wayland desktop shell.
+//! Unified CLI, `omarchy-startmenu` multi-call shim, and Wayland desktop shell daemon entrypoint
+//! for `runeshell`.
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use runeshell_components::{QuickPanel, StatusBar};
-use runeshell_core::{ShellHost, ShellPrefs};
-use runeshell_ipc::{Request, Response, default_socket_path, send_request};
+use runeshell::cli::{
+    ParsedIpcInvocation, discover_bundled_extensions_dir, discover_user_extensions_dir,
+    is_startmenu_shim_argv0, parse_ipc_args, parse_settings_args, parse_startmenu_shim_args,
+};
+use runeshell_components::{
+    ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
+    QuickPanel,
+};
+use runeshell_core::{DisplayCutouts, PopupCoordinator, RealHostBridge, ShellHost, ShellPrefs};
+use runeshell_ipc::{Response, default_socket_path, send_request};
+use runeshell_luau::ExtensionManager;
 use runeshell_services::{ServiceHub, ThemeSource};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
     init_tracing();
-    let args: Vec<String> = env::args().skip(1).collect();
+
+    let mut raw_args = env::args();
+    let argv0 = raw_args.next().unwrap_or_else(|| "runeshell".to_owned());
+    let args: Vec<String> = raw_args.collect();
+
+    if is_startmenu_shim_argv0(&argv0) {
+        return run_startmenu_shim(&args);
+    }
+
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return Ok(());
@@ -21,6 +39,7 @@ fn main() -> Result<()> {
     match args[0].as_str() {
         "daemon" => run_daemon(&args[1..]),
         "preview" => run_preview(&args[1..]),
+        "settings" => run_settings(&args[1..]),
         "ipc" => run_ipc(&args[1..]),
         other => {
             print_usage();
@@ -31,7 +50,9 @@ fn main() -> Result<()> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("runeshell=info,runeshell_core=info,runeshell_services=info")
+        EnvFilter::new(
+            "runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info",
+        )
     });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -43,12 +64,14 @@ struct LaunchFlags {
     socket: Option<PathBuf>,
     floating: bool,
     theme: ThemeSource,
+    extensions_dir: Option<PathBuf>,
 }
 
 fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags> {
     let mut socket = None;
     let mut floating = false;
     let mut theme = ThemeSource::OmarchyLive;
+    let mut extensions_dir = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -72,6 +95,13 @@ fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags> {
                     ThemeSource::Bundled { id: id.clone() }
                 };
             }
+            "--extensions-dir" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    bail!("--extensions-dir requires a directory path");
+                };
+                extensions_dir = Some(PathBuf::from(path));
+            }
             other => bail!("unknown flag `{other}`"),
         }
         i += 1;
@@ -81,79 +111,127 @@ fn parse_launch_flags(args: &[String]) -> Result<LaunchFlags> {
         socket,
         floating,
         theme,
+        extensions_dir,
     })
 }
 
-fn build_shell_host(flags: &LaunchFlags, demo_if_disconnected: bool) -> ShellHost {
+fn build_shell_host(
+    flags: &LaunchFlags,
+    demo_if_disconnected: bool,
+    multi_monitor_bars: bool,
+) -> ShellHost {
     let hub = ServiceHub::new(flags.theme.clone(), demo_if_disconnected);
-    ShellHost::new(hub)
+    let bridge = Arc::new(RealHostBridge::new(hub.clone()));
+
+    let bundled_dir = flags
+        .extensions_dir
+        .clone()
+        .or_else(discover_bundled_extensions_dir);
+    let user_dir = discover_user_extensions_dir();
+
+    let extensions = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>,
+        bundled_dir.clone(),
+        Some(user_dir.clone()),
+    )));
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+
+    {
+        let mut mgr = extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let load_errors = mgr.discover_and_load();
+        let total = mgr.list_extensions().len();
+        tracing::info!(
+            loaded = total,
+            errors = load_errors.len(),
+            bundled = ?bundled_dir,
+            user = %user_dir.display(),
+            "initialized Luau extension runtime"
+        );
+        for err in &load_errors {
+            tracing::warn!(error = %err, "Luau extension load issue (isolated)");
+        }
+    }
+
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let cutouts = DisplayCutouts::load_default();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(
+        ExtensionActionSink::new(Arc::clone(&extensions)).with_after_action({
+            let redraw_bridge = Arc::clone(&bridge);
+            move |_, _| redraw_bridge.request_redraw()
+        }),
+    );
+
+    let mut host = ShellHost::new(hub)
         .with_prefs(ShellPrefs {
             floating_bar: flags.floating,
         })
-        .register(StatusBar::new())
-        .register(QuickPanel::new())
+        .with_embedded_launcher(true)
+        .with_extension_manager(Arc::clone(&extensions))
+        .with_luau_bridge(bridge)
+        .with_popup_coordinator(Arc::clone(&popups))
+        .with_cutouts(cutouts.clone());
+
+    if multi_monitor_bars {
+        let bar_extensions = Arc::clone(&extensions);
+        let bar_sink = Arc::clone(&sink);
+        let bar_cutouts = cutouts;
+        host = host.with_bar_factory(move |_output| {
+            Box::new(
+                LuauStatusBar::new(Arc::clone(&bar_extensions), Arc::clone(&bar_sink))
+                    .with_cutouts(bar_cutouts.clone()),
+            )
+        });
+    } else {
+        host = host.register(
+            LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink)).with_cutouts(cutouts),
+        );
+    }
+
+    host.register(LuauPanelSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        popups,
+    ))
+    .register(LuauHudSurface::new(extensions, sink))
+    .register(QuickPanel::new())
 }
 
 fn run_daemon(args: &[String]) -> Result<()> {
     let flags = parse_launch_flags(args)?;
-    let host = build_shell_host(&flags, false);
+    let host = build_shell_host(&flags, false, true);
     host.run_daemon(flags.socket)
 }
 
 fn run_preview(args: &[String]) -> Result<()> {
     let flags = parse_launch_flags(args)?;
-    let host = build_shell_host(&flags, true);
+    let host = build_shell_host(&flags, true, false);
     host.run_preview()
 }
 
+fn run_settings(args: &[String]) -> Result<()> {
+    let invocation = parse_settings_args(args)?;
+    dispatch_ipc(invocation)
+}
+
 fn run_ipc(args: &[String]) -> Result<()> {
-    let mut socket: Option<PathBuf> = None;
-    let mut rest = args;
-    if let Some(first) = rest.first()
-        && first == "--socket"
-    {
-        let Some(path) = rest.get(1) else {
-            bail!("--socket requires a path argument");
-        };
-        socket = Some(PathBuf::from(path));
-        rest = &rest[2..];
+    let invocation = parse_ipc_args(args)?;
+    dispatch_ipc(invocation)
+}
+
+fn run_startmenu_shim(args: &[String]) -> Result<()> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_startmenu_shim_usage();
+        return Ok(());
     }
+    let invocation = parse_startmenu_shim_args(args)?;
+    dispatch_ipc(invocation)
+}
 
-    let Some((cmd, tail)) = rest.split_first() else {
-        print_usage();
-        bail!("missing ipc command");
-    };
-
-    let request = match cmd.as_str() {
-        "ping" => Request::Ping,
-        "list" => Request::List,
-        "status" => Request::Status,
-        "show" => Request::Show {
-            id: required_arg(tail, 0, "surface id")?,
-        },
-        "hide" => Request::Hide {
-            id: required_arg(tail, 0, "surface id")?,
-        },
-        "toggle" => Request::Toggle {
-            id: required_arg(tail, 0, "surface id")?,
-        },
-        "call" => {
-            let target = required_arg(tail, 0, "target")?;
-            let action = required_arg(tail, 1, "action")?;
-            let call_args = tail.get(2..).map_or_else(Vec::new, <[String]>::to_vec);
-            Request::Dispatch {
-                target,
-                action,
-                args: call_args,
-            }
-        }
-        "reload" => Request::Reload,
-        "quit" => Request::Quit,
-        other => bail!("unknown ipc command `{other}`"),
-    };
-
-    let path = socket.unwrap_or_else(default_socket_path);
-    let reply = send_request(&path, &request)?;
+fn dispatch_ipc(invocation: ParsedIpcInvocation) -> Result<()> {
+    let path = invocation.socket.unwrap_or_else(default_socket_path);
+    let reply = send_request(&path, &invocation.request)?;
     match reply {
         Response::Ok { message, data } => {
             if let Some(json) = data {
@@ -167,31 +245,48 @@ fn run_ipc(args: &[String]) -> Result<()> {
     }
 }
 
-fn required_arg(args: &[String], index: usize, name: &str) -> Result<String> {
-    args.get(index)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing required <{name}> argument"))
-}
-
 fn print_usage() {
     eprintln!(
         "\
-runeshell — Rune-based Wayland desktop shell prototype
+runeshell — Unified Rune + Luau Wayland desktop shell
 
 USAGE:
-  runeshell daemon [--socket <path>] [--floating] [--theme <id|omarchy>]
-  runeshell preview [--floating] [--theme <id|omarchy>]
+  runeshell daemon [--socket <path>] [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
+  runeshell preview [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
+  runeshell settings [--socket <path>] [page]
   runeshell ipc [--socket <path>] <command>
 
 IPC COMMANDS:
   ping                              Check daemon health
   list                              List registered shell surfaces
   status                            Print JSON snapshot of Hyprland, theme, and surfaces
-  show <surface-id>                 Show a shell surface (e.g. quick-panel)
+  show <surface-id>                 Show a shell surface (e.g. launcher, quick-panel)
   hide <surface-id>                 Hide a shell surface
   toggle <surface-id>               Toggle a shell surface
-  call <target> <action> [args...]  Invoke a component or `shell` IPC action
-  reload                            Reload live theme & Hyprland state
+  call <target> <action> [args...]  Invoke a shell, launcher, component, or .luau extension IPC target
+  reload                            Reload live theme, config, and Hyprland state
   quit                              Shut down the shell daemon"
+    );
+}
+
+fn print_startmenu_shim_usage() {
+    eprintln!(
+        "\
+omarchy-startmenu (runeshell multi-call shim)
+
+USAGE:
+  omarchy-startmenu [--socket <path>] <command>
+
+COMMANDS:
+  toggle [route]     Toggle the embedded Start Menu (default route: root)
+  summon [route]     Show the embedded Start Menu on route
+  close              Hide the embedded Start Menu
+  refresh            Reload launcher apps, menus, and live theme
+  pin <id>           Pin an app or menu entry
+  unpin <id>         Unpin an app or menu entry
+  settings [page]    Open the Unified Shell Settings window
+  status             Print embedded launcher visibility JSON
+  ping               Check runeshell daemon health
+  quit               Shut down the runeshell daemon"
     );
 }
