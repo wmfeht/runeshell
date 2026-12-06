@@ -277,3 +277,166 @@ fn concurrent_update_widget_config_calls_do_not_clobber_each_other() {
         assert_eq!(clock.get(&format!("key_{idx}")), Some(&json!(idx)));
     }
 }
+
+#[test]
+fn service_hub_offline_mode_skips_live_dbus_and_dispatches_all_domains() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("cfg/shell.json");
+    let shell_toml = dir.path().join("cfg/shell.toml");
+    let theme_dir = dir.path().join("current");
+    write_file_atomic(&shell_json, br#"{"bar":{"position":"top"}}"#).expect("seed json");
+    write_file_atomic(&shell_toml, b"[font]\nbase-size = 12\n").expect("seed toml");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::OmarchyLive,
+        true,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+    assert!(hub.is_offline());
+
+    // Starting an offline hub must stay 100% offline (never connects to host D-Bus or PipeWire).
+    hub.start();
+    let snap = hub.snapshot();
+    assert!(!snap.tray.available);
+    assert!(!snap.media.available);
+    assert!(!snap.network.available);
+    assert!(!snap.power.available);
+    assert!(!snap.pipewire.available);
+    assert!(!snap.idle.is_inhibited());
+    assert!(!snap.fcitx5.available);
+
+    // All 14 slices start at revision 1.
+    for slice in ServiceSlice::ALL {
+        assert_eq!(snap.slices.get(slice), 1);
+    }
+
+    // Seed mock tray & media state and verify query_domain dispatch.
+    hub.tray().set_snapshot(TraySnapshot {
+        available: true,
+        watcher_hosted: true,
+        items: vec![TrayItem {
+            service_key: ":1.5/StatusNotifierItem".to_owned(),
+            bus_name: ":1.5".to_owned(),
+            object_path: "/StatusNotifierItem".to_owned(),
+            id: "hokum".to_owned(),
+            title: "Hokum".to_owned(),
+            status: TrayStatus::Active,
+            icon_name: Some("hokum-symbolic".to_owned()),
+            icon_theme_path: None,
+            icon_path: None,
+            is_symbolic: true,
+            pixmap: None,
+            tooltip_title: None,
+            tooltip_description: None,
+            item_is_menu: false,
+            menu_path: None,
+        }],
+    });
+    let tray_items = hub
+        .query_domain("tray", "items", serde_json::Value::Null)
+        .expect("tray.items");
+    assert_eq!(tray_items.as_array().map(Vec::len), Some(1));
+
+    hub.media().set_players(
+        vec![
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.spotify".to_owned(),
+                key: "spotify".to_owned(),
+                identity: "Spotify".to_owned(),
+                playback_status: PlaybackStatus::Playing,
+                title: "Lunares".to_owned(),
+                artist: "Atmolifter".to_owned(),
+                album: String::new(),
+                art_url: None,
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: false,
+            },
+            MprisPlayer {
+                bus_name: "org.mpris.MediaPlayer2.mpv".to_owned(),
+                key: "mpv".to_owned(),
+                identity: "mpv".to_owned(),
+                playback_status: PlaybackStatus::Paused,
+                title: "Ambient".to_owned(),
+                artist: "Drone".to_owned(),
+                album: String::new(),
+                art_url: None,
+                can_play: true,
+                can_pause: true,
+                can_go_next: true,
+                can_go_previous: true,
+                can_control: true,
+                is_proxy: false,
+                has_active_audio_stream: false,
+            },
+        ],
+        true,
+    );
+    let active = hub
+        .query_domain("mpris", "active", serde_json::Value::Null)
+        .expect("mpris.active");
+    assert_eq!(active.get("key"), Some(&json!("spotify")));
+    let next_src = hub
+        .query_domain("mpris", "source_next", serde_json::Value::Null)
+        .expect("mpris.source_next");
+    assert_eq!(next_src.get("key"), Some(&json!("mpv")));
+    assert_eq!(hub.snapshot().slices.media, 2);
+
+    // Idle toggle writes isolated temp stay-awake flag and bumps Idle slice.
+    let idle_on = hub
+        .query_domain("idle", "toggle", serde_json::Value::Null)
+        .expect("idle.toggle");
+    assert_eq!(idle_on.get("stay_awake"), Some(&json!(true)));
+    assert_eq!(
+        hub.query_domain("idle", "is_inhibited", serde_json::Value::Null)
+            .expect("idle.is_inhibited"),
+        json!(true)
+    );
+    assert_eq!(hub.snapshot().slices.idle, 2);
+
+    // Power, Network, PipeWire, Fcitx5, Hyprland, Hokum read queries succeed cleanly offline.
+    assert!(
+        hub.query_domain("network", "status", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("upower", "state", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("power_profiles", "list", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("pipewire", "nodes", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("pipewire", "peak_level", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("fcitx5", "state", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("hyprland", "workspaces", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("hokum", "is_dnd", serde_json::Value::Null)
+            .is_ok()
+    );
+    assert!(
+        hub.query_domain("unknown_domain", "state", serde_json::Value::Null)
+            .is_err()
+    );
+
+    hub.stop();
+}
