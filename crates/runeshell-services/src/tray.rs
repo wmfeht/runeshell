@@ -13,7 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zbus::fdo::{DBusProxy, PropertiesProxy};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, Proxy};
+use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use crate::ServiceError;
 
@@ -459,8 +459,9 @@ impl StatusNotifierWatcherObj {
         };
         if inserted {
             let _ = Self::status_notifier_item_registered(&emitter, &key).await;
-            let _ = self.changed_tx.send(());
         }
+        // Always trigger a refresh even on re-registration so updated icons/properties are picked up.
+        let _ = self.changed_tx.send(());
         Ok(())
     }
 
@@ -660,6 +661,17 @@ impl TrayService {
                 None => None,
             };
 
+            // Subscribe to org.kde.StatusNotifierItem live update signals (NewIcon, NewStatus, etc.).
+            let mut sni_signal_stream = match MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(SNI_INTERFACE)
+            {
+                Ok(builder) => MessageStream::for_match_rule(builder.build(), &conn, Some(64))
+                    .await
+                    .ok(),
+                Err(_) => None,
+            };
+
             // If in client mode, also subscribe to watcher ItemRegistered/Unregistered signals.
             let snw_proxy = if !watcher_hosted {
                 Proxy::new(&conn, SNW_BUS_NAME, SNW_OBJECT_PATH, SNW_BUS_NAME)
@@ -680,38 +692,157 @@ impl TrayService {
                 None => None,
             };
 
+            let mut changed_rx_open = true;
+
             while running.load(Ordering::Acquire) {
+                let any_bus_stream = owner_stream.is_some()
+                    || sni_signal_stream.is_some()
+                    || reg_stream.is_some()
+                    || unreg_stream.is_some();
+                if !any_bus_stream && !changed_rx_open {
+                    tracing::debug!("all tray D-Bus streams closed; exiting tray watcher");
+                    break;
+                }
+
                 tokio::select! {
-                    Some(()) = changed_rx.recv() => {
-                        service
-                            .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
-                            .await;
+                    recv_opt = async {
+                        if changed_rx_open {
+                            changed_rx.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        match recv_opt {
+                            Some(()) => {
+                                service
+                                    .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
+                                    .await;
+                            }
+                            None => {
+                                changed_rx_open = false;
+                            }
+                        }
                     }
-                    Some(sig) = async {
+                    sig_opt = async {
                         match owner_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        if let Ok(args) = sig.args() {
-                            let gone = args.new_owner().as_ref().is_none_or(|o| o.is_empty());
-                            if gone {
-                                let dead_name = args.name().as_str();
-                                let removed_keys = remove_items_for_bus(&registry, dead_name);
-                                if !removed_keys.is_empty() {
-                                    if watcher_hosted
-                                        && let Ok(iface_ref) = conn
-                                            .object_server()
-                                            .interface::<_, StatusNotifierWatcherObj>(SNW_OBJECT_PATH)
-                                            .await
+                        match sig_opt {
+                            Some(sig) => {
+                                if let Ok(args) = sig.args() {
+                                    let gone = args.new_owner().as_ref().is_none_or(|o| o.is_empty());
+                                    if gone {
+                                        let dead_name = args.name().as_str();
+                                        let removed_keys = remove_items_for_bus(&registry, dead_name);
+                                        if !removed_keys.is_empty() {
+                                            if watcher_hosted
+                                                && let Ok(iface_ref) = conn
+                                                    .object_server()
+                                                    .interface::<_, StatusNotifierWatcherObj>(SNW_OBJECT_PATH)
+                                                    .await
+                                            {
+                                                let emitter = iface_ref.signal_emitter();
+                                                for key in &removed_keys {
+                                                    let _ = StatusNotifierWatcherObj::status_notifier_item_unregistered(
+                                                        emitter,
+                                                        key,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            service
+                                                .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                tracing::debug!("tray NameOwnerChanged stream closed");
+                                owner_stream = None;
+                            }
+                        }
+                    }
+                    sni_opt = async {
+                        match sni_signal_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match sni_opt {
+                            Some(Ok(msg)) => {
+                                let is_sni_change = msg.header().member().is_some_and(|m| {
+                                    matches!(
+                                        m.as_str(),
+                                        "NewIcon"
+                                            | "NewOverlayIcon"
+                                            | "NewAttentionIcon"
+                                            | "NewStatus"
+                                            | "NewTitle"
+                                            | "NewToolTip"
+                                    )
+                                });
+                                if is_sni_change {
+                                    service
+                                        .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
+                                        .await;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                tracing::debug!(error = %err, "tray SNI signal stream error");
+                            }
+                            None => {
+                                tracing::debug!("tray SNI signal stream closed");
+                                sni_signal_stream = None;
+                            }
+                        }
+                    }
+                    reg_opt = async {
+                        match reg_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match reg_opt {
+                            Some(msg) => {
+                                if let Ok(raw) = msg.body().deserialize::<String>()
+                                    && let Some((bus, path)) = parse_sni_service_key(&raw, None)
+                                {
+                                    let key = format_sni_service_key(&bus, &path);
+                                    registry
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .items
+                                        .insert(key, (bus, path));
+                                    service
+                                        .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
+                                        .await;
+                                }
+                            }
+                            None => {
+                                tracing::debug!("tray ItemRegistered stream closed");
+                                reg_stream = None;
+                            }
+                        }
+                    }
+                    unreg_opt = async {
+                        match unreg_stream.as_mut() {
+                            Some(s) => s.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match unreg_opt {
+                            Some(msg) => {
+                                if let Ok(raw) = msg.body().deserialize::<String>() {
                                     {
-                                        let emitter = iface_ref.signal_emitter();
-                                        for key in &removed_keys {
-                                            let _ = StatusNotifierWatcherObj::status_notifier_item_unregistered(
-                                                emitter,
-                                                key,
-                                            )
-                                            .await;
+                                        let mut guard = registry
+                                            .write()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        guard.items.remove(&raw);
+                                        if let Some((bus, path)) = parse_sni_service_key(&raw, None) {
+                                            guard.items.remove(&format_sni_service_key(&bus, &path));
                                         }
                                     }
                                     service
@@ -719,51 +850,15 @@ impl TrayService {
                                         .await;
                                 }
                             }
-                        }
-                    }
-                    Some(msg) = async {
-                        match reg_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if let Ok(raw) = msg.body().deserialize::<String>()
-                            && let Some((bus, path)) = parse_sni_service_key(&raw, None)
-                        {
-                            let key = format_sni_service_key(&bus, &path);
-                            registry
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .items
-                                .insert(key, (bus, path));
-                            service
-                                .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
-                                .await;
-                        }
-                    }
-                    Some(msg) = async {
-                        match unreg_stream.as_mut() {
-                            Some(s) => s.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if let Ok(raw) = msg.body().deserialize::<String>() {
-                            {
-                                let mut guard = registry
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                guard.items.remove(&raw);
-                                if let Some((bus, path)) = parse_sni_service_key(&raw, None) {
-                                    guard.items.remove(&format_sni_service_key(&bus, &path));
-                                }
+                            None => {
+                                tracing::debug!("tray ItemUnregistered stream closed");
+                                unreg_stream = None;
                             }
-                            service
-                                .refresh_from_registry(&conn, &registry, watcher_hosted, &on_change)
-                                .await;
                         }
                     }
                 }
             }
+            *service.inner.connection.lock().await = None;
         })
     }
 

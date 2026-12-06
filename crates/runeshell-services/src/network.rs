@@ -1,24 +1,24 @@
 //! NetworkManager D-Bus client (`org.freedesktop.NetworkManager`), `/sys/class/net` live rate
 //! calculation, and safe Omarchy network command wrappers (`--password-stdin`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 use zbus::fdo::PropertiesProxy;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 use crate::ServiceError;
+use crate::io_host::{ProcessRunSpec, process_run};
+
+const DEFAULT_NETWORK_CMD_TIMEOUT_MS: u64 = 30_000;
 
 pub const NM_BUS_NAME: &str = "org.freedesktop.NetworkManager";
 pub const NM_OBJECT_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -231,46 +231,48 @@ pub fn build_wifi_connect_args(
     args
 }
 
-/// Runs `program` with `args`, optionally piping `stdin_secret` over stdin (never in argv).
+/// Runs `program` with `args`, optionally piping `stdin_secret` over stdin (never in argv),
+/// enforcing `.kill_on_drop(true)` and a bounded timeout.
 ///
 /// # Errors
-/// Returns [`ServiceError`] if spawning fails or the command exits non-zero.
+/// Returns [`ServiceError`] if spawning fails, the command times out, or it exits non-zero.
 pub async fn run_command_with_stdin(
     program: &str,
     args: &[String],
     stdin_secret: Option<&str>,
 ) -> Result<String, ServiceError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stdin_secret.is_some() {
-            Stdio::piped()
+    let stdin_payload = stdin_secret.map(|secret| {
+        if secret.ends_with('\n') {
+            secret.to_owned()
         } else {
-            Stdio::null()
-        });
-
-    let mut child = cmd.spawn()?;
-    if let Some(secret) = stdin_secret
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin.write_all(secret.as_bytes()).await?;
-        if !secret.ends_with('\n') {
-            stdin.write_all(b"\n").await?;
+            format!("{secret}\n")
         }
-        stdin.shutdown().await?;
-    }
+    });
 
-    let output = child.wait_with_output().await?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let res = process_run(ProcessRunSpec {
+        program: program.to_owned(),
+        args: args.to_vec(),
+        stdin: stdin_payload,
+        timeout_ms: Some(DEFAULT_NETWORK_CMD_TIMEOUT_MS),
+        cwd: None,
+        env: BTreeMap::new(),
+    })
+    .await?;
+
+    if res.timed_out {
+        return Err(ServiceError::Dbus(format!(
+            "{program} timed out after {DEFAULT_NETWORK_CMD_TIMEOUT_MS}ms"
+        )));
+    }
+    if res.exit_code == 0 {
+        Ok(res.stdout.trim().to_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = res.stderr.trim();
+        let stdout = res.stdout.trim();
         let msg = if !stderr.is_empty() { stderr } else { stdout };
         Err(ServiceError::Dbus(format!(
-            "{program} failed (code {:?}): {msg}",
-            output.status.code()
+            "{program} failed (code {}): {msg}",
+            res.exit_code
         )))
     }
 }
@@ -417,23 +419,45 @@ impl NetworkService {
                 None => None,
             };
 
+            let had_streams = props_stream.is_some() || state_stream.is_some();
+
             while running.load(Ordering::Acquire) {
+                if had_streams && props_stream.is_none() && state_stream.is_none() {
+                    tracing::debug!("all NetworkManager D-Bus streams closed; exiting watcher");
+                    break;
+                }
                 tokio::select! {
-                    Some(_) = async {
+                    sig_opt = async {
                         match props_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        service.refresh_from_dbus(&conn, &on_change).await;
+                        match sig_opt {
+                            Some(_) => {
+                                service.refresh_from_dbus(&conn, &on_change).await;
+                            }
+                            None => {
+                                tracing::debug!("NetworkManager PropertiesChanged stream closed");
+                                props_stream = None;
+                            }
+                        }
                     }
-                    Some(_) = async {
+                    sig_opt = async {
                         match state_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        service.refresh_from_dbus(&conn, &on_change).await;
+                        match sig_opt {
+                            Some(_) => {
+                                service.refresh_from_dbus(&conn, &on_change).await;
+                            }
+                            None => {
+                                tracing::debug!("NetworkManager StateChanged stream closed");
+                                state_stream = None;
+                            }
+                        }
                     }
                     () = tokio::time::sleep(Duration::from_secs(30)) => {
                         if running.load(Ordering::Acquire) {
@@ -442,6 +466,7 @@ impl NetworkService {
                     }
                 }
             }
+            *service.inner.connection.lock().await = None;
         })
     }
 
@@ -453,19 +478,19 @@ impl NetworkService {
         let Ok(nm) = Proxy::new(conn, NM_BUS_NAME, NM_OBJECT_PATH, NM_INTERFACE).await else {
             return;
         };
-        let wireless_enabled = nm
-            .get_property::<bool>("WirelessEnabled")
-            .await
-            .unwrap_or(false);
-        let connectivity = nm
-            .get_property::<u32>("Connectivity")
-            .await
+        let wireless_res = nm.get_property::<bool>("WirelessEnabled").await;
+        let connectivity_res = nm.get_property::<u32>("Connectivity").await;
+        let devices_res = nm.get_property::<Vec<OwnedObjectPath>>("Devices").await;
+
+        let available = wireless_res.is_ok() || connectivity_res.is_ok() || devices_res.is_ok();
+        if !available {
+            return;
+        }
+        let wireless_enabled = wireless_res.unwrap_or(false);
+        let connectivity = connectivity_res
             .map(ConnectivityState::from_nm_u32)
             .unwrap_or(ConnectivityState::Unknown);
-        let device_paths = nm
-            .get_property::<Vec<OwnedObjectPath>>("Devices")
-            .await
-            .unwrap_or_default();
+        let device_paths = devices_res.unwrap_or_default();
 
         let mut devices = Vec::new();
         let mut access_points = Vec::new();

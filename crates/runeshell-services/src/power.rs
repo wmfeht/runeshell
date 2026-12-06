@@ -31,6 +31,8 @@ pub const POWER_PROFILES_INTERFACE: &str = "net.hadess.PowerProfiles";
 
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_DAY: u64 = 86_400;
+const USAGE_PERSIST_MIN_INTERVAL_SECS: u64 = 60;
+const USAGE_PERSIST_MIN_PCT_DELTA: f64 = 1.0;
 
 /// UPower battery charge state (`UpDeviceState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,11 +248,27 @@ fn current_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Returns `true` when `sample` represents a meaningful change or sufficient elapsed time
+/// (`>= 60s`, `>= 1%` change, or charging state transition) to justify persisting `usage.json`.
+#[must_use]
+pub fn should_persist_usage_sample(
+    last: Option<(u64, f64, bool)>,
+    sample: &BatteryUsageSample,
+) -> bool {
+    let Some((last_ts, last_pct, last_charging)) = last else {
+        return true;
+    };
+    sample.timestamp_secs.saturating_sub(last_ts) >= USAGE_PERSIST_MIN_INTERVAL_SECS
+        || (sample.percentage - last_pct).abs() >= USAGE_PERSIST_MIN_PCT_DELTA
+        || sample.charging != last_charging
+}
+
 struct PowerServiceInner {
     snapshot: RwLock<PowerSnapshot>,
     connection: AsyncMutex<Option<Connection>>,
     usage_path: PathBuf,
     usage_history: Mutex<BatteryUsageHistory>,
+    last_persisted_sample: Mutex<Option<(u64, f64, bool)>>,
 }
 
 /// Reactive UPower + `net.hadess.PowerProfiles` service with 24h usage persistence.
@@ -265,6 +283,10 @@ impl PowerService {
     pub fn with_usage_path(usage_path: PathBuf) -> Self {
         let history = BatteryUsageHistory::load(&usage_path);
         let now = current_epoch_secs();
+        let last_persisted = history
+            .samples
+            .last()
+            .map(|s| (s.timestamp_secs, s.percentage, s.charging));
         let initial = PowerSnapshot {
             usage_24h: history.hourly_buckets(now),
             ..PowerSnapshot::default()
@@ -275,6 +297,7 @@ impl PowerService {
                 connection: AsyncMutex::new(None),
                 usage_path,
                 usage_history: Mutex::new(history),
+                last_persisted_sample: Mutex::new(last_persisted),
             }),
         }
     }
@@ -313,22 +336,78 @@ impl PowerService {
         sample: BatteryUsageSample,
         now_secs: u64,
     ) -> Result<Vec<HourlyBatteryBucket>, ServiceError> {
-        let buckets = {
+        let sample_meta = (
+            sample.timestamp_secs,
+            sample.percentage.clamp(0.0, 100.0),
+            sample.charging,
+        );
+        let (snapshot_to_save, buckets) = {
             let mut guard = self
                 .inner
                 .usage_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.record_sample(sample, now_secs);
-            guard.save_atomic(&self.inner.usage_path)?;
-            guard.hourly_buckets(now_secs)
+            (guard.clone(), guard.hourly_buckets(now_secs))
         };
+        snapshot_to_save.save_atomic(&self.inner.usage_path)?;
+        *self
+            .inner
+            .last_persisted_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sample_meta);
         self.inner
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .usage_24h = buckets.clone();
         Ok(buckets)
+    }
+
+    async fn maybe_record_usage_sample_async(&self, sample: BatteryUsageSample, now_secs: u64) {
+        let should_write = {
+            let last = *self
+                .inner
+                .last_persisted_sample
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            should_persist_usage_sample(last, &sample)
+        };
+        if !should_write {
+            return;
+        }
+        let sample_meta = (
+            sample.timestamp_secs,
+            sample.percentage.clamp(0.0, 100.0),
+            sample.charging,
+        );
+        let (history_clone, buckets) = {
+            let mut guard = self
+                .inner
+                .usage_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.record_sample(sample, now_secs);
+            (guard.clone(), guard.hourly_buckets(now_secs))
+        };
+        *self
+            .inner
+            .last_persisted_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sample_meta);
+        self.inner
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage_24h = buckets;
+
+        let path = self.inner.usage_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = history_clone.save_atomic(&path) {
+                tracing::debug!(error = %err, path = %path.display(), "failed to persist battery usage.json");
+            }
+        })
+        .await;
     }
 
     /// Starts the async system D-Bus UPower & PowerProfiles watchers on `rt`.
@@ -391,31 +470,66 @@ impl PowerService {
                 None => None,
             };
 
+            let had_streams =
+                upower_stream.is_some() || display_stream.is_some() || profiles_stream.is_some();
+
             while running.load(Ordering::Acquire) {
+                if had_streams
+                    && upower_stream.is_none()
+                    && display_stream.is_none()
+                    && profiles_stream.is_none()
+                {
+                    tracing::debug!("all power D-Bus streams closed; exiting power watcher");
+                    break;
+                }
                 tokio::select! {
-                    Some(_) = async {
+                    sig_opt = async {
                         match upower_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        service.refresh_from_dbus(&conn, &on_change).await;
+                        match sig_opt {
+                            Some(_) => {
+                                service.refresh_from_dbus(&conn, &on_change).await;
+                            }
+                            None => {
+                                tracing::debug!("UPower PropertiesChanged stream closed");
+                                upower_stream = None;
+                            }
+                        }
                     }
-                    Some(_) = async {
+                    sig_opt = async {
                         match display_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        service.refresh_from_dbus(&conn, &on_change).await;
+                        match sig_opt {
+                            Some(_) => {
+                                service.refresh_from_dbus(&conn, &on_change).await;
+                            }
+                            None => {
+                                tracing::debug!("UPower DisplayDevice PropertiesChanged stream closed");
+                                display_stream = None;
+                            }
+                        }
                     }
-                    Some(_) = async {
+                    sig_opt = async {
                         match profiles_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        service.refresh_from_dbus(&conn, &on_change).await;
+                        match sig_opt {
+                            Some(_) => {
+                                service.refresh_from_dbus(&conn, &on_change).await;
+                            }
+                            None => {
+                                tracing::debug!("PowerProfiles PropertiesChanged stream closed");
+                                profiles_stream = None;
+                            }
+                        }
                     }
                     () = tokio::time::sleep(Duration::from_secs(30)) => {
                         if running.load(Ordering::Acquire) {
@@ -424,6 +538,7 @@ impl PowerService {
                     }
                 }
             }
+            *service.inner.connection.lock().await = None;
         })
     }
 
@@ -435,17 +550,24 @@ impl PowerService {
         let mut available = false;
         let on_battery =
             match Proxy::new(conn, UPOWER_BUS_NAME, UPOWER_OBJECT_PATH, UPOWER_INTERFACE).await {
-                Ok(up) => {
-                    available = true;
-                    up.get_property::<bool>("OnBattery").await.unwrap_or(false)
-                }
+                Ok(up) => match up.get_property::<bool>("OnBattery").await {
+                    Ok(v) => {
+                        available = true;
+                        v
+                    }
+                    Err(_) => false,
+                },
                 Err(_) => false,
             };
 
-        let battery = fetch_display_device(conn).await.unwrap_or_default();
+        let battery_opt = fetch_display_device(conn).await;
+        if battery_opt.is_some() {
+            available = true;
+        }
+        let battery = battery_opt.unwrap_or_default();
         if battery.is_present {
             let now = current_epoch_secs();
-            let _ = self.record_usage_sample(
+            self.maybe_record_usage_sample_async(
                 BatteryUsageSample {
                     timestamp_secs: now,
                     percentage: battery.percentage,
@@ -453,7 +575,8 @@ impl PowerService {
                     energy_rate_w: battery.energy_rate,
                 },
                 now,
-            );
+            )
+            .await;
         }
 
         let power_profiles = fetch_power_profiles(conn).await;
@@ -740,6 +863,54 @@ mod tests {
         // Reloading from disk preserves persisted samples.
         let reloaded = BatteryUsageHistory::load(&usage_path);
         assert_eq!(reloaded.samples.len(), 3);
+    }
+
+    #[test]
+    fn throttles_redundant_usage_persistence_within_60s() {
+        let s0 = BatteryUsageSample {
+            timestamp_secs: 1_000,
+            percentage: 80.0,
+            charging: false,
+            energy_rate_w: 9.0,
+        };
+        assert!(should_persist_usage_sample(None, &s0));
+        let last = Some((1_000, 80.0, false));
+
+        // Tiny fluctuation within 60s should be throttled.
+        let minor = BatteryUsageSample {
+            timestamp_secs: 1_015,
+            percentage: 79.8,
+            charging: false,
+            energy_rate_w: 9.1,
+        };
+        assert!(!should_persist_usage_sample(last, &minor));
+
+        // >= 60s elapsed -> persist.
+        let later = BatteryUsageSample {
+            timestamp_secs: 1_060,
+            percentage: 79.8,
+            charging: false,
+            energy_rate_w: 9.1,
+        };
+        assert!(should_persist_usage_sample(last, &later));
+
+        // >= 1% jump -> persist immediately.
+        let pct_jump = BatteryUsageSample {
+            timestamp_secs: 1_010,
+            percentage: 79.0,
+            charging: false,
+            energy_rate_w: 9.1,
+        };
+        assert!(should_persist_usage_sample(last, &pct_jump));
+
+        // Charging state transition -> persist immediately.
+        let plugged = BatteryUsageSample {
+            timestamp_secs: 1_005,
+            percentage: 80.0,
+            charging: true,
+            energy_rate_w: 30.0,
+        };
+        assert!(should_persist_usage_sample(last, &plugged));
     }
 
     #[test]

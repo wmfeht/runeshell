@@ -464,6 +464,8 @@ impl ServiceHubInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.idle.stop();
+        self.fcitx5.stop();
     }
 
     fn snapshot(&self) -> ShellSnapshot {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use zbus::proxy::CacheProperties;
 use zbus::{Connection, Proxy};
 
 use crate::ServiceError;
@@ -266,7 +266,7 @@ fn snapshot_from_profile(
 struct Fcitx5ServiceInner {
     profile_path: PathBuf,
     snapshot: RwLock<Fcitx5Snapshot>,
-    connection: AsyncMutex<Option<Connection>>,
+    connection: Mutex<Option<Connection>>,
     watcher: Mutex<Option<WatchGuard>>,
 }
 
@@ -288,7 +288,7 @@ impl Fcitx5Service {
             inner: Arc::new(Fcitx5ServiceInner {
                 profile_path,
                 snapshot: RwLock::new(initial),
-                connection: AsyncMutex::new(None),
+                connection: Mutex::new(None),
                 watcher: Mutex::new(None),
             }),
         }
@@ -339,15 +339,14 @@ impl Fcitx5Service {
     /// Queries the current input method over `org.fcitx.Fcitx5` D-Bus (or returns the cached value
     /// offline).
     pub async fn current_input_method(&self) -> String {
-        let conn_opt = self.inner.connection.lock().await.clone();
+        let conn_opt = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(conn) = conn_opt
-            && let Ok(proxy) = Proxy::new(
-                &conn,
-                FCITX5_BUS_NAME,
-                FCITX5_CONTROLLER_PATH,
-                FCITX5_CONTROLLER_INTERFACE,
-            )
-            .await
+            && let Some(proxy) = build_fcitx5_proxy(&conn).await
             && let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
             && let Ok(im) = reply.body().deserialize::<String>()
         {
@@ -362,15 +361,14 @@ impl Fcitx5Service {
     /// # Errors
     /// Returns [`ServiceError`] if neither D-Bus nor profile methods are available.
     pub async fn toggle(&self) -> Result<Fcitx5Snapshot, ServiceError> {
-        let conn_opt = self.inner.connection.lock().await.clone();
+        let conn_opt = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(conn) = conn_opt
-            && let Ok(proxy) = Proxy::new(
-                &conn,
-                FCITX5_BUS_NAME,
-                FCITX5_CONTROLLER_PATH,
-                FCITX5_CONTROLLER_INTERFACE,
-            )
-            .await
+            && let Some(proxy) = build_fcitx5_proxy(&conn).await
             && proxy.call_method("Toggle", &()).await.is_ok()
         {
             let _ = self.current_input_method().await;
@@ -385,15 +383,14 @@ impl Fcitx5Service {
     /// # Errors
     /// Returns [`ServiceError`] if cycling fails and no profile input methods exist.
     pub async fn next_input_method(&self) -> Result<Fcitx5Snapshot, ServiceError> {
-        let conn_opt = self.inner.connection.lock().await.clone();
+        let conn_opt = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(conn) = conn_opt
-            && let Ok(proxy) = Proxy::new(
-                &conn,
-                FCITX5_BUS_NAME,
-                FCITX5_CONTROLLER_PATH,
-                FCITX5_CONTROLLER_INTERFACE,
-            )
-            .await
+            && let Some(proxy) = build_fcitx5_proxy(&conn).await
         {
             if proxy.call_method("NextInputMethod", &()).await.is_ok() {
                 let _ = self.current_input_method().await;
@@ -427,15 +424,14 @@ impl Fcitx5Service {
                 "input method name must not be empty".to_owned(),
             ));
         }
-        let conn_opt = self.inner.connection.lock().await.clone();
+        let conn_opt = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(conn) = conn_opt
-            && let Ok(proxy) = Proxy::new(
-                &conn,
-                FCITX5_BUS_NAME,
-                FCITX5_CONTROLLER_PATH,
-                FCITX5_CONTROLLER_INTERFACE,
-            )
-            .await
+            && let Some(proxy) = build_fcitx5_proxy(&conn).await
         {
             proxy
                 .call_method("SetCurrentIM", &(trimmed,))
@@ -444,6 +440,20 @@ impl Fcitx5Service {
         }
         self.apply_active_im(trimmed.to_owned(), self.snapshot().available);
         Ok(self.snapshot())
+    }
+
+    /// Stops the profile filesystem watcher and clears any cached session D-Bus connection.
+    pub fn stop(&self) {
+        self.inner
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Starts the Fcitx5 profile `inotify` watcher and (optionally) session D-Bus polling/updates.
@@ -489,17 +499,18 @@ impl Fcitx5Service {
                     return;
                 }
             };
-            *service.inner.connection.lock().await = Some(conn.clone());
+            *service
+                .inner
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+
+            let Some(proxy) = build_fcitx5_proxy(&conn).await else {
+                return;
+            };
 
             while running.load(Ordering::Acquire) {
-                if let Ok(proxy) = Proxy::new(
-                    &conn,
-                    FCITX5_BUS_NAME,
-                    FCITX5_CONTROLLER_PATH,
-                    FCITX5_CONTROLLER_INTERFACE,
-                )
-                .await
-                    && let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
+                if let Ok(reply) = proxy.call_method("CurrentInputMethod", &()).await
                     && let Ok(im) = reply.body().deserialize::<String>()
                     && service.apply_active_im(im, true)
                 {
@@ -507,6 +518,12 @@ impl Fcitx5Service {
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
+            service
+                .inner
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
         })
     }
 
@@ -556,6 +573,20 @@ impl Fcitx5Service {
             false
         }
     }
+}
+
+async fn build_fcitx5_proxy(conn: &Connection) -> Option<Proxy<'_>> {
+    zbus::proxy::Builder::new(conn)
+        .destination(FCITX5_BUS_NAME)
+        .ok()?
+        .path(FCITX5_CONTROLLER_PATH)
+        .ok()?
+        .interface(FCITX5_CONTROLLER_INTERFACE)
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()
 }
 
 #[cfg(test)]

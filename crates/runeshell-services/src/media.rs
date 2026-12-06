@@ -436,88 +436,112 @@ impl MediaService {
             };
 
             while running.load(Ordering::Acquire) {
+                if owner_stream.is_none() && props_stream.is_none() {
+                    tracing::debug!("all MPRIS D-Bus streams closed; exiting media watcher");
+                    break;
+                }
                 tokio::select! {
-                    Some(sig) = async {
+                    sig_opt = async {
                         match owner_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        if let Ok(args) = sig.args() {
-                            let name = args.name().as_str();
-                            if !name.starts_with(MPRIS_PREFIX) {
-                                continue;
+                        match sig_opt {
+                            Some(sig) => {
+                                if let Ok(args) = sig.args() {
+                                    let name = args.name().as_str();
+                                    if !name.starts_with(MPRIS_PREFIX) {
+                                        continue;
+                                    }
+                                    let gone = args.new_owner().as_ref().is_none_or(|o| o.is_empty());
+                                    if gone {
+                                        let updated = {
+                                            let mut guard = service
+                                                .inner
+                                                .state
+                                                .write()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.raw_players.remove(name);
+                                            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                        };
+                                        if let Some(snap) = updated {
+                                            on_change(snap);
+                                        }
+                                    } else if let Some(player) = fetch_mpris_player(&conn, name).await {
+                                        let updated = {
+                                            let mut guard = service
+                                                .inner
+                                                .state
+                                                .write()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.raw_players.insert(player.bus_name.clone(), player);
+                                            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                        };
+                                        if let Some(snap) = updated {
+                                            on_change(snap);
+                                        }
+                                    }
+                                }
                             }
-                            let gone = args.new_owner().as_ref().is_none_or(|o| o.is_empty());
-                            if gone {
-                                let updated = {
-                                    let mut guard = service
-                                        .inner
-                                        .state
-                                        .write()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    guard.raw_players.remove(name);
-                                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                                };
-                                if let Some(snap) = updated {
-                                    on_change(snap);
-                                }
-                            } else if let Some(player) = fetch_mpris_player(&conn, name).await {
-                                let updated = {
-                                    let mut guard = service
-                                        .inner
-                                        .state
-                                        .write()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    guard.raw_players.insert(player.bus_name.clone(), player);
-                                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                                };
-                                if let Some(snap) = updated {
-                                    on_change(snap);
-                                }
+                            None => {
+                                tracing::debug!("MPRIS NameOwnerChanged stream closed");
+                                owner_stream = None;
                             }
                         }
                     }
-                    Some(Ok(_msg)) = async {
+                    msg_opt = async {
                         match props_stream.as_mut() {
                             Some(s) => s.next().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        // Re-query tracked MPRIS players on PropertiesChanged.
-                        let bus_names: Vec<String> = service
-                            .inner
-                            .state
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .raw_players
-                            .keys()
-                            .cloned()
-                            .collect();
-                        let mut refreshed = Vec::with_capacity(bus_names.len());
-                        for bus in bus_names {
-                            if let Some(p) = fetch_mpris_player(&conn, &bus).await {
-                                refreshed.push(p);
+                        match msg_opt {
+                            Some(Ok(_msg)) => {
+                                // Re-query tracked MPRIS players on PropertiesChanged.
+                                let bus_names: Vec<String> = service
+                                    .inner
+                                    .state
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .raw_players
+                                    .keys()
+                                    .cloned()
+                                    .collect();
+                                let mut refreshed = Vec::with_capacity(bus_names.len());
+                                for bus in bus_names {
+                                    if let Some(p) = fetch_mpris_player(&conn, &bus).await {
+                                        refreshed.push(p);
+                                    }
+                                }
+                                let updated = {
+                                    let mut guard = service
+                                        .inner
+                                        .state
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard.raw_players.clear();
+                                    for p in refreshed {
+                                        guard.raw_players.insert(p.bus_name.clone(), p);
+                                    }
+                                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                };
+                                if let Some(snap) = updated {
+                                    on_change(snap);
+                                }
                             }
-                        }
-                        let updated = {
-                            let mut guard = service
-                                .inner
-                                .state
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.raw_players.clear();
-                            for p in refreshed {
-                                guard.raw_players.insert(p.bus_name.clone(), p);
+                            Some(Err(err)) => {
+                                tracing::debug!(error = %err, "MPRIS PropertiesChanged stream error");
                             }
-                            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
-                        };
-                        if let Some(snap) = updated {
-                            on_change(snap);
+                            None => {
+                                tracing::debug!("MPRIS PropertiesChanged stream closed");
+                                props_stream = None;
+                            }
                         }
                     }
                 }
             }
+            *service.inner.connection.lock().await = None;
         })
     }
 

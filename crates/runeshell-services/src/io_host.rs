@@ -22,8 +22,10 @@ use crate::ServiceError;
 use crate::config::write_file_atomic;
 
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
+const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
+const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Request specification for [`http_get`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,15 +147,29 @@ pub fn cache_key_for_url(url: &str) -> String {
 
 /// Downloads `url` into `cache_dir` with a `ttl_secs` freshness window, returning the local cached
 /// file path. Uses atomic temp-file + rename writes so concurrent readers never observe partial
-/// downloads.
+/// downloads, and rejects responses larger than 32 MiB without caching truncated files.
 ///
 /// # Errors
-/// Returns [`ServiceError::Http`] or [`ServiceError::Io`] on network or disk errors.
+/// Returns [`ServiceError::Http`] or [`ServiceError::Io`] on network, size-limit, or disk errors.
 pub async fn http_download_cached(
     rt: &tokio::runtime::Handle,
     cache_dir: &Path,
     url: &str,
     ttl_secs: u64,
+) -> Result<PathBuf, ServiceError> {
+    http_download_cached_with_limit(rt, cache_dir, url, ttl_secs, MAX_DOWNLOAD_BYTES).await
+}
+
+/// Downloads `url` into `cache_dir` enforcing an explicit maximum response byte limit.
+///
+/// # Errors
+/// Returns [`ServiceError::Http`] if the response exceeds `max_bytes` or the request fails.
+pub async fn http_download_cached_with_limit(
+    rt: &tokio::runtime::Handle,
+    cache_dir: &Path,
+    url: &str,
+    ttl_secs: u64,
+    max_bytes: usize,
 ) -> Result<PathBuf, ServiceError> {
     let key = cache_key_for_url(url);
     let path = cache_dir.join(format!("{key}.cache"));
@@ -174,12 +190,19 @@ pub async fn http_download_cached(
             .call()
             .map_err(|e| ServiceError::Http(e.to_string()))?;
 
+        let take_limit = (max_bytes as u64).saturating_add(1);
         let mut bytes = Vec::new();
         response
             .into_body()
             .into_reader()
-            .take(32 * 1024 * 1024)
+            .take(take_limit)
             .read_to_end(&mut bytes)?;
+
+        if bytes.len() > max_bytes {
+            return Err(ServiceError::Http(format!(
+                "download from {url_owned} exceeded maximum allowed size of {max_bytes} bytes"
+            )));
+        }
 
         write_file_atomic(&path_owned, &bytes)?;
         Ok(path_owned)
@@ -232,16 +255,12 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
     }
 
     let mut child = cmd.spawn()?;
-    if let Some(input) = spec.stdin
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin.write_all(input.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
+    // Drain stdout & stderr concurrently with stdin writing so large payloads cannot deadlock OS
+    // pipe buffers, and keep all I/O strictly inside the timeout window.
     let stdout_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
@@ -257,6 +276,17 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
         buf
     });
 
+    let stdin_task = if let Some(input) = spec.stdin
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        Some(tokio::spawn(async move {
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }))
+    } else {
+        None
+    };
+
     let wait_res = if let Some(ms) = spec.timeout_ms {
         match tokio::time::timeout(Duration::from_millis(ms.max(1)), child.wait()).await {
             Ok(status_res) => Some(status_res?),
@@ -270,8 +300,39 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
         Some(child.wait().await?)
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    if let Some(task) = stdin_task {
+        if wait_res.is_none() {
+            task.abort();
+        } else {
+            let _ = tokio::time::timeout(POST_EXIT_PIPE_DRAIN_GRACE, task).await;
+        }
+    }
+
+    let (stdout_bytes, stderr_bytes) = if wait_res.is_none() {
+        // Abort pipe readers immediately on timeout so grandchildren inheriting stdio (e.g.
+        // `wl-copy` background daemons) cannot hang after the timeout expires.
+        stdout_task.abort();
+        stderr_task.abort();
+        (Vec::new(), Vec::new())
+    } else {
+        let out_abort = stdout_task.abort_handle();
+        let err_abort = stderr_task.abort_handle();
+        let out = match tokio::time::timeout(POST_EXIT_PIPE_DRAIN_GRACE, stdout_task).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                out_abort.abort();
+                Vec::new()
+            }
+        };
+        let err = match tokio::time::timeout(POST_EXIT_PIPE_DRAIN_GRACE, stderr_task).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                err_abort.abort();
+                Vec::new()
+            }
+        };
+        (out, err)
+    };
 
     let (exit_code, timed_out) = match wait_res {
         Some(status) => (status.code().unwrap_or(-1), false),
@@ -408,14 +469,14 @@ impl StreamReadBuffer {
 
     async fn recv(&self, max_bytes: usize, timeout_ms: Option<u64>) -> Vec<u8> {
         let limit = max_bytes.max(1);
-        let immediate = self.pop(limit);
-        if !immediate.is_empty() || self.eof.load(Ordering::Acquire) {
-            return immediate;
-        }
-
         let wait_fut = async {
             loop {
+                // Register waiter BEFORE checking the buffer or EOF flag so concurrent
+                // `push()` / `mark_eof()` notifications can never be lost.
                 let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let data = self.pop(limit);
                 if !data.is_empty() || self.eof.load(Ordering::Acquire) {
                     return data;
@@ -437,6 +498,12 @@ struct ManagedTcpConn {
     writer: Arc<AsyncMutex<tokio::net::tcp::OwnedWriteHalf>>,
     read_buf: Arc<StreamReadBuffer>,
     reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ManagedTcpConn {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 /// Binary-safe async TCP stream pool with `TCP_NODELAY` and background reader tasks (built for
@@ -555,14 +622,21 @@ impl TcpSocketManager {
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub fn close(&self, handle: &str) -> Result<(), ServiceError> {
-        let removed = self
+        let _removed = self
             .conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(handle)
             .ok_or_else(|| ServiceError::InvalidArgs(format!("unknown TCP handle: {handle}")))?;
-        removed.reader_task.abort();
         Ok(())
+    }
+
+    /// Closes all active TCP handles and aborts every background reader task.
+    pub fn close_all(&self) {
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -570,6 +644,12 @@ struct ManagedUnixConn {
     writer: Arc<AsyncMutex<tokio::net::unix::OwnedWriteHalf>>,
     read_buf: Arc<StreamReadBuffer>,
     reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ManagedUnixConn {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 /// Binary-safe async Unix domain socket pool with background reader tasks.
@@ -684,14 +764,21 @@ impl UnixSocketManager {
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] if the handle is unknown.
     pub fn close(&self, handle: &str) -> Result<(), ServiceError> {
-        let removed = self
+        let _removed = self
             .conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(handle)
             .ok_or_else(|| ServiceError::InvalidArgs(format!("unknown Unix handle: {handle}")))?;
-        removed.reader_task.abort();
         Ok(())
+    }
+
+    /// Closes all active Unix socket handles and aborts every background reader task.
+    pub fn close_all(&self) {
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -884,5 +971,97 @@ mod tests {
             .expect("sleep timeout");
         assert!(timed.timed_out);
         assert_eq!(timed.exit_code, -1);
+
+        // Large stdin payload (> typical 64 KiB Linux pipe buffer) must not deadlock `cat`.
+        let large_input = "x".repeat(256 * 1024);
+        let large_ok = rt
+            .block_on(process_run(ProcessRunSpec {
+                program: "cat".to_owned(),
+                args: Vec::new(),
+                stdin: Some(large_input.clone()),
+                timeout_ms: Some(3_000),
+                cwd: None,
+                env: BTreeMap::new(),
+            }))
+            .expect("large cat");
+        assert_eq!(large_ok.exit_code, 0);
+        assert!(!large_ok.timed_out);
+        assert_eq!(large_ok.stdout.len(), large_input.len());
+    }
+
+    #[test]
+    fn stream_read_buffer_never_misses_concurrent_push_or_eof_wakeups() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            for round in 0..100u8 {
+                let buf = StreamReadBuffer::new();
+                let producer = Arc::clone(&buf);
+                let recv_task = tokio::spawn(async move { buf.recv(16, Some(1_000)).await });
+                tokio::task::yield_now().await;
+                producer.push(&[round, 0xAA]);
+                let data = recv_task.await.expect("recv join");
+                assert_eq!(data, vec![round, 0xAA]);
+            }
+
+            // Concurrent EOF wakes blocked receiver promptly without waiting for timeout.
+            let buf = StreamReadBuffer::new();
+            let producer = Arc::clone(&buf);
+            let recv_task = tokio::spawn(async move { buf.recv(16, Some(2_000)).await });
+            tokio::task::yield_now().await;
+            producer.mark_eof();
+            let eof_data = recv_task.await.expect("eof recv join");
+            assert!(eof_data.is_empty());
+        });
+    }
+
+    #[test]
+    fn http_download_cached_rejects_oversized_response_without_writing_cache() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+            let addr = listener.local_addr().expect("addr");
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let body = "A".repeat(128);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+
+            let url = format!("http://127.0.0.1:{}/oversized", addr.port());
+            let handle = tokio::runtime::Handle::current();
+            let res = http_download_cached_with_limit(&handle, dir.path(), &url, 3600, 64).await;
+            assert!(
+                matches!(res, Err(ServiceError::Http(_))),
+                "expected Http size-limit error, got {res:?}"
+            );
+
+            let expected_cache = dir.path().join(format!("{}.cache", cache_key_for_url(&url)));
+            assert!(
+                !expected_cache.exists(),
+                "oversized response must not leave a truncated file on disk"
+            );
+
+            server.await.expect("server");
+        });
     }
 }

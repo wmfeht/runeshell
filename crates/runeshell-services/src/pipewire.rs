@@ -1,16 +1,17 @@
 //! PipeWire audio node tracker (USB hotplug detection such as Shure MV7+, active playback stream
 //! discovery for MPRIS prioritization, and normalized `-45..-15 dBFS` mic peak monitoring).
 
-use std::collections::BTreeSet;
-use std::process::Stdio;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::ServiceError;
+use crate::io_host::{ProcessRunSpec, process_run};
+
+const PW_DUMP_TIMEOUT_MS: u64 = 5_000;
 
 pub const DBFS_FLOOR: f64 = -45.0;
 pub const DBFS_CEIL: f64 = -15.0;
@@ -225,7 +226,8 @@ pub fn build_snapshot_from_nodes(
         mic_peak.active = true;
         mic_peak.node_id = Some(rec.id);
         mic_peak.recorder_app = rec.app_name.clone();
-    } else if !mic_peak.active {
+    } else {
+        mic_peak.active = false;
         mic_peak.dbfs = DBFS_SILENCE;
         mic_peak.normalized = 0.0;
         mic_peak.node_id = None;
@@ -352,20 +354,27 @@ impl PipeWireService {
 }
 
 async fn query_pw_dump() -> Result<Vec<PipeWireNode>, ServiceError> {
-    let output = Command::new("pw-dump")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .output()
-        .await?;
-    if !output.status.success() {
+    let res = process_run(ProcessRunSpec {
+        program: "pw-dump".to_owned(),
+        args: Vec::new(),
+        stdin: None,
+        timeout_ms: Some(PW_DUMP_TIMEOUT_MS),
+        cwd: None,
+        env: BTreeMap::new(),
+    })
+    .await?;
+    if res.timed_out {
         return Err(ServiceError::Dbus(format!(
-            "pw-dump exited with {:?}",
-            output.status.code()
+            "pw-dump timed out after {PW_DUMP_TIMEOUT_MS}ms"
         )));
     }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    parse_pw_dump_json(&raw)
+    if res.exit_code != 0 {
+        return Err(ServiceError::Dbus(format!(
+            "pw-dump exited with {}",
+            res.exit_code
+        )));
+    }
+    parse_pw_dump_json(&res.stdout)
 }
 
 #[cfg(test)]
@@ -443,5 +452,23 @@ mod tests {
             snap.mic_peak.recorder_app.as_deref(),
             Some("gpu-screen-recorder")
         );
+
+        // Simulate live mic peak while recording, then recorder stopping -> mic_peak must reset!
+        let mut active_peak = snap.mic_peak.clone();
+        active_peak.dbfs = -25.0;
+        active_peak.normalized = normalize_dbfs(-25.0);
+        assert!(active_peak.normalized > 0.5);
+
+        let after_stop_nodes: Vec<PipeWireNode> = snap
+            .nodes
+            .into_iter()
+            .filter(|n| !n.is_recording_mic)
+            .collect();
+        let after_stop = build_snapshot_from_nodes(after_stop_nodes, active_peak, true);
+        assert!(!after_stop.mic_peak.active);
+        assert_eq!(after_stop.mic_peak.node_id, None);
+        assert_eq!(after_stop.mic_peak.recorder_app, None);
+        assert!((after_stop.mic_peak.normalized - 0.0).abs() < 1e-6);
+        assert!((after_stop.mic_peak.dbfs - DBFS_SILENCE).abs() < 1e-6);
     }
 }

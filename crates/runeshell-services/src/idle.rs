@@ -55,7 +55,7 @@ pub fn default_stay_awake_path() -> PathBuf {
 struct IdleServiceInner {
     flag_path: PathBuf,
     snapshot: RwLock<IdleSnapshot>,
-    connection: AsyncMutex<Option<Connection>>,
+    connection: Mutex<Option<Connection>>,
     cookies: AsyncMutex<Vec<u32>>,
     watcher: Mutex<Option<WatchGuard>>,
 }
@@ -78,7 +78,7 @@ impl IdleService {
                     stay_awake,
                     active_inhibitors: 0,
                 }),
-                connection: AsyncMutex::new(None),
+                connection: Mutex::new(None),
                 cookies: AsyncMutex::new(Vec::new()),
                 watcher: Mutex::new(None),
             }),
@@ -224,7 +224,11 @@ impl IdleService {
                     return;
                 }
             };
-            *service.inner.connection.lock().await = Some(conn);
+            *service
+                .inner
+                .connection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn);
             if service.snapshot().stay_awake {
                 service.sync_dbus_inhibit(true).await;
                 let count =
@@ -243,8 +247,27 @@ impl IdleService {
         })
     }
 
+    /// Stops the filesystem watcher and releases any cached session D-Bus connection.
+    pub fn stop(&self) {
+        self.inner
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
     async fn sync_dbus_inhibit(&self, enable: bool) {
-        let conn_opt = self.inner.connection.lock().await.clone();
+        let conn_opt = self
+            .inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let Some(conn) = conn_opt else {
             return;
         };
