@@ -302,6 +302,7 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 		refresh_mpris(state)
 	elseif action_id == "toggle_panel" then
 		state.panel_open = not state.panel_open
+		state.saw_host_panel_open = false
 		pcall(shell.ui.toggle_popup, "media")
 	elseif action_id == "select_source" then
 		local key = p.key

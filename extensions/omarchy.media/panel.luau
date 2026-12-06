@@ -61,7 +61,7 @@ local function render_album_art(art_url: string?): ViewNode
 		height = 64,
 		align = "center",
 		justify = "center",
-		bg = "popup.surface",
+		bg = "surface.raised",
 		radius = 4,
 	}, {
 		ui.icon({
@@ -87,9 +87,11 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 	end
 
 	local is_playing = is_playing_status(active.playback_status)
-	local can_prev = active.can_go_previous ~= false
-	local can_next = active.can_go_next ~= false
-	local can_toggle = if is_playing then (active.can_pause ~= false) else (active.can_play ~= false)
+	local can_control = active.can_control ~= false
+	local can_prev = can_control and (active.can_go_previous ~= false)
+	local can_next = can_control and (active.can_go_next ~= false)
+	local can_toggle = can_control
+		and (if is_playing then (active.can_pause ~= false) else (active.can_play ~= false))
 
 	local meta_children: { ViewNode } = {}
 	if title ~= "" then
@@ -147,6 +149,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 				key = "media-btn-previous",
 				label = "",
 				icon = "󰒮",
+				width = 36,
 				variant = "ghost",
 				disabled = not can_prev,
 				opacity = if can_prev then 1.0 else 0.4,
@@ -157,6 +160,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 				key = "media-btn-play-pause",
 				label = "",
 				icon = if is_playing then "󰏤" else "󰐊",
+				width = 40,
 				variant = "primary",
 				active = is_playing,
 				disabled = not can_toggle,
@@ -168,6 +172,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 				key = "media-btn-next",
 				label = "",
 				icon = "󰒭",
+				width = 36,
 				variant = "ghost",
 				disabled = not can_next,
 				opacity = if can_next then 1.0 else 0.4,

@@ -246,6 +246,7 @@ end
 local function open_item_menu(state: TrayState, target_id: string, title: string?, has_menu: boolean)
 	if not has_menu then
 		state.popup_mode = nil
+		state.saw_host_panel_open = false
 		state.menu_item_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
@@ -255,6 +256,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 
 	if state.popup_mode == "dbusmenu" and state.menu_item_id == target_id then
 		state.popup_mode = nil
+		state.saw_host_panel_open = false
 		state.menu_item_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
@@ -265,6 +267,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 	local ok, tree = pcall(shell.tray.open_dbusmenu, target_id)
 	if ok and type(tree) == "table" then
 		state.popup_mode = "dbusmenu"
+		state.saw_host_panel_open = false
 		state.menu_item_id = target_id
 		state.menu_item_title = title
 		state.menu_root = tree
@@ -272,6 +275,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 		pcall(shell.ui.open_popup, "dbusmenu")
 	else
 		state.popup_mode = nil
+		state.saw_host_panel_open = false
 		state.menu_item_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
@@ -410,7 +414,7 @@ end
 
 function M.render_panel(state: TrayState, panel_ctx: PanelCtx): ViewNode?
 	local mode: string? = state.popup_mode
-	if type(panel_ctx.panel_id) == "string" and panel_ctx.panel_id ~= "" then
+	if panel_ctx.panel_id == "manage" or panel_ctx.panel_id == "dbusmenu" then
 		mode = panel_ctx.panel_id
 	end
 
@@ -434,9 +438,11 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 	elseif action_id == "toggle_manage" then
 		if state.popup_mode == "manage" then
 			state.popup_mode = nil
+			state.saw_host_panel_open = false
 			pcall(shell.ui.close_popup, "manage")
 		else
 			state.popup_mode = "manage"
+			state.saw_host_panel_open = false
 			state.menu_item_id = nil
 			state.menu_root = nil
 			state.menu_stack = {}
@@ -520,6 +526,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		if type(menu_id) == "number" and type(state.menu_item_id) == "string" then
 			pcall(shell.tray.click_menu_item, state.menu_item_id, menu_id)
 			state.popup_mode = nil
+			state.saw_host_panel_open = false
 			state.menu_item_id = nil
 			state.menu_root = nil
 			state.menu_stack = {}

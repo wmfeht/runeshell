@@ -1575,4 +1575,243 @@ fn keyboard_layout_fcitx5_ime_glyphs_and_left_vs_right_click_cycling() {
         ViewNode::BarIconButton { label, .. } => assert_eq!(label.as_deref(), Some("あ")),
         other => panic!("expected BarIconButton, got {other:?}"),
     }
+
+    // Partial `fcitx5.changed` payload without `input_methods` must merge onto existing snapshot
+    // rather than wiping `input_methods` and hiding the widget.
+    mgr.on_event("fcitx5.changed", json!({ "active_im": "hangul" }));
+    let merged = mgr
+        .render_bar("omarchy.keyboard-layout", &ctx)
+        .expect("partial fcitx5 event must preserve input_methods");
+    match &merged {
+        ViewNode::BarIconButton { label, props, .. } => {
+            assert_eq!(label.as_deref(), Some("한"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("Hangul · Super + I"));
+        }
+        other => panic!("expected BarIconButton, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 5. Regression Tests (Panel ID Preservation, Compact Widths, Host Dismiss Sync,
+//    can_control Gating, Double-Quoted / Multi-Section xkbcli Parsing)
+// ============================================================================
+
+#[test]
+fn tray_panel_id_preservation_compact_buttons_and_host_dismiss_sync() {
+    let host = ExtMockBridge::new();
+    host.set_tray_items(sample_tray_items());
+    host.set_dbusmenu(
+        ":1.11/StatusNotifierItem",
+        json!({
+            "id": 0,
+            "children": [
+                { "id": 10, "label": "Open", "enabled": true, "visible": true, "is_separator": false, "children": [] }
+            ]
+        }),
+    );
+
+    let mut mgr = load_manager(Arc::clone(&host));
+    let host_panel_ctx = PanelCtx {
+        panel_id: Some("omarchy.tray".to_owned()),
+        ..PanelCtx::default()
+    };
+
+    // Opening Manage Tray must render when host passes `panel_id = Some("omarchy.tray")`.
+    mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
+        .expect("open manage");
+    let manage = mgr
+        .render_panel("omarchy.tray", &host_panel_ctx)
+        .expect("manage panel must render for panel_id = 'omarchy.tray'");
+    assert_eq!(node_key(&manage), Some("tray-manage-popup"));
+
+    // Manage Tray icon-only buttons must carry explicit compact width so `.w_full()` does not crush siblings.
+    match find_by_key(&manage, "tray-manage-hide:steam").expect("hide btn") {
+        ViewNode::Button { props, .. } => assert_eq!(props.style.width, Some(30.0)),
+        other => panic!("expected Button, got {other:?}"),
+    }
+    match find_by_key(&manage, "tray-manage-pin:steam").expect("pin btn") {
+        ViewNode::Button { props, .. } => assert_eq!(props.style.width, Some(30.0)),
+        other => panic!("expected Button, got {other:?}"),
+    }
+
+    // Host marks `panel_open = true`, then switches directly to DBusMenu: `saw_host_panel_open`
+    // must reset so rendering with `panel_open = false` before host catches up doesn't kill the new popup.
+    let bar_open = mgr
+        .render_bar(
+            "omarchy.tray",
+            &MonitorCtx {
+                panel_open: true,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("bar while host panel_open=true");
+    match find_by_key(&bar_open, "tray-chevron").expect("chevron") {
+        ViewNode::BarIconButton { glyph, .. } => assert_eq!(glyph.as_deref(), Some(">")),
+        other => panic!("expected chevron, got {other:?}"),
+    }
+
+    mgr.on_action(
+        "omarchy.tray",
+        "item_context_menu",
+        json!({ "id": ":1.11/StatusNotifierItem", "title": "Steam", "has_menu": true }),
+    )
+    .expect("switch to dbusmenu");
+    let dbusmenu = mgr
+        .render_panel("omarchy.tray", &host_panel_ctx)
+        .expect("dbusmenu must render for panel_id = 'omarchy.tray'");
+    assert_eq!(node_key(&dbusmenu), Some("tray-dbusmenu-popup"));
+
+    // Because `saw_host_panel_open` was reset on open, a transient `panel_open = false` bar render keeps popup alive.
+    let bar_before_host_ack = mgr
+        .render_bar("omarchy.tray", &MonitorCtx::default())
+        .expect("bar before host ack");
+    match find_by_key(&bar_before_host_ack, "tray-chevron").expect("chevron") {
+        ViewNode::BarIconButton { glyph, .. } => assert_eq!(glyph.as_deref(), Some(">")),
+        other => panic!("expected expanded chevron, got {other:?}"),
+    }
+
+    // Once host observes `panel_open = true` and then `panel_open = false` (outside-click dismiss),
+    // `popup_mode` clears and drawer collapses cleanly.
+    let _ = mgr.render_bar(
+        "omarchy.tray",
+        &MonitorCtx {
+            panel_open: true,
+            ..MonitorCtx::default()
+        },
+    );
+    let bar_after_dismiss = mgr
+        .render_bar("omarchy.tray", &MonitorCtx::default())
+        .expect("bar after host dismiss");
+    match find_by_key(&bar_after_dismiss, "tray-chevron").expect("chevron") {
+        ViewNode::BarIconButton { glyph, .. } => assert_eq!(glyph.as_deref(), Some("<")),
+        other => panic!("expected collapsed chevron after dismiss, got {other:?}"),
+    }
+    assert!(mgr.render_panel("omarchy.tray", &host_panel_ctx).is_none());
+}
+
+#[test]
+fn media_surface_token_compact_transport_can_control_and_host_dismiss_sync() {
+    let host = ExtMockBridge::new();
+    host.set_mpris(
+        vec![json!({
+            "bus_name": "org.mpris.MediaPlayer2.readonly",
+            "key": "readonly",
+            "identity": "ReadOnly",
+            "playback_status": "playing",
+            "title": "Ambient Stream",
+            "artist": "Radio",
+            "album": "",
+            "art_url": null,
+            "can_play": true,
+            "can_pause": true,
+            "can_go_next": true,
+            "can_go_previous": true,
+            "can_control": false
+        })],
+        Some("readonly"),
+    );
+
+    let mut mgr = load_manager(Arc::clone(&host));
+    let panel = mgr
+        .render_panel("omarchy.media", &PanelCtx::default())
+        .expect("readonly media panel");
+
+    // Fallback art uses valid `"surface.raised"` token (never `"popup.surface"`).
+    match find_by_key(&panel, "media-album-art-fallback").expect("art fallback") {
+        ViewNode::Box { props, .. } => {
+            assert_eq!(props.style.bg.as_deref(), Some("surface.raised"));
+        }
+        other => panic!("expected fallback Box, got {other:?}"),
+    }
+
+    // All transport buttons respect `can_control == false` and carry explicit compact widths.
+    for (key, expected_w) in [
+        ("media-btn-previous", 36.0),
+        ("media-btn-play-pause", 40.0),
+        ("media-btn-next", 36.0),
+    ] {
+        match find_by_key(&panel, key).expect(key) {
+            ViewNode::Button {
+                disabled, props, ..
+            } => {
+                assert!(
+                    *disabled,
+                    "{key} must be disabled when can_control is false"
+                );
+                assert!(props.events.on_press.is_none());
+                assert_eq!(props.style.width, Some(expected_w));
+            }
+            other => panic!("expected Button for {key}, got {other:?}"),
+        }
+    }
+
+    // Toggle popup open -> marquee pauses -> host `panel_open = true -> false` dismisses -> marquee resumes!
+    mgr.on_action("omarchy.media", "toggle_panel", Value::Null)
+        .expect("open media popup");
+    let paused_while_open = mgr
+        .render_bar(
+            "omarchy.media",
+            &MonitorCtx {
+                panel_open: true,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("bar while media popup open");
+    match find_by_key(&paused_while_open, "media-marquee").expect("marquee") {
+        ViewNode::Marquee { paused, .. } => assert!(*paused),
+        other => panic!("expected Marquee, got {other:?}"),
+    }
+
+    let resumed_after_dismiss = mgr
+        .render_bar("omarchy.media", &MonitorCtx::default())
+        .expect("bar after media popup dismissed");
+    match find_by_key(&resumed_after_dismiss, "media-marquee").expect("marquee") {
+        ViewNode::Marquee { paused, .. } => {
+            assert!(!*paused, "marquee must resume after host dismisses popup");
+        }
+        other => panic!("expected Marquee, got {other:?}"),
+    }
+}
+
+#[test]
+fn keyboard_layout_xkbcli_handles_double_quotes_and_yaml_section_boundaries() {
+    let host = ExtMockBridge::new();
+    host.set_hyprland_devices(json!({
+        "keyboards": [
+            {
+                "name": "at-translated-set-2-keyboard",
+                "layout": "us,epo",
+                "active_keymap": "Esperanto",
+                "main": true
+            }
+        ],
+        "mice": []
+    }));
+    host.set_xkbcli_stdout(
+        "models:\n  - model: \"pc105\"\n    description: \"Esperanto\"\nlayouts:\n  - layout: \"epo\"\n    description: \"Esperanto\"\noptions:\n  - option: \"caps:escape\"\n    description: \"Weird Option\"\n",
+    );
+
+    let mut mgr = load_manager(Arc::clone(&host));
+    let ctx = MonitorCtx::default();
+
+    let epo = mgr
+        .render_bar("omarchy.keyboard-layout", &ctx)
+        .expect("double-quoted xkbcli layout");
+    match &epo {
+        ViewNode::BarIconButton { label, .. } => assert_eq!(label.as_deref(), Some("EPO")),
+        other => panic!("expected BarIconButton, got {other:?}"),
+    }
+
+    // A description from the `options:` section after `layouts:` must NOT inherit `"EPO"`.
+    mgr.on_event(
+        "hyprland.activelayout",
+        json!({ "keyboard": "at-translated-set-2-keyboard", "layout": "Weird Option" }),
+    );
+    let weird = mgr
+        .render_bar("omarchy.keyboard-layout", &ctx)
+        .expect("non-layout description falls back to name letters");
+    match &weird {
+        ViewNode::BarIconButton { label, .. } => assert_eq!(label.as_deref(), Some("WEI")),
+        other => panic!("expected BarIconButton, got {other:?}"),
+    }
 }

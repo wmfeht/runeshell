@@ -223,19 +223,26 @@ local function refresh_fcitx5(state: KeyboardState)
 end
 
 local function parse_xkbcli_output(stdout: string, target_map: { [string]: string })
+	local in_layouts = false
 	local current_layout: string? = nil
 	for line in string.gmatch(stdout, "[^\r\n]+") do
-		local layout_code = string.match(line, "^%s*%-%s*layout:%s*'?([^'\"%s]+)'?")
-		if layout_code ~= nil and layout_code ~= "" then
-			current_layout = string.upper(string.sub(layout_code, 1, 3))
-		else
-			local desc = string.match(line, "^%s*description:%s*'([^']+)'")
-				or string.match(line, '^%s*description:%s*"([^"]+)"')
-				or string.match(line, "^%s*description:%s*(.+)%s*$")
-			if desc ~= nil and current_layout ~= nil then
-				local key = string.lower(trim(desc))
-				if key ~= "" and target_map[key] == nil then
-					target_map[key] = current_layout
+		local top_section = string.match(line, "^(%a[%w_%-]*):")
+		if top_section ~= nil then
+			in_layouts = (top_section == "layouts")
+			current_layout = nil
+		elseif in_layouts then
+			local layout_code = string.match(line, "^%s*%-%s*layout:%s*['\"]?([^'\"%s]+)['\"]?")
+			if layout_code ~= nil and layout_code ~= "" then
+				current_layout = string.upper(string.sub(layout_code, 1, 3))
+			else
+				local desc = string.match(line, "^%s*description:%s*'([^']+)'")
+					or string.match(line, '^%s*description:%s*"([^"]+)"')
+					or string.match(line, "^%s*description:%s*(.+)%s*$")
+				if desc ~= nil and current_layout ~= nil then
+					local key = string.lower(trim(desc))
+					if key ~= "" and target_map[key] == nil then
+						target_map[key] = current_layout
+					end
 				end
 			end
 		end
@@ -456,8 +463,38 @@ function M.on_event(state: KeyboardState, topic: string, payload: JsonValue)
 		state.active_keymap_override = nil
 		refresh_devices(state)
 	elseif string.sub(topic, 1, 6) == "fcitx5" then
-		if type(payload) == "table" and ((payload :: any).active_im ~= nil or (payload :: any).input_methods ~= nil) then
-			state.fcitx5 = payload :: Fcitx5Snapshot
+		if type(payload) == "table" then
+			local p = payload :: any
+			if type(p.input_methods) == "table" or type(p.groups) == "table" then
+				state.fcitx5 = p :: Fcitx5Snapshot
+			elseif
+				state.fcitx5 ~= nil
+				and (
+					p.available ~= nil
+					or p.active_im ~= nil
+					or p.short_label ~= nil
+					or p.is_ime_active ~= nil
+				)
+			then
+				if p.available ~= nil then
+					state.fcitx5.available = p.available == true
+				end
+				if p.active_im ~= nil then
+					local next_im = tostring(p.active_im)
+					state.fcitx5.active_im = next_im
+					if p.is_ime_active == nil then
+						state.fcitx5.is_ime_active = is_non_keyboard_im(next_im)
+					end
+				end
+				if p.short_label ~= nil then
+					state.fcitx5.short_label = tostring(p.short_label)
+				end
+				if p.is_ime_active ~= nil then
+					state.fcitx5.is_ime_active = p.is_ime_active == true
+				end
+			else
+				refresh_fcitx5(state)
+			end
 		else
 			refresh_fcitx5(state)
 		end
