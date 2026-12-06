@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value, VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, register_shell_module};
+use crate::api::{
+    ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, merge_config, register_shell_module,
+    required_capability_for_topic, to_lua_value,
+};
 use crate::error::LuauError;
 use crate::host_bridge::HostBridge;
 use crate::manifest::{ExtensionManifest, ManifestSource};
@@ -180,6 +183,21 @@ impl<'a> InterruptGuard<'a> {
     fn was_timed_out(&self) -> bool {
         self.timed_out.load(Ordering::Relaxed)
     }
+
+    fn check_timeout(&self, budget: Duration) -> Result<(), (bool, String, String)> {
+        if self.was_timed_out() {
+            Err((
+                true,
+                format!(
+                    "Luau execution exceeded interrupt budget ({}ms)",
+                    budget.as_millis()
+                ),
+                String::new(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Drop for InterruptGuard<'_> {
@@ -328,17 +346,9 @@ impl ExtensionManager {
             self.destroy_extension(&ext_id);
         }
 
-        let mut instance = self.instantiate_extension(manifest, source, dir.to_path_buf());
+        let (mut instance, load_err) =
+            self.instantiate_extension(manifest, source, dir.to_path_buf());
         instance.diagnostics.reloads = previous_reloads;
-
-        let load_err = match &instance.status {
-            ExtensionStatus::Error { message, traceback } => Some(LuauError::Runtime {
-                extension_id: ext_id.clone(),
-                message: message.clone(),
-                traceback: traceback.clone(),
-            }),
-            _ => None,
-        };
 
         self.extensions.insert(ext_id.clone(), instance);
 
@@ -378,17 +388,9 @@ impl ExtensionManager {
             .get(ext_id)
             .map_or(0, |old| old.diagnostics.reloads);
 
-        let mut instance = self.instantiate_extension(manifest, target_source, target_dir);
+        let (mut instance, reload_err) =
+            self.instantiate_extension(manifest, target_source, target_dir);
         instance.diagnostics.reloads = prev_reloads + 1;
-
-        let reload_err = match &instance.status {
-            ExtensionStatus::Error { message, traceback } => Some(LuauError::Runtime {
-                extension_id: ext_id.to_owned(),
-                message: message.clone(),
-                traceback: traceback.clone(),
-            }),
-            _ => None,
-        };
 
         self.extensions.insert(ext_id.to_owned(), instance);
 
@@ -617,13 +619,13 @@ impl ExtensionManager {
             let Some(on_action_fn) = func else {
                 return Ok(());
             };
-            let lua_payload = lua
-                .to_value(&payload)
-                .map_err(|e| split_lua_error(&e, false))?;
+            let lua_payload =
+                to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
             let guard = InterruptGuard::new(lua, budget);
             on_action_fn
                 .call::<()>((state, action_id, lua_payload))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(budget)?;
             Ok(())
         })();
 
@@ -655,8 +657,15 @@ impl ExtensionManager {
         let budget = self.interrupt_budget;
         let mut notified = Vec::new();
 
+        let required_cap = required_capability_for_topic(topic);
+
         for (ext_id, ext) in &mut self.extensions {
             if !matches!(ext.status, ExtensionStatus::Active) {
+                continue;
+            }
+            if let Some(cap) = required_cap
+                && !ext.manifest.has_capability(cap)
+            {
                 continue;
             }
             let subscribed_patterns: Vec<String> = ext
@@ -689,9 +698,8 @@ impl ExtensionManager {
                 let handlers: Table = lua
                     .named_registry_value(TOPIC_HANDLERS_KEY)
                     .map_err(|e| split_lua_error(&e, false))?;
-                let lua_payload = lua
-                    .to_value(&payload)
-                    .map_err(|e| split_lua_error(&e, false))?;
+                let lua_payload =
+                    to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
 
                 let guard = InterruptGuard::new(lua, budget);
 
@@ -708,6 +716,7 @@ impl ExtensionManager {
                             {
                                 cb.call::<()>((lua_payload.clone(), topic, state.clone()))
                                     .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                                guard.check_timeout(budget)?;
                             }
                         }
                     }
@@ -721,6 +730,7 @@ impl ExtensionManager {
                     on_event_fn
                         .call::<()>((state, topic, lua_payload))
                         .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                    guard.check_timeout(budget)?;
                 }
 
                 Ok(())
@@ -768,12 +778,18 @@ impl ExtensionManager {
             .get_mut(&owner_id)
             .ok_or_else(|| LuauError::ExtensionNotFound(owner_id.clone()))?;
 
-        if let ExtensionStatus::Error { message, traceback } = &ext.status {
-            return Err(LuauError::Runtime {
-                extension_id: owner_id,
-                message: message.clone(),
-                traceback: traceback.clone(),
-            });
+        match &ext.status {
+            ExtensionStatus::Disabled => {
+                return Err(LuauError::IpcTargetNotFound(target.to_owned()));
+            }
+            ExtensionStatus::Error { message, traceback } => {
+                return Err(LuauError::Runtime {
+                    extension_id: owner_id,
+                    message: message.clone(),
+                    traceback: traceback.clone(),
+                });
+            }
+            ExtensionStatus::Active => {}
         }
 
         let Some(lua) = ext.lua.as_ref() else {
@@ -791,8 +807,7 @@ impl ExtensionManager {
                 .named_registry_value(IPC_HANDLERS_KEY)
                 .map_err(|e| split_lua_error(&e, false))?;
 
-            let lua_args = lua
-                .to_value(&serde_json::Value::Array(args))
+            let lua_args = to_lua_value(lua, &serde_json::Value::Array(args))
                 .map_err(|e| split_lua_error(&e, false))?;
 
             let guard = InterruptGuard::new(lua, budget);
@@ -812,12 +827,16 @@ impl ExtensionManager {
             } else {
                 Value::Nil
             };
+            guard.check_timeout(budget)?;
 
             if matches!(ret, Value::Nil) {
                 Ok(serde_json::Value::Null)
             } else {
-                lua.from_value(ret)
-                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))
+                let converted = lua
+                    .from_value(ret)
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                guard.check_timeout(budget)?;
+                Ok(converted)
             }
         })();
 
@@ -878,13 +897,12 @@ impl ExtensionManager {
             else {
                 return Ok(());
             };
-            let lua_cfg = lua
-                .to_value(&merged)
-                .map_err(|e| split_lua_error(&e, false))?;
+            let lua_cfg = to_lua_value(lua, &merged).map_err(|e| split_lua_error(&e, false))?;
             let guard = InterruptGuard::new(lua, budget);
             on_cfg_fn
                 .call::<()>((state, lua_cfg))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(budget)?;
             Ok(())
         })();
 
@@ -971,7 +989,7 @@ impl ExtensionManager {
         manifest: ExtensionManifest,
         source: ManifestSource,
         dir: PathBuf,
-    ) -> ExtensionInstance {
+    ) -> (ExtensionInstance, Option<LuauError>) {
         let bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
         let mut instance = ExtensionInstance {
             manifest: manifest.clone(),
@@ -992,6 +1010,7 @@ impl ExtensionManager {
                 &lua,
                 &manifest.id,
                 &manifest.capabilities,
+                &manifest.defaults,
                 self.host.clone(),
                 bindings.clone(),
             )
@@ -1013,11 +1032,38 @@ impl ExtensionManager {
             // Freeze stdlib and host tables before executing untrusted Luau code
             lua.sandbox(true).map_err(|e| split_lua_error(&e, false))?;
 
-            let entry_path = dir.join(&manifest.entry);
-            let script = std::fs::read_to_string(&entry_path).map_err(|io_err| {
+            let canonical_root = std::fs::canonicalize(&dir).map_err(|io_err| {
                 (
                     false,
-                    format!("failed to read {}: {io_err}", entry_path.display()),
+                    format!(
+                        "failed to canonicalize extension dir {}: {io_err}",
+                        dir.display()
+                    ),
+                    String::new(),
+                )
+            })?;
+            let entry_path = dir.join(&manifest.entry);
+            let canonical_entry = std::fs::canonicalize(&entry_path).map_err(|io_err| {
+                (
+                    false,
+                    format!("failed to resolve {}: {io_err}", entry_path.display()),
+                    String::new(),
+                )
+            })?;
+            if !canonical_entry.starts_with(&canonical_root) {
+                return Err((
+                    false,
+                    format!(
+                        "manifest entry '{}' escapes extension directory",
+                        manifest.entry
+                    ),
+                    String::new(),
+                ));
+            }
+            let script = std::fs::read_to_string(&canonical_entry).map_err(|io_err| {
+                (
+                    false,
+                    format!("failed to read {}: {io_err}", canonical_entry.display()),
                     String::new(),
                 )
             })?;
@@ -1029,6 +1075,7 @@ impl ExtensionManager {
                 .set_name(&chunk_name)
                 .eval()
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(self.interrupt_budget)?;
 
             let module = match module_val {
                 Value::Table(t) => t,
@@ -1073,7 +1120,7 @@ impl ExtensionManager {
             init_ctx
                 .set(
                     "config",
-                    lua.to_value(&merged_cfg)
+                    to_lua_value(&lua, &merged_cfg)
                         .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?,
                 )
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
@@ -1085,6 +1132,7 @@ impl ExtensionManager {
                 let res = init_fn
                     .call::<Value>(init_ctx)
                     .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                guard.check_timeout(self.interrupt_budget)?;
                 if matches!(res, Value::Nil) {
                     Value::Table(
                         lua.create_table()
@@ -1106,16 +1154,29 @@ impl ExtensionManager {
             Ok(())
         })();
 
-        match init_res {
+        let load_err = match init_res {
             Ok(()) => {
                 instance.lua = Some(lua);
+                None
             }
-            Err((_, message, traceback)) => {
+            Err((timed_out, message, traceback)) => {
                 record_extension_error(&mut instance, &message, &traceback);
+                if timed_out {
+                    Some(LuauError::InterruptTimeout {
+                        extension_id: instance.manifest.id.clone(),
+                        budget_ms: self.interrupt_budget.as_millis() as u64,
+                    })
+                } else {
+                    Some(LuauError::Runtime {
+                        extension_id: instance.manifest.id.clone(),
+                        message,
+                        traceback,
+                    })
+                }
             }
-        }
+        };
 
-        instance
+        (instance, load_err)
     }
 }
 
@@ -1142,17 +1203,18 @@ fn invoke_render<C: Serialize>(
         return Ok(None);
     };
 
-    let lua_ctx = lua
-        .to_value(ctx)
-        .map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
+    let lua_ctx = to_lua_value(lua, ctx).map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
 
     let guard = InterruptGuard::new(lua, budget);
     let ret: Value = render_fn
         .call::<Value>((state, lua_ctx))
         .map_err(|e| drop_timeout(split_lua_error(&e, guard.was_timed_out())))?;
-    drop(guard);
+    guard.check_timeout(budget).map_err(drop_timeout)?;
 
-    ViewNode::from_lua_optional(lua, ret).map_err(|err| (err.to_string(), String::new()))
+    let lowered =
+        ViewNode::from_lua_optional(lua, ret).map_err(|err| (err.to_string(), String::new()))?;
+    guard.check_timeout(budget).map_err(drop_timeout)?;
+    Ok(lowered)
 }
 
 fn record_extension_error(ext: &mut ExtensionInstance, message: &str, traceback: &str) {
@@ -1182,19 +1244,6 @@ fn split_lua_error(err: &mlua::Error, timed_out: bool) -> (bool, String, String)
 
 fn drop_timeout((_, message, traceback): (bool, String, String)) -> (String, String) {
     (message, traceback)
-}
-
-fn merge_config(
-    defaults: &serde_json::Map<String, serde_json::Value>,
-    overrides: serde_json::Value,
-) -> serde_json::Value {
-    let mut merged = defaults.clone();
-    if let serde_json::Value::Object(map) = overrides {
-        for (k, v) in map {
-            merged.insert(k, v);
-        }
-    }
-    serde_json::Value::Object(merged)
 }
 
 fn topic_matches(pattern: &str, topic: &str) -> bool {
@@ -1256,10 +1305,18 @@ fn register_sandboxed_require(lua: &Lua, ext_root: &Path) -> mlua::Result<Functi
         loaded.set(cache_key.as_str(), Value::Boolean(true))?;
 
         let chunk_name = format!("@{module_name}.luau");
-        let results: MultiValue = lua.load(&source).set_name(&chunk_name).eval()?;
-        let export = results.into_iter().next().unwrap_or(Value::Boolean(true));
-        loaded.set(cache_key.as_str(), export.clone())?;
-        Ok(export)
+        let eval_res: mlua::Result<MultiValue> = lua.load(&source).set_name(&chunk_name).eval();
+        match eval_res {
+            Ok(results) => {
+                let export = results.into_iter().next().unwrap_or(Value::Boolean(true));
+                loaded.set(cache_key.as_str(), export.clone())?;
+                Ok(export)
+            }
+            Err(err) => {
+                let _ = loaded.set(cache_key.as_str(), Value::Nil);
+                Err(err)
+            }
+        }
     })
 }
 
@@ -1275,11 +1332,15 @@ fn resolve_sandboxed_module_path(
     }
 
     // Strip optional leading `./` and optional `.luau` extension
-    let normalized = trimmed
-        .strip_prefix("./")
-        .unwrap_or(trimmed)
+    let without_prefix = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let normalized = without_prefix
         .strip_suffix(".luau")
-        .unwrap_or_else(|| trimmed.strip_prefix("./").unwrap_or(trimmed));
+        .unwrap_or(without_prefix);
+    if normalized.is_empty() {
+        return Err(mlua::Error::RuntimeError(format!(
+            "require('{module_name}') denied: empty module path"
+        )));
+    }
 
     // Reject path traversal attempts up front (both slash-based and dot-based)
     if normalized.starts_with('/')
@@ -1300,12 +1361,19 @@ fn resolve_sandboxed_module_path(
     };
 
     let rel_path = Path::new(&rel_str);
+    let mut has_component = false;
     for component in rel_path.components() {
+        has_component = true;
         if !matches!(component, Component::Normal(_)) {
             return Err(mlua::Error::RuntimeError(format!(
                 "require('{module_name}') denied: invalid path component"
             )));
         }
+    }
+    if !has_component {
+        return Err(mlua::Error::RuntimeError(format!(
+            "require('{module_name}') denied: empty module path"
+        )));
     }
 
     let candidates = [

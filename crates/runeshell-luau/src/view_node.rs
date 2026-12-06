@@ -978,7 +978,7 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
         })?;
 
     let node_path = format!("{path}.{kind}");
-    let props = lower_props(lua, &table, &node_path)?;
+    let props = lower_props(lua, &table, &node_path, kind.as_str())?;
 
     match kind.as_str() {
         "row" => Ok(ViewNode::Row {
@@ -1278,7 +1278,7 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
     }
 }
 
-fn lower_props(lua: &Lua, table: &Table, path: &str) -> Result<NodeProps, LuauError> {
+fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeProps, LuauError> {
     let style_table = match get_raw(table, "style", path)? {
         Value::Table(t) => Some(t),
         Value::Nil => None,
@@ -1290,6 +1290,11 @@ fn lower_props(lua: &Lua, table: &Table, path: &str) -> Result<NodeProps, LuauEr
         }
     };
     let s = style_table.as_ref().unwrap_or(table);
+    let align = if style_table.is_none() && kind == "text" {
+        None
+    } else {
+        lower_opt_align(s, "align", path)?
+    };
 
     let style = NodeStyle {
         width: get_opt_f32(s, "width", path)?,
@@ -1302,7 +1307,7 @@ fn lower_props(lua: &Lua, table: &Table, path: &str) -> Result<NodeProps, LuauEr
         padding: lower_opt_insets(s, "padding", path)?,
         margin: lower_opt_insets(s, "margin", path)?,
         gap: get_opt_f32(s, "gap", path)?,
-        align: lower_opt_align(s, "align", path)?,
+        align,
         justify: lower_opt_justify(s, "justify", path)?,
         clip: get_opt_bool(s, "clip", path)?.unwrap_or(false),
         opacity: get_opt_f32(s, "opacity", path)?,
@@ -1878,7 +1883,7 @@ fn lower_bytes(table: &Table, key: &str, path: &str) -> Result<Vec<u8>, LuauErro
 
 fn get_raw(table: &Table, key: &str, path: &str) -> Result<Value, LuauError> {
     table
-        .get::<Value>(key)
+        .raw_get::<Value>(key)
         .map_err(|e| err(&format!("{path}.{key}"), e.to_string()))
 }
 

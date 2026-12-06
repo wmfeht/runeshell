@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
-use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, MultiValue, SerializeOptions, Table, Value};
+use serde::Serialize;
 
 use crate::error::HostError;
 use crate::host_bridge::{
@@ -25,6 +26,7 @@ pub struct ExtensionBindings {
 struct ApiContext {
     ext_id: Arc<str>,
     capabilities: Arc<HashSet<Capability>>,
+    defaults: Arc<serde_json::Map<String, serde_json::Value>>,
     host: Arc<dyn HostBridge>,
     bindings: Arc<Mutex<ExtensionBindings>>,
 }
@@ -68,8 +70,71 @@ fn host_err(err: HostError) -> mlua::Error {
     mlua::Error::RuntimeError(err.to_string())
 }
 
+/// Serializes a Rust value into a Luau [`Value`], mapping `Option::None` and unit/`null`
+/// to Luau `nil` rather than the truthy `Value::NULL` userdata sentinel.
+pub(crate) fn to_lua_value<T: Serialize + ?Sized>(lua: &Lua, value: &T) -> mlua::Result<Value> {
+    let opts = SerializeOptions::new()
+        .serialize_none_to_null(false)
+        .serialize_unit_to_null(false);
+    lua.to_value_with(value, opts)
+}
+
+/// Merges manifest `defaults` under runtime configuration `overrides`.
+pub(crate) fn merge_config(
+    defaults: &serde_json::Map<String, serde_json::Value>,
+    overrides: serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = defaults.clone();
+    if let serde_json::Value::Object(map) = overrides {
+        for (k, v) in map {
+            merged.insert(k, v);
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
+/// Returns the [`Capability`] required to subscribe to or receive events on `topic`, if any.
+pub(crate) fn required_capability_for_topic(topic: &str) -> Option<Capability> {
+    let matches_ns = |ns: &str| {
+        topic == ns
+            || topic
+                .strip_prefix(ns)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    if matches_ns("hyprland") {
+        Some(Capability::Hyprland)
+    } else if matches_ns("launcher") {
+        Some(Capability::Launcher)
+    } else if matches_ns("hokum") {
+        Some(Capability::Hokum)
+    } else if matches_ns("tray") {
+        Some(Capability::Tray)
+    } else if matches_ns("mpris") {
+        Some(Capability::Mpris)
+    } else if matches_ns("network") {
+        Some(Capability::Network)
+    } else if matches_ns("upower") {
+        Some(Capability::UPower)
+    } else if matches_ns("power_profiles")
+        || matches_ns("power-profiles")
+        || matches_ns("power.profiles")
+    {
+        Some(Capability::PowerProfiles)
+    } else if matches_ns("pipewire") {
+        Some(Capability::PipeWire)
+    } else if matches_ns("idle") {
+        Some(Capability::Idle)
+    } else if matches_ns("fcitx5") {
+        Some(Capability::Fcitx5)
+    } else if matches_ns("fs") {
+        Some(Capability::Fs)
+    } else {
+        None
+    }
+}
+
 fn to_lua_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
-    lua.to_value(value)
+    to_lua_value(lua, value)
 }
 
 fn from_lua_json(lua: &Lua, value: Value) -> mlua::Result<serde_json::Value> {
@@ -95,6 +160,7 @@ pub fn register_shell_module(
     lua: &Lua,
     ext_id: &str,
     capabilities: &[Capability],
+    defaults: &serde_json::Map<String, serde_json::Value>,
     host: Arc<dyn HostBridge>,
     bindings: Arc<Mutex<ExtensionBindings>>,
 ) -> mlua::Result<Table> {
@@ -104,6 +170,7 @@ pub fn register_shell_module(
     let ctx = ApiContext {
         ext_id: Arc::from(ext_id),
         capabilities: Arc::new(capabilities.iter().copied().collect()),
+        defaults: Arc::new(defaults.clone()),
         host,
         bindings,
     };
@@ -116,6 +183,9 @@ pub fn register_shell_module(
         shell.set(
             "on",
             lua.create_function(move |lua, (topic, cb): (String, Option<Function>)| {
+                if let Some(cap) = required_capability_for_topic(&topic) {
+                    c.require_cap(cap, &format!("shell.on({topic})"))?;
+                }
                 c.subscribe(lua, topic, cb)
             })?,
         )?;
@@ -179,7 +249,8 @@ fn build_config_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "get",
             lua.create_function(move |lua, ()| {
                 let val = c.host.config_get(&c.ext_id).map_err(host_err)?;
-                to_lua_json(lua, &val)
+                let merged = merge_config(&c.defaults, val);
+                to_lua_json(lua, &merged)
             })?,
         )?;
     }
@@ -193,7 +264,8 @@ fn build_config_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     .host
                     .config_update_self(&c.ext_id, json_patch)
                     .map_err(host_err)?;
-                to_lua_json(lua, &updated)
+                let merged = merge_config(&c.defaults, updated);
+                to_lua_json(lua, &merged)
             })?,
         )?;
     }
@@ -486,10 +558,18 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(
                 move |lua, (delay_ms, topic, cb): (u64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.after_ms")?;
-                    c.subscribe(lua, topic.clone(), cb)?;
-                    c.host
-                        .timer_schedule(&c.ext_id, TimerSpec::AfterMs { delay_ms, topic })
-                        .map_err(host_err)
+                    let timer_id = c
+                        .host
+                        .timer_schedule(
+                            &c.ext_id,
+                            TimerSpec::AfterMs {
+                                delay_ms,
+                                topic: topic.clone(),
+                            },
+                        )
+                        .map_err(host_err)?;
+                    c.subscribe(lua, topic, cb)?;
+                    Ok(timer_id)
                 },
             )?,
         )?;
@@ -501,10 +581,18 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(
                 move |lua, (interval_ms, topic, cb): (u64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.every_ms")?;
-                    c.subscribe(lua, topic.clone(), cb)?;
-                    c.host
-                        .timer_schedule(&c.ext_id, TimerSpec::EveryMs { interval_ms, topic })
-                        .map_err(host_err)
+                    let timer_id = c
+                        .host
+                        .timer_schedule(
+                            &c.ext_id,
+                            TimerSpec::EveryMs {
+                                interval_ms,
+                                topic: topic.clone(),
+                            },
+                        )
+                        .map_err(host_err)?;
+                    c.subscribe(lua, topic, cb)?;
+                    Ok(timer_id)
                 },
             )?,
         )?;
@@ -517,16 +605,18 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 move |lua, (step_ms, topic, cb): (u64, Option<String>, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.wall_clock")?;
                     let resolved_topic = topic.unwrap_or_else(|| "timer.wall_clock".to_owned());
-                    c.subscribe(lua, resolved_topic.clone(), cb)?;
-                    c.host
+                    let timer_id = c
+                        .host
                         .timer_schedule(
                             &c.ext_id,
                             TimerSpec::WallClock {
                                 step_ms,
-                                topic: resolved_topic,
+                                topic: resolved_topic.clone(),
                             },
                         )
-                        .map_err(host_err)
+                        .map_err(host_err)?;
+                    c.subscribe(lua, resolved_topic, cb)?;
+                    Ok(timer_id)
                 },
             )?,
         )?;
@@ -598,10 +688,12 @@ fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 move |lua, (path, topic, cb): (String, Option<String>, Option<Function>)| {
                     c.require_cap(Capability::Fs, "shell.fs.watch")?;
                     let resolved_topic = topic.unwrap_or_else(|| format!("fs.changed:{path}"));
-                    c.subscribe(lua, resolved_topic.clone(), cb)?;
-                    c.host
+                    let watch_id = c
+                        .host
                         .fs_watch(&c.ext_id, &path, &resolved_topic)
-                        .map_err(host_err)
+                        .map_err(host_err)?;
+                    c.subscribe(lua, resolved_topic, cb)?;
+                    Ok(watch_id)
                 },
             )?,
         )?;
@@ -613,7 +705,7 @@ fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(move |lua, ()| {
                 c.require_cap(Capability::Fs, "shell.fs.xdg_paths")?;
                 let paths = c.host.xdg_paths().map_err(host_err)?;
-                lua.to_value(&paths)
+                to_lua_value(lua, &paths)
             })?,
         )?;
     }
@@ -685,6 +777,7 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                             }
                         }
                         Value::Table(tbl) => {
+                            let fallback_opts = opts_opt.as_ref().or(args_opt.as_ref());
                             let (program, args) = if let Some(p) = tbl.get::<Option<String>>("program")? {
                                 (p, extract_string_list(tbl.get::<Option<Table>>("args")?)?)
                             } else {
@@ -696,13 +789,41 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                                 };
                                 (first.clone(), rest.to_vec())
                             };
+                            let stdin = match tbl.get::<Option<String>>("stdin")? {
+                                Some(v) => Some(v),
+                                None => fallback_opts
+                                    .map(|o| o.get::<Option<String>>("stdin"))
+                                    .transpose()?
+                                    .flatten(),
+                            };
+                            let timeout_ms = match tbl.get::<Option<u64>>("timeout_ms")? {
+                                Some(v) => Some(v),
+                                None => fallback_opts
+                                    .map(|o| o.get::<Option<u64>>("timeout_ms"))
+                                    .transpose()?
+                                    .flatten(),
+                            };
+                            let cwd = match tbl.get::<Option<String>>("cwd")? {
+                                Some(v) => Some(v),
+                                None => fallback_opts
+                                    .map(|o| o.get::<Option<String>>("cwd"))
+                                    .transpose()?
+                                    .flatten(),
+                            };
+                            let env_tbl = match tbl.get::<Option<Table>>("env")? {
+                                Some(t) => Some(t),
+                                None => fallback_opts
+                                    .map(|o| o.get::<Option<Table>>("env"))
+                                    .transpose()?
+                                    .flatten(),
+                            };
                             ProcessRunRequest {
                                 program,
                                 args,
-                                stdin: tbl.get("stdin")?,
-                                timeout_ms: tbl.get("timeout_ms")?,
-                                cwd: tbl.get("cwd")?,
-                                env: extract_env_map(tbl.get("env")?)?,
+                                stdin,
+                                timeout_ms,
+                                cwd,
+                                env: extract_env_map(env_tbl)?,
                             }
                         }
                         other => {
@@ -713,7 +834,7 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         }
                     };
                     let out = c.host.process_run(&c.ext_id, req).map_err(host_err)?;
-                    lua.to_value(&out)
+                    to_lua_value(lua, &out)
                 },
             )?,
         )?;
@@ -753,6 +874,7 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         }
                     }
                     Value::Table(tbl) => {
+                        let fallback_opts = opts_opt.as_ref().or(args_opt.as_ref());
                         let (program, args) =
                             if let Some(p) = tbl.get::<Option<String>>("program")? {
                                 (p, extract_string_list(tbl.get::<Option<Table>>("args")?)?)
@@ -765,16 +887,42 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                                 };
                                 (first.clone(), rest.to_vec())
                             };
-                        let detached = tbl
-                            .get::<Option<bool>>("detached")?
-                            .unwrap_or(detached_default);
+                        let detached = match tbl.get::<Option<bool>>("detached")? {
+                            Some(v) => v,
+                            None => fallback_opts
+                                .map(|o| o.get::<Option<bool>>("detached"))
+                                .transpose()?
+                                .flatten()
+                                .unwrap_or(detached_default),
+                        };
+                        let cwd = match tbl.get::<Option<String>>("cwd")? {
+                            Some(v) => Some(v),
+                            None => fallback_opts
+                                .map(|o| o.get::<Option<String>>("cwd"))
+                                .transpose()?
+                                .flatten(),
+                        };
+                        let env_tbl = match tbl.get::<Option<Table>>("env")? {
+                            Some(t) => Some(t),
+                            None => fallback_opts
+                                .map(|o| o.get::<Option<Table>>("env"))
+                                .transpose()?
+                                .flatten(),
+                        };
+                        let line_topic = match tbl.get::<Option<String>>("topic")? {
+                            Some(v) => Some(v),
+                            None => fallback_opts
+                                .map(|o| o.get::<Option<String>>("topic"))
+                                .transpose()?
+                                .flatten(),
+                        };
                         ProcessSpawnRequest {
                             program,
                             args,
                             detached,
-                            cwd: tbl.get("cwd")?,
-                            env: extract_env_map(tbl.get("env")?)?,
-                            line_topic: tbl.get("topic")?,
+                            cwd,
+                            env: extract_env_map(env_tbl)?,
+                            line_topic,
                         }
                     }
                     other => {
@@ -784,10 +932,12 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         )));
                     }
                 };
-                if let Some(topic) = req.line_topic.clone() {
+                let subscribe_topic = req.line_topic.clone();
+                let pid = c.host.process_spawn(&c.ext_id, req).map_err(host_err)?;
+                if let Some(topic) = subscribe_topic {
                     c.subscribe(lua, topic, None)?;
                 }
-                c.host.process_spawn(&c.ext_id, req).map_err(host_err)
+                Ok(pid)
             },
         )
     };
@@ -810,16 +960,17 @@ fn build_process_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     Option<Function>,
                 )| {
                     c.require_cap(Capability::Process, "shell.process.watch_lines")?;
-                    c.subscribe(lua, topic.clone(), cb)?;
                     let req = ProcessSpawnRequest {
                         program,
                         args: extract_string_list(args)?,
                         detached: false,
                         cwd: None,
                         env: BTreeMap::new(),
-                        line_topic: Some(topic),
+                        line_topic: Some(topic.clone()),
                     };
-                    c.host.process_spawn(&c.ext_id, req).map_err(host_err)
+                    let pid = c.host.process_spawn(&c.ext_id, req).map_err(host_err)?;
+                    c.subscribe(lua, topic, cb)?;
+                    Ok(pid)
                 },
             )?,
         )?;
@@ -857,7 +1008,7 @@ fn build_http_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                         },
                     )
                     .map_err(host_err)?;
-                lua.to_value(&resp)
+                to_lua_value(lua, &resp)
             })?,
         )?;
     }

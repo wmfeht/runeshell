@@ -367,31 +367,66 @@ fn validate_schema_fields(
         }
 
         match &field.kind {
-            SettingFieldKind::Int {
-                min: Some(min),
-                max: Some(max),
-                ..
-            } if min > max => {
-                return Err(LuauError::ManifestValidation {
-                    extension_id: extension_id.to_owned(),
-                    message: format!(
-                        "settings_schema field '{}' has min ({min}) > max ({max})",
-                        field.key
-                    ),
-                });
+            SettingFieldKind::Int { min, max, step, .. } => {
+                if let (Some(min_val), Some(max_val)) = (min, max)
+                    && min_val > max_val
+                {
+                    return Err(LuauError::ManifestValidation {
+                        extension_id: extension_id.to_owned(),
+                        message: format!(
+                            "settings_schema field '{}' has min ({min_val}) > max ({max_val})",
+                            field.key
+                        ),
+                    });
+                }
+                if let Some(step_val) = step
+                    && *step_val <= 0
+                {
+                    return Err(LuauError::ManifestValidation {
+                        extension_id: extension_id.to_owned(),
+                        message: format!(
+                            "settings_schema field '{}' has non-positive step ({step_val})",
+                            field.key
+                        ),
+                    });
+                }
             }
-            SettingFieldKind::Float {
-                min: Some(min),
-                max: Some(max),
-                ..
-            } if min > max => {
-                return Err(LuauError::ManifestValidation {
-                    extension_id: extension_id.to_owned(),
-                    message: format!(
-                        "settings_schema field '{}' has min ({min}) > max ({max})",
-                        field.key
-                    ),
-                });
+            SettingFieldKind::Float { min, max, step, .. } => {
+                for (name, val) in [("min", min), ("max", max), ("step", step)] {
+                    if let Some(v) = val
+                        && !v.is_finite()
+                    {
+                        return Err(LuauError::ManifestValidation {
+                            extension_id: extension_id.to_owned(),
+                            message: format!(
+                                "settings_schema field '{}' has non-finite {name} ({v})",
+                                field.key
+                            ),
+                        });
+                    }
+                }
+                if let (Some(min_val), Some(max_val)) = (min, max)
+                    && min_val > max_val
+                {
+                    return Err(LuauError::ManifestValidation {
+                        extension_id: extension_id.to_owned(),
+                        message: format!(
+                            "settings_schema field '{}' has min ({min_val}) > max ({max_val})",
+                            field.key
+                        ),
+                    });
+                }
+                if let Some(step_val) = step
+                    && *step_val <= 0.0
+                {
+                    return Err(LuauError::ManifestValidation {
+                        extension_id: extension_id.to_owned(),
+                        message: format!(
+                            "settings_schema field '{}' has non-positive step ({step_val})",
+                            field.key
+                        ),
+                    });
+                }
             }
             SettingFieldKind::Enum { options } if options.is_empty() => {
                 return Err(LuauError::ManifestValidation {

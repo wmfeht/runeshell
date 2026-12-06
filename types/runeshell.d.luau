@@ -37,7 +37,7 @@ export type BarSlotKind = "icon" | "status"
 export type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "pill"
 export type OverlayInputMode = "none" | "regions" | "all"
 
-export type NodeStyle = {
+export type NodeStyleBase = {
 	width: number?,
 	height: number?,
 	min_width: number?,
@@ -48,7 +48,6 @@ export type NodeStyle = {
 	padding: EdgeInsets?,
 	margin: EdgeInsets?,
 	gap: number?,
-	align: Align?,
 	justify: Justify?,
 	clip: boolean?,
 	opacity: number?,
@@ -64,6 +63,10 @@ export type NodeStyle = {
 	wrap: boolean?,
 	ellipsize: boolean?,
 	z_index: number?,
+}
+
+export type NodeStyle = NodeStyleBase & {
+	align: Align?,
 }
 
 export type EventProps = {
@@ -226,7 +229,7 @@ export type BarIconButtonProps = NodeStyle & EventProps & {
 	label: string?,
 }
 
-export type TextProps = NodeStyle & EventProps & {
+export type TextProps = NodeStyleBase & EventProps & {
 	text: string?,
 	align: TextAlign?,
 }

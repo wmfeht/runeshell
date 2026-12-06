@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use runeshell_luau::{
-    ActionRef, BarSlotKind, CanvasOp, CanvasPoint, Capability, EnumOption, ExtensionKind,
+    ActionRef, Align, BarSlotKind, CanvasOp, CanvasPoint, Capability, EnumOption, ExtensionKind,
     ExtensionManager, ExtensionManifest, ExtensionStatus, ExtensionWatcher, HostBridge, HostError,
     HostResult, HttpRequest, HttpResponse, LuauError, ManifestSource, MonitorCtx, NoopHostBridge,
-    OverlayCtx, OverlayInputMode, PanelCtx, ProcessRunOutput, ProcessRunRequest, ServiceDomain,
-    SettingFieldKind, TimerSpec, UiCommand, ViewNode, XdgPaths,
+    OverlayCtx, OverlayInputMode, PanelCtx, ProcessRunOutput, ProcessRunRequest,
+    ProcessSpawnRequest, ServiceDomain, SettingFieldKind, TextAlign, TimerSpec, UiCommand,
+    ViewNode, XdgPaths,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -27,6 +28,8 @@ struct MockState {
     tcp_sent: Vec<(String, Vec<u8>)>,
     tcp_reply_queue: Vec<Vec<u8>>,
     service_calls: Vec<(String, ServiceDomain, String, serde_json::Value)>,
+    process_runs: Vec<ProcessRunRequest>,
+    process_spawns: Vec<ProcessSpawnRequest>,
 }
 
 #[derive(Default)]
@@ -69,6 +72,20 @@ impl MockHostBridge {
         self.state
             .lock()
             .map(|s| s.service_calls.clone())
+            .unwrap_or_default()
+    }
+
+    fn process_runs(&self) -> Vec<ProcessRunRequest> {
+        self.state
+            .lock()
+            .map(|s| s.process_runs.clone())
+            .unwrap_or_default()
+    }
+
+    fn process_spawns(&self) -> Vec<ProcessSpawnRequest> {
+        self.state
+            .lock()
+            .map(|s| s.process_spawns.clone())
             .unwrap_or_default()
     }
 }
@@ -204,12 +221,23 @@ impl HostBridge for MockHostBridge {
         _ext_id: &str,
         request: ProcessRunRequest,
     ) -> HostResult<ProcessRunOutput> {
+        let stdout = format!("ran {} {:?}", request.program, request.args);
+        if let Ok(mut s) = self.state.lock() {
+            s.process_runs.push(request);
+        }
         Ok(ProcessRunOutput {
             exit_code: 0,
-            stdout: format!("ran {} {:?}", request.program, request.args),
+            stdout,
             stderr: String::new(),
             timed_out: false,
         })
+    }
+
+    fn process_spawn(&self, _ext_id: &str, request: ProcessSpawnRequest) -> HostResult<u32> {
+        if let Ok(mut s) = self.state.lock() {
+            s.process_spawns.push(request);
+        }
+        Ok(4242)
     }
 
     fn http_get(&self, _ext_id: &str, request: HttpRequest) -> HostResult<HttpResponse> {
@@ -1673,4 +1701,708 @@ return M
             ServiceDomain::Fcitx5,
         ]
     );
+}
+
+// ============================================================================
+// 12. Review Hardening Regression Tests
+// ============================================================================
+
+#[test]
+fn lowering_uses_raw_get_and_ignores_metatable_index_traps() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "meta_trap",
+        r#"
+id = "test.meta_trap"
+name = "Meta Trap"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+
+function M.render_bar(_state, _ctx)
+    local t = { __node = "text", text = "safe-raw" }
+    setmetatable(t, {
+        __index = function()
+            while true do end
+        end,
+    })
+    return t
+end
+
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    )
+    .with_interrupt_budget(Duration::from_millis(50));
+    assert!(mgr.discover_and_load().is_empty());
+
+    let started = Instant::now();
+    match mgr.render_bar("test.meta_trap", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "safe-raw"),
+        other => panic!("expected Text('safe-raw'), got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "raw_get lowering must not trigger __index"
+    );
+}
+
+#[test]
+fn none_and_json_null_serialize_to_luau_nil() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "nulls",
+        r#"
+id = "test.nulls"
+name = "Nulls"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+capabilities = ["fs"]
+"#,
+        r#"
+local M = {}
+
+function M.init(ctx)
+    local xdg = shell.fs.xdg_paths()
+    return {
+        cfg_null_is_nil = (ctx.config.missing == nil) and (not ctx.config.missing),
+        runtime_dir_is_nil = (xdg.runtime_dir == nil) and (not xdg.runtime_dir),
+        action_null_is_nil = false,
+    }
+end
+
+function M.on_action(state, _action_id, payload)
+    state.action_null_is_nil = (payload == nil) and (not payload)
+end
+
+function M.render_panel(state, panel_ctx)
+    local panel_id_is_nil = (panel_ctx.panel_id == nil) and (not panel_ctx.panel_id)
+    return ui.text(string.format(
+        "%s:%s:%s:%s",
+        tostring(state.cfg_null_is_nil),
+        tostring(state.runtime_dir_is_nil),
+        tostring(state.action_null_is_nil),
+        tostring(panel_id_is_nil)
+    ))
+end
+
+return M
+"#,
+    );
+
+    let host = MockHostBridge::new();
+    host.set_config("test.nulls", json!({ "missing": null }));
+
+    // Use a bridge whose xdg_paths().runtime_dir is None
+    struct NoneRuntimeBridge {
+        inner: Arc<MockHostBridge>,
+    }
+    impl HostBridge for NoneRuntimeBridge {
+        fn config_get(&self, ext_id: &str) -> HostResult<serde_json::Value> {
+            self.inner.config_get(ext_id)
+        }
+        fn xdg_paths(&self) -> HostResult<XdgPaths> {
+            Ok(XdgPaths {
+                runtime_dir: None,
+                ..XdgPaths::default()
+            })
+        }
+    }
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoneRuntimeBridge { inner: host }),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    mgr.on_action("test.nulls", "check", json!(null))
+        .expect("on_action check");
+
+    match mgr.render_panel("test.nulls", &PanelCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "true:true:true:true"),
+        other => panic!("expected all-true Text, got {other:?}"),
+    }
+}
+
+#[test]
+fn ui_text_supports_left_right_align_and_nested_style_align() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "text_align",
+        r#"
+id = "test.text_align"
+name = "Text Align"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+
+function M.render_bar(_state, _ctx)
+    return ui.row({}, {
+        ui.text("left-txt", { align = "left" }),
+        ui.text("right-txt", { align = "right" }),
+        ui.text("nested-txt", { align = "right", style = { align = "end" } }),
+    })
+end
+
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    match mgr.render_bar("test.text_align", &MonitorCtx::default()) {
+        Some(ViewNode::Row { children, .. }) => {
+            assert_eq!(children.len(), 3);
+            match &children[0] {
+                ViewNode::Text { text, align, props } => {
+                    assert_eq!(text, "left-txt");
+                    assert_eq!(*align, TextAlign::Left);
+                    assert_eq!(props.style.align, None);
+                }
+                other => panic!("unexpected child[0]: {other:?}"),
+            }
+            match &children[1] {
+                ViewNode::Text { text, align, props } => {
+                    assert_eq!(text, "right-txt");
+                    assert_eq!(*align, TextAlign::Right);
+                    assert_eq!(props.style.align, None);
+                }
+                other => panic!("unexpected child[1]: {other:?}"),
+            }
+            match &children[2] {
+                ViewNode::Text { text, align, props } => {
+                    assert_eq!(text, "nested-txt");
+                    assert_eq!(*align, TextAlign::Right);
+                    assert_eq!(props.style.align, Some(Align::End));
+                }
+                other => panic!("unexpected child[2]: {other:?}"),
+            }
+        }
+        other => panic!("expected Row, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_blocked_for_manifest_entry_and_require() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tmpdir");
+    let outside_entry = tmp.path().join("outside_entry.luau");
+    let outside_mod = tmp.path().join("outside_mod.luau");
+    std::fs::write(
+        &outside_entry,
+        "return { render_bar = function() return ui.text('escaped-entry') end }",
+    )
+    .expect("write outside_entry");
+    std::fs::write(&outside_mod, "return { leaked = true }").expect("write outside_mod");
+
+    // Case A: manifest.entry is a symlink pointing outside the extension dir
+    let entry_ext = tmp.path().join("sym_entry");
+    std::fs::create_dir_all(&entry_ext).expect("create sym_entry");
+    std::fs::write(
+        entry_ext.join("manifest.toml"),
+        r#"
+id = "test.sym_entry"
+name = "Symlink Entry"
+version = "0.1.0"
+entry = "linked.luau"
+kinds = ["bar-widget"]
+"#,
+    )
+    .expect("write manifest");
+    symlink(&outside_entry, entry_ext.join("linked.luau")).expect("create entry symlink");
+
+    let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+    let err = mgr
+        .load_extension_dir(&entry_ext, ManifestSource::User)
+        .expect_err("symlinked manifest.entry escaping dir must fail");
+    assert!(
+        err.to_string().contains("escapes extension directory"),
+        "unexpected error: {err}"
+    );
+
+    // Case B: require() targets a symlink pointing outside the extension dir
+    let req_ext = tmp.path().join("sym_req");
+    std::fs::create_dir_all(&req_ext).expect("create sym_req");
+    std::fs::write(
+        req_ext.join("manifest.toml"),
+        r#"
+id = "test.sym_req"
+name = "Symlink Require"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+    )
+    .expect("write manifest");
+    symlink(&outside_mod, req_ext.join("escape.luau")).expect("create require symlink");
+    std::fs::write(
+        req_ext.join("init.luau"),
+        r#"
+local M = {}
+function M.on_action()
+    require("escape")
+end
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    mgr.load_extension_dir(&req_ext, ManifestSource::User)
+        .expect("load sym_req");
+    let req_err = mgr
+        .on_action("test.sym_req", "go", json!(null))
+        .expect_err("symlinked require escaping dir must fail");
+    assert!(
+        req_err.to_string().contains("escapes extension directory"),
+        "unexpected error: {req_err}"
+    );
+}
+
+#[test]
+fn shell_on_and_wildcard_on_event_enforce_topic_capabilities() {
+    let tmp = TempDir::new().expect("tmpdir");
+
+    // Extension without hyprland or fs capabilities subscribing to "*"
+    write_ext(
+        tmp.path(),
+        "wildcard",
+        r#"
+id = "test.wildcard"
+name = "Wildcard"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = []
+"#,
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    local state = { topics = {} }
+    shell.on("*", function(_payload, topic)
+        table.insert(state.topics, topic)
+    end)
+    return state
+end
+
+function M.on_action(_state, action_id, _payload)
+    if action_id == "sub_hypr" then
+        shell.on("hyprland.workspaces")
+    elseif action_id == "sub_fs" then
+        shell.on("fs.changed:/tmp/secret")
+    end
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(table.concat(state.topics, ","))
+end
+
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    // Wildcard subscriber must NOT receive capability-protected topics
+    assert!(
+        mgr.on_event("hyprland.workspaces", json!({ "id": 1 }))
+            .is_empty()
+    );
+    assert!(
+        mgr.on_event("fs.changed:/tmp/secret", json!({ "path": "/tmp/secret" }))
+            .is_empty()
+    );
+
+    // Non-protected core topic IS delivered
+    assert_eq!(
+        mgr.on_event("theme.changed", json!({})),
+        vec!["test.wildcard".to_owned()]
+    );
+    match mgr.render_bar("test.wildcard", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "theme.changed"),
+        other => panic!("unexpected node: {other:?}"),
+    }
+
+    // Direct shell.on() on protected namespaces without capability fails cleanly
+    for (action, cap) in [("sub_hypr", "hyprland"), ("sub_fs", "fs")] {
+        let mut mgr2 = ExtensionManager::with_dirs(
+            Arc::new(NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr2.discover_and_load().is_empty());
+        let err = mgr2
+            .on_action("test.wildcard", action, json!(null))
+            .expect_err("protected topic subscription without cap must fail");
+        assert!(
+            err.to_string().contains("missing required capability")
+                && err.to_string().contains(cap),
+            "expected cap error for {cap}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn pcall_swallowed_infinite_loop_still_aborts_with_interrupt_timeout() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "pcall_looper",
+        r#"
+id = "test.pcall_looper"
+name = "Pcall Looper"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+
+function M.on_action(_state, _action_id, _payload)
+    pcall(function()
+        while true do end
+    end)
+end
+
+function M.render_bar(_state, _ctx)
+    pcall(function()
+        while true do end
+    end)
+    return ui.text("should-never-succeed")
+end
+
+return M
+"#,
+    );
+
+    // Test 1: pcall inside on_action
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    )
+    .with_interrupt_budget(Duration::from_millis(40));
+    assert!(mgr.discover_and_load().is_empty());
+
+    let err = mgr
+        .on_action("test.pcall_looper", "spin", json!(null))
+        .expect_err("pcall-swallowed timeout in on_action must fail");
+    assert!(
+        matches!(err, LuauError::InterruptTimeout { budget_ms: 40, .. }),
+        "expected InterruptTimeout, got {err:?}"
+    );
+    assert!(matches!(
+        mgr.extension_status("test.pcall_looper"),
+        Some(ExtensionStatus::Error { .. })
+    ));
+
+    // Test 2: pcall inside render_bar
+    let mut mgr2 = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    )
+    .with_interrupt_budget(Duration::from_millis(40));
+    assert!(mgr2.discover_and_load().is_empty());
+    let badge = mgr2
+        .render_bar("test.pcall_looper", &MonitorCtx::default())
+        .expect("error badge");
+    assert!(matches!(
+        badge,
+        ViewNode::BarIconButton {
+            color: Some(ref c),
+            ..
+        } if c == "urgent"
+    ));
+    assert!(matches!(
+        mgr2.extension_status("test.pcall_looper"),
+        Some(ExtensionStatus::Error { .. })
+    ));
+}
+
+#[test]
+fn require_cleans_cache_on_error_and_rejects_empty_normalized_paths() {
+    let tmp = TempDir::new().expect("tmpdir");
+    let ext_dir = tmp.path().join("req_edge");
+    std::fs::create_dir_all(&ext_dir).expect("create req_edge");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.req_edge"
+name = "Require Edge"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(ext_dir.join("flaky.luau"), "error('flaky load failed')")
+        .expect("write flaky.luau");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+
+function M.render_bar(_state, _ctx)
+    local ok1 = pcall(require, "flaky")
+    local ok2 = pcall(require, "flaky")
+    local ok_dot_slash = pcall(require, "./")
+    local ok_ext_only = pcall(require, ".luau")
+    local ok_dot_ext = pcall(require, "./.luau")
+    return ui.text(string.format(
+        "%s:%s:%s:%s:%s",
+        tostring(ok1),
+        tostring(ok2),
+        tostring(ok_dot_slash),
+        tostring(ok_ext_only),
+        tostring(ok_dot_ext)
+    ))
+end
+
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+    mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+        .expect("load req_edge");
+
+    match mgr.render_bar("test.req_edge", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "false:false:false:false:false"),
+        other => panic!("expected all-false Text, got {other:?}"),
+    }
+}
+
+#[test]
+fn on_ipc_respects_disabled_status() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "ipc_disable",
+        r#"
+id = "test.ipc_disable"
+name = "IPC Disable"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["ipc"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx)
+    local state = { calls = 0 }
+    shell.ipc.register("demo.ipc", function(action)
+        state.calls += 1
+        return { action = action, calls = state.calls }
+    end)
+    return state
+end
+return M
+"#,
+    );
+
+    let host = MockHostBridge::new();
+    let mut mgr = ExtensionManager::with_dirs(host, Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+
+    assert_eq!(
+        mgr.on_ipc("demo.ipc", "ping", vec![]).expect("active ipc"),
+        json!({ "action": "ping", "calls": 1 })
+    );
+
+    mgr.set_enabled("test.ipc_disable", false)
+        .expect("disable extension");
+    assert!(matches!(
+        mgr.on_ipc("demo.ipc", "ping", vec![]),
+        Err(LuauError::IpcTargetNotFound(_))
+    ));
+
+    // Re-enabling proves the disabled call never incremented state.calls
+    mgr.set_enabled("test.ipc_disable", true)
+        .expect("re-enable extension");
+    assert_eq!(
+        mgr.on_ipc("demo.ipc", "ping", vec![])
+            .expect("re-enabled ipc"),
+        json!({ "action": "ping", "calls": 2 })
+    );
+}
+
+#[test]
+fn config_get_merges_defaults_and_failed_host_calls_do_not_subscribe() {
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "cfg_sub",
+        r#"
+id = "test.cfg_sub"
+name = "Config & Sub"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["timer", "fs"]
+[defaults]
+format = "HH:mm"
+showSeconds = false
+"#,
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    local cfg = shell.config.get()
+    -- Under NoopHostBridge these fail; neither should leave a dangling subscription
+    pcall(function()
+        shell.timer.every_ms(1000, "dangling.timer")
+    end)
+    pcall(function()
+        shell.fs.watch("/tmp/nope", "dangling.fs")
+    end)
+    return {
+        format = cfg.format,
+        showSeconds = cfg.showSeconds,
+    }
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(state.format .. ":" .. tostring(state.showSeconds))
+end
+
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    match mgr.render_bar("test.cfg_sub", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "HH:mm:false"),
+        other => panic!("unexpected node: {other:?}"),
+    }
+
+    // Neither failed registration should have left a subscription behind
+    assert!(mgr.on_event("dangling.timer", json!({})).is_empty());
+    assert!(mgr.on_event("dangling.fs", json!({})).is_empty());
+}
+
+#[test]
+fn manifest_rejects_non_positive_step_and_non_finite_float_and_process_honors_argv_opts() {
+    let bad_int_step = r#"
+id = "bad.int_step"
+name = "Bad Step"
+version = "0.1.0"
+[[settings_schema]]
+key = "n"
+label = "N"
+type = "int"
+step = 0
+"#;
+    assert!(matches!(
+        ExtensionManifest::from_toml_str(bad_int_step, Path::new("manifest.toml")),
+        Err(LuauError::ManifestValidation { .. })
+    ));
+
+    let bad_float_nan = r#"
+id = "bad.float_nan"
+name = "Bad Float"
+version = "0.1.0"
+[[settings_schema]]
+key = "f"
+label = "F"
+type = "float"
+min = nan
+"#;
+    assert!(matches!(
+        ExtensionManifest::from_toml_str(bad_float_nan, Path::new("manifest.toml")),
+        Err(LuauError::ManifestValidation { .. })
+    ));
+
+    let bad_float_step = r#"
+id = "bad.float_step"
+name = "Bad Float Step"
+version = "0.1.0"
+[[settings_schema]]
+key = "f"
+label = "F"
+type = "float"
+step = -0.5
+"#;
+    assert!(matches!(
+        ExtensionManifest::from_toml_str(bad_float_step, Path::new("manifest.toml")),
+        Err(LuauError::ManifestValidation { .. })
+    ));
+
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "proc_opts",
+        r#"
+id = "test.proc_opts"
+name = "Process Opts"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["process"]
+"#,
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    -- 2-arg argv array + opts table
+    shell.process.run({ "echo", "hello" }, { stdin = "in1", timeout_ms = 250, cwd = "/tmp" })
+    -- 3-arg argv array + nil + opts table
+    shell.process.run({ "cat", "-" }, nil, { stdin = "in2", timeout_ms = 500 })
+    -- spawn_detached with argv array + opts
+    shell.process.spawn_detached({ "openrgb", "--server" }, { cwd = "/var/tmp", topic = "rgb.lines" })
+    return {}
+end
+
+return M
+"#,
+    );
+
+    let host = MockHostBridge::new();
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+
+    let runs = host.process_runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].program, "echo");
+    assert_eq!(runs[0].args, vec!["hello".to_owned()]);
+    assert_eq!(runs[0].stdin.as_deref(), Some("in1"));
+    assert_eq!(runs[0].timeout_ms, Some(250));
+    assert_eq!(runs[0].cwd.as_deref(), Some("/tmp"));
+
+    assert_eq!(runs[1].program, "cat");
+    assert_eq!(runs[1].stdin.as_deref(), Some("in2"));
+    assert_eq!(runs[1].timeout_ms, Some(500));
+
+    let spawns = host.process_spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].program, "openrgb");
+    assert_eq!(spawns[0].args, vec!["--server".to_owned()]);
+    assert!(spawns[0].detached);
+    assert_eq!(spawns[0].cwd.as_deref(), Some("/var/tmp"));
+    assert_eq!(spawns[0].line_topic.as_deref(), Some("rgb.lines"));
 }
