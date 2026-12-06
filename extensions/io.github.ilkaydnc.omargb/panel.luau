@@ -158,7 +158,7 @@ local function renderDeviceRow(
 				label = "Mode",
 				selected = tostring(dev.activeMode),
 				options = model.modeOptions(dev),
-				on_change = ui.action("set_mode", { index = rowIndex }),
+				on_change = ui.action("set_mode", { device_index = rowIndex }),
 			})
 		)
 

@@ -342,11 +342,14 @@ function M.trimEntries(entries: { KeyEntry }, maxCount: number): { KeyEntry }
 	return entries
 end
 
+function M.anchorY(state: any, screenHeight: number): number
+	local isTopPreset = string.find(state.config.position, "top", 1, true) ~= nil
+	local baseY = if isTopPreset then state.config.margin else (screenHeight - state.config.margin)
+	return baseY + state.config.offsetY
+end
+
 function M.isTopHalf(state: any, screenHeight: number): boolean
-	if state.config.offsetY ~= 0 then
-		return state.config.offsetY < (screenHeight / 2)
-	end
-	return string.find(state.config.position, "top", 1, true) ~= nil
+	return M.anchorY(state, screenHeight) < (screenHeight / 2)
 end
 
 function M.displayModel(entries: { KeyEntry }, stackDown: boolean): { DisplayRow }
@@ -433,10 +436,16 @@ function M.applyKeys(
 		state.last_active_ms = nowMs
 	else
 		if #entries > 0 and entries[1].released_at_ms == 0 then
-			entries[1] = {
-				keys = entries[1].keys,
-				released_at_ms = nowMs,
-			}
+			local completed = cloneStrings(entries[1].keys)
+			if combo.isModifierOnly(completed) then
+				table.remove(entries, 1)
+			else
+				entries[1] = {
+					keys = entries[1].keys,
+					released_at_ms = nowMs,
+				}
+				outcome = combo.press(state.combo, state.config.comboMode, completed)
+			end
 		end
 		table.insert(entries, 1, {
 			keys = nextKeys,
@@ -506,7 +515,8 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	end
 
 	local screenH = if overlayCtx.height > 0 then overlayCtx.height else 1080
-	local topHalf = M.isTopHalf(state, screenH)
+	local anchorY = M.anchorY(state, screenH)
+	local topHalf = anchorY < (screenH / 2)
 	local rows = M.displayModel(state.entries, topHalf)
 
 	local rowNodes: { ViewNode } = {}
@@ -631,12 +641,8 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	end
 
 	local marginPx = state.config.margin
-	local padTop = if topHalf
-		then math.max(0, marginPx + state.config.offsetY + state.combo.shake_y)
-		else 0
-	local padBottom = if not topHalf
-		then math.max(0, marginPx - state.config.offsetY - state.combo.shake_y)
-		else 0
+	local padTop = if topHalf then math.max(0, anchorY + state.combo.shake_y) else 0
+	local padBottom = if not topHalf then math.max(0, (screenH - anchorY) - state.combo.shake_y) else 0
 	local padLeft = math.max(0, marginPx + state.config.offsetX + state.combo.shake_x)
 	local padRight = math.max(0, marginPx - state.config.offsetX - state.combo.shake_x)
 

@@ -33,6 +33,8 @@ export type State = {
 	over_card: boolean,
 	dragging: boolean,
 	drag_armed: boolean,
+	drag_origin_x: number,
+	drag_origin_y: number,
 	debug_overlay: boolean,
 	state_path: string,
 	super_path: string,
@@ -466,6 +468,8 @@ function M.init(ctx: InitCtx): State
 		over_card = false,
 		dragging = false,
 		drag_armed = false,
+		drag_origin_x = 0,
+		drag_origin_y = 0,
 		debug_overlay = false,
 		state_path = statePath,
 		super_path = superPath,
@@ -587,31 +591,43 @@ function M.on_action(state: State, actionId: string, payload: JsonValue)
 		end
 		local p = payload :: any
 		local phase = if type(p.phase) == "string" then p.phase else "move"
-		if phase == "start" then
+		if phase == "down" or phase == "start" then
+			state.drag_origin_x = state.config.offsetX
+			state.drag_origin_y = state.config.offsetY
 			state.over_card = true
 			updateSuperDrag(state)
 			state.dragging = true
 			updateInputMode(state)
 		elseif phase == "move" then
-			if not state.dragging and state.super_held then
-				state.over_card = true
-				updateSuperDrag(state)
-				state.dragging = true
-				updateInputMode(state)
+			if not state.dragging then
+				state.drag_origin_x = state.config.offsetX
+				state.drag_origin_y = state.config.offsetY
+				if state.super_held then
+					state.over_card = true
+					updateSuperDrag(state)
+					state.dragging = true
+					updateInputMode(state)
+				end
 			end
 			local dx = tonumber(p.dx) or tonumber(p.delta_x) or 0
 			local dy = tonumber(p.dy) or tonumber(p.delta_y) or 0
-			state.config.offsetX = clamp(round(state.config.offsetX + dx), -2000, 2000)
-			state.config.offsetY = clamp(round(state.config.offsetY + dy), -2000, 2000)
-		elseif phase == "end" or phase == "cancel" then
-			local dx = tonumber(p.dx) or tonumber(p.delta_x) or 0
-			local dy = tonumber(p.dy) or tonumber(p.delta_y) or 0
-			if dx ~= 0 or dy ~= 0 then
-				state.config.offsetX = clamp(round(state.config.offsetX + dx), -2000, 2000)
-				state.config.offsetY = clamp(round(state.config.offsetY + dy), -2000, 2000)
+			state.config.offsetX = clamp(round(state.drag_origin_x + dx), -2000, 2000)
+			state.config.offsetY = clamp(round(state.drag_origin_y + dy), -2000, 2000)
+		elseif phase == "up" or phase == "end" or phase == "cancel" then
+			local cancelled = phase == "cancel" or p.cancelled == true
+			if cancelled then
+				state.config.offsetX = state.drag_origin_x
+				state.config.offsetY = state.drag_origin_y
+			else
+				if p.dx ~= nil or p.delta_x ~= nil or p.dy ~= nil or p.delta_y ~= nil then
+					local dx = tonumber(p.dx) or tonumber(p.delta_x) or 0
+					local dy = tonumber(p.dy) or tonumber(p.delta_y) or 0
+					state.config.offsetX = clamp(round(state.drag_origin_x + dx), -2000, 2000)
+					state.config.offsetY = clamp(round(state.drag_origin_y + dy), -2000, 2000)
+				end
+				persistConfigFile(state)
 			end
 			state.dragging = false
-			persistConfigFile(state)
 			updateInputMode(state)
 			updateSuperDrag(state)
 		end

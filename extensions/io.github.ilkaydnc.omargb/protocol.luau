@@ -1205,7 +1205,7 @@ function M.setAll(client: Client, hex: string, skipNames: { [string]: any }?): (
 		if skipNames ~= nil and skipNames[dev.name] ~= nil then
 			continue
 		end
-		local ok, err = M.setColor(client, dev.index, color, nil, true)
+		local ok, err = M.setColor(client, dev.index, color, nil, false)
 		if ok then
 			hadSuccess = true
 		else

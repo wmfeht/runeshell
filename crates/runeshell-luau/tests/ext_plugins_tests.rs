@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
     Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostError,
-    HostResult, ManifestSource, MonitorCtx, OverlayCtx, OverlayInputMode, PanelCtx,
+    HostResult, Justify, ManifestSource, MonitorCtx, OverlayCtx, OverlayInputMode, PanelCtx,
     ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
     ViewNode, XdgPaths,
 };
@@ -262,6 +262,7 @@ fn sample_openrgb_devices() -> Vec<MockDeviceSpec> {
 
 enum OpenRgbMode {
     RefuseConnect,
+    RawReplies(Vec<Result<Vec<u8>, String>>),
     Server {
         protocol_version: u32,
         timeout_version_probe: bool,
@@ -284,6 +285,7 @@ struct TestHostState {
     openrgb_mode: OpenRgbMode,
     tcp_sent_packets: Vec<Vec<u8>>,
     tcp_rx_queue: VecDeque<Result<Vec<u8>, String>>,
+    tcp_max_chunk: Option<usize>,
     negotiated_version: u32,
 }
 
@@ -313,6 +315,7 @@ impl Default for TestHostState {
             },
             tcp_sent_packets: Vec::new(),
             tcp_rx_queue: VecDeque::new(),
+            tcp_max_chunk: None,
             negotiated_version: 4,
         }
     }
@@ -368,6 +371,10 @@ impl TestHostBridge {
         let mut s = self.state.lock().expect("lock");
         s.openrgb_mode = mode;
         s.tcp_rx_queue.clear();
+    }
+
+    fn set_tcp_max_chunk(&self, max_chunk: Option<usize>) {
+        self.state.lock().expect("lock").tcp_max_chunk = max_chunk;
     }
 
     fn set_openrgb_binary_installed(&self, installed: bool) {
@@ -577,6 +584,11 @@ impl HostBridge for TestHostBridge {
             OpenRgbMode::RefuseConnect => Err(HostError::OperationFailed(format!(
                 "ECONNREFUSED: connection refused to {host}:{port}"
             ))),
+            OpenRgbMode::RawReplies(raw) => {
+                let queued: VecDeque<Result<Vec<u8>, String>> = raw.iter().cloned().collect();
+                s.tcp_rx_queue = queued;
+                Ok(format!("tcp://{host}:{port}"))
+            }
             OpenRgbMode::Server { .. } => {
                 s.tcp_rx_queue.clear();
                 Ok(format!("tcp://{host}:{port}"))
@@ -694,15 +706,24 @@ impl HostBridge for TestHostBridge {
         &self,
         _ext_id: &str,
         _handle: &str,
-        _max_bytes: usize,
+        max_bytes: usize,
         _timeout_ms: Option<u64>,
     ) -> HostResult<Vec<u8>> {
         let mut s = self
             .state
             .lock()
             .map_err(|e| HostError::OperationFailed(e.to_string()))?;
+        let limit = max_bytes.min(s.tcp_max_chunk.unwrap_or(usize::MAX)).max(1);
         match s.tcp_rx_queue.pop_front() {
-            Some(Ok(bytes)) => Ok(bytes),
+            Some(Ok(mut bytes)) => {
+                if bytes.len() <= limit {
+                    Ok(bytes)
+                } else {
+                    let rest = bytes.split_off(limit);
+                    s.tcp_rx_queue.push_front(Ok(rest));
+                    Ok(bytes)
+                }
+            }
             Some(Err(msg)) => Err(HostError::OperationFailed(msg)),
             None => Ok(Vec::new()),
         }
@@ -1864,5 +1885,362 @@ fn key_visualizer_dpad_offset_synthetic_arrow_and_super_drag_bind_swap() {
             }
         )),
         "releasing Super must restore click-through input mode"
+    );
+}
+
+// ============================================================================
+// Regression Tests: Live-Integration Edge Cases & Protocol Hardening
+// ============================================================================
+
+#[test]
+fn omargb_chunked_rx_zero_devices_and_corrupt_packet_resilience() {
+    // 1. Fragmented TCP reads (5 bytes per recv) reassemble cleanly across full v4 handshake + 2 devices
+    let host_frag = TestHostBridge::new();
+    host_frag.set_tcp_max_chunk(Some(5));
+    let (mut mgr_frag, id_frag) = load_extension(host_frag, "io.github.ilkaydnc.omargb");
+    let bar = mgr_frag
+        .render_bar(&id_frag, &MonitorCtx::default())
+        .expect("bar");
+    match find_node_by_key(&bar, "omargb-bar-dot") {
+        Some(ViewNode::Dot { fill, props, .. }) => {
+            assert_eq!(fill.as_deref(), Some("#ff0000"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 2 devices"));
+        }
+        other => panic!("expected lit Dot after fragmented TCP reassembly, got {other:?}"),
+    }
+
+    // 2. 0-device OpenRGB server connects cleanly with transparent dot + 0.85 border and empty-state text
+    let host_empty = TestHostBridge::new();
+    host_empty.set_openrgb_mode(OpenRgbMode::Server {
+        protocol_version: 4,
+        timeout_version_probe: false,
+        inject_device_list_updated_once: false,
+        devices: Vec::new(),
+    });
+    let (mut mgr_empty, id_empty) = load_extension(host_empty, "io.github.ilkaydnc.omargb");
+    let bar_empty = mgr_empty
+        .render_bar(&id_empty, &MonitorCtx::default())
+        .expect("bar");
+    match find_node_by_key(&bar_empty, "omargb-bar-dot") {
+        Some(ViewNode::Dot {
+            fill,
+            border_color,
+            props,
+            ..
+        }) => {
+            assert_eq!(fill.as_deref(), Some("transparent"));
+            assert_eq!(border_color.as_deref(), Some("#c0caf5d9"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 0 devices"));
+        }
+        other => panic!("expected transparent connected Dot, got {other:?}"),
+    }
+    let panel_empty = mgr_empty
+        .render_panel(&id_empty, &PanelCtx::default())
+        .expect("panel");
+    let mut texts = Vec::new();
+    collect_texts(&panel_empty, &mut texts);
+    assert!(texts.iter().any(|t| t == "No devices found"));
+
+    // 3. Corrupt OpenRGB packets: bad magic, >4 MiB payload cap, truncated payload
+    let mut bad_magic = vec![b'N', b'O', b'P', b'E'];
+    bad_magic.extend_from_slice(&[0u8; 12]);
+
+    let mut oversized_hdr = Vec::with_capacity(16);
+    oversized_hdr.extend_from_slice(b"ORGB");
+    oversized_hdr.extend_from_slice(&0u32.to_le_bytes());
+    oversized_hdr.extend_from_slice(&PKT_REQUEST_PROTOCOL_VERSION.to_le_bytes());
+    oversized_hdr.extend_from_slice(&(4u32 * 1024 * 1024 + 1).to_le_bytes());
+
+    let mut truncated_pkt = Vec::with_capacity(20);
+    truncated_pkt.extend_from_slice(b"ORGB");
+    truncated_pkt.extend_from_slice(&0u32.to_le_bytes());
+    truncated_pkt.extend_from_slice(&PKT_REQUEST_PROTOCOL_VERSION.to_le_bytes());
+    truncated_pkt.extend_from_slice(&100u32.to_le_bytes());
+    truncated_pkt.extend_from_slice(&[1, 2, 3, 4]);
+
+    for (label, raw) in [
+        ("bad magic", bad_magic),
+        ("oversized >4MiB", oversized_hdr),
+        ("truncated payload", truncated_pkt),
+    ] {
+        let host_corrupt = TestHostBridge::new();
+        host_corrupt.set_openrgb_mode(OpenRgbMode::RawReplies(vec![Ok(raw)]));
+        let (mut mgr_c, id_c) = load_extension(host_corrupt, "io.github.ilkaydnc.omargb");
+        assert_eq!(
+            mgr_c.extension_status(&id_c),
+            Some(&ExtensionStatus::Active),
+            "{label} must not crash extension"
+        );
+        let bar_c = mgr_c
+            .render_bar(&id_c, &MonitorCtx::default())
+            .expect("bar");
+        match find_node_by_key(&bar_c, "omargb-bar-dot") {
+            Some(ViewNode::Dot { props, .. }) => {
+                assert_eq!(
+                    props.events.tooltip.as_deref(),
+                    Some("OmaRGB · not connected"),
+                    "{label} must drop connection cleanly"
+                );
+            }
+            other => panic!("expected disconnected Dot for {label}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn omargb_dropdown_collision_key_action_and_set_all_cancels_preview() {
+    let host = TestHostBridge::new();
+    let (mut mgr, id) = load_extension(host.clone(), "io.github.ilkaydnc.omargb");
+    let _ = host.take_sent_packets();
+
+    // 1. Expand device 1 and verify dropdown payload uses `device_index` (not colliding `index`)
+    mgr.on_action(&id, "toggle_expand", json!({ "index": 1 }))
+        .expect("expand");
+    let panel = mgr.render_panel(&id, &PanelCtx::default()).expect("panel");
+    match find_node_by_key(&panel, "device-mode:1") {
+        Some(ViewNode::Dropdown {
+            on_change: Some(act),
+            ..
+        }) => {
+            assert_eq!(act.handler, "set_mode");
+            let payload = act.payload.as_ref().expect("dropdown payload");
+            assert_eq!(payload.get("device_index"), Some(&json!(1)));
+            assert!(
+                payload.get("index").is_none(),
+                "dropdown action payload must not use `index` key that luau_renderer overwrites"
+            );
+        }
+        other => panic!("expected mode dropdown with on_change, got {other:?}"),
+    }
+
+    // Simulate luau_renderer merging `{ value, label, index }` on top of `{ device_index: 1 }`
+    mgr.on_action(
+        &id,
+        "set_mode",
+        json!({
+            "device_index": 1,
+            "index": 2,
+            "value": "1",
+            "label": "Static"
+        }),
+    )
+    .expect("set_mode merged payload");
+    let pkts = host.take_sent_packets();
+    assert_eq!(pkts.len(), 1);
+    assert_eq!(
+        pkts[0].0, 0,
+        "must target device 0 (rowIndex 1 via device_index), not colliding option index 2"
+    );
+    assert_eq!(pkts[0].1, PKT_RGBCONTROLLER_UPDATEMODE);
+    let mode_idx = i32::from_le_bytes([pkts[0].2[4], pkts[0].2[5], pkts[0].2[6], pkts[0].2[7]]);
+    assert_eq!(mode_idx, 1);
+
+    // 2. LuauPanelSurface dispatches keyboard shortcuts with action_id = "key"
+    let _ = host.take_ui_commands();
+    let _ = host.take_sent_packets();
+    mgr.on_action(&id, "key", json!({ "key": "a" }))
+        .expect("key 'a' applyAccent");
+    assert!(
+        !host.take_sent_packets().is_empty(),
+        "action_id 'key' with 'a' must apply accent"
+    );
+    mgr.on_action(&id, "key", json!({ "key": "Escape" }))
+        .expect("key 'Escape'");
+    assert!(
+        host.take_ui_commands()
+            .iter()
+            .any(|(_, c)| matches!(c, UiCommand::ClosePanel { .. })),
+        "action_id 'key' with 'Escape' must close panel"
+    );
+
+    // 3. setAll cancels queued 40ms HSV preview colors so delayed flush cannot overwrite setAll
+    let _ = host.take_sent_packets();
+    mgr.on_action(
+        &id,
+        "preview_hsv",
+        json!({ "index": 1, "field": "h", "value": 0 }),
+    )
+    .expect("queue preview");
+    mgr.on_action(&id, "set_all", json!({ "color": "#00e5ff" }))
+        .expect("set_all");
+    let set_all_pkts = host.take_sent_packets();
+    assert_eq!(set_all_pkts.len(), 2);
+    // Now fire the stale 40ms flush timer — must send ZERO packets!
+    mgr.on_event("omargb.flush_colors", json!({}));
+    assert!(
+        host.take_sent_packets().is_empty(),
+        "setAll must clear pending preview colors so flush_colors cannot overwrite it"
+    );
+}
+
+#[test]
+fn key_visualizer_malformed_json_partial_chord_anchor_and_rune_drag() {
+    let host = TestHostBridge::new();
+    let (mut mgr, id) = load_extension(host.clone(), "felixzsh.key-visualizer");
+    let state_path = "/run/user/1000/omarchy-key-visualizer.json";
+    let super_path = "/run/user/1000/omarchy-key-visualizer-super";
+    let config_path = "/home/tester/.config/omarchy/key-visualizer.json";
+
+    // 1. Malformed JSON in runtime state and config files never crashes extension
+    for bad in ["{not valid json", "", "null", "[1,2,3]"] {
+        host.set_file(state_path, bad);
+        mgr.on_event(
+            "kv.state",
+            json!({ "now_ms": 500, "now_sec": 1_700_000_000 }),
+        );
+        host.set_file(config_path, bad);
+        mgr.on_event("kv.config", json!({}));
+        assert_eq!(mgr.extension_status(&id), Some(&ExtensionStatus::Active));
+    }
+
+    // 2. Partial chord release combo scoring:
+    //    ["Super", "Space"] -> ["Super"] -> [] scores COMBO 1 (+25) and drops "Super" on release
+    //    ["Shift"] -> ["a"] -> [] drops "Shift" immediately and scores HIT (+10) -> total 35
+    mgr.on_action(&id, "toggle_combo_mode", json!({ "checked": true }))
+        .expect("combo on");
+    mgr.on_action(&id, "set_history_count", json!({ "value": 3 }))
+        .expect("history 3");
+    let t = 1_700_000_000i64;
+    host.set_file(
+        state_path,
+        &format!(r#"{{"keys":["Super","Space"],"t":{t}}}"#),
+    );
+    mgr.on_event("kv.state", json!({ "now_ms": 1000, "now_sec": t }));
+    // Partial release: Space up while Super still held -> completes ["Super","Space"]!
+    host.set_file(state_path, &format!(r#"{{"keys":["Super"],"t":{t}}}"#));
+    mgr.on_event("kv.state", json!({ "now_ms": 1030, "now_sec": t }));
+    // Final release: Super up -> drops modifier-only "Super"
+    host.set_file(state_path, &format!(r#"{{"keys":[],"t":{t}}}"#));
+    mgr.on_event("kv.state", json!({ "now_ms": 1060, "now_sec": t }));
+
+    let ov1 = mgr
+        .render_overlay(&id, &OverlayCtx::default())
+        .expect("overlay after partial release");
+    let mut texts = Vec::new();
+    collect_texts(&ov1, &mut texts);
+    assert!(
+        texts.iter().any(|s| s == "COMBO 1 · 25"),
+        "partial release Super+Space -> Super must score COMBO 1 (+25), got {texts:?}"
+    );
+    assert!(
+        find_node_by_key(&ov1, "kv-row:2").is_none(),
+        "trailing modifier-only Super must be dropped on release"
+    );
+
+    // Transition ["Shift"] -> ["a"] -> [] drops Shift and scores HIT (+10 -> 35)
+    host.set_file(state_path, &format!(r#"{{"keys":["Shift"],"t":{t}}}"#));
+    mgr.on_event("kv.state", json!({ "now_ms": 1100, "now_sec": t }));
+    host.set_file(state_path, &format!(r#"{{"keys":["a"],"t":{t}}}"#));
+    mgr.on_event("kv.state", json!({ "now_ms": 1130, "now_sec": t }));
+    host.set_file(state_path, &format!(r#"{{"keys":[],"t":{t}}}"#));
+    mgr.on_event("kv.state", json!({ "now_ms": 1160, "now_sec": t }));
+
+    let ov2 = mgr
+        .render_overlay(&id, &OverlayCtx::default())
+        .expect("overlay after Shift -> a");
+    texts.clear();
+    collect_texts(&ov2, &mut texts);
+    assert!(
+        texts.iter().any(|s| s == "COMBO 1 · 35"),
+        "Shift -> a should drop Shift and score HIT +10, got {texts:?}"
+    );
+    assert!(
+        find_node_by_key(&ov2, "kv-row:3").is_none(),
+        "Shift must not occupy a history row"
+    );
+
+    // 3. Bottom-center D-pad nudge UP (offsetY = -4) stays bottom-anchored (never teleports to top!)
+    mgr.on_action(&id, "set_position", json!({ "value": "bottom-center" }))
+        .expect("bottom-center");
+    mgr.on_action(&id, "nudge", json!({ "dx": 0, "dy": -1 }))
+        .expect("nudge up 4px");
+    let ov_nudge = mgr
+        .render_overlay(&id, &OverlayCtx::default())
+        .expect("overlay after nudge");
+    match &ov_nudge {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(
+                props.style.justify,
+                Some(Justify::End),
+                "nudging up 4px from bottom-center must stay bottom-anchored"
+            );
+            let pad = props.style.padding.expect("padding");
+            assert!((pad.top - 0.0).abs() < 0.01);
+            assert!(
+                (pad.bottom - 71.0).abs() < 0.01,
+                "got pad.bottom={}",
+                pad.bottom
+            );
+        }
+        other => panic!("expected root Col, got {other:?}"),
+    }
+
+    // 4. Rune drag phases: "down" -> cumulative "move" -> "up", plus cancelled drag revert
+    host.set_file(super_path, "1");
+    mgr.on_event("kv.super", json!({}));
+    mgr.on_action(&id, "card_drag", json!({ "phase": "down" }))
+        .expect("drag down");
+    mgr.on_action(
+        &id,
+        "card_drag",
+        json!({ "phase": "move", "dx": 10, "dy": 6 }),
+    )
+    .expect("drag move 1");
+    // Second cumulative move from drag origin (0, -4): origin + (40, 24) = (40, 20)
+    mgr.on_action(
+        &id,
+        "card_drag",
+        json!({ "phase": "move", "dx": 40, "dy": 24 }),
+    )
+    .expect("drag move 2");
+    mgr.on_action(
+        &id,
+        "card_drag",
+        json!({ "phase": "up", "dx": 40, "dy": 24, "cancelled": false }),
+    )
+    .expect("drag up");
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(&host.read_file(config_path).expect("config")).expect("json");
+    assert_eq!(cfg_json["offsetX"], json!(40));
+    assert_eq!(cfg_json["offsetY"], json!(20));
+
+    // Cancelled drag reverts to drag origin (40, 20) and restores input mode to Regions
+    let _ = host.take_ui_commands();
+    mgr.on_action(&id, "card_drag", json!({ "phase": "down" }))
+        .expect("drag2 down");
+    mgr.on_action(
+        &id,
+        "card_drag",
+        json!({ "phase": "move", "dx": 150, "dy": -120 }),
+    )
+    .expect("drag2 move");
+    mgr.on_action(
+        &id,
+        "card_drag",
+        json!({ "phase": "up", "dx": 150, "dy": -120, "cancelled": true }),
+    )
+    .expect("drag2 cancelled up");
+
+    let cfg_after_cancel: serde_json::Value =
+        serde_json::from_str(&host.read_file(config_path).expect("config")).expect("json");
+    assert_eq!(
+        cfg_after_cancel["offsetX"],
+        json!(40),
+        "cancelled drag must revert offsetX to origin"
+    );
+    assert_eq!(
+        cfg_after_cancel["offsetY"],
+        json!(20),
+        "cancelled drag must revert offsetY to origin"
+    );
+    let cancel_ui = host.take_ui_commands();
+    assert!(
+        cancel_ui.iter().any(|(_, c)| matches!(
+            c,
+            UiCommand::SetInputMode {
+                mode: OverlayInputMode::Regions
+            }
+        )),
+        "ending/cancelling drag while Super held must restore Regions input mode"
     );
 }

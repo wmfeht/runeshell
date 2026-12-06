@@ -590,7 +590,7 @@ function M.on_action(state: State, actionId: string, payload: JsonValue)
 			stepMode(state, idx, delta)
 		end
 	elseif actionId == "set_mode" then
-		local idx = extractNumber(payload, "index") or state.expanded_device
+		local idx = extractNumber(payload, "device_index") or state.expanded_device
 		local modeVal = extractNumber(payload, "mode") or extractNumber(payload, "value")
 		if idx ~= nil and modeVal ~= nil then
 			setDeviceMode(state, idx, modeVal)
@@ -675,7 +675,7 @@ function M.on_action(state: State, actionId: string, payload: JsonValue)
 				state.action_error = err
 			end
 		end
-	elseif actionId == "panel_key" then
+	elseif actionId == "panel_key" or actionId == "key" then
 		local key = extractString(payload, "key") or extractString(payload, "text")
 		if key == nil then
 			return
