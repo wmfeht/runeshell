@@ -3344,8 +3344,12 @@ dependencies = [
  "rune",
  "rune-kit",
  "runeshell-core",
+ "runeshell-luau",
  "runeshell-services",
+ "serde_json",
  "strata-kit",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
