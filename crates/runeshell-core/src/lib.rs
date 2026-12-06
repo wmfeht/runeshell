@@ -4,6 +4,7 @@
 pub mod cutout;
 pub mod exclusive_zone;
 pub mod host;
+pub mod luau_host;
 pub mod overlay_host;
 pub mod preview;
 pub mod settings_host;
@@ -21,6 +22,12 @@ pub use host::{
     BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
     convert_hyprland_clients_to_open_windows, effective_bar_input, hyprland_border_from_geometry,
     is_bar_off_at, merge_configure_size, set_bar_off_at,
+};
+pub use luau_host::{
+    EXTENSION_EVENT_SLICES, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
+    RealHostBridge, detect_local_iana_zone, discover_xdg_paths, dispatch_tz_query,
+    read_merged_extension_config, spawn_extension_hot_reload, theme_tokens_from_snapshot,
+    wire_service_events_to_extensions,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarHitTarget, BarSection, DismissBackdropHandle,

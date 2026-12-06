@@ -1,0 +1,238 @@
+//! Pure CLI argument parsing, `omarchy-startmenu` multi-call `argv[0]` shim translation, and
+//! extension directory discovery for `runeshell`.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use runeshell_ipc::Request;
+use runeshell_services::config::runeshell_config_dir;
+
+/// Parsed IPC request with an optional `--socket` override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIpcInvocation {
+    pub socket: Option<PathBuf>,
+    pub request: Request,
+}
+
+/// Returns `true` when `argv[0]`'s basename is `"omarchy-startmenu"`, activating the transparent
+/// multi-call Start Menu CLI shim mode.
+#[must_use]
+pub fn is_startmenu_shim_argv0(argv0: &str) -> bool {
+    Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "omarchy-startmenu")
+}
+
+/// Translates `omarchy-startmenu` CLI arguments into a unified `runeshell` IPC [`Request`].
+///
+/// Supported commands:
+/// `toggle [route]`, `summon [route]`, `show [route]`, `close`, `hide`, `refresh`, `pin <id>`,
+/// `unpin <id>`, `settings [page]`, `status`, `ping`, `quit` (with optional leading
+/// `--socket <path>`).
+///
+/// # Errors
+/// Returns an error when required arguments are missing or an unknown command is given.
+pub fn parse_startmenu_shim_args(args: &[String]) -> Result<ParsedIpcInvocation> {
+    let (socket, rest) = split_leading_socket(args)?;
+    let Some((cmd, tail)) = rest.split_first() else {
+        bail!("missing omarchy-startmenu command");
+    };
+
+    let request = match cmd.as_str() {
+        "toggle" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "toggle".to_owned(),
+            args: optional_single_arg(tail),
+        },
+        "summon" | "show" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "summon".to_owned(),
+            args: optional_single_arg(tail),
+        },
+        "close" | "hide" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "close".to_owned(),
+            args: Vec::new(),
+        },
+        "refresh" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "refresh".to_owned(),
+            args: Vec::new(),
+        },
+        "pin" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "pin".to_owned(),
+            args: vec![required_arg(tail, 0, "id")?],
+        },
+        "unpin" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "unpin".to_owned(),
+            args: vec![required_arg(tail, 0, "id")?],
+        },
+        "settings" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "settings".to_owned(),
+            args: optional_single_arg(tail),
+        },
+        "status" => Request::Dispatch {
+            target: "launcher".to_owned(),
+            action: "status".to_owned(),
+            args: Vec::new(),
+        },
+        "ping" => Request::Ping,
+        "quit" => Request::Quit,
+        other => bail!("unknown omarchy-startmenu command `{other}`"),
+    };
+
+    Ok(ParsedIpcInvocation { socket, request })
+}
+
+/// Parses `runeshell settings [--socket <path>] [page]` into an IPC dispatch request.
+///
+/// # Errors
+/// Returns an error if `--socket` is missing its path or unexpected extra arguments are passed.
+pub fn parse_settings_args(args: &[String]) -> Result<ParsedIpcInvocation> {
+    let (socket, rest) = split_leading_socket(args)?;
+    let page_args = match rest {
+        [] => Vec::new(),
+        [page] => vec![page.clone()],
+        _ => bail!("settings accepts at most one optional <page> argument"),
+    };
+    Ok(ParsedIpcInvocation {
+        socket,
+        request: Request::Dispatch {
+            target: "shell".to_owned(),
+            action: "settings".to_owned(),
+            args: page_args,
+        },
+    })
+}
+
+/// Parses `runeshell ipc [--socket <path>] <command> ...` into an IPC [`Request`].
+///
+/// # Errors
+/// Returns an error if required arguments are missing or the command is unknown.
+pub fn parse_ipc_args(args: &[String]) -> Result<ParsedIpcInvocation> {
+    let (socket, rest) = split_leading_socket(args)?;
+    let Some((cmd, tail)) = rest.split_first() else {
+        bail!("missing ipc command");
+    };
+
+    let request = match cmd.as_str() {
+        "ping" => Request::Ping,
+        "list" => Request::List,
+        "status" => Request::Status,
+        "show" => Request::Show {
+            id: required_arg(tail, 0, "surface id")?,
+        },
+        "hide" => Request::Hide {
+            id: required_arg(tail, 0, "surface id")?,
+        },
+        "toggle" => Request::Toggle {
+            id: required_arg(tail, 0, "surface id")?,
+        },
+        "call" => {
+            let target = required_arg(tail, 0, "target")?;
+            let action = required_arg(tail, 1, "action")?;
+            let call_args = tail.get(2..).map_or_else(Vec::new, <[String]>::to_vec);
+            Request::Dispatch {
+                target,
+                action,
+                args: call_args,
+            }
+        }
+        "reload" => Request::Reload,
+        "quit" => Request::Quit,
+        other => bail!("unknown ipc command `{other}`"),
+    };
+
+    Ok(ParsedIpcInvocation { socket, request })
+}
+
+/// Discovers the bundled `.luau` extensions directory using standard precedence:
+/// 1. `RUNESHELL_EXTENSIONS_DIR` environment variable
+/// 2. `<exe_dir>/../share/runeshell/extensions`
+/// 3. `./extensions`
+/// 4. `<exe_dir>/../../extensions` (cargo `target/{debug,release}/runeshell` dev layout)
+#[must_use]
+pub fn discover_bundled_extensions_dir() -> Option<PathBuf> {
+    let env_override = env::var("RUNESHELL_EXTENSIONS_DIR").ok();
+    let exe_path = env::current_exe().ok();
+    let cwd = env::current_dir().ok();
+    discover_bundled_extensions_dir_with(
+        env_override.as_deref(),
+        exe_path.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+/// Deterministic helper backing [`discover_bundled_extensions_dir`] for headless tests.
+#[must_use]
+pub fn discover_bundled_extensions_dir_with(
+    env_override: Option<&str>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        let installed = exe_dir.join("../share/runeshell/extensions");
+        if installed.is_dir() {
+            return Some(installed);
+        }
+    }
+
+    if let Some(dir) = cwd {
+        let local = dir.join("extensions");
+        if local.is_dir() {
+            return Some(local);
+        }
+    }
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        let dev_checkout = exe_dir.join("../../extensions");
+        if dev_checkout.is_dir() {
+            return Some(dev_checkout);
+        }
+    }
+
+    None
+}
+
+/// Returns the user-override `.luau` extensions directory (`~/.config/runeshell/extensions`).
+#[must_use]
+pub fn discover_user_extensions_dir() -> PathBuf {
+    runeshell_config_dir().join("extensions")
+}
+
+fn split_leading_socket(args: &[String]) -> Result<(Option<PathBuf>, &[String])> {
+    if let Some(first) = args.first()
+        && first == "--socket"
+    {
+        let Some(path) = args.get(1) else {
+            bail!("--socket requires a path argument");
+        };
+        return Ok((Some(PathBuf::from(path)), &args[2..]));
+    }
+    Ok((None, args))
+}
+
+fn optional_single_arg(tail: &[String]) -> Vec<String> {
+    tail.first().cloned().into_iter().collect()
+}
+
+fn required_arg(args: &[String], index: usize, name: &str) -> Result<String> {
+    args.get(index)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing required <{name}> argument"))
+}

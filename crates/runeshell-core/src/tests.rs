@@ -1334,3 +1334,304 @@ fn converts_hyprland_geometry_clients_monitor_blocks_and_luau_extension_summarie
         Some(&serde_json::json!("dddd HH:mm"))
     );
 }
+
+#[test]
+fn real_host_bridge_wires_config_theme_tz_ui_timers_fs_and_launcher_service() {
+    use runeshell_luau::{
+        HostBridge, OverlayInputMode, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+
+    let mut initial_cfg = runeshell_services::ShellConfig::default();
+    initial_cfg
+        .bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    initial_cfg
+        .save_atomic(&shell_json)
+        .expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        shell_toml,
+        theme_dir,
+    );
+
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let hud_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_HUD_SURFACE_ID,
+            namespace: "runeshell-luau-hud",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::None,
+            input: OverlayInput::None,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![panel_stub, hud_stub], true);
+
+    let bridge = std::sync::Arc::new(
+        crate::RealHostBridge::new(hub.clone())
+            .with_shell_json_path(shell_json.clone())
+            .with_xdg_paths(XdgPaths {
+                home: dir.path().display().to_string(),
+                config_home: dir.path().join("config").display().to_string(),
+                state_home: dir.path().join("state").display().to_string(),
+                cache_home: dir.path().join("cache").display().to_string(),
+                data_home: dir.path().join("data").display().to_string(),
+                runtime_dir: Some(dir.path().join("runtime").display().to_string()),
+            }),
+    );
+    bridge.attach_controller(std::sync::Arc::downgrade(&ctrl));
+
+    // 1. Theme tokens include all required keys expected by `.luau` extensions.
+    let tokens = bridge.theme_tokens().expect("theme tokens");
+    for key in [
+        "accent", "bar.bg", "bar.fg", "popup.bg", "popup.fg", "urgent", "is_light", "name", "id",
+    ] {
+        assert!(
+            tokens.get(key).is_some(),
+            "missing theme token key `{key}` in {tokens}"
+        );
+    }
+
+    // 2. config_update_self persists both placed (`omarchy.clock`) and unplaced (`omarchy.weather`).
+    let updated_clock = bridge
+        .config_update_self("omarchy.clock", serde_json::json!({ "format": "HH:mm" }))
+        .expect("update placed clock");
+    assert_eq!(
+        updated_clock.get("format"),
+        Some(&serde_json::json!("HH:mm"))
+    );
+    let updated_weather = bridge
+        .config_update_self("omarchy.weather", serde_json::json!({ "unit": "metric" }))
+        .expect("update unplaced weather");
+    assert_eq!(
+        updated_weather.get("unit"),
+        Some(&serde_json::json!("metric"))
+    );
+    let weather_read = bridge.config_get("omarchy.weather").expect("get weather");
+    assert_eq!(weather_read.get("unit"), Some(&serde_json::json!("metric")));
+
+    // 3. `ui_command` controls Luau panel popout, HUD overlay visibility/input mode, & clipboard.
+    let open_res = bridge
+        .ui_command(
+            "omarchy.clock",
+            UiCommand::TogglePanel {
+                panel_id: Some("omarchy.clock".to_owned()),
+                monitor: None,
+            },
+        )
+        .expect("toggle panel open");
+    assert_eq!(open_res.get("open"), Some(&serde_json::json!(true)));
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+
+    let close_res = bridge
+        .ui_command(
+            "omarchy.clock",
+            UiCommand::TogglePanel {
+                panel_id: Some("omarchy.clock".to_owned()),
+                monitor: None,
+            },
+        )
+        .expect("toggle panel close");
+    assert_eq!(close_res.get("open"), Some(&serde_json::json!(false)));
+    assert_eq!(ctrl.active_popout_owner(), None);
+    assert!(!ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+
+    bridge
+        .ui_command(
+            "felixzsh.key-visualizer",
+            UiCommand::SetInputMode {
+                mode: OverlayInputMode::Regions,
+            },
+        )
+        .expect("set hud input mode");
+    bridge
+        .ui_command(
+            "felixzsh.key-visualizer",
+            UiCommand::SetOverlay {
+                visible: false,
+                monitor: None,
+            },
+        )
+        .expect("hide hud");
+    assert!(!ctrl.visible_set().contains(crate::LUAU_HUD_SURFACE_ID));
+
+    bridge
+        .ui_command(
+            "omarchy.network",
+            UiCommand::ClipboardCopy {
+                text: "192.168.1.42".to_owned(),
+            },
+        )
+        .expect("clipboard copy");
+    let clip = bridge
+        .ui_command("omarchy.network", UiCommand::ClipboardRead)
+        .expect("clipboard read");
+    assert_eq!(clip, serde_json::json!("192.168.1.42"));
+
+    // 4. Launcher ServiceDomain routes directly to in-process ShellController!
+    assert_eq!(
+        bridge
+            .service_call(
+                "local.omarchy-startmenu",
+                ServiceDomain::Launcher,
+                "is_visible",
+                serde_json::Value::Null,
+            )
+            .expect("launcher is_visible"),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        bridge
+            .service_call(
+                "local.omarchy-startmenu",
+                ServiceDomain::Launcher,
+                "toggle",
+                serde_json::json!("root"),
+            )
+            .expect("launcher toggle"),
+        serde_json::json!(true)
+    );
+    assert!(ctrl.is_launcher_visible());
+    bridge
+        .service_call(
+            "local.omarchy-startmenu",
+            ServiceDomain::Launcher,
+            "close",
+            serde_json::Value::Null,
+        )
+        .expect("launcher close");
+    assert!(!ctrl.is_launcher_visible());
+
+    // 5. Timezone & astronomy queries work end-to-end.
+    let tz_info = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "zone_info",
+            serde_json::json!({ "zone": "Asia/Tokyo", "unix_secs": 1_700_000_000 }),
+        )
+        .expect("zone_info");
+    assert_eq!(
+        tz_info.get("utc_offset_secs"),
+        Some(&serde_json::json!(32_400))
+    );
+    let zones = bridge
+        .tz_query("omarchy.elsewhen", "list_zones", serde_json::Value::Null)
+        .expect("list_zones");
+    assert!(zones.as_array().is_some_and(|arr| arr.len() > 100));
+    let local = bridge
+        .tz_query("omarchy.elsewhen", "local_zone", serde_json::Value::Null)
+        .expect("local_zone");
+    assert!(local.as_str().is_some_and(|s| !s.is_empty()));
+    let solar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "solar_position",
+            serde_json::json!({ "unix_secs": 1_700_000_000, "lat": 35.6762, "lon": 139.6503 }),
+        )
+        .expect("solar_position");
+    assert!(solar.get("altitude_deg").is_some());
+    let daylight = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "daylight_times",
+            serde_json::json!({ "unix_secs": 1_700_000_000, "lat": 35.6762, "lon": 139.6503 }),
+        )
+        .expect("daylight_times");
+    assert!(daylight.get("daylight_secs").is_some());
+    let lunar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "lunar_phase",
+            serde_json::json!({ "unix_secs": 1_700_000_000 }),
+        )
+        .expect("lunar_phase");
+    assert!(lunar.get("illumination").is_some());
+    let subsolar = bridge
+        .tz_query(
+            "omarchy.elsewhen",
+            "subsolar_point",
+            serde_json::json!({ "unix_secs": 1_700_000_000 }),
+        )
+        .expect("subsolar_point");
+    assert!(subsolar.get("lat").is_some() && subsolar.get("lon").is_some());
+
+    // 6. Filesystem atomic write + read + exists + timer schedule/cancel + shutdown cleanup.
+    let note_path = dir.path().join("state/test.txt");
+    bridge
+        .fs_write_atomic(
+            "omarchy.weather",
+            &note_path.display().to_string(),
+            b"sunny",
+        )
+        .expect("fs_write_atomic");
+    assert!(
+        bridge
+            .fs_exists("omarchy.weather", &note_path.display().to_string())
+            .expect("fs_exists")
+    );
+    assert_eq!(
+        bridge
+            .fs_read("omarchy.weather", &note_path.display().to_string())
+            .expect("fs_read"),
+        "sunny"
+    );
+
+    let tid = bridge
+        .timer_schedule(
+            "omarchy.clock",
+            TimerSpec::WallClock {
+                step_ms: 60_000,
+                topic: "clock.tick".to_owned(),
+            },
+        )
+        .expect("schedule timer");
+    assert_eq!(bridge.active_timer_count(), 1);
+    assert!(
+        bridge
+            .timer_cancel("omarchy.clock", &tid)
+            .expect("cancel timer")
+    );
+    assert_eq!(bridge.active_timer_count(), 0);
+
+    let tid2 = bridge
+        .timer_schedule(
+            "omarchy.clock",
+            TimerSpec::EveryMs {
+                interval_ms: 60_000,
+                topic: "clock.poll".to_owned(),
+            },
+        )
+        .expect("schedule second timer");
+    assert!(!tid2.is_empty());
+    assert_eq!(bridge.active_timer_count(), 1);
+    bridge.shutdown();
+    assert_eq!(bridge.active_timer_count(), 0);
+}
