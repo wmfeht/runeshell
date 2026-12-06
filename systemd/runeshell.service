@@ -5,16 +5,23 @@
 #   - `omarchy-startmenu.service` (separate Start Menu daemon)
 #
 # Install & cutover notes:
-#   1. Install binary to `/usr/bin/runeshell` and bundled `.luau` extensions to
-#      `/usr/share/runeshell/extensions/` (user overrides live in `~/.config/runeshell/extensions/`).
-#   2. Symlink `/usr/bin/omarchy-startmenu -> /usr/bin/runeshell` so existing Hyprland keybindings
-#      and scripts calling `omarchy-startmenu toggle|summon|close|settings|...` route transparently
-#      to the in-process embedded Start Menu over `runeshell.sock`.
-#   3. Copy this unit to `~/.config/systemd/user/runeshell.service` (or `/usr/lib/systemd/user/`).
-#   4. Disable legacy services and enable `runeshell.service`:
-#        systemctl --user disable --now omarchy-startmenu.service 2>/dev/null || true
-#        systemctl --user daemon-reload
-#        systemctl --user enable --now runeshell.service
+#   Recommended local install (renders @BIN@ and @EXTENSIONS_DIR@, disables Quickshell's
+#   omarchy.bar, and rebinds SUPER + SPACE):
+#     mise run install-local
+#     # or: ./scripts/install-local.sh
+#
+#   Manual system-wide install:
+#     1. Install binary to `/usr/bin/runeshell` and bundled `.luau` extensions to
+#        `/usr/share/runeshell/extensions/` (user overrides live in `~/.config/runeshell/extensions/`).
+#     2. Symlink `/usr/bin/omarchy-startmenu -> /usr/bin/runeshell` so existing Hyprland keybindings
+#        and scripts calling `omarchy-startmenu toggle|summon|close|settings|...` route transparently
+#        to the in-process embedded Start Menu over `runeshell.sock`.
+#     3. Render `@BIN@` and `@EXTENSIONS_DIR@` into `~/.config/systemd/user/runeshell.service`
+#        (or `/usr/lib/systemd/user/runeshell.service`).
+#     4. Disable legacy services and enable `runeshell.service`:
+#          systemctl --user disable --now omarchy-startmenu.service 2>/dev/null || true
+#          systemctl --user daemon-reload
+#          systemctl --user enable --now runeshell.service
 
 [Unit]
 Description=RuneShell — Unified Wayland Desktop Shell (Luau Bar, Panels, Start Menu & Settings)
@@ -25,11 +32,12 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/runeshell daemon
+ExecStart="@BIN@" daemon
 Restart=on-failure
 RestartSec=1s
 TimeoutStartSec=15s
 TimeoutStopSec=5s
+Environment="RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@"
 Environment=RUST_LOG=runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info
 
 [Install]
