@@ -1,0 +1,29 @@
+id = "omarchy.media"
+name = "Media Player"
+version = "0.1.0"
+description = "MPRIS2 media player bar marquee, album-art PopupCard, multi-source switcher, and media IPC"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["mpris", "ui", "ipc"]
+
+[defaults]
+marqueeEnabled = true
+maxLabelWidth = 180
+
+[[settings_schema]]
+key = "marqueeEnabled"
+label = "Scroll long track titles"
+description = "Animate track title and artist in a horizontal marquee when wider than the maximum label width"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "maxLabelWidth"
+label = "Maximum label width"
+description = "Maximum horizontal width of the track marquee in the bar"
+section = "Display"
+type = "int"
+min = 80
+max = 360
+step = 10
+unit = "px"
