@@ -79,6 +79,7 @@ pub enum OutputChangeEvent {
     /// Compositor-delivered logical dimensions from a strut `zwlr_layer_surface_v1::Configure`.
     ConfigureSize {
         output_global_id: Option<u32>,
+        edge: BarEdge,
         width: f32,
         height: f32,
     },
@@ -841,8 +842,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, String> for WaylandState {
                 if width > 0 && height > 0 && strut.last_configured != Some(dims) {
                     strut.last_configured = Some(dims);
                     let output_global_id = strut.spec.output_global_id;
+                    let edge = strut.spec.edge;
                     (state.on_output_change)(OutputChangeEvent::ConfigureSize {
                         output_global_id,
+                        edge,
                         width: width as f32,
                         height: height as f32,
                     });

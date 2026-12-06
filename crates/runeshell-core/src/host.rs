@@ -88,6 +88,34 @@ pub const fn effective_bar_input(
     }
 }
 
+/// Merges a strut's `zwlr_layer_surface_v1::Configure` dimensions into `base_size`, updating ONLY
+/// the axis stretched across the monitor (`width` for horizontal edges, `height` for vertical
+/// edges) and preserving the orthogonal monitor dimension so a 26px/28px bar thickness never
+/// overwrites the screen size.
+#[must_use]
+pub fn merge_configure_size(
+    base_size: (f32, f32),
+    edge: BarEdge,
+    configured_width: f32,
+    configured_height: f32,
+) -> (f32, f32) {
+    if edge.is_horizontal() {
+        let w = if configured_width.is_finite() && configured_width >= 320.0 {
+            configured_width
+        } else {
+            base_size.0
+        };
+        (w, base_size.1)
+    } else {
+        let h = if configured_height.is_finite() && configured_height >= 240.0 {
+            configured_height
+        } else {
+            base_size.1
+        };
+        (base_size.0, h)
+    }
+}
+
 struct MountedSurface {
     id: String,
     spec: SurfaceSpec,
@@ -109,7 +137,7 @@ pub struct ShellController {
     struts: Mutex<Option<ExclusiveZoneManager>>,
     strut_configured: AtomicBool,
     outputs: Mutex<BTreeMap<u32, OutputInfo>>,
-    fallback_output_size: Mutex<Option<(f32, f32)>>,
+    fallback_output_axes: Mutex<(Option<f32>, Option<f32>)>,
     bar_factory: Option<BarComponentFactory>,
     bar_hidden: AtomicBool,
     bar_off_path: PathBuf,
@@ -117,7 +145,7 @@ pub struct ShellController {
     bar_drag_active: AtomicBool,
     cutouts: DisplayCutouts,
     socket_label: String,
-    tooltips: Mutex<Option<TooltipManager>>,
+    tooltips: Mutex<Option<Arc<TooltipManager>>>,
     popups: Mutex<PopupCoordinator>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
 }
@@ -177,6 +205,13 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_popout_owner()
             .map(str::to_owned)
+    }
+
+    fn tooltip_manager(&self) -> Option<Arc<TooltipManager>> {
+        self.tooltips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Dynamically mounts a [`ShellComponent`] onto the warm Rune `App` at runtime, targeting
@@ -317,12 +352,12 @@ impl ShellController {
         };
 
         surface.visible.store(false, Ordering::Release);
-        if let Some(mgr) = self
+        let strut_mgr = self
             .struts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
+            .clone();
+        if let Some(mgr) = strut_mgr {
             mgr.remove_zone(&surface.id);
         }
         surface.handle.close();
@@ -343,12 +378,19 @@ impl ShellController {
             .cloned()
             .ok_or_else(|| format!("unknown surface `{id}`"))?;
 
-        let mut guard = surface
-            .last_input
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard != input {
-            *guard = input;
+        let changed = {
+            let mut guard = surface
+                .last_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard != input {
+                *guard = input;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
             surface.handle.set_input(input);
         }
         Ok(())
@@ -417,12 +459,12 @@ impl ShellController {
             );
         }
 
-        if let Some(mgr) = self
+        let strut_mgr = self
             .struts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
+            .clone();
+        if let Some(mgr) = strut_mgr {
             mgr.set_hidden(hidden);
         }
 
@@ -499,10 +541,14 @@ impl ShellController {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&global_name);
-                self.popups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_bar_targets_for_monitor(Some(global_name));
+                {
+                    let mut popups = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    popups.clear_bar_targets_for_monitor(Some(global_name));
+                    popups.dismiss_for_monitor(global_name);
+                }
                 let bar_id = format!("bar:{global_name}");
                 let _ = self.unmount_surface(&bar_id);
                 let snap = self.hub.snapshot();
@@ -510,16 +556,31 @@ impl ShellController {
             }
             OutputChangeEvent::ConfigureSize {
                 output_global_id,
+                edge,
                 width,
                 height,
             } => {
                 self.strut_configured.store(true, Ordering::Release);
-                if output_global_id.is_none() {
-                    let mut guard = self
-                        .fallback_output_size
+                if let Some(gid) = output_global_id {
+                    let mut outputs = self
+                        .outputs
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some((width, height));
+                    if let Some(info) = outputs.get_mut(&gid) {
+                        let merged = merge_configure_size(info.logical_size(), edge, width, height);
+                        info.logical_width = merged.0;
+                        info.logical_height = merged.1;
+                    }
+                } else {
+                    let mut axes = self
+                        .fallback_output_axes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if edge.is_horizontal() && width.is_finite() && width >= 320.0 {
+                        axes.0 = Some(width);
+                    } else if edge.is_vertical() && height.is_finite() && height >= 240.0 {
+                        axes.1 = Some(height);
+                    }
                 }
                 let snap = self.hub.snapshot();
                 self.sync_all_surfaces(&snap);
@@ -570,8 +631,8 @@ impl ShellController {
         let drag_active = self.bar_drag_active.load(Ordering::Acquire);
         let active_popout_owner = self.active_popout_owner();
         let outputs_map = self.outputs();
-        let fallback_size = *self
-            .fallback_output_size
+        let fallback_axes = *self
+            .fallback_output_axes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
@@ -618,10 +679,15 @@ impl ShellController {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.clone());
             }
 
-            let monitor_size = matched_output
-                .map(OutputInfo::logical_size)
-                .or(fallback_size)
-                .unwrap_or_else(|| monitor_logical_size(&snapshot.hyprland));
+            let monitor_size = if let Some(out) = matched_output {
+                out.logical_size()
+            } else {
+                let base = monitor_logical_size(&snapshot.hyprland);
+                (
+                    fallback_axes.0.unwrap_or(base.0),
+                    fallback_axes.1.unwrap_or(base.1),
+                )
+            };
 
             let under_fullscreen = monitor_name
                 .as_deref()
@@ -651,26 +717,38 @@ impl ShellController {
                     is_visible && !bar_hidden && self.strut_configured.load(Ordering::Acquire);
                 let (size, placement) =
                     adjusted.resolve_with_size(monitor_size, &prefs, strut_active);
-                let mut last = surface
-                    .last_size
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if (last.0 - size.0).abs() > 0.5 || (last.1 - size.1).abs() > 0.5 {
-                    *last = size;
-                    surface.handle.set_placement(Some(placement));
+                let resized = {
+                    let mut last = surface
+                        .last_size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if (last.0 - size.0).abs() > 0.5 || (last.1 - size.1).abs() > 0.5 {
+                        *last = size;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                surface.handle.set_placement(Some(placement));
+                if resized {
                     surface.handle.resize(size);
-                } else {
-                    surface.handle.set_placement(Some(placement));
                 }
 
                 let desired_input =
                     effective_bar_input(surface.spec.input, under_fullscreen, drag_active);
-                let mut last_input = surface
-                    .last_input
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *last_input != desired_input {
-                    *last_input = desired_input;
+                let input_changed = {
+                    let mut last_input = surface
+                        .last_input
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *last_input != desired_input {
+                        *last_input = desired_input;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if input_changed {
                     surface.handle.set_input(desired_input);
                 }
             }
@@ -845,12 +923,7 @@ impl ShellController {
                 monitor_global_id,
             } => {
                 let now = Instant::now();
-                if let Some(tt) = self
-                    .tooltips
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
+                if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.dismiss(now, false);
                 }
                 let monitor_size = monitor_global_id
@@ -887,12 +960,7 @@ impl ShellController {
                 let monitor_size = monitor_global_id
                     .and_then(|gid| self.outputs().get(&gid).map(OutputInfo::logical_size))
                     .unwrap_or_else(|| monitor_logical_size(&self.hub.snapshot().hyprland));
-                if let Some(tt) = self
-                    .tooltips
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
+                if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.hover_enter(
                         TooltipRequest {
                             owner_id,
@@ -907,12 +975,7 @@ impl ShellController {
                 }
             }
             ShellAction::HideTooltip { owner_id } => {
-                if let Some(tt) = self
-                    .tooltips
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
+                if let Some(tt) = self.tooltip_manager() {
                     let now = Instant::now();
                     if let Some(owner) = owner_id {
                         let _ = tt.hover_leave(&owner, now);
@@ -922,20 +985,20 @@ impl ShellController {
                 }
             }
             ShellAction::Quit => {
-                if let Some(tt) = self
+                let tt = self
                     .tooltips
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some(tt) = tt {
                     tt.close();
                 }
-                if let Some(mgr) = self
+                let mgr = self
                     .struts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some(mgr) = mgr {
                     mgr.shutdown();
                 }
                 self.hub.quit_isolated_launcher();
@@ -1285,7 +1348,7 @@ impl ShellHost {
             struts: Mutex::new(None),
             strut_configured: AtomicBool::new(false),
             outputs: Mutex::new(BTreeMap::new()),
-            fallback_output_size: Mutex::new(None),
+            fallback_output_axes: Mutex::new((None, None)),
             bar_factory: self.bar_factory,
             bar_hidden: AtomicBool::new(initial_bar_hidden),
             bar_off_path,
@@ -1293,10 +1356,10 @@ impl ShellHost {
             bar_drag_active: AtomicBool::new(false),
             cutouts,
             socket_label: socket_label.clone(),
-            tooltips: Mutex::new(Some(TooltipManager::mount(
+            tooltips: Mutex::new(Some(Arc::new(TooltipManager::mount(
                 &app_handle,
                 Some(initial_snap.theme.look.clone()),
-            ))),
+            )))),
             popups: Mutex::new(PopupCoordinator::new()),
             dispatcher: Mutex::new(None),
         });
@@ -1417,12 +1480,7 @@ impl ShellHost {
         {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe(move |snapshot| {
-                if let Some(tt) = ctrl
-                    .tooltips
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_mut()
-                {
+                if let Some(tt) = ctrl.tooltip_manager() {
                     tt.set_style(snapshot.theme.look.clone(), 1.0, 0.0);
                 }
                 ctrl.sync_all_surfaces(snapshot);
@@ -1443,20 +1501,20 @@ impl ShellHost {
 
         let run_result = app.try_run();
 
-        if let Some(tt) = controller
+        let tt = controller
             .tooltips
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        if let Some(tt) = tt {
             tt.close();
         }
-        if let Some(mgr) = controller
+        let mgr = controller
             .struts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        if let Some(mgr) = mgr {
             mgr.shutdown();
         }
         self.hub.stop();

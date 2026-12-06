@@ -16,7 +16,7 @@
 //!   [`OverlayInput`] switching (`None` / `Regions` / `All`, e.g. for `key-visualizer`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -204,7 +204,7 @@ impl TooltipStateMachine {
     pub fn is_warm(&self, now: Instant) -> bool {
         match &self.phase {
             TooltipPhase::Visible { .. } => true,
-            TooltipPhase::Cooldown { warm_until } => now <= *warm_until,
+            TooltipPhase::Cooldown { warm_until } => now < *warm_until,
             TooltipPhase::Idle | TooltipPhase::Pending { .. } => false,
         }
     }
@@ -302,7 +302,7 @@ impl TooltipStateMachine {
                 };
                 TooltipCommand::Show(req)
             }
-            TooltipPhase::Cooldown { warm_until } if now > *warm_until => {
+            TooltipPhase::Cooldown { warm_until } if now >= *warm_until => {
                 self.phase = TooltipPhase::Idle;
                 TooltipCommand::Noop
             }
@@ -331,7 +331,7 @@ impl TooltipStateMachine {
                 self.phase = TooltipPhase::Idle;
                 TooltipCommand::Noop
             }
-            TooltipPhase::Cooldown { warm_until } if now > *warm_until => {
+            TooltipPhase::Cooldown { warm_until } if now >= *warm_until => {
                 self.phase = TooltipPhase::Idle;
                 TooltipCommand::Noop
             }
@@ -465,9 +465,10 @@ pub struct TooltipManager {
     machine: Arc<Mutex<TooltipStateMachine>>,
     wake: Arc<Condvar>,
     stopped: Arc<AtomicBool>,
+    closed: AtomicBool,
+    generation: Arc<AtomicU64>,
+    dispatch_lock: Arc<Mutex<()>>,
     overlay: Option<OverlayHandle<TooltipOverlayState>>,
-    border_width: f32,
-    corner_radius: f32,
 }
 
 impl TooltipManager {
@@ -479,9 +480,10 @@ impl TooltipManager {
             machine: Arc::new(Mutex::new(TooltipStateMachine::new())),
             wake: Arc::new(Condvar::new()),
             stopped: Arc::new(AtomicBool::new(true)),
+            closed: AtomicBool::new(true),
+            generation: Arc::new(AtomicU64::new(0)),
+            dispatch_lock: Arc::new(Mutex::new(())),
             overlay: None,
-            border_width: TOOLTIP_BORDER_WIDTH,
-            corner_radius: 0.0,
         }
     }
 
@@ -520,17 +522,24 @@ impl TooltipManager {
         let machine = Arc::new(Mutex::new(TooltipStateMachine::new()));
         let wake = Arc::new(Condvar::new());
         let stopped = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let dispatch_lock = Arc::new(Mutex::new(()));
 
         {
             let m = Arc::clone(&machine);
             let cv = Arc::clone(&wake);
             let stop = Arc::clone(&stopped);
+            let gen_counter = Arc::clone(&generation);
+            let dispatch = Arc::clone(&dispatch_lock);
             let ov = handle.clone();
             let _ = thread::Builder::new()
                 .name("runeshell-tooltip-timer".to_owned())
                 .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
+                    loop {
                         let mut guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let now = Instant::now();
                         let next = match guard.phase() {
                             TooltipPhase::Pending { show_at, .. } => Some(*show_at),
@@ -539,12 +548,28 @@ impl TooltipManager {
                         };
                         match next {
                             None => {
+                                // `stop` was verified under `guard` right before waiting, so a
+                                // concurrent `close()` that sets `stop` under `machine` cannot
+                                // miss this waiter.
                                 drop(cv.wait(guard));
                             }
                             Some(deadline) if now >= deadline => {
                                 let cmd = guard.tick(now);
+                                let cmd_gen = if is_overlay_cmd(&cmd) {
+                                    Some(gen_counter.fetch_add(1, Ordering::AcqRel) + 1)
+                                } else {
+                                    None
+                                };
                                 drop(guard);
-                                apply_tooltip_command(&ov, &cmd);
+                                if let Some(expected_gen) = cmd_gen {
+                                    apply_tooltip_command_serialized(
+                                        &dispatch,
+                                        &gen_counter,
+                                        &ov,
+                                        expected_gen,
+                                        &cmd,
+                                    );
+                                }
                             }
                             Some(deadline) => {
                                 let wait_for = deadline.saturating_duration_since(now);
@@ -559,16 +584,15 @@ impl TooltipManager {
             machine,
             wake,
             stopped,
+            closed: AtomicBool::new(false),
+            generation,
+            dispatch_lock,
             overlay: Some(handle),
-            border_width: TOOLTIP_BORDER_WIDTH,
-            corner_radius: 0.0,
         }
     }
 
     /// Updates theme tokens and border/radius settings on the floating tooltip overlay.
-    pub fn set_style(&mut self, look: Look, border_width: f32, corner_radius: f32) {
-        self.border_width = border_width;
-        self.corner_radius = corner_radius;
+    pub fn set_style(&self, look: Look, border_width: f32, corner_radius: f32) {
         if let Some(overlay) = &self.overlay {
             overlay.update(move |state, _| {
                 state.look = Some(look);
@@ -580,13 +604,8 @@ impl TooltipManager {
 
     /// Records a pointer hover entry on a bar element and applies any immediate overlay update.
     pub fn hover_enter(&self, request: TooltipRequest, now: Instant) -> TooltipCommand {
-        let cmd = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_hover_enter(request, now);
-        self.wake.notify_one();
-        self.apply_command(&cmd);
+        let (cmd, cmd_gen) = self.transition(|sm| sm.on_hover_enter(request, now), true);
+        self.apply_command(cmd_gen, &cmd);
         cmd
     }
 
@@ -600,65 +619,112 @@ impl TooltipManager {
 
     /// Records a pointer hover exit and hides the tooltip if owned by `owner_id`.
     pub fn hover_leave(&self, owner_id: &str, now: Instant) -> TooltipCommand {
-        let cmd = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_hover_leave(owner_id, now);
-        self.wake.notify_one();
-        self.apply_command(&cmd);
+        let (cmd, cmd_gen) = self.transition(|sm| sm.on_hover_leave(owner_id, now), true);
+        self.apply_command(cmd_gen, &cmd);
         cmd
     }
 
     /// Advances timers to `now` (revealing pending tooltips at 400ms or expiring cooldown).
     pub fn tick(&self, now: Instant) -> TooltipCommand {
-        let cmd = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick(now);
-        self.apply_command(&cmd);
+        let (cmd, cmd_gen) = self.transition(|sm| sm.tick(now), false);
+        self.apply_command(cmd_gen, &cmd);
         cmd
     }
 
     /// Runs the 100ms stale-hover watchdog check.
     pub fn watchdog_tick(&self, now: Instant, hover_alive: bool) -> TooltipCommand {
-        let cmd = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .watchdog_tick(now, hover_alive);
-        self.wake.notify_one();
-        self.apply_command(&cmd);
+        let (cmd, cmd_gen) = self.transition(|sm| sm.watchdog_tick(now, hover_alive), true);
+        self.apply_command(cmd_gen, &cmd);
         cmd
     }
 
     /// Dismisses any visible or pending tooltip immediately.
     pub fn dismiss(&self, now: Instant, preserve_warm: bool) -> TooltipCommand {
-        let cmd = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .dismiss(now, preserve_warm);
-        self.wake.notify_one();
-        self.apply_command(&cmd);
+        let (cmd, cmd_gen) = self.transition(|sm| sm.dismiss(now, preserve_warm), true);
+        self.apply_command(cmd_gen, &cmd);
         cmd
     }
 
     /// Closes the underlying Rune overlay and stops the timer thread during daemon shutdown.
     pub fn close(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.wake.notify_one();
-        if let Some(overlay) = &self.overlay {
+        {
+            let _guard = self
+                .machine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.wake.notify_all();
+        }
+        if !self.closed.swap(true, Ordering::AcqRel)
+            && let Some(overlay) = &self.overlay
+        {
+            let _dispatch = self
+                .dispatch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             overlay.close();
         }
     }
 
-    fn apply_command(&self, cmd: &TooltipCommand) {
-        if let Some(overlay) = &self.overlay {
-            apply_tooltip_command(overlay, cmd);
+    fn transition(
+        &self,
+        f: impl FnOnce(&mut TooltipStateMachine) -> TooltipCommand,
+        notify_timer: bool,
+    ) -> (TooltipCommand, Option<u64>) {
+        let mut guard = self
+            .machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cmd = f(&mut guard);
+        let cmd_gen = if is_overlay_cmd(&cmd) {
+            Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+        } else {
+            None
+        };
+        if notify_timer {
+            self.wake.notify_one();
+        }
+        (cmd, cmd_gen)
+    }
+
+    fn apply_command(&self, cmd_gen: Option<u64>, cmd: &TooltipCommand) {
+        if let (Some(overlay), Some(expected_gen)) = (&self.overlay, cmd_gen) {
+            apply_tooltip_command_serialized(
+                &self.dispatch_lock,
+                &self.generation,
+                overlay,
+                expected_gen,
+                cmd,
+            );
         }
     }
+}
+
+impl Drop for TooltipManager {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+const fn is_overlay_cmd(cmd: &TooltipCommand) -> bool {
+    matches!(cmd, TooltipCommand::Show(_) | TooltipCommand::Hide)
+}
+
+fn apply_tooltip_command_serialized(
+    dispatch_lock: &Mutex<()>,
+    generation: &AtomicU64,
+    overlay: &OverlayHandle<TooltipOverlayState>,
+    expected_gen: u64,
+    cmd: &TooltipCommand,
+) {
+    let _dispatch = dispatch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if expected_gen != generation.load(Ordering::Acquire) {
+        return;
+    }
+    apply_tooltip_command(overlay, cmd);
 }
 
 fn apply_tooltip_command(overlay: &OverlayHandle<TooltipOverlayState>, cmd: &TooltipCommand) {
@@ -1100,6 +1166,20 @@ impl PopupCoordinator {
         }
     }
 
+    /// Dismisses the active popout if it is anchored on `monitor_global_id` (e.g. when that
+    /// Wayland output is unplugged).
+    pub fn dismiss_for_monitor(&mut self, monitor_global_id: u32) -> Option<ActivePopout> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.kind.monitor_global_id() == Some(monitor_global_id))
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
     /// Advances the 75ms `KeyPolicy::Exclusive` → `KeyPolicy::OnDemand` focus-priming state
     /// machine to `now`. Returns `true` on the exact transition from `PrimingExclusive` to
     /// `OnDemand`.
@@ -1204,6 +1284,9 @@ impl PopupCoordinator {
 
     /// Returns all connected secondary outputs (excluding the active panel's monitor) that should
     /// mount transparent fullscreen outside-click dismiss overlays while a keyboard panel is open.
+    ///
+    /// Returns an empty list if no popout is active or if the active popout does not specify a
+    /// concrete `monitor_global_id` (avoiding covering the active panel's own monitor).
     #[must_use]
     pub fn secondary_dismiss_monitors<'a>(
         &self,
@@ -1212,10 +1295,12 @@ impl PopupCoordinator {
         let Some(active) = &self.active else {
             return Vec::new();
         };
-        let active_gid = active.kind.monitor_global_id();
+        let Some(active_gid) = active.kind.monitor_global_id() else {
+            return Vec::new();
+        };
         outputs
             .values()
-            .filter(|out| Some(out.global_name) != active_gid)
+            .filter(|out| out.global_name != active_gid)
             .collect()
     }
 }
@@ -1315,8 +1400,16 @@ impl DismissBackdropHandle {
     }
 
     /// Closes all mounted secondary-monitor dismiss backdrops.
-    pub fn close_all(self) {
-        for handle in self.handles {
+    pub fn close_all(mut self) {
+        for handle in self.handles.drain(..) {
+            handle.close();
+        }
+    }
+}
+
+impl Drop for DismissBackdropHandle {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
             handle.close();
         }
     }
@@ -1404,12 +1497,19 @@ impl<T: Send + 'static> HudOverlayHandle<T> {
     /// Dynamically switches this HUD overlay between `OverlayInput::None`,
     /// `OverlayInput::Regions`, and `OverlayInput::All`.
     pub fn set_input(&self, input: OverlayInput) {
-        let mut guard = self
-            .current_input
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard != input {
-            *guard = input;
+        let changed = {
+            let mut guard = self
+                .current_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard != input {
+                *guard = input;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
             self.handle.set_input(input);
         }
     }

@@ -13,7 +13,7 @@ use crate::exclusive_zone::{
     ExclusiveZoneManager, OutputInfo, compute_output_logical_size, is_rotated_90_or_270,
     strut_layer_geometry,
 };
-use crate::host::{effective_bar_input, is_bar_off_at, set_bar_off_at};
+use crate::host::{effective_bar_input, is_bar_off_at, merge_configure_size, set_bar_off_at};
 use crate::overlay_host::{
     BackdropClickOutcome, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, FocusPrimePhase,
     HudOverlaySpec, KeyboardPanelSpec, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
@@ -402,31 +402,34 @@ fn tooltip_state_machine_enforces_400ms_delay_0ms_warm_handoff_cooldown_and_100m
         TooltipCommand::Show(req_c)
     );
 
-    // Leaving starts a fresh 400ms cooldown; after 401ms it expires back to cold 400ms delay.
+    // Leaving starts a fresh 400ms cooldown; at the exact boundary (`t == warm_until`) it expires
+    // back to Idle with zero spin, and hovering again requires the full 400ms delay.
     let t_leave = t_reenter + Duration::from_millis(10);
     assert_eq!(sm.on_hover_leave("elsewhen", t_leave), TooltipCommand::Hide);
-    let t_cold = t_leave + TOOLTIP_WARM_WINDOW + Duration::from_millis(1);
-    assert_eq!(sm.tick(t_cold), TooltipCommand::Noop);
+    let t_boundary = t_leave + TOOLTIP_WARM_WINDOW;
+    assert!(sm.is_warm(t_boundary - Duration::from_millis(1)));
+    assert!(!sm.is_warm(t_boundary));
+    assert_eq!(sm.tick(t_boundary), TooltipCommand::Noop);
     assert_eq!(sm.phase(), &TooltipPhase::Idle);
 
     let req_d = sample_tooltip("network", "Ethernet Connected", 1400.0);
     assert_eq!(
-        sm.on_hover_enter(req_d, t_cold),
-        TooltipCommand::ScheduleTick(t_cold + TOOLTIP_INITIAL_DELAY)
+        sm.on_hover_enter(req_d, t_boundary),
+        TooltipCommand::ScheduleTick(t_boundary + TOOLTIP_INITIAL_DELAY)
     );
 
     // Verify headless TooltipManager wrapper works cleanly.
     let mgr = TooltipManager::headless();
     assert_eq!(
-        mgr.hover_enter(sample_tooltip("power", "92%", 1500.0), t_cold),
-        TooltipCommand::ScheduleTick(t_cold + TOOLTIP_INITIAL_DELAY)
+        mgr.hover_enter(sample_tooltip("power", "92%", 1500.0), t_boundary),
+        TooltipCommand::ScheduleTick(t_boundary + TOOLTIP_INITIAL_DELAY)
     );
     assert!(matches!(
-        mgr.tick(t_cold + TOOLTIP_INITIAL_DELAY),
+        mgr.tick(t_boundary + TOOLTIP_INITIAL_DELAY),
         TooltipCommand::Show(_)
     ));
     assert_eq!(
-        mgr.dismiss(t_cold + Duration::from_millis(500), false),
+        mgr.dismiss(t_boundary + Duration::from_millis(500), false),
         TooltipCommand::Hide
     );
 }
@@ -712,4 +715,178 @@ fn popup_coordinator_enforces_single_active_popup_anchor_clamping_focus_priming_
     assert_eq!(hud_opts.input, OverlayInput::None);
     assert_eq!(hud_opts.keys, KeyPolicy::None);
     assert_eq!(display_target_for_output(None), DisplayTarget::Primary);
+}
+
+#[test]
+fn replacing_or_closing_keyboard_panel_within_75ms_cancels_old_prime_and_restarts_for_replacement()
+{
+    let t0 = Instant::now();
+    let mut coord = PopupCoordinator::new();
+
+    let make_panel = |owner: &str, monitor_global_id: Option<u32>| KeyboardPanelSpec {
+        owner_id: owner.to_owned(),
+        namespace: format!("runeshell-panel-{owner}"),
+        section: BarSection::Right,
+        anchor_rect: LogicalRect {
+            x: 1600.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        card_size: (360.0, 300.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 8.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id,
+        focus_prime_duration: FOCUS_PRIME_DURATION,
+    };
+
+    // Open panel A at t0 (priming Exclusive until t0 + 75ms).
+    let _ = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("clock", Some(10))),
+        true,
+        t0,
+    );
+    assert_eq!(
+        coord.active().expect("clock active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // Replace with panel B at t0 + 40ms (still inside A's 75ms window).
+    let t_replace = t0 + Duration::from_millis(40);
+    let replaced = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("weather", Some(10))),
+        true,
+        t_replace,
+    );
+    assert!(matches!(
+        replaced,
+        PopoutTransition::Replaced {
+            ref previous_owner,
+            ..
+        } if previous_owner == "clock"
+    ));
+
+    // At t0 + 75ms (A's old deadline), B must STILL be Exclusive because B's deadline is t0 + 115ms!
+    assert!(!coord.advance_focus_prime(t0 + FOCUS_PRIME_DURATION));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // At t_replace + 74ms, B is still Exclusive.
+    assert!(!coord.advance_focus_prime(t_replace + Duration::from_millis(74)));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // At t_replace + 75ms, B transitions to OnDemand.
+    assert!(coord.advance_focus_prime(t_replace + FOCUS_PRIME_DURATION));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::OnDemand
+    );
+
+    // Closing a panel within its 75ms window cancels priming cleanly (advance returns false).
+    let t_open_c = t_replace + Duration::from_millis(200);
+    let _ = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("network", Some(10))),
+        true,
+        t_open_c,
+    );
+    assert_eq!(
+        coord.active().expect("network active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+    assert!(coord.dismiss_for_monitor(99).is_none());
+    assert!(coord.dismiss_for_monitor(10).is_some());
+    assert!(coord.active().is_none());
+    assert!(!coord.advance_focus_prime(t_open_c + FOCUS_PRIME_DURATION));
+}
+
+#[test]
+fn secondary_dismiss_monitors_returns_empty_when_active_monitor_global_id_is_none() {
+    let t0 = Instant::now();
+    let mut coord = PopupCoordinator::new();
+
+    let mut outputs = BTreeMap::new();
+    outputs.insert(
+        10,
+        OutputInfo {
+            global_name: 10,
+            connector_name: "DP-1".to_owned(),
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale: 1.0,
+        },
+    );
+    outputs.insert(
+        11,
+        OutputInfo {
+            global_name: 11,
+            connector_name: "HDMI-A-1".to_owned(),
+            logical_width: 2560.0,
+            logical_height: 1440.0,
+            scale: 1.0,
+        },
+    );
+
+    let panel_without_gid = KeyboardPanelSpec {
+        owner_id: "clock".to_owned(),
+        namespace: "runeshell-panel-clock".to_owned(),
+        section: BarSection::Center,
+        anchor_rect: LogicalRect {
+            x: 900.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        card_size: (560.0, 420.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 8.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id: None,
+        focus_prime_duration: FOCUS_PRIME_DURATION,
+    };
+    let _ = coord.request_popout(PopoutKind::KeyboardPanel(panel_without_gid), true, t0);
+
+    // Must NOT return any monitor when the active panel's output is unknown (`None`), otherwise
+    // a fullscreen dismiss overlay would cover the active panel itself.
+    assert!(coord.secondary_dismiss_monitors(&outputs).is_empty());
+}
+
+#[test]
+fn configure_size_preserves_orthogonal_monitor_dimension_for_horizontal_and_vertical_struts() {
+    // Horizontal top/bottom strut configures `(2560, 26)` -> updates width to 2560, keeps height 1440.
+    assert_eq!(
+        merge_configure_size((1920.0, 1440.0), BarEdge::Top, 2560.0, 26.0),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Bottom, 1920.0, 26.0),
+        (1920.0, 1080.0)
+    );
+
+    // Vertical left/right strut configures `(28, 1440)` -> updates height to 1440, keeps width 2560.
+    assert_eq!(
+        merge_configure_size((2560.0, 1080.0), BarEdge::Left, 28.0, 1440.0),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 900.0), BarEdge::Right, 28.0, 1080.0),
+        (1920.0, 1080.0)
+    );
+
+    // Degenerate/too-small stretched axis falls back to base_size cleanly.
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Top, 0.0, 26.0),
+        (1920.0, 1080.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Left, 28.0, 0.0),
+        (1920.0, 1080.0)
+    );
 }

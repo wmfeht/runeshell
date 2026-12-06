@@ -18,7 +18,7 @@ pub use exclusive_zone::{
 };
 pub use host::{
     BarComponentFactory, ShellController, ShellHost, bar_off_state_path, effective_bar_input,
-    is_bar_off_at, set_bar_off_at,
+    is_bar_off_at, merge_configure_size, set_bar_off_at,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarHitTarget, BarSection, DismissBackdropHandle,
