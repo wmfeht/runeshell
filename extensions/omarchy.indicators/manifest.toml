@@ -1,0 +1,34 @@
+id = "omarchy.indicators"
+name = "Status Indicators"
+version = "1.0.0"
+description = "Hover-reveal status indicators cluster for security, recording, remote sessions, reminders, night light, DND, and stay awake"
+entry = "init.luau"
+kinds = ["bar-widget"]
+capabilities = ["process", "fs", "timer", "ipc", "hyprland", "hokum", "idle", "pipewire"]
+
+[defaults]
+alwaysShow = false
+items = [
+    "passwordless_sudo",
+    "passwordless_login",
+    "screen_recording",
+    "remote_session",
+    "reminder",
+    "night_light",
+    "dnd",
+    "stay_awake",
+]
+
+[[settings_schema]]
+key = "alwaysShow"
+label = "Always Show Inactive Indicators"
+description = "Keep revealable inactive indicators visible at dimmed opacity without hovering."
+section = "Behavior"
+type = "bool"
+
+[[settings_schema]]
+key = "items"
+label = "Indicators"
+description = "Ordered list of enabled status indicators."
+section = "Indicators"
+type = "string_list"

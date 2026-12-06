@@ -1,0 +1,7 @@
+id = "omarchy.workspaces"
+name = "Workspaces"
+version = "1.0.0"
+description = "Per-monitor Hyprland workspaces with active layout glyph and scroll stepping"
+entry = "init.luau"
+kinds = ["bar-widget"]
+capabilities = ["hyprland", "fs", "process", "ipc"]

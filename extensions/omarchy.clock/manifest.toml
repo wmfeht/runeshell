@@ -1,0 +1,80 @@
+id = "omarchy.clock"
+name = "Clock & Calendar"
+version = "1.0.0"
+description = "Wall-clock bar readout with format cycling, calendar panel, and Memento Mori progress"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["timer", "ui", "ipc", "process"]
+
+[defaults]
+format = "dddd HH:mm"
+formatAlt = "d MMMM 'W'ww yyyy"
+verticalFormat = "HH\nmm"
+verticalFormatAlt = "dd\nMM"
+weekStartDay = "monday"
+birthYear = 0
+lifeExpectancy = 90
+
+[[settings_schema]]
+key = "format"
+label = "Format"
+description = "Primary horizontal clock format string (supports ISO week 'ww' and single-quoted literals)."
+section = "Display"
+type = "string"
+placeholder = "dddd HH:mm"
+
+[[settings_schema]]
+key = "formatAlt"
+label = "Alternate Format"
+description = "Alternate horizontal clock format included first in the format cycle ring."
+section = "Display"
+type = "string"
+placeholder = "d MMMM 'W'ww yyyy"
+
+[[settings_schema]]
+key = "verticalFormat"
+label = "Vertical Format"
+description = "Primary clock format used on left/right vertical bars."
+section = "Display"
+type = "string"
+placeholder = "HH\\nmm"
+
+[[settings_schema]]
+key = "verticalFormatAlt"
+label = "Vertical Alternate Format"
+description = "Alternate clock format used on vertical bars."
+section = "Display"
+type = "string"
+placeholder = "dd\\nMM"
+
+[[settings_schema]]
+key = "weekStartDay"
+label = "Week Start Day"
+description = "First day of the week in the Calendar panel."
+section = "Calendar"
+type = "enum"
+options = [
+    { value = "monday", label = "Monday" },
+    { value = "sunday", label = "Sunday" },
+]
+
+[[settings_schema]]
+key = "birthYear"
+label = "Birth Year"
+description = "Set a positive year to enable the Memento Mori Life progress bar (0 disables)."
+section = "Memento Mori"
+type = "int"
+min = 0
+max = 2100
+step = 1
+
+[[settings_schema]]
+key = "lifeExpectancy"
+label = "Life Expectancy"
+description = "Target lifespan in years for the Memento Mori Life progress bar."
+section = "Memento Mori"
+type = "int"
+min = 1
+max = 150
+step = 1
+unit = "years"
