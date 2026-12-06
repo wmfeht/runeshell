@@ -1,0 +1,617 @@
+//! Luau-driven anchored panel (`PopupCard` / `KeyboardPanel`) and fullscreen HUD overlay surfaces
+//! (`WI-04` + `WI-06`).
+//!
+//! - [`LuauPanelSurface`]: Renders whichever `.luau` extension owns the active popup or keyboard
+//!   panel via [`ExtensionManager::render_panel`], wrapped in [`panel_card_frame`] and
+//!   [`keyboard_panel_backdrop`], forwarding keyboard navigation (`j`/`k`/`h`/`l`/`Enter`/`Space`/
+//!   `Esc`/`Tab`/`Shift+Tab`) to [`LuauActionSink`] / [`PopupCoordinator`].
+//! - [`LuauHudSurface`]: Renders fullscreen click-through / `OverlayInput::Regions` HUD overlays
+//!   (e.g. `key-visualizer`) via [`ExtensionManager::render_overlay`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rune::{Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, Tx, el};
+use runeshell_core::{
+    ActivePopout, BarEdge, KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCoordinator,
+    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
+    SurfaceSpec, compute_popup_rect, keyboard_panel_backdrop,
+};
+use runeshell_luau::{
+    ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx, ViewNode,
+};
+
+use crate::bar_chrome::BarMetrics;
+use crate::luau_bar::bar_position_to_edge;
+use crate::luau_renderer::{
+    LuauActionSink, RenderViewCtx, WheelAccumulator, key_event_to_json, render_view_node,
+};
+use crate::panel_ui::panel_card_frame;
+
+/// Stable surface & IPC ID for the active Luau `PopupCard` / `KeyboardPanel` overlay surface.
+pub const LUAU_PANEL_ID: &str = "luau-panel";
+/// Stable surface & IPC ID for the fullscreen Luau HUD overlay surface.
+pub const LUAU_HUD_ID: &str = "luau-hud";
+
+const DEFAULT_PANEL_WIDTH: f32 = 380.0;
+const DEFAULT_PANEL_MAX_HEIGHT: f32 = 680.0;
+
+// ============================================================================
+// LuauPanelSurface (PopupCard & KeyboardPanel)
+// ============================================================================
+
+/// Renders whichever `.luau` extension owns the active `PopupCard` or `KeyboardPanel`, wrapped in
+/// [`panel_card_frame`] + [`keyboard_panel_backdrop`], and routes keyboard navigation & `Tab`
+/// same-section panel cycling.
+pub struct LuauPanelSurface {
+    surface_id: &'static str,
+    extensions: Arc<Mutex<ExtensionManager>>,
+    sink: Arc<dyn LuauActionSink>,
+    popups: Arc<Mutex<PopupCoordinator>>,
+    default_width: f32,
+    default_max_height: f32,
+    layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
+    wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+}
+
+impl LuauPanelSurface {
+    /// Creates a new [`LuauPanelSurface`] coordinated with `popups`.
+    #[must_use]
+    pub fn new(
+        extensions: Arc<Mutex<ExtensionManager>>,
+        sink: Arc<dyn LuauActionSink>,
+        popups: Arc<Mutex<PopupCoordinator>>,
+    ) -> Self {
+        Self {
+            surface_id: LUAU_PANEL_ID,
+            extensions,
+            sink,
+            popups,
+            default_width: DEFAULT_PANEL_WIDTH,
+            default_max_height: DEFAULT_PANEL_MAX_HEIGHT,
+            layout_rects: Arc::new(Mutex::new(HashMap::new())),
+            wheel_accum: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Overrides the surface ID (default: [`LUAU_PANEL_ID`]).
+    #[must_use]
+    pub const fn with_surface_id(mut self, id: &'static str) -> Self {
+        self.surface_id = id;
+        self
+    }
+
+    /// Overrides the fallback panel width and max height when no `PopupCoordinator` rect is set.
+    #[must_use]
+    pub const fn with_default_bounds(mut self, width: f32, max_height: f32) -> Self {
+        self.default_width = width;
+        self.default_max_height = max_height;
+        self
+    }
+
+    /// Resolves the active popout owner ID and card geometry from [`PopupCoordinator`] (falling
+    /// back to `ctx.active_popout_owner` when rendering standalone).
+    #[must_use]
+    pub fn resolve_active_target(
+        &self,
+        ctx: &SurfaceContext,
+    ) -> Option<(String, LogicalRect, f32, Option<ActivePopout>)> {
+        let active_opt = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .cloned();
+
+        if let Some(active) = active_opt {
+            let owner_id = active.kind.owner_id().to_owned();
+            let rect = active.kind.card_rect();
+            let max_h = match &active.kind {
+                PopoutKind::Card(card) => card
+                    .max_height
+                    .unwrap_or(self.default_max_height.min(ctx.monitor_height() - 48.0)),
+                PopoutKind::KeyboardPanel(_) => self
+                    .default_max_height
+                    .min((ctx.monitor_height() - 48.0).max(200.0)),
+            };
+            return Some((owner_id, rect, max_h, Some(active)));
+        }
+
+        let owner_id = ctx.active_popout_owner.clone()?;
+        let edge = bar_position_to_edge(ctx.snapshot.config.bar.position);
+        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
+        let bar_thickness = metrics.bar_thickness(edge);
+        let mon_size = (ctx.monitor_width(), ctx.monitor_height());
+        let default_anchor = LogicalRect {
+            x: mon_size.0 * 0.5 - 20.0,
+            y: 0.0,
+            width: 40.0,
+            height: bar_thickness,
+        };
+        let rect = compute_popup_rect(
+            default_anchor,
+            (self.default_width, 360.0),
+            edge,
+            bar_thickness,
+            ctx.snapshot.geometry.gaps_out,
+            mon_size,
+        );
+        let max_h = self
+            .default_max_height
+            .min((mon_size.1 - bar_thickness - 32.0).max(200.0));
+        Some((owner_id, rect, max_h, None))
+    }
+
+    /// Evaluates the active owner extension's `render_panel(state, panel_ctx)` hook.
+    #[must_use]
+    pub fn render_active_panel_node(&self, ctx: &SurfaceContext) -> Option<(String, ViewNode)> {
+        let (owner_id, card_rect, max_height, _) = self.resolve_active_target(ctx)?;
+        let panel_ctx = PanelCtx {
+            monitor_name: ctx
+                .monitor_name
+                .clone()
+                .unwrap_or_else(|| "primary".to_owned()),
+            panel_id: Some(owner_id.clone()),
+            width: card_rect.width,
+            max_height,
+            font_scale: ctx.snapshot.style.font_scale(),
+            reduce_motion: !ctx.snapshot.geometry.animations_enabled,
+        };
+
+        let mut mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let node = mgr.render_panel(&owner_id, &panel_ctx)?;
+        Some((owner_id, node))
+    }
+
+    /// Lowers the active extension's panel `ViewNode` wrapped in [`panel_card_frame`] and
+    /// [`keyboard_panel_backdrop`].
+    #[must_use]
+    pub fn compose_panel_el(&self, ctx: &SurfaceContext) -> El {
+        let Some((owner_id, card_rect, max_height, active_popout)) =
+            self.resolve_active_target(ctx)
+        else {
+            return el().key("luau-panel-empty");
+        };
+
+        let panel_ctx = PanelCtx {
+            monitor_name: ctx
+                .monitor_name
+                .clone()
+                .unwrap_or_else(|| "primary".to_owned()),
+            panel_id: Some(owner_id.clone()),
+            width: card_rect.width,
+            max_height,
+            font_scale: ctx.snapshot.style.font_scale(),
+            reduce_motion: !ctx.snapshot.geometry.animations_enabled,
+        };
+
+        let node = {
+            let mut mgr = self
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.render_panel(&owner_id, &panel_ctx)
+        };
+        let Some(view_node) = node else {
+            return el().key("luau-panel-none");
+        };
+
+        let look = &ctx.snapshot.theme.look;
+        let edge = bar_position_to_edge(ctx.snapshot.config.bar.position);
+        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
+        let mut render_ctx = RenderViewCtx::from_surface_context(
+            ctx,
+            edge,
+            metrics,
+            Arc::clone(&self.layout_rects),
+            Arc::clone(&self.wheel_accum),
+        );
+        render_ctx.default_slider_width = (card_rect.width - 32.0).max(120.0);
+
+        let body_el = render_view_node(&view_node, &owner_id, &render_ctx, look, &self.sink);
+        let corner_radius = ctx.snapshot.geometry.corner_radius;
+        let border_width = ctx
+            .snapshot
+            .style
+            .popups
+            .border_width
+            .map_or(1.0, |w| w as f32);
+
+        let card = panel_card_frame(
+            &format!("luau-panel-card-{owner_id}"),
+            &owner_id,
+            card_rect.width,
+            corner_radius,
+            border_width,
+            look,
+            [body_el],
+        )
+        .max_h(max_height);
+
+        let dismiss_on_outside = match &active_popout {
+            Some(active) => match &active.kind {
+                PopoutKind::Card(card_spec) => card_spec.outside_click_dismiss,
+                PopoutKind::KeyboardPanel(_) => true,
+            },
+            None => true,
+        };
+
+        let popups = Arc::clone(&self.popups);
+        keyboard_panel_backdrop(
+            &format!("luau-panel-backdrop-{owner_id}"),
+            card_rect,
+            card,
+            move |host: &mut SurfaceHost| {
+                if dismiss_on_outside {
+                    popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .dismiss();
+                    host.dispatch(ShellAction::DismissPopout);
+                }
+            },
+        )
+    }
+
+    /// Processes keyboard input for the active panel (`j`/`k`/`h`/`l`/`Enter`/`Space`/`Esc`/
+    /// `Tab`/`Shift+Tab` + arrows) without requiring a Rune `Tx`.
+    pub fn handle_key_event(
+        &mut self,
+        ctx: &SurfaceContext,
+        key: &KeyEvent,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        let Some((owner_id, _, _, active_popout)) = self.resolve_active_target(ctx) else {
+            return false;
+        };
+
+        match &key.key {
+            Key::Escape => {
+                self.sink
+                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                self.popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+                dispatcher.dispatch(ShellAction::DismissPopout);
+                true
+            }
+            Key::Tab => {
+                let forward = !key.mods.shift;
+                let switched_target = {
+                    let mut coordinator = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(peer) = coordinator.cycle_same_section_panel(forward).cloned() {
+                        let (bar_edge, bar_thickness, monitor_size, gaps_out) = match &active_popout
+                        {
+                            Some(active) => {
+                                let (edge, thick, mon) = active.kind.bar_geometry();
+                                let gaps = match &active.kind {
+                                    PopoutKind::Card(c) => c.gaps_out,
+                                    PopoutKind::KeyboardPanel(p) => p.gaps_out,
+                                };
+                                (edge, thick, mon, gaps)
+                            }
+                            None => (
+                                bar_position_to_edge(ctx.snapshot.config.bar.position),
+                                BarMetrics::from_base_size(ctx.snapshot.style.font.base_size)
+                                    .bar_thickness(bar_position_to_edge(
+                                        ctx.snapshot.config.bar.position,
+                                    )),
+                                (ctx.monitor_width(), ctx.monitor_height()),
+                                ctx.snapshot.geometry.gaps_out,
+                            ),
+                        };
+                        let next_spec = KeyboardPanelSpec {
+                            owner_id: peer.owner_id.clone(),
+                            namespace: format!("runeshell-panel-{}", peer.owner_id),
+                            section: peer.section,
+                            anchor_rect: peer.rect,
+                            card_size: (self.default_width, 360.0),
+                            bar_edge,
+                            bar_thickness,
+                            gaps_out,
+                            monitor_size,
+                            monitor_global_id: peer.monitor_global_id,
+                            focus_prime_duration: runeshell_core::FOCUS_PRIME_DURATION,
+                        };
+                        coordinator.request_popout(
+                            PopoutKind::KeyboardPanel(next_spec),
+                            false,
+                            Instant::now(),
+                        );
+                        Some(peer)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(peer) = switched_target {
+                    dispatcher.dispatch(ShellAction::RequestPopout {
+                        owner_id: peer.owner_id,
+                        anchor_rect: peer.rect.to_array(),
+                        monitor_global_id: peer.monitor_global_id,
+                    });
+                } else {
+                    self.sink
+                        .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                }
+                true
+            }
+            Key::Enter
+            | Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Backspace => {
+                self.sink
+                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                true
+            }
+            Key::Text(s) if matches!(s.as_str(), "j" | "k" | "h" | "l" | " ") => {
+                self.sink
+                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                true
+            }
+            Key::Text(_) => {
+                self.sink
+                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ShellComponent for LuauPanelSurface {
+    fn spec(&self) -> SurfaceSpec {
+        SurfaceSpec {
+            id: self.surface_id,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        }
+    }
+
+    fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
+        self.compose_panel_el(ctx)
+    }
+
+    fn on_key(
+        &mut self,
+        ctx: &SurfaceContext,
+        key: &KeyEvent,
+        _tx: &mut Tx,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        self.handle_key_event(ctx, key, dispatcher)
+    }
+
+    fn on_ipc(
+        &self,
+        action: &str,
+        _args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<String, String> {
+        match action {
+            "dismiss" | "close" => {
+                self.popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+                dispatcher.dispatch(ShellAction::DismissPopout);
+                Ok("dismissed active Luau panel".to_owned())
+            }
+            other => Err(format!("luau-panel does not support action `{other}`")),
+        }
+    }
+}
+
+// ============================================================================
+// LuauHudSurface (Fullscreen Click-Through / OverlayInput::Regions HUD)
+// ============================================================================
+
+/// Fullscreen HUD overlay [`ShellComponent`] rendering `.luau` extensions with
+/// [`ExtensionKind::Overlay`] (e.g. `key-visualizer`), supporting `OverlayInput::None`
+/// click-through and `OverlayInput::Regions` interactive `hit_region` handles.
+pub struct LuauHudSurface {
+    surface_id: &'static str,
+    extensions: Arc<Mutex<ExtensionManager>>,
+    sink: Arc<dyn LuauActionSink>,
+    extension_ids: Vec<String>,
+    input_mode: OverlayInput,
+    visible_on_start: bool,
+    layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
+    wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+}
+
+impl LuauHudSurface {
+    /// Creates a new fullscreen [`LuauHudSurface`] that automatically renders all active loaded
+    /// extensions declaring `kinds = ["overlay"]` in their manifest.
+    #[must_use]
+    pub fn new(extensions: Arc<Mutex<ExtensionManager>>, sink: Arc<dyn LuauActionSink>) -> Self {
+        Self {
+            surface_id: LUAU_HUD_ID,
+            extensions,
+            sink,
+            extension_ids: Vec::new(),
+            input_mode: OverlayInput::Regions,
+            visible_on_start: true,
+            layout_rects: Arc::new(Mutex::new(HashMap::new())),
+            wheel_accum: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Pins this HUD surface to an explicit list of extension IDs (instead of auto-discovering all
+    /// `ExtensionKind::Overlay` extensions).
+    #[must_use]
+    pub fn with_extensions(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.extension_ids = ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configures the pointer input policy (`OverlayInput::None` for pure click-through or
+    /// `OverlayInput::Regions` for `hit_region = true` drag handles).
+    #[must_use]
+    pub const fn with_input_mode(mut self, input: OverlayInput) -> Self {
+        self.input_mode = input;
+        self
+    }
+
+    /// Configures whether the HUD surface starts visible on daemon launch.
+    #[must_use]
+    pub const fn with_visible_on_start(mut self, visible: bool) -> Self {
+        self.visible_on_start = visible;
+        self
+    }
+
+    /// Overrides the surface ID (default: [`LUAU_HUD_ID`]).
+    #[must_use]
+    pub const fn with_surface_id(mut self, id: &'static str) -> Self {
+        self.surface_id = id;
+        self
+    }
+
+    /// Evaluates `render_overlay(state, overlay_ctx)` for each target overlay extension.
+    #[must_use]
+    pub fn collect_overlay_nodes(&self, ctx: &SurfaceContext) -> Vec<(String, ViewNode)> {
+        let monitor_name = ctx
+            .monitor_name
+            .clone()
+            .unwrap_or_else(|| "primary".to_owned());
+        let scale = ctx
+            .snapshot
+            .hyprland
+            .monitors
+            .iter()
+            .find(|m| m.name == monitor_name)
+            .map_or(1.0, |m| {
+                if m.scale.is_finite() && m.scale > 0.0 {
+                    f64::from(m.scale)
+                } else {
+                    1.0
+                }
+            });
+        let overlay_ctx = OverlayCtx {
+            monitor_name,
+            width: ctx.monitor_width().round().max(1.0) as u32,
+            height: ctx.monitor_height().round().max(1.0) as u32,
+            scale,
+            font_scale: ctx.snapshot.style.font_scale(),
+            reduce_motion: !ctx.snapshot.geometry.animations_enabled,
+        };
+
+        let mut mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let target_ids: Vec<String> = if self.extension_ids.is_empty() {
+            mgr.list_extensions()
+                .into_iter()
+                .filter(|summary| {
+                    !matches!(summary.status, ExtensionStatus::Disabled)
+                        && summary.manifest.kinds.contains(&ExtensionKind::Overlay)
+                })
+                .map(|summary| summary.id)
+                .collect()
+        } else {
+            self.extension_ids.clone()
+        };
+
+        let mut rendered = Vec::new();
+        for ext_id in target_ids {
+            if ctx.snapshot.config.is_plugin_disabled(&ext_id) {
+                continue;
+            }
+            if let Some(node) = mgr.render_overlay(&ext_id, &overlay_ctx) {
+                rendered.push((ext_id, node));
+            }
+        }
+        rendered
+    }
+
+    /// Composes all active overlay extension trees into a fullscreen transparent Rune [`El`].
+    #[must_use]
+    pub fn compose_hud_el(&self, ctx: &SurfaceContext) -> El {
+        let look = &ctx.snapshot.theme.look;
+        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
+        let render_ctx = RenderViewCtx::from_surface_context(
+            ctx,
+            BarEdge::Top,
+            metrics,
+            Arc::clone(&self.layout_rects),
+            Arc::clone(&self.wheel_accum),
+        );
+
+        let nodes = self.collect_overlay_nodes(ctx);
+        let mut root = el().key("luau-hud-root").w_full().h_full();
+        for (ext_id, node) in nodes {
+            let lowered = render_view_node(&node, &ext_id, &render_ctx, look, &self.sink);
+            root = root.child(
+                el().key(format!("luau-hud-layer-{ext_id}"))
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .child(lowered),
+            );
+        }
+        root
+    }
+}
+
+impl ShellComponent for LuauHudSurface {
+    fn spec(&self) -> SurfaceSpec {
+        SurfaceSpec {
+            id: self.surface_id,
+            namespace: "runeshell-luau-hud",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::None,
+            input: self.input_mode,
+            visible_on_start: self.visible_on_start,
+            fit_height: false,
+        }
+    }
+
+    fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
+        self.compose_hud_el(ctx)
+    }
+
+    fn on_ipc(
+        &self,
+        action: &str,
+        _args: &[String],
+        dispatcher: &ShellDispatcher,
+    ) -> Result<String, String> {
+        match action {
+            "show" => {
+                dispatcher.dispatch(ShellAction::ShowSurface(self.surface_id.to_owned()));
+                Ok("shown Luau HUD surface".to_owned())
+            }
+            "hide" => {
+                dispatcher.dispatch(ShellAction::HideSurface(self.surface_id.to_owned()));
+                Ok("hidden Luau HUD surface".to_owned())
+            }
+            "toggle" => {
+                dispatcher.dispatch(ShellAction::ToggleSurface(self.surface_id.to_owned()));
+                Ok("toggled Luau HUD surface".to_owned())
+            }
+            other => Err(format!("luau-hud does not support action `{other}`")),
+        }
+    }
+}

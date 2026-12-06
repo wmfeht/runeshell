@@ -1,11 +1,17 @@
-//! Desktop shell chrome, 5-zone bar composer, shared panel UI primitives, and built-in shell
-//! components built with `runeshell-core`, `rune`, and `strata-kit`.
+//! Desktop shell chrome, 5-zone bar composer, shared panel UI primitives, Luau `ViewNode` IR
+//! renderer, and built-in/Luau-driven shell components built with `runeshell-core`,
+//! `runeshell-luau`, `rune`, and `strata-kit`.
 
 pub mod bar_chrome;
+pub mod luau_bar;
+pub mod luau_panel;
+pub mod luau_renderer;
 pub mod panel_ui;
 pub mod quick_panel;
 pub mod status_bar;
 
+#[cfg(test)]
+mod luau_tests;
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +20,17 @@ pub use bar_chrome::{
     FiveZoneBarOptions, FiveZoneGeometry, FiveZoneSizes, FiveZoneSlots, NERD_FONT_FAMILY,
     OMARCHY_ICON_FONT_FAMILY, ZoneSpan, bar_icon_button, bar_icon_button_el, compose_five_zone_bar,
     compute_five_zone_geometry, optical_glyph,
+};
+pub use luau_bar::{
+    LUAU_STATUS_BAR_ID, LuauStatusBar, RenderedBarZones, TRAY_DRAWER_SLOT_KEY, TRAY_EXTENSION_ID,
+    bar_background_to_mode, bar_position_to_edge,
+};
+pub use luau_panel::{LUAU_HUD_ID, LUAU_PANEL_ID, LuauHudSurface, LuauPanelSurface};
+pub use luau_renderer::{
+    DEFAULT_WHEEL_STEP_THRESHOLD, ExtensionActionSink, LuauActionSink, NoopActionSink,
+    RenderViewCtx, WheelAccumulator, build_canvas_shape, compute_marquee_offset, describe_key,
+    key_event_to_json, merge_event_payload, parse_hex_color, render_view_node, resolve_color,
+    resolve_font_family, resolve_named_icon, snap_slider_value,
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelSliderSpec, SegmentOption, menu_row, normalize_slider_position,

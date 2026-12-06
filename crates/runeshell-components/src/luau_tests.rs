@@ -1,0 +1,1302 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rune::{GesturePhase, Key, KeyEvent, KeyPolicy, Mods, OverlayInput, WheelEvent};
+use runeshell_core::{
+    BarEdge, BarHitTarget, BarSection, DisplayCutouts, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
+    LogicalRect, NotchSpec, PopoutKind, PopupCoordinator, ShellAction, ShellComponent,
+    ShellDispatcher, ShellPrefs, SurfaceContext, SurfacePlacement,
+};
+use runeshell_luau::{
+    ActionBinding, ActionRef, Align, BarSlotKind as LuauBarSlotKind, ButtonVariant, CanvasOp,
+    CanvasPoint, ChoiceOption, EdgeInsets, ExtensionManager, FontWeight, IconSource, ImageFit,
+    Justify, NodeProps, NodeStyle, NoopHostBridge, ScrollAxis, SliderTick, TextAlign, ViewNode,
+};
+use runeshell_services::{
+    BarBackground, BarConfig, BarLayout, BarPosition, ClockSnapshot, HokumSnapshot,
+    HyprlandGeometry, HyprlandMonitor, HyprlandSnapshot, LauncherSnapshot, ShellConfig,
+    ShellSnapshot, ShellStyleConfig, ShellTheme, SliceRevisions, ThemeSource, WidgetEntry,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::{
+    BarBackgroundMode, ExtensionActionSink, LUAU_HUD_ID, LUAU_PANEL_ID, LUAU_STATUS_BAR_ID,
+    LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar, NoopActionSink, RenderViewCtx,
+    WheelAccumulator, build_canvas_shape, compute_marquee_offset, merge_event_payload,
+    parse_hex_color, render_view_node, resolve_color, resolve_font_family, resolve_named_icon,
+    snap_slider_value,
+};
+
+fn test_look() -> strata_kit::look::Look {
+    ShellTheme::load(&ThemeSource::Bundled {
+        id: "catppuccin-mocha".to_owned(),
+    })
+    .look
+}
+
+fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceContext {
+    let theme = ShellTheme::load(&ThemeSource::Bundled {
+        id: "catppuccin-mocha".to_owned(),
+    });
+    let mut hypr = HyprlandSnapshot::disconnected();
+    hypr.monitors.push(HyprlandMonitor {
+        id: 0,
+        name: "DP-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        active_workspace_id: 1,
+        focused: true,
+    });
+    let snapshot = ShellSnapshot {
+        hyprland: hypr,
+        clock: ClockSnapshot::now(),
+        launcher: LauncherSnapshot::unavailable(),
+        hokum: HokumSnapshot::unavailable(),
+        theme,
+        theme_source: ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        config,
+        style,
+        geometry: HyprlandGeometry::default(),
+        slices: SliceRevisions::initial(),
+        revision: 1,
+    };
+
+    SurfaceContext {
+        surface_id: LUAU_STATUS_BAR_ID,
+        snapshot,
+        prefs: ShellPrefs::default(),
+        visible_surfaces: BTreeSet::new(),
+        preview_mode: true,
+        socket_label: "test.sock".to_owned(),
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(7),
+        monitor_size: (1920.0, 1080.0),
+        bar_hidden: false,
+        under_fullscreen: false,
+        active_popout_owner: None,
+    }
+}
+
+fn write_ext(root: &Path, dir_name: &str, manifest: &str, script: &str) {
+    let dir = root.join(dir_name);
+    fs::create_dir_all(&dir).expect("create extension dir");
+    fs::write(dir.join("manifest.toml"), manifest).expect("write manifest");
+    fs::write(dir.join("init.luau"), script).expect("write init.luau");
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    actions: Mutex<Vec<(String, String, serde_json::Value)>>,
+    inner: Option<Arc<ExtensionActionSink>>,
+}
+
+impl RecordingSink {
+    fn wrapping(inner: Arc<ExtensionActionSink>) -> Self {
+        Self {
+            actions: Mutex::new(Vec::new()),
+            inner: Some(inner),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(String, String, serde_json::Value)> {
+        self.actions.lock().expect("lock").clone()
+    }
+}
+
+impl LuauActionSink for RecordingSink {
+    fn dispatch_action(&self, ext_id: &str, handler: &str, payload: serde_json::Value) {
+        self.actions.lock().expect("lock").push((
+            ext_id.to_owned(),
+            handler.to_owned(),
+            payload.clone(),
+        ));
+        if let Some(inner) = &self.inner {
+            inner.dispatch_action(ext_id, handler, payload);
+        }
+    }
+}
+
+#[test]
+fn color_tokens_and_hex_formats_resolve_accurately() {
+    let look = test_look();
+
+    // All 16 required semantic tokens must resolve cleanly.
+    let semantic_tokens = [
+        "bar.bg",
+        "bar.fg",
+        "bar.active",
+        "popup.bg",
+        "popup.fg",
+        "popup.border",
+        "tooltip.bg",
+        "tooltip.fg",
+        "accent",
+        "urgent",
+        "muted",
+        "subtle",
+        "surface",
+        "surface.raised",
+        "border",
+        "transparent",
+    ];
+    for tok in semantic_tokens {
+        assert!(
+            resolve_color(tok, &look).is_some(),
+            "semantic token `{tok}` must resolve"
+        );
+    }
+    let transparent = resolve_color("transparent", &look).expect("transparent");
+    assert_eq!(transparent.a, 0.0);
+
+    // Case-insensitive semantic lookup
+    assert_eq!(
+        resolve_color("BAR.BG", &look),
+        resolve_color("bar.bg", &look)
+    );
+
+    // #rgb
+    let rgb = parse_hex_color("#f0a").expect("#f0a");
+    assert!((rgb.r - 1.0).abs() < 1e-4);
+    assert!((rgb.g - 0.0).abs() < 1e-4);
+    assert!((rgb.b - (170.0 / 255.0)).abs() < 1e-4);
+    assert!((rgb.a - 1.0).abs() < 1e-4);
+
+    // #rgba
+    let rgba4 = parse_hex_color("#0f08").expect("#0f08");
+    assert!((rgba4.g - 1.0).abs() < 1e-4);
+    assert!((rgba4.a - (136.0 / 255.0)).abs() < 1e-4);
+
+    // #rrggbb
+    let rrggbb = resolve_color("#89b4fa", &look).expect("#89b4fa");
+    assert!((rrggbb.r - (0x89 as f32 / 255.0)).abs() < 1e-4);
+    assert!((rrggbb.g - (0xb4 as f32 / 255.0)).abs() < 1e-4);
+    assert!((rrggbb.b - (0xfa as f32 / 255.0)).abs() < 1e-4);
+    assert!((rrggbb.a - 1.0).abs() < 1e-4);
+
+    // #rrggbbaa
+    let rrggbbaa = resolve_color("  #1e1e2e80 ", &look).expect("#1e1e2e80");
+    assert!((rrggbbaa.r - (0x1e as f32 / 255.0)).abs() < 1e-4);
+    assert!((rrggbbaa.b - (0x2e as f32 / 255.0)).abs() < 1e-4);
+    assert!((rrggbbaa.a - (0x80 as f32 / 255.0)).abs() < 1e-4);
+
+    // rgb() / rgba()
+    let fn_col = resolve_color("rgba(255, 128, 0, 0.5)", &look).expect("rgba()");
+    assert!((fn_col.r - 1.0).abs() < 1e-4);
+    assert!((fn_col.a - 0.5).abs() < 1e-4);
+
+    // Invalid colors return None
+    assert!(parse_hex_color("#12").is_none());
+    assert!(parse_hex_color("#zzzzzz").is_none());
+    assert!(resolve_color("not-a-token", &look).is_none());
+}
+
+#[test]
+fn icons_fonts_marquee_slider_and_wheel_accumulator_behave_deterministically() {
+    let look = test_look();
+
+    assert!(resolve_named_icon("settings", &look).is_some());
+    assert!(resolve_named_icon("lucide:globe", &look).is_some());
+    assert!(resolve_named_icon("catppuccin:folder", &look).is_some());
+    assert!(resolve_named_icon("nonexistent-xyz-icon", &look).is_none());
+
+    assert_eq!(
+        resolve_font_family("omarchy"),
+        rune::Family::Named("omarchy")
+    );
+    assert_eq!(
+        resolve_font_family("nerd"),
+        rune::Family::Named("JetBrainsMono Nerd Font")
+    );
+    assert_eq!(resolve_font_family("mono"), rune::Family::Mono);
+    assert_eq!(
+        resolve_font_family("Custom Test Font"),
+        resolve_font_family("Custom Test Font")
+    );
+
+    // Marquee smart pause: fits -> 0, paused -> 0, reduce_motion -> 0, dwell -> 0, scrolling -> >0
+    assert_eq!(
+        compute_marquee_offset(100.0, 180.0, 5.0, 30.0, false, 24.0, false),
+        0.0
+    );
+    assert_eq!(
+        compute_marquee_offset(260.0, 120.0, 5.0, 30.0, true, 24.0, false),
+        0.0
+    );
+    assert_eq!(
+        compute_marquee_offset(260.0, 120.0, 5.0, 30.0, false, 24.0, true),
+        0.0
+    );
+    assert_eq!(
+        compute_marquee_offset(260.0, 120.0, 1.0, 30.0, false, 24.0, false),
+        0.0
+    );
+    assert!(compute_marquee_offset(260.0, 120.0, 3.0, 30.0, false, 24.0, false) > 40.0);
+
+    // Slider snapping
+    assert_eq!(snap_slider_value(0.5, 0.0, 100.0, Some(5.0)), 50.0);
+    assert_eq!(snap_slider_value(0.23, 0.0, 100.0, Some(10.0)), 20.0);
+    assert_eq!(snap_slider_value(1.5, 10.0, 20.0, Some(2.0)), 20.0);
+
+    // Wheel accumulator: discrete mouse notch emits immediate step
+    let mut accum = WheelAccumulator::new(24.0);
+    let notch_ev = WheelEvent::new(0.0, 15.0).notch(true);
+    assert_eq!(accum.push(&notch_ev), (0, 1));
+
+    // High-res touchpad accumulates across small deltas until crossing 24px
+    let tp1 = WheelEvent::new(0.0, 10.0)
+        .precise(true)
+        .phase(GesturePhase::Moved);
+    assert_eq!(accum.push(&tp1), (0, 0));
+    let tp2 = WheelEvent::new(0.0, 10.0)
+        .precise(true)
+        .phase(GesturePhase::Moved);
+    assert_eq!(accum.push(&tp2), (0, 0));
+    let tp3 = WheelEvent::new(0.0, 10.0)
+        .precise(true)
+        .phase(GesturePhase::Moved);
+    assert_eq!(accum.push(&tp3), (0, 1));
+    // Residual is 6.0; Ended resets accumulator so next gesture starts fresh
+    let tp_end = WheelEvent::new(0.0, 4.0)
+        .precise(true)
+        .phase(GesturePhase::Ended);
+    assert_eq!(accum.push(&tp_end), (0, 0));
+    assert_eq!(accum.push(&tp1), (0, 0));
+
+    // Payload merging preserves static keys + adds event keys
+    let merged = merge_event_payload(Some(&json!({ "slot": 3 })), json!({ "hovered": true }));
+    assert_eq!(merged["slot"], json!(3));
+    assert_eq!(merged["hovered"], json!(true));
+}
+
+#[test]
+fn lowers_all_26_view_node_variants_and_all_8_canvas_ops_headless() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx {
+        active_popout_owner: Some("test.all".to_owned()),
+        elapsed_secs: 2.5,
+        ..RenderViewCtx::default()
+    };
+
+    let full_props = || NodeProps {
+        style: NodeStyle {
+            width: Some(120.0),
+            height: Some(32.0),
+            min_width: Some(16.0),
+            max_width: Some(300.0),
+            min_height: Some(12.0),
+            max_height: Some(200.0),
+            flex: Some(1.0),
+            padding: Some(EdgeInsets::symmetric(4.0, 6.0)),
+            margin: Some(EdgeInsets::all(2.0)),
+            gap: Some(4.0),
+            align: Some(Align::Center),
+            justify: Some(Justify::SpaceBetween),
+            clip: true,
+            opacity: Some(0.95),
+            bg: Some("surface".to_owned()),
+            border_color: Some("border".to_owned()),
+            border_width: Some(1.0),
+            radius: Some(4.0),
+            color: Some("bar.fg".to_owned()),
+            font_family: Some("JetBrainsMono Nerd Font".to_owned()),
+            font_size: Some(12.0),
+            font_weight: Some(FontWeight::SemiBold),
+            italic: false,
+            wrap: false,
+            ellipsize: true,
+            z_index: Some(1),
+        },
+        events: ActionBinding {
+            key: Some("k".to_owned()),
+            tooltip: Some("Tooltip text".to_owned()),
+            hit_region: true,
+            on_press: Some(ActionRef::new("press")),
+            on_secondary_press: Some(ActionRef::new("secondary")),
+            on_middle_press: Some(ActionRef::new("middle")),
+            on_double_press: Some(ActionRef::new("double")),
+            on_wheel: Some(ActionRef::new("wheel")),
+            on_hover_change: Some(ActionRef::new("hover")),
+            on_drag: Some(ActionRef::new("drag")),
+            on_key: Some(ActionRef::new("key")),
+        },
+    };
+
+    let all_canvas_ops = vec![
+        CanvasOp::Rect {
+            x: 2.0,
+            y: 2.0,
+            width: 40.0,
+            height: 20.0,
+            fill: Some("accent".to_owned()),
+            stroke: Some("#ffffff".to_owned()),
+            stroke_width: Some(1.5),
+            radius: Some(4.0),
+        },
+        CanvasOp::Circle {
+            cx: 60.0,
+            cy: 30.0,
+            radius: 14.0,
+            fill: Some("#89b4fa80".to_owned()),
+            stroke: Some("bar.fg".to_owned()),
+            stroke_width: Some(1.0),
+        },
+        CanvasOp::Arc {
+            cx: 100.0,
+            cy: 30.0,
+            radius: 18.0,
+            start_angle: 0.0,
+            end_angle: std::f32::consts::PI,
+            fill: Some("surface.raised".to_owned()),
+            stroke: Some("accent".to_owned()),
+            stroke_width: Some(2.0),
+        },
+        CanvasOp::Line {
+            x1: 0.0,
+            y1: 50.0,
+            x2: 120.0,
+            y2: 50.0,
+            stroke: "muted".to_owned(),
+            stroke_width: Some(1.0),
+        },
+        CanvasOp::Polyline {
+            points: vec![
+                CanvasPoint { x: 10.0, y: 60.0 },
+                CanvasPoint { x: 40.0, y: 72.0 },
+                CanvasPoint { x: 80.0, y: 58.0 },
+            ],
+            stroke: "#a6e3a1".to_owned(),
+            stroke_width: Some(2.0),
+            closed: false,
+        },
+        CanvasOp::Polygon {
+            points: vec![
+                CanvasPoint { x: 90.0, y: 60.0 },
+                CanvasPoint { x: 115.0, y: 65.0 },
+                CanvasPoint { x: 102.0, y: 85.0 },
+            ],
+            fill: Some("urgent".to_owned()),
+            stroke: Some("border".to_owned()),
+            stroke_width: Some(1.0),
+        },
+        CanvasOp::Text {
+            x: 60.0,
+            y: 90.0,
+            text: "Globe 24h".to_owned(),
+            color: Some("bar.fg".to_owned()),
+            font_size: Some(10.0),
+            font_family: Some("mono".to_owned()),
+            align: TextAlign::Center,
+        },
+        CanvasOp::Pixels {
+            x: 4.0,
+            y: 96.0,
+            width: 2,
+            height: 2,
+            draw_width: Some(16.0),
+            draw_height: Some(16.0),
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        },
+    ];
+
+    let shape = build_canvas_shape(140.0, 120.0, &all_canvas_ops, &look);
+    assert!(!shape.is_empty(), "vector canvas shape must not be empty");
+
+    let all_26_nodes: Vec<ViewNode> = vec![
+        // 1. Row
+        ViewNode::Row {
+            props: full_props(),
+            children: vec![ViewNode::Text {
+                props: NodeProps::default(),
+                text: "row-child".to_owned(),
+                align: TextAlign::Left,
+            }],
+        },
+        // 2. Col
+        ViewNode::Col {
+            props: full_props(),
+            children: vec![],
+        },
+        // 3. Stack
+        ViewNode::Stack {
+            props: full_props(),
+            children: vec![
+                ViewNode::Dot {
+                    props: NodeProps::default(),
+                    diameter: 8.0,
+                    fill: Some("accent".to_owned()),
+                    border_color: None,
+                    border_width: None,
+                },
+                ViewNode::Text {
+                    props: NodeProps::default(),
+                    text: "overlay".to_owned(),
+                    align: TextAlign::Center,
+                },
+            ],
+        },
+        // 4. Spacer
+        ViewNode::Spacer {
+            props: NodeProps::default(),
+            flex: 2.0,
+        },
+        // 5. Scroll
+        ViewNode::Scroll {
+            props: full_props(),
+            axis: ScrollAxis::Both,
+            children: vec![],
+        },
+        // 6. Grid
+        ViewNode::Grid {
+            props: full_props(),
+            columns: 3,
+            row_gap: Some(4.0),
+            col_gap: Some(6.0),
+            children: (0..5)
+                .map(|i| ViewNode::Text {
+                    props: NodeProps::default(),
+                    text: format!("cell-{i}"),
+                    align: TextAlign::Center,
+                })
+                .collect(),
+        },
+        // 7. Box
+        ViewNode::Box {
+            props: full_props(),
+            children: vec![],
+        },
+        // 8. BarIconButton
+        ViewNode::BarIconButton {
+            props: full_props(),
+            glyph: Some("\u{e900}".to_owned()),
+            svg: None,
+            font_family: Some("omarchy".to_owned()),
+            slot: LuauBarSlotKind::Icon,
+            active: true,
+            opacity: Some(0.9),
+            color: Some("accent".to_owned()),
+            label: Some("Start".to_owned()),
+        },
+        // 9. Text
+        ViewNode::Text {
+            props: full_props(),
+            text: "Hello RuneShell".to_owned(),
+            align: TextAlign::Right,
+        },
+        // 10. Icon (Named + Glyph + SVG variants)
+        ViewNode::Icon {
+            props: full_props(),
+            source: IconSource::Named("lucide:globe".to_owned()),
+            size: Some(14.0),
+            font_family: None,
+            color: Some("bar.fg".to_owned()),
+        },
+        // 11. Marquee
+        ViewNode::Marquee {
+            props: full_props(),
+            text: "Lunares · Atmolifter — Long Track Title".to_owned(),
+            max_width: Some(120.0),
+            speed_px_per_sec: Some(30.0),
+            paused: false,
+            gap: Some(24.0),
+        },
+        // 12. Image
+        ViewNode::Image {
+            props: full_props(),
+            source: "settings".to_owned(),
+            width: Some(24.0),
+            height: Some(24.0),
+            symbolic_tint: true,
+            fit: ImageFit::Cover,
+        },
+        // 13. Dot
+        ViewNode::Dot {
+            props: full_props(),
+            diameter: 10.0,
+            fill: Some("#f38ba8".to_owned()),
+            border_color: Some("border".to_owned()),
+            border_width: Some(1.0),
+        },
+        // 14. Button
+        ViewNode::Button {
+            props: full_props(),
+            label: "Apply".to_owned(),
+            icon: Some("check".to_owned()),
+            variant: ButtonVariant::Primary,
+            disabled: false,
+            active: true,
+        },
+        // 15. Toggle
+        ViewNode::Toggle {
+            props: full_props(),
+            label: "Follow Theme".to_owned(),
+            description: Some("Sync accent color".to_owned()),
+            checked: true,
+            disabled: false,
+            on_change: Some(ActionRef::new("toggle_theme")),
+        },
+        // 16. Slider
+        ViewNode::Slider {
+            props: full_props(),
+            label: Some("Brightness".to_owned()),
+            min: 0.0,
+            max: 100.0,
+            step: Some(5.0),
+            value: 65.0,
+            unit: Some("%".to_owned()),
+            ticks: vec![
+                SliderTick {
+                    value: 0.0,
+                    label: None,
+                },
+                SliderTick {
+                    value: 50.0,
+                    label: Some("Mid".to_owned()),
+                },
+                SliderTick {
+                    value: 100.0,
+                    label: None,
+                },
+            ],
+            disabled: false,
+            on_change: Some(ActionRef::new("slide_change")),
+            on_commit: Some(ActionRef::new("slide_commit")),
+        },
+        // 17. Dropdown
+        ViewNode::Dropdown {
+            props: full_props(),
+            label: Some("Units".to_owned()),
+            selected: Some("metric".to_owned()),
+            options: vec![
+                ChoiceOption {
+                    value: "metric".to_owned(),
+                    label: "Metric (°C)".to_owned(),
+                    icon: None,
+                    disabled: false,
+                },
+                ChoiceOption {
+                    value: "imperial".to_owned(),
+                    label: "Imperial (°F)".to_owned(),
+                    icon: None,
+                    disabled: false,
+                },
+            ],
+            placeholder: Some("Choose…".to_owned()),
+            disabled: false,
+            on_change: Some(ActionRef::new("units_change")),
+        },
+        // 18. Segmented
+        ViewNode::Segmented {
+            props: full_props(),
+            selected: Some("b".to_owned()),
+            options: vec![
+                ChoiceOption {
+                    value: "a".to_owned(),
+                    label: "Balanced".to_owned(),
+                    icon: None,
+                    disabled: false,
+                },
+                ChoiceOption {
+                    value: "b".to_owned(),
+                    label: "Performance".to_owned(),
+                    icon: None,
+                    disabled: false,
+                },
+            ],
+            disabled: false,
+            on_change: Some(ActionRef::new("profile_change")),
+        },
+        // 19. TextField
+        ViewNode::TextField {
+            props: full_props(),
+            value: "hunter2".to_owned(),
+            placeholder: Some("Wi-Fi password".to_owned()),
+            secret: true,
+            autofocus: true,
+            disabled: false,
+            on_change: Some(ActionRef::new("pw_change")),
+            on_submit: Some(ActionRef::new("pw_submit")),
+        },
+        // 20. NumberField
+        ViewNode::NumberField {
+            props: full_props(),
+            label: Some("Linger".to_owned()),
+            value: 1500.0,
+            min: Some(100.0),
+            max: Some(5000.0),
+            step: Some(100.0),
+            unit: Some("ms".to_owned()),
+            disabled: false,
+            on_change: Some(ActionRef::new("linger_change")),
+            on_commit: Some(ActionRef::new("linger_commit")),
+        },
+        // 21. Progress
+        ViewNode::Progress {
+            props: full_props(),
+            fraction: 0.42,
+            tick: Some(0.8),
+            pulsing: true,
+            height: Some(8.0),
+            color: Some("accent".to_owned()),
+            track_color: Some("surface.raised".to_owned()),
+        },
+        // 22. PanelHero
+        ViewNode::PanelHero {
+            props: full_props(),
+            icon: Some("󰃭".to_owned()),
+            icon_font_family: None,
+            icon_size: Some(32.0),
+            title: "Sunday".to_owned(),
+            subtitle: Some("Week 49 · 2026".to_owned()),
+            trailing: Some(Box::new(ViewNode::Dot {
+                props: NodeProps::default(),
+                diameter: 8.0,
+                fill: Some("accent".to_owned()),
+                border_color: None,
+                border_width: None,
+            })),
+        },
+        // 23. SectionHeader
+        ViewNode::SectionHeader {
+            props: full_props(),
+            title: "Displays".to_owned(),
+            trailing: Some(Box::new(ViewNode::Text {
+                props: NodeProps::default(),
+                text: "2 active".to_owned(),
+                align: TextAlign::Right,
+            })),
+        },
+        // 24. Separator
+        ViewNode::Separator {
+            props: full_props(),
+            vertical: false,
+        },
+        // 25. MenuRow
+        ViewNode::MenuRow {
+            props: full_props(),
+            label: "Quit Application".to_owned(),
+            subtitle: Some("Close tray item".to_owned()),
+            icon: Some("close".to_owned()),
+            trailing_text: Some("Ctrl+Q".to_owned()),
+            checked: true,
+            has_submenu: true,
+            disabled: false,
+            danger: true,
+        },
+        // 26. Canvas (with all 8 CanvasOp primitives)
+        ViewNode::Canvas {
+            props: full_props(),
+            width: 140.0,
+            height: 120.0,
+            ops: all_canvas_ops,
+        },
+    ];
+
+    assert_eq!(all_26_nodes.len(), 26);
+
+    for (idx, node) in all_26_nodes.iter().enumerate() {
+        let el = render_view_node(node, "test.all", &ctx, &look, &sink);
+        assert!(
+            el.key_ref().is_some(),
+            "variant index {idx} should carry a stable key"
+        );
+    }
+
+    // Also cover extra sub-variants (raw SVG icon, vertical separator, Ghost/Pill/Disabled buttons).
+    let extras = [
+        ViewNode::Icon {
+            props: NodeProps::default(),
+            source: IconSource::Svg(
+                r#"<svg viewBox="0 0 24 24"><path d="M2 2 L22 2 L12 22 Z"/></svg>"#.to_owned(),
+            ),
+            size: Some(16.0),
+            font_family: None,
+            color: Some("accent".to_owned()),
+        },
+        ViewNode::Separator {
+            props: NodeProps::default(),
+            vertical: true,
+        },
+        ViewNode::Button {
+            props: NodeProps::default(),
+            label: "Ghost".to_owned(),
+            icon: None,
+            variant: ButtonVariant::Ghost,
+            disabled: false,
+            active: true,
+        },
+        ViewNode::Button {
+            props: NodeProps::default(),
+            label: "Pill".to_owned(),
+            icon: None,
+            variant: ButtonVariant::Pill,
+            disabled: true,
+            active: false,
+        },
+    ];
+    for extra in &extras {
+        let _ = render_view_node(extra, "test.extras", &ctx, &look, &sink);
+    }
+}
+
+#[test]
+fn end_to_end_luau_bar_panel_and_hud_surfaces_with_real_luau_extensions() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Start Menu trigger (left)
+    write_ext(
+        tmp.path(),
+        "startmenu",
+        r#"
+id = "local.startmenu"
+name = "Start Menu"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return { clicks = 0 } end
+function M.render_bar(state, _mon)
+    return ui.bar_icon_button({
+        key = "start-btn",
+        glyph = "\u{e900}",
+        font_family = "omarchy",
+        tooltip = "Clicks: " .. tostring(state.clicks),
+        on_press = "toggle_menu",
+    })
+end
+function M.on_action(state, action_id, _payload)
+    if action_id == "toggle_menu" then
+        state.clicks += 1
+    end
+end
+return M
+"#,
+    );
+
+    // 2. Conditional widget returning `nil` until enabled via on_action (center_begin)
+    write_ext(
+        tmp.path(),
+        "conditional",
+        r#"
+id = "omarchy.hidden"
+name = "Conditional Update"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return { visible = false } end
+function M.render_bar(state, _mon)
+    if not state.visible then
+        return nil
+    end
+    return ui.text("Updates ready", { color = "accent" })
+end
+function M.on_action(state, action_id, _payload)
+    if action_id == "reveal" then
+        state.visible = true
+    end
+end
+return M
+"#,
+    );
+
+    // 3. Faulty extension throwing runtime error in render_bar (center_begin)
+    write_ext(
+        tmp.path(),
+        "broken",
+        r#"
+id = "omarchy.broken"
+name = "Broken Widget"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _mon)
+    error("boom in broken widget")
+end
+return M
+"#,
+    );
+
+    // 4. Clock bar widget + KeyboardPanel with key tracking (center)
+    write_ext(
+        tmp.path(),
+        "clock",
+        r#"
+id = "omarchy.clock"
+name = "Clock"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return { keys = {} } end
+function M.render_bar(state, mon)
+    return ui.text("Sunday 14:54 (" .. mon.monitor_name .. ")", {
+        key = "clock-label",
+        color = if mon.panel_open then "accent" else "bar.fg",
+    })
+end
+function M.render_panel(state, panel)
+    return ui.col({ gap = 8 }, {
+        ui.panel_hero({ title = "Calendar", subtitle = "Keys: " .. tostring(#state.keys) }),
+        ui.progress({ fraction = 0.75, tick = 0.5 }),
+        ui.canvas({
+            width = 120,
+            height = 40,
+            ops = {
+                ui.draw.rect({ x = 0, y = 0, width = 120, height = 40, fill = "surface" }),
+                ui.draw.line({ x1 = 4, y1 = 20, x2 = 116, y2 = 20, stroke = "accent" }),
+                ui.draw.pixels({
+                    x = 2, y = 2, width = 1, height = 1,
+                    draw_width = 4, draw_height = 4,
+                    rgba = { 255, 100, 50, 255 },
+                }),
+            },
+        }),
+    })
+end
+function M.on_action(state, action_id, payload)
+    if action_id == "key" and payload and payload.key then
+        table.insert(state.keys, payload.key)
+    end
+end
+return M
+"#,
+    );
+
+    // 5. Weather bar widget + KeyboardPanel in same Center section for Tab cycling (center)
+    write_ext(
+        tmp.path(),
+        "weather",
+        r#"
+id = "omarchy.weather"
+name = "Weather"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _mon)
+    return ui.bar_icon_button({ glyph = "󰖙", slot = "icon" })
+end
+function M.render_panel(_state, _panel)
+    return ui.panel_hero({ title = "Weather Forecast", subtitle = "Clear 21°C" })
+end
+return M
+"#,
+    );
+
+    // 6. System Tray container with explicit `"tray-drawer-slot"` (right)
+    write_ext(
+        tmp.path(),
+        "tray",
+        r#"
+id = "omarchy.tray"
+name = "Tray"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _mon)
+    return ui.row({ gap = 2 }, {
+        ui.row({ key = "tray-drawer-slot", gap = 2 }, {}),
+        ui.bar_icon_button({ glyph = "<", slot = "status" }),
+    })
+end
+return M
+"#,
+    );
+
+    // 7. Embedded tray drawer widget (tray)
+    write_ext(
+        tmp.path(),
+        "tray_chip",
+        r#"
+id = "omarchy.tray-chip"
+name = "Tray Chip"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _mon)
+    return ui.dot({ diameter = 8, fill = "accent" })
+end
+return M
+"#,
+    );
+
+    // 8. Fullscreen HUD overlay (key-visualizer)
+    write_ext(
+        tmp.path(),
+        "key_visualizer",
+        r#"
+id = "felixzsh.key-visualizer"
+name = "Key Visualizer"
+version = "0.1.0"
+kinds = ["overlay"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return { label = "Ctrl+Space" } end
+function M.render_overlay(state, ov)
+    return ui.box({
+        key = "hud-pill",
+        hit_region = true,
+        bg = "popup.bg",
+        border_color = "popup.border",
+        border_width = 1,
+        padding = 8,
+    }, {
+        ui.text(state.label .. " @ " .. tostring(ov.width)),
+    })
+end
+return M
+"#,
+    );
+
+    let mut manager = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    let load_errors = manager.discover_and_load();
+    assert!(
+        load_errors.is_empty(),
+        "all extensions should load cleanly before render_bar: {load_errors:?}"
+    );
+    let extensions = Arc::new(Mutex::new(manager));
+    let ext_sink = Arc::new(ExtensionActionSink::new(Arc::clone(&extensions)));
+    let recording_sink = Arc::new(RecordingSink::wrapping(Arc::clone(&ext_sink)));
+    let sink: Arc<dyn LuauActionSink> = recording_sink.clone();
+
+    let config = ShellConfig {
+        bar: BarConfig {
+            position: BarPosition::Top,
+            background: BarBackground::Glassy,
+            layout: BarLayout {
+                left: vec![WidgetEntry::new("local.startmenu")],
+                center_begin: vec![
+                    WidgetEntry::new("omarchy.hidden"),
+                    WidgetEntry::new("omarchy.broken"),
+                ],
+                center: vec![
+                    WidgetEntry::new("omarchy.clock"),
+                    WidgetEntry::new("omarchy.weather"),
+                ],
+                center_end: vec![],
+                right: vec![WidgetEntry::new("omarchy.tray")],
+                tray: vec![WidgetEntry::new("omarchy.tray-chip")],
+                extra: serde_json::Map::new(),
+            },
+            extra: serde_json::Map::new(),
+        },
+        ..ShellConfig::default()
+    };
+    let mut style = ShellStyleConfig::default();
+    style.font.base_size = 14.0;
+    let ctx = make_surface_ctx(config, style);
+
+    // --- LuauStatusBar ---
+    let mut cutouts = DisplayCutouts::empty();
+    cutouts.insert(NotchSpec {
+        connector: "DP-1".to_owned(),
+        height: 36.0,
+        width: 200.0,
+        edge: BarEdge::Top,
+        notch_floor: Some(36.0),
+    });
+
+    let bar = LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink)).with_cutouts(cutouts);
+    assert_eq!(bar.spec().id, LUAU_STATUS_BAR_ID);
+
+    let zones = bar.collect_zone_nodes(&ctx);
+    assert_eq!(zones.background, BarBackgroundMode::Glassy);
+    assert!(zones.center_beside_right);
+    assert_eq!(zones.notch_floor, Some(36.0));
+    assert!((zones.metrics.base_size - 14.0).abs() < f32::EPSILON);
+
+    // Verify 5-zone ordering, `nil` widget hiding, error-badge isolation, and `tray` slot collection
+    assert_eq!(
+        zones
+            .left
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["local.startmenu"]
+    );
+    // `omarchy.hidden` returned nil -> omitted; `omarchy.broken` threw error -> isolated error badge
+    assert_eq!(
+        zones
+            .center_begin
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["omarchy.broken"]
+    );
+    assert!(matches!(
+        &zones.center_begin[0].1,
+        ViewNode::BarIconButton { props, color: Some(c), .. }
+            if props.events.key.as_deref() == Some("error:omarchy.broken") && c == "urgent"
+    ));
+    assert_eq!(
+        zones
+            .center
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["omarchy.clock", "omarchy.weather"]
+    );
+    assert_eq!(
+        zones
+            .right
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["omarchy.tray"]
+    );
+    assert_eq!(
+        zones
+            .tray
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["omarchy.tray-chip"]
+    );
+
+    // Compose the full 5-zone Rune El tree headlessly (also exercises bar render caching!)
+    let _bar_el = bar.compose_bar_el(&ctx);
+    {
+        let mgr = extensions.lock().expect("lock");
+        let diag = mgr
+            .extension_diagnostics("local.startmenu")
+            .expect("diagnostics");
+        assert_eq!(diag.bar_renders, 1);
+        assert_eq!(diag.bar_cache_hits, 1);
+    }
+
+    // Action dispatch round-trip: trigger `toggle_menu` & `reveal` via LuauActionSink
+    sink.dispatch_action("local.startmenu", "toggle_menu", serde_json::Value::Null);
+    sink.dispatch_action("omarchy.hidden", "reveal", serde_json::Value::Null);
+
+    let zones_after = bar.collect_zone_nodes(&ctx);
+    assert_eq!(
+        zones_after
+            .center_begin
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["omarchy.hidden", "omarchy.broken"]
+    );
+    assert!(matches!(
+        &zones_after.left[0].1,
+        ViewNode::BarIconButton { props, .. }
+            if props.events.tooltip.as_deref() == Some("Clicks: 1")
+    ));
+
+    // --- LuauPanelSurface ---
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    {
+        let mut coord = popups.lock().expect("lock");
+        coord.register_bar_target(BarHitTarget {
+            owner_id: "omarchy.clock".to_owned(),
+            section: BarSection::Center,
+            order: 0,
+            rect: LogicalRect {
+                x: 860.0,
+                y: 0.0,
+                width: 120.0,
+                height: 26.0,
+            },
+            monitor_global_id: Some(7),
+            has_panel: true,
+        });
+        coord.register_bar_target(BarHitTarget {
+            owner_id: "omarchy.weather".to_owned(),
+            section: BarSection::Center,
+            order: 1,
+            rect: LogicalRect {
+                x: 990.0,
+                y: 0.0,
+                width: 27.0,
+                height: 26.0,
+            },
+            monitor_global_id: Some(7),
+            has_panel: true,
+        });
+        coord.request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: "omarchy.clock".to_owned(),
+                namespace: "runeshell-panel-clock".to_owned(),
+                section: BarSection::Center,
+                anchor_rect: LogicalRect {
+                    x: 860.0,
+                    y: 0.0,
+                    width: 120.0,
+                    height: 26.0,
+                },
+                card_size: (560.0, 420.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+    }
+
+    let mut panel_surface = LuauPanelSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&popups),
+    );
+    assert_eq!(panel_surface.spec().id, LUAU_PANEL_ID);
+    assert_eq!(panel_surface.spec().placement, SurfacePlacement::FullScreen);
+
+    let (active_owner, _) = panel_surface
+        .render_active_panel_node(&ctx)
+        .expect("active panel node");
+    assert_eq!(active_owner, "omarchy.clock");
+    let _panel_el = panel_surface.compose_panel_el(&ctx);
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let dispatched_clone = Arc::clone(&dispatched);
+    let dispatcher = ShellDispatcher::new(move |act| {
+        dispatched_clone.lock().expect("lock").push(act);
+    });
+
+    // Forward j / k / h / l / Enter / Space into omarchy.clock's Luau `on_action`
+    let no_mods = Mods {
+        shift: false,
+        cmd: false,
+        alt: false,
+        ctrl: false,
+        logo: false,
+    };
+    for key in [
+        Key::Text("j".to_owned()),
+        Key::Text("k".to_owned()),
+        Key::Text("h".to_owned()),
+        Key::Text("l".to_owned()),
+        Key::Enter,
+        Key::Text(" ".to_owned()),
+    ] {
+        assert!(panel_surface.handle_key_event(
+            &ctx,
+            &KeyEvent { key, mods: no_mods },
+            &dispatcher
+        ));
+    }
+
+    // Re-render omarchy.clock panel and verify Luau state recorded all 6 keys!
+    let (_, panel_after_keys) = panel_surface
+        .render_active_panel_node(&ctx)
+        .expect("panel after keys");
+    let subtitle_found = match panel_after_keys {
+        ViewNode::Col { children, .. } => match children.first() {
+            Some(ViewNode::PanelHero { subtitle, .. }) => subtitle.as_deref() == Some("Keys: 6"),
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(
+        subtitle_found,
+        "omarchy.clock Luau state should have received all 6 forwarded keys"
+    );
+
+    // Tab cycles same-section panel from omarchy.clock -> omarchy.weather
+    assert!(panel_surface.handle_key_event(
+        &ctx,
+        &KeyEvent {
+            key: Key::Tab,
+            mods: no_mods,
+        },
+        &dispatcher,
+    ));
+    assert_eq!(
+        popups.lock().expect("lock").active_popout_owner(),
+        Some("omarchy.weather")
+    );
+    let (cycled_owner, _) = panel_surface
+        .render_active_panel_node(&ctx)
+        .expect("weather panel");
+    assert_eq!(cycled_owner, "omarchy.weather");
+
+    // Shift+Tab cycles back to omarchy.clock
+    let shift_mods = Mods {
+        shift: true,
+        ..no_mods
+    };
+    assert!(panel_surface.handle_key_event(
+        &ctx,
+        &KeyEvent {
+            key: Key::Tab,
+            mods: shift_mods,
+        },
+        &dispatcher,
+    ));
+    assert_eq!(
+        popups.lock().expect("lock").active_popout_owner(),
+        Some("omarchy.clock")
+    );
+
+    // Esc dismisses active panel and emits ShellAction::DismissPopout
+    assert!(panel_surface.handle_key_event(
+        &ctx,
+        &KeyEvent {
+            key: Key::Escape,
+            mods: no_mods,
+        },
+        &dispatcher,
+    ));
+    assert!(popups.lock().expect("lock").active_popout_owner().is_none());
+    let shell_actions = dispatched.lock().expect("lock");
+    assert!(shell_actions.iter().any(|a| matches!(a, ShellAction::RequestPopout { owner_id, .. } if owner_id == "omarchy.weather")));
+    assert_eq!(shell_actions.last(), Some(&ShellAction::DismissPopout));
+
+    // Confirm RecordingSink saw all actions
+    assert!(
+        recording_sink
+            .snapshot()
+            .iter()
+            .any(|(ext, handler, _)| ext == "omarchy.clock" && handler == "key")
+    );
+
+    // --- LuauHudSurface ---
+    let hud = LuauHudSurface::new(Arc::clone(&extensions), Arc::clone(&sink));
+    let hud_spec = hud.spec();
+    assert_eq!(hud_spec.id, LUAU_HUD_ID);
+    assert_eq!(hud_spec.placement, SurfacePlacement::FullScreen);
+    assert_eq!(hud_spec.keys, KeyPolicy::None);
+    assert_eq!(hud_spec.input, OverlayInput::Regions);
+
+    let overlay_nodes = hud.collect_overlay_nodes(&ctx);
+    assert_eq!(overlay_nodes.len(), 1);
+    assert_eq!(overlay_nodes[0].0, "felixzsh.key-visualizer");
+    assert!(matches!(
+        &overlay_nodes[0].1,
+        ViewNode::Box { props, .. } if props.events.hit_region
+    ));
+    let _hud_el = hud.compose_hud_el(&ctx);
+}
