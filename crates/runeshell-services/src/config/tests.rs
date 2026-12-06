@@ -1,0 +1,299 @@
+use serde_json::{Map, Value, json};
+
+use super::*;
+
+#[test]
+fn round_trips_omarchy_shell_json_preserving_order_and_unknown_fields() {
+    let raw = r#"{
+  "schemaVersion": 3,
+  "dock": {
+    "visibility": "off",
+    "size": 42
+  },
+  "bar": {
+    "position": "top",
+    "background": "opaque",
+    "customBarFlag": true,
+    "layout": {
+      "left": [
+        { "id": "local.omarchy-startmenu" },
+        { "id": "omarchy.workspaces", "showEmpty": true, "slots": 5 }
+      ],
+      "centerBegin": [
+        { "id": "omarchy.indicators", "alwaysShow": false, "items": ["StayAwake", "Dnd"] },
+        { "id": "omarchy.weather", "units": "metric" }
+      ],
+      "center": [
+        { "id": "omarchy.clock", "format": "dddd HH:mm", "formatAlt": "d MMMM 'W'ww yyyy", "weekStartDay": 1 }
+      ],
+      "centerEnd": [
+        { "id": "omarchy.elsewhen", "hour24": true, "cities": ["Chicago", "Tokyo"] }
+      ],
+      "right": [
+        { "id": "omarchy.tray", "pinned": ["hokum"], "hidden": [] },
+        { "id": "io.github.ilkaydnc.omargb", "themeSync": true, "off": { "kbd": { "mode": "Direct" } } }
+      ],
+      "tray": [
+        { "id": "omarchy.mv7plus" }
+      ],
+      "futureZone": ["kept"]
+    }
+  },
+  "idle": {
+    "screensaver": 150,
+    "lock": 300,
+    "extraIdle": "preserved"
+  },
+  "disabledPlugins": [
+    "omarchy.notifications",
+    "omarchy.osd"
+  ],
+  "trailingCustomKey": [1, 2, 3]
+}"#;
+
+    let parsed = ShellConfig::from_json_str(raw).expect("parse shell.json");
+    assert_eq!(parsed.bar.position, BarPosition::Top);
+    assert!(parsed.bar.position.is_horizontal());
+    assert!(!parsed.bar.position.is_vertical());
+    assert_eq!(parsed.bar.background, BarBackground::Opaque);
+    assert_eq!(parsed.bar.layout.left.len(), 2);
+    assert_eq!(parsed.bar.layout.center_begin.len(), 2);
+    assert_eq!(parsed.bar.layout.center.len(), 1);
+    assert_eq!(parsed.bar.layout.center_end.len(), 1);
+    assert_eq!(parsed.bar.layout.right.len(), 2);
+    assert_eq!(parsed.bar.layout.tray.len(), 1);
+    assert_eq!(parsed.idle.screensaver, 150);
+    assert_eq!(parsed.idle.lock, 300);
+    assert!(parsed.is_plugin_disabled("omarchy.notifications"));
+    assert!(parsed.is_plugin_disabled("omarchy.osd"));
+    assert!(!parsed.is_plugin_disabled("omarchy.clock"));
+
+    // Unknown top-level & nested keys preserved verbatim.
+    assert_eq!(parsed.extra.get("schemaVersion"), Some(&json!(3)));
+    assert_eq!(
+        parsed.extra.get("dock"),
+        Some(&json!({"visibility": "off", "size": 42}))
+    );
+    assert_eq!(
+        parsed.extra.get("trailingCustomKey"),
+        Some(&json!([1, 2, 3]))
+    );
+    assert_eq!(parsed.bar.extra.get("customBarFlag"), Some(&json!(true)));
+    assert_eq!(
+        parsed.bar.layout.extra.get("futureZone"),
+        Some(&json!(["kept"]))
+    );
+    assert_eq!(
+        parsed.idle.extra.get("extraIdle"),
+        Some(&json!("preserved"))
+    );
+
+    // Inline widget setting key order preserved.
+    let clock = &parsed.bar.layout.center[0];
+    let clock_keys: Vec<&str> = clock.settings.keys().map(String::as_str).collect();
+    assert_eq!(clock_keys, vec!["format", "formatAlt", "weekStartDay"]);
+
+    // Round-trip serialize -> deserialize equality + serialized key ordering.
+    let serialized = parsed.to_json_string_pretty().expect("serialize");
+    let reparsed = ShellConfig::from_json_str(&serialized).expect("reparse");
+    assert_eq!(parsed, reparsed);
+
+    let fmt_pos = serialized.find("\"format\"").expect("format key");
+    let alt_pos = serialized.find("\"formatAlt\"").expect("formatAlt key");
+    let week_pos = serialized
+        .find("\"weekStartDay\"")
+        .expect("weekStartDay key");
+    assert!(fmt_pos < alt_pos && alt_pos < week_pos);
+}
+
+#[test]
+fn updates_widget_entry_inline_and_saves_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("omarchy/shell.json");
+
+    let mut cfg = ShellConfig::from_json_str(
+        r#"{
+          "unrelatedTop": "keep-me",
+          "bar": {
+            "position": "left",
+            "background": "glassy",
+            "layout": {
+              "center": [
+                { "id": "omarchy.clock", "format": "HH:mm", "birthYear": 1990, "weekStartDay": 1 }
+              ],
+              "tray": [
+                { "id": "omarchy.tray-item", "pinned": true }
+              ]
+            }
+          }
+        }"#,
+    )
+    .expect("parse");
+
+    assert!(cfg.bar.position.is_vertical());
+    assert_eq!(cfg.bar.background, BarBackground::Glassy);
+
+    let mut patch = Map::new();
+    patch.insert("id".to_owned(), json!("attempted-hijack"));
+    patch.insert("format".to_owned(), json!("dddd HH:mm"));
+    patch.insert("birthYear".to_owned(), Value::Null);
+    patch.insert("lifeExpectancy".to_owned(), json!(90));
+
+    assert!(cfg.update_entry_inline("omarchy.clock", &patch));
+    assert!(!cfg.update_entry_inline("nonexistent.widget", &patch));
+
+    // Patch also finds entries in the `tray` section.
+    let mut tray_patch = Map::new();
+    tray_patch.insert("pinned".to_owned(), json!(false));
+    assert!(cfg.update_entry_inline("omarchy.tray-item", &tray_patch));
+
+    cfg.save_atomic(&path).expect("save_atomic");
+
+    // No stray temp files remain in the target directory.
+    let entries: Vec<PathBuf> = fs::read_dir(path.parent().expect("parent"))
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(entries, vec![path.clone()]);
+
+    let loaded = ShellConfig::load_from_path(&path).expect("reload");
+    assert_eq!(loaded.extra.get("unrelatedTop"), Some(&json!("keep-me")));
+    let (zone, clock) = loaded
+        .bar
+        .layout
+        .find_entry("omarchy.clock")
+        .expect("clock entry");
+    assert_eq!(zone, BarZone::Center);
+    assert_eq!(clock.id, "omarchy.clock");
+    assert_eq!(clock.get("format"), Some(&json!("dddd HH:mm")));
+    assert_eq!(clock.get("birthYear"), None);
+    assert_eq!(clock.get("lifeExpectancy"), Some(&json!(90)));
+    let keys: Vec<&str> = clock.settings.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["format", "weekStartDay", "lifeExpectancy"]);
+
+    let (tray_zone, tray_item) = loaded
+        .bar
+        .layout
+        .find_entry("omarchy.tray-item")
+        .expect("tray entry");
+    assert_eq!(tray_zone, BarZone::Tray);
+    assert_eq!(tray_item.get("pinned"), Some(&json!(false)));
+}
+
+#[test]
+fn resolves_runeshell_override_over_omarchy_base() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runeshell_dir = dir.path().join("runeshell");
+    let omarchy_dir = dir.path().join("omarchy");
+    fs::create_dir_all(&runeshell_dir).expect("mkdir runeshell");
+    fs::create_dir_all(&omarchy_dir).expect("mkdir omarchy");
+
+    let omarchy_file = omarchy_dir.join("shell.json");
+    fs::write(&omarchy_file, "{}").expect("write omarchy");
+
+    // Without runeshell override, falls back to omarchy.
+    assert_eq!(
+        resolve_override_path(&runeshell_dir, &omarchy_dir, "shell.json"),
+        omarchy_file
+    );
+
+    // With runeshell override, prefers runeshell.
+    let runeshell_file = runeshell_dir.join("shell.json");
+    fs::write(&runeshell_file, "{}").expect("write runeshell");
+    assert_eq!(
+        resolve_override_path(&runeshell_dir, &omarchy_dir, "shell.json"),
+        runeshell_file
+    );
+}
+
+#[test]
+fn parses_shell_toml_style_config_and_computes_font_scale() {
+    let raw = r##"
+[font]
+base-size = 15
+
+[hyprland]
+active-border-width = 2
+
+[popups]
+border-width = 1
+
+[tooltip]
+border-width = 1
+
+[launcher]
+border-width = 2
+border = "#3ee0e8"
+
+[menu]
+border-width = 1
+border = "accent"
+
+[notifications]
+border-width = 3
+"##;
+
+    let style = ShellStyleConfig::from_toml_str(raw).expect("parse shell.toml");
+    assert!((style.font.base_size - 15.0).abs() < 1e-6);
+    assert!((style.font_scale() - 1.25).abs() < 1e-6);
+    assert_eq!(style.hyprland.active_border_width, Some(2));
+    assert_eq!(style.popups.border_width, Some(1));
+    assert_eq!(style.tooltip.border_width, Some(1));
+    assert_eq!(style.launcher.border_width, Some(2));
+    assert_eq!(style.launcher.border.as_deref(), Some("#3ee0e8"));
+    assert_eq!(style.menu.border_width, Some(1));
+    assert_eq!(style.menu.border.as_deref(), Some("accent"));
+    assert_eq!(style.notifications.border_width, Some(3));
+
+    // Defaults when empty.
+    let defaults = ShellStyleConfig::from_toml_str("").expect("parse empty toml");
+    assert!((defaults.font.base_size - 12.0).abs() < 1e-6);
+    assert!((defaults.font_scale() - 1.0).abs() < 1e-6);
+    assert_eq!(defaults.popups.border_width, None);
+
+    // Save atomic round-trip.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let toml_path = dir.path().join("shell.toml");
+    style.save_atomic(&toml_path).expect("save toml");
+    let reloaded = ShellStyleConfig::load_from_path(&toml_path).expect("load toml");
+    assert_eq!(style, reloaded);
+}
+
+#[test]
+fn parses_hyprland_geometry_from_getoption_json_responses() {
+    let rounding = json!({ "option": "decoration:rounding", "int": 6, "set": true });
+    let gaps_out = json!({ "option": "general:gaps_out", "custom": "10 12 10 12", "set": true });
+    let animations = json!({ "option": "animations:enabled", "int": 0, "set": true });
+    let active_border = json!({
+        "option": "general:col.active_border",
+        "custom": "rgba(3ee0e8ee) rgba(00ff99ee) 45deg",
+        "set": true
+    });
+    let border_size = json!({ "option": "general:border_size", "int": 2, "set": true });
+
+    let geom = HyprlandGeometry::from_options(
+        Some(&rounding),
+        Some(&gaps_out),
+        Some(&animations),
+        Some(&active_border),
+        Some(&border_size),
+    );
+    assert!((geom.corner_radius - 6.0).abs() < 1e-6);
+    assert!((geom.gaps_out - 10.0).abs() < 1e-6);
+    assert!(!geom.animations_enabled);
+    assert_eq!(
+        geom.active_border.as_deref(),
+        Some("rgba(3ee0e8ee) rgba(00ff99ee) 45deg")
+    );
+    assert_eq!(geom.active_border_size, Some(2));
+
+    // Integer gaps_out + empty custom string falls through to `int`, and missing options default cleanly.
+    let int_gaps = json!({ "option": "general:gaps_out", "custom": "", "int": 4, "set": true });
+    let partial = HyprlandGeometry::from_options(None, Some(&int_gaps), None, None, None);
+    assert!((partial.corner_radius - 0.0).abs() < 1e-6);
+    assert!((partial.gaps_out - 4.0).abs() < 1e-6);
+    assert!(partial.animations_enabled);
+    assert_eq!(partial.active_border, None);
+    assert_eq!(partial.active_border_size, None);
+}
