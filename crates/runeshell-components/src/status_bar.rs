@@ -1,54 +1,119 @@
-//! Primary demonstrated shell component: a Strata-styled Wayland top status bar displaying live
-//! Hyprland workspaces, active window title, theme switcher chip, wall clock, and Quick Panel toggle.
+//! Primary shell status bar component rendered via the 5-zone Omarchy bar composer
+//! ([`crate::bar_chrome`]), displaying live Hyprland workspaces, active window title, Hokum
+//! controls, theme switcher, wall clock, and Quick Panel trigger.
 
 use std::collections::BTreeMap;
 
-use rune::{
-    Cursor, Cx, El, KeyPolicy, OverlayInput, OverlayLevel, ScreenEdge, el, row, spacer, text,
-};
+use rune::{Cursor, Cx, El, KeyPolicy, OverlayInput, OverlayLevel, el, row, text};
 use runeshell_core::{
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec,
+    BarEdge, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost,
+    SurfacePlacement, SurfaceSpec,
 };
 use runeshell_services::HokumSection;
+use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 
+use crate::bar_chrome::{
+    BarBackgroundMode, BarGlyph, BarIconButtonSpec, BarMetrics, BarSlotKind, FiveZoneBarOptions,
+    FiveZoneSlots, bar_icon_button, compose_five_zone_bar,
+};
 use crate::quick_panel::QUICK_PANEL_ID;
 
 /// Stable surface & IPC id for the top status bar.
 pub const STATUS_BAR_ID: &str = "status-bar";
-/// Logical height of the top bar in Wayland points (matches `addreserved` in `hyprland-dev.conf`).
-pub const BAR_HEIGHT: f32 = 38.0;
+/// Default logical height of the horizontal bar in Wayland points (`base_size = 12.0`).
+pub const BAR_HEIGHT: f32 = 26.0;
 
 const MIN_WORKSPACE_SLOTS: i32 = 5;
 
-/// Top-edge Wayland layer-shell status bar component.
-#[derive(Clone, Debug, Default)]
+/// Configurable multi-monitor Wayland layer-shell status bar component.
+#[derive(Clone, Debug)]
 pub struct StatusBar {
     min_workspaces: i32,
+    edge: BarEdge,
+    metrics: BarMetrics,
+    background: BarBackgroundMode,
+    center_beside_right: bool,
+    notch_floor: Option<f32>,
+}
+
+impl Default for StatusBar {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StatusBar {
-    /// Creates a new [`StatusBar`] showing at least `1..=5` workspace slots.
+    /// Creates a new top-edge [`StatusBar`] showing at least `1..=5` workspace slots with Omarchy
+    /// `base_size = 12` (`26px`) metrics.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             min_workspaces: MIN_WORKSPACE_SLOTS,
+            edge: BarEdge::Top,
+            metrics: BarMetrics::default(),
+            background: BarBackgroundMode::Opaque,
+            center_beside_right: false,
+            notch_floor: None,
         }
+    }
+
+    /// Configures the bar screen edge (`Top`, `Bottom`, `Left`, `Right`).
+    #[must_use]
+    pub const fn with_edge(mut self, edge: BarEdge) -> Self {
+        self.edge = edge;
+        self
+    }
+
+    /// Configures the scaled [`BarMetrics`].
+    #[must_use]
+    pub const fn with_metrics(mut self, metrics: BarMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Configures the [`BarBackgroundMode`] (`Opaque`, `Glassy`, `Transparent`).
+    #[must_use]
+    pub const fn with_background(mut self, background: BarBackgroundMode) -> Self {
+        self.background = background;
+        self
+    }
+
+    /// Configures display notch adaptation (`center_beside_right` and optional minimum thickness).
+    #[must_use]
+    pub const fn with_notch(mut self, center_beside_right: bool, notch_floor: Option<f32>) -> Self {
+        self.center_beside_right = center_beside_right;
+        self.notch_floor = notch_floor;
+        self
     }
 }
 
 impl ShellComponent for StatusBar {
     fn spec(&self) -> SurfaceSpec {
-        SurfaceSpec {
-            id: STATUS_BAR_ID,
-            namespace: "runeshell-bar",
-            placement: SurfacePlacement::Bar {
-                edge: ScreenEdge::Top,
-                height: BAR_HEIGHT,
+        let base_thickness = self.metrics.bar_thickness(self.edge);
+        let thickness = self
+            .notch_floor
+            .map_or(base_thickness, |floor| base_thickness.max(floor));
+
+        let placement = match self.edge.screen_edge() {
+            Some(screen_edge) => SurfacePlacement::Bar {
+                edge: screen_edge,
+                height: thickness,
                 floating_margin_x: 12.0,
                 floating_margin_y: 8.0,
             },
+            None => SurfacePlacement::BarEdge {
+                edge: self.edge,
+                thickness,
+                floating_margin_x: 8.0,
+                floating_margin_y: 12.0,
+            },
+        };
+
+        SurfaceSpec {
+            id: STATUS_BAR_ID,
+            namespace: "runeshell-bar",
+            placement,
             level: OverlayLevel::Status,
             keys: KeyPolicy::None,
             input: OverlayInput::All,
@@ -59,46 +124,38 @@ impl ShellComponent for StatusBar {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
         let look = &ctx.snapshot.theme.look;
-        let kit = &look.kit;
         let floating = ctx.prefs.floating_bar;
-        let radius = if floating { look.round(10.0) } else { 0.0 };
 
-        let mut bar = row()
-            .key("status-bar-root")
-            .role("toolbar")
-            .label("RuneShell Status Bar")
-            .w_full()
-            .h(BAR_HEIGHT)
-            .px(10.0)
-            .gap(10.0)
-            .items_center()
-            .radius(radius)
-            .fill(kit.alpha(kit.c.bg_base, 0.94))
-            .child(launcher_button(ctx, look))
-            .child(workspace_strip(ctx, look, self.min_workspaces))
-            .child(spacer())
-            .child(active_window_pill(ctx, look))
-            .child(spacer())
-            .child(hokum_tray_group(ctx, look))
-            .child(theme_chip(ctx, look))
-            .child(clock_pill(ctx, look))
-            .child(controls_button(ctx, look));
-
-        bar = if floating {
-            bar.border(1.0, kit.c.border_base)
-        } else {
-            bar.border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_muted)
+        let zones = FiveZoneSlots {
+            left: vec![
+                launcher_button(ctx, look, self.edge, self.metrics),
+                workspace_strip(ctx, look, self.min_workspaces, self.metrics),
+            ],
+            center_begin: vec![active_window_pill(ctx, look, self.metrics)],
+            center: vec![clock_pill(ctx, look, self.metrics)],
+            center_end: Vec::new(),
+            right: vec![
+                hokum_tray_group(ctx, look, self.edge, self.metrics),
+                theme_chip(ctx, look, self.metrics),
+                controls_button(ctx, look, self.edge, self.metrics),
+            ],
         };
 
-        if floating && look.glow.on {
-            bar = bar.shadow(
-                2.0,
-                look.glow.radius * 0.75,
-                look.glow.color.alpha(look.glow.opacity * 0.7),
-            );
-        }
-
-        bar
+        compose_five_zone_bar(
+            FiveZoneBarOptions {
+                key: "status-bar-root",
+                edge: self.edge,
+                metrics: self.metrics,
+                background: self.background,
+                floating,
+                center_beside_right: self.center_beside_right,
+                quake_console_active: false,
+                notch_floor: self.notch_floor,
+                item_gap: 4.0 * self.metrics.font_scale,
+            },
+            zones,
+            look,
+        )
     }
 
     fn on_ipc(
@@ -111,6 +168,14 @@ impl ShellComponent for StatusBar {
             "toggle-floating" => {
                 dispatcher.dispatch(ShellAction::ToggleBarFloating);
                 Ok("toggled floating bar".to_owned())
+            }
+            "toggle-bar" => {
+                dispatcher.dispatch(ShellAction::ToggleBarHidden);
+                Ok("toggled bar visibility".to_owned())
+            }
+            "sync-hidden" | "syncHidden" => {
+                dispatcher.dispatch(ShellAction::SyncBarHidden);
+                Ok("synced bar hidden state".to_owned())
             }
             "cycle-theme" => {
                 dispatcher.dispatch(ShellAction::CycleTheme);
@@ -126,51 +191,39 @@ impl ShellComponent for StatusBar {
     }
 }
 
-fn launcher_button(ctx: &SurfaceContext, look: &Look) -> El {
+fn launcher_button(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: BarMetrics) -> El {
     let kit = &look.kit;
     let launcher = &ctx.snapshot.launcher;
-    let dot_color = if launcher.daemon_ready {
-        kit.c.bg_accent
-    } else if launcher.available {
+    let icon_color = if launcher.daemon_ready {
         kit.c.text_accent
+    } else if launcher.available {
+        kit.c.text_strong
     } else {
         kit.c.text_muted
     };
 
-    row()
-        .key("bar-launcher-btn")
-        .role("button")
-        .label("Toggle Omarchy Start Menu Launcher")
-        .h(26.0)
-        .px(10.0)
-        .gap(7.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.c.layer_01)
-        .hover_fill(kit.c.hover)
-        .border(
-            1.0,
-            if launcher.daemon_ready {
-                kit.c.border_base
-            } else {
-                kit.c.border_muted
-            },
-        )
-        .cursor(Cursor::Pointer)
-        .on_press(|host: &mut SurfaceHost| {
+    bar_icon_button(
+        BarIconButtonSpec {
+            key: "bar-launcher-btn",
+            a11y_label: "Toggle Omarchy Start Menu Launcher",
+            glyph: BarGlyph::OmarchyIcon("\u{e900}"),
+            slot: BarSlotKind::Icon,
+            bar_edge: edge,
+            active: ctx.is_popout_owner("launcher"),
+            icon_color: Some(icon_color),
+            accent_color: None,
+            metrics,
+        },
+        look,
+        |host: &mut SurfaceHost| {
             host.dispatch(ShellAction::ToggleLauncher {
                 route: "root".to_owned(),
             });
-        })
-        .child(el().w(6.0).h(6.0).radius(3.0).fill(dot_color))
-        .child(
-            text("START")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_strong),
-        )
+        },
+    )
 }
 
-fn workspace_strip(ctx: &SurfaceContext, look: &Look, min_slots: i32) -> El {
+fn workspace_strip(ctx: &SurfaceContext, look: &Look, min_slots: i32, metrics: BarMetrics) -> El {
     let kit = &look.kit;
     let hypr = &ctx.snapshot.hyprland;
 
@@ -187,57 +240,57 @@ fn workspace_strip(ctx: &SurfaceContext, look: &Look, min_slots: i32) -> El {
         slots.entry(hypr.active_workspace_id).or_insert(0);
     }
 
+    let slot_w = 20.0 * metrics.font_scale;
+    let bar_h = metrics.size_horizontal;
+
     let mut strip = row()
         .key("bar-workspaces")
         .role("tablist")
         .label("Hyprland Workspaces")
-        .h(26.0)
-        .px(3.0)
-        .gap(3.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.alpha(kit.c.layer_01, 0.75))
-        .border(1.0, kit.c.border_muted);
+        .h(bar_h)
+        .gap(1.0)
+        .items_center();
 
     for (ws_id, windows) in slots {
         let active = hypr.active_workspace_id == ws_id;
         let occupied = windows > 0;
 
         let fill = if active {
-            kit.c.bg_accent
-        } else if occupied {
-            kit.alpha(kit.c.bg_accent, 0.14)
+            kit.alpha(kit.c.bg_accent, 0.20)
         } else {
-            kit.alpha(kit.c.layer_02, 0.0)
+            kit.alpha(kit.c.bg_base, 0.0)
         };
         let ink = if active {
-            kit.c.text_inverse
+            kit.c.text_accent
         } else if occupied {
             kit.c.text_strong
         } else {
-            kit.c.text_muted
+            kit.alpha(kit.c.text_strong, 0.5)
         };
 
-        let mut pill = row()
+        let mut pill = el()
             .key(format!("bar-ws-{ws_id}"))
             .role("tab")
             .label(format!("Workspace {ws_id}"))
-            .h(20.0)
-            .min_w(24.0)
-            .px(7.0)
-            .gap(4.0)
+            .w(slot_w)
+            .h(bar_h)
             .center()
-            .radius(look.round(4.0))
+            .radius(metrics.corner_radius)
             .fill(fill)
-            .hover_fill(if active { kit.c.bg_accent } else { kit.c.hover })
+            .hover_fill(kit.alpha(kit.c.text_strong, 0.08))
+            .press_fill(kit.alpha(kit.c.text_strong, 0.18))
+            .press_scale(0.9)
             .cursor(Cursor::Pointer)
             .on_press(move |host: &mut SurfaceHost| {
                 host.dispatch(ShellAction::SwitchWorkspace(ws_id));
             })
             .child(text(ws_id.to_string()).font(kit.ty.small_medium).color(ink));
 
-        if occupied && !active {
-            pill = pill.child(el().w(4.0).h(4.0).radius(2.0).fill(kit.c.text_accent));
+        if active {
+            pill = pill.border_sides(
+                [0.0, 0.0, metrics.active_indicator_thickness, 0.0],
+                kit.c.bg_accent,
+            );
         }
 
         strip = strip.child(pill);
@@ -246,91 +299,47 @@ fn workspace_strip(ctx: &SurfaceContext, look: &Look, min_slots: i32) -> El {
     strip
 }
 
-fn active_window_pill(ctx: &SurfaceContext, look: &Look) -> El {
+fn active_window_pill(ctx: &SurfaceContext, look: &Look, metrics: BarMetrics) -> El {
     let kit = &look.kit;
     let hypr = &ctx.snapshot.hyprland;
 
-    let (badge, title) = match &hypr.active_window {
-        Some(win) if !win.title.is_empty() => (
-            (!win.class.is_empty()).then_some(win.class.as_str()),
-            win.title.as_str(),
-        ),
-        _ => (None, "Desktop"),
+    let title = match &hypr.active_window {
+        Some(win) if !win.title.is_empty() => win.title.as_str(),
+        _ => "",
     };
-
-    let mut pill = row()
-        .key("bar-active-window")
-        .h(26.0)
-        .max_w(480.0)
-        .px(10.0)
-        .gap(8.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.alpha(kit.c.layer_01, 0.85))
-        .border(1.0, kit.c.border_muted);
-
-    if let Some(app_class) = badge {
-        pill = pill.child(
-            text(app_class)
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_accent),
-        );
+    if title.is_empty() {
+        return el().key("bar-active-window");
     }
 
-    pill.child(
-        text(title)
-            .font(kit.ty.small)
-            .color(kit.c.text_base)
-            .truncate(),
-    )
-}
-
-fn theme_chip(ctx: &SurfaceContext, look: &Look) -> El {
-    let kit = &look.kit;
-    let theme = &ctx.snapshot.theme;
-    let prefix = if theme.from_omarchy {
-        "omarchy"
-    } else {
-        "strata"
-    };
-
     row()
-        .key("bar-theme-chip")
-        .role("button")
-        .label("Cycle shell theme")
-        .h(26.0)
-        .px(9.0)
-        .gap(6.0)
+        .key("bar-active-window")
+        .h(metrics.size_horizontal)
+        .max_w(260.0 * metrics.font_scale)
+        .px(6.0 * metrics.font_scale)
         .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.c.layer_01)
-        .hover_fill(kit.c.hover)
-        .border(1.0, kit.c.border_muted)
-        .cursor(Cursor::Pointer)
-        .on_press(|host: &mut SurfaceHost| {
-            host.dispatch(ShellAction::CycleTheme);
-        })
-        .child(el().w(7.0).h(7.0).radius(3.5).fill(kit.c.bg_accent))
         .child(
-            text(format!("{prefix}: {}", theme.name))
+            text(title)
                 .font(kit.ty.small)
-                .color(kit.c.text_muted),
+                .color(kit.c.text_muted)
+                .truncate(),
         )
 }
 
-fn clock_pill(ctx: &SurfaceContext, look: &Look) -> El {
+fn clock_pill(ctx: &SurfaceContext, look: &Look, metrics: BarMetrics) -> El {
     let kit = &look.kit;
     let clock = &ctx.snapshot.clock;
+    let active = ctx.is_popout_owner("clock");
 
-    row()
+    let mut pill = row()
         .key("bar-clock")
-        .h(26.0)
-        .px(10.0)
-        .gap(8.0)
+        .h(metrics.size_horizontal)
+        .px(8.0 * metrics.font_scale)
+        .gap(6.0 * metrics.font_scale)
         .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
+        .radius(metrics.corner_radius)
+        .hover_fill(kit.alpha(kit.c.text_strong, 0.08))
+        .press_fill(kit.alpha(kit.c.text_strong, 0.18))
+        .cursor(Cursor::Pointer)
         .child(
             text(&clock.date_short)
                 .font(kit.ty.small)
@@ -340,126 +349,132 @@ fn clock_pill(ctx: &SurfaceContext, look: &Look) -> El {
             text(&clock.time_seconds)
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_strong),
-        )
+        );
+
+    if active {
+        pill = pill.border_sides(
+            [0.0, 0.0, metrics.active_indicator_thickness, 0.0],
+            kit.c.bg_accent,
+        );
+    }
+    pill
 }
 
-fn hokum_tray_group(ctx: &SurfaceContext, look: &Look) -> El {
+fn theme_chip(ctx: &SurfaceContext, look: &Look, metrics: BarMetrics) -> El {
+    let kit = &look.kit;
+    let theme = &ctx.snapshot.theme;
+
+    row()
+        .key("bar-theme-chip")
+        .role("button")
+        .label("Cycle shell theme")
+        .h(metrics.size_horizontal)
+        .px(6.0 * metrics.font_scale)
+        .gap(5.0 * metrics.font_scale)
+        .items_center()
+        .radius(metrics.corner_radius)
+        .hover_fill(kit.alpha(kit.c.text_strong, 0.08))
+        .press_fill(kit.alpha(kit.c.text_strong, 0.18))
+        .press_scale(0.95)
+        .cursor(Cursor::Pointer)
+        .on_press(|host: &mut SurfaceHost| {
+            host.dispatch(ShellAction::CycleTheme);
+        })
+        .child(el().w(6.0).h(6.0).radius(3.0).fill(kit.c.bg_accent))
+        .child(text(&theme.name).font(kit.ty.small).color(kit.c.text_muted))
+}
+
+fn hokum_tray_group(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: BarMetrics) -> El {
     let kit = &look.kit;
     let hokum = &ctx.snapshot.hokum;
     let dnd = hokum.dnd;
-    let dnd_fill = if dnd {
-        kit.c.danger.bg
-    } else if hokum.daemon_ready {
-        kit.alpha(kit.c.bg_accent, 0.14)
-    } else {
-        kit.alpha(kit.c.layer_02, 0.0)
-    };
-    let dnd_ink = if dnd {
+    let dnd_color = if dnd {
         kit.c.danger.fg
     } else if hokum.daemon_ready {
-        kit.c.text_accent
+        kit.c.text_strong
     } else {
         kit.c.text_muted
     };
 
     row()
         .key("bar-hokum-group")
-        .h(26.0)
-        .px(3.0)
-        .gap(3.0)
+        .h(metrics.size_horizontal)
         .items_center()
-        .radius(look.round(6.0))
-        .fill(kit.alpha(kit.c.layer_01, 0.85))
-        .border(1.0, kit.c.border_muted)
-        .child(hokum_mini_btn(
-            "bar-hokum-sound",
-            "Open Hokum Sound",
-            "Vol",
-            kit.alpha(kit.c.layer_02, 0.0),
-            kit.c.text_base,
-            look,
-            |host| host.dispatch(ShellAction::OpenHokum(HokumSection::Sound)),
-        ))
-        .child(hokum_mini_btn(
-            "bar-hokum-bt",
-            "Open Hokum Bluetooth",
-            "BT",
-            kit.alpha(kit.c.layer_02, 0.0),
-            kit.c.text_base,
-            look,
-            |host| host.dispatch(ShellAction::OpenHokum(HokumSection::Bluetooth)),
-        ))
-        .child(hokum_mini_btn(
-            "bar-hokum-dnd",
-            "Toggle Hokum Do Not Disturb",
-            if dnd { "DND" } else { "Notif" },
-            dnd_fill,
-            dnd_ink,
-            look,
-            |host| host.dispatch(ShellAction::ToggleDnd),
-        ))
-}
-
-fn hokum_mini_btn(
-    key: &'static str,
-    a11y_label: &'static str,
-    label: &str,
-    fill: rune::Color,
-    ink: rune::Color,
-    look: &Look,
-    on_press: impl Fn(&mut SurfaceHost) + 'static,
-) -> El {
-    let kit = &look.kit;
-    el().key(key)
-        .role("button")
-        .label(a11y_label)
-        .h(20.0)
-        .px(7.0)
-        .center()
-        .radius(look.round(4.0))
-        .fill(fill)
-        .hover_fill(kit.c.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(text(label).font(kit.ty.small_medium).color(ink))
-}
-
-fn controls_button(ctx: &SurfaceContext, look: &Look) -> El {
-    let kit = &look.kit;
-    let open = ctx.is_surface_visible(QUICK_PANEL_ID);
-
-    el().key("bar-controls-btn")
-        .role("button")
-        .label("Open Quick Panel")
-        .h(26.0)
-        .px(9.0)
-        .center()
-        .radius(look.round(6.0))
-        .fill(if open {
-            kit.alpha(kit.c.bg_accent, 0.20)
-        } else {
-            kit.c.layer_01
-        })
-        .hover_fill(kit.c.hover)
-        .border(
-            1.0,
-            if open {
-                kit.c.border_active
-            } else {
-                kit.c.border_muted
+        .child(bar_icon_button(
+            BarIconButtonSpec {
+                key: "bar-hokum-sound",
+                a11y_label: "Open Hokum Sound",
+                glyph: BarGlyph::Lucide(IconName::Volume),
+                slot: BarSlotKind::Status,
+                bar_edge: edge,
+                active: false,
+                icon_color: Some(kit.c.text_strong),
+                accent_color: None,
+                metrics,
             },
-        )
-        .cursor(Cursor::Pointer)
-        .on_press(|host: &mut SurfaceHost| {
-            host.dispatch(ShellAction::ToggleSurface(QUICK_PANEL_ID.to_owned()));
-        })
-        .child(
-            text(if open { "Panel ✓" } else { "Panel" })
-                .font(kit.ty.small_medium)
-                .color(if open {
-                    kit.c.text_accent
+            look,
+            |host: &mut SurfaceHost| {
+                host.dispatch(ShellAction::OpenHokum(HokumSection::Sound));
+            },
+        ))
+        .child(bar_icon_button(
+            BarIconButtonSpec {
+                key: "bar-hokum-bt",
+                a11y_label: "Open Hokum Bluetooth",
+                glyph: BarGlyph::Lucide(IconName::Network),
+                slot: BarSlotKind::Status,
+                bar_edge: edge,
+                active: false,
+                icon_color: Some(kit.c.text_strong),
+                accent_color: None,
+                metrics,
+            },
+            look,
+            |host: &mut SurfaceHost| {
+                host.dispatch(ShellAction::OpenHokum(HokumSection::Bluetooth));
+            },
+        ))
+        .child(bar_icon_button(
+            BarIconButtonSpec {
+                key: "bar-hokum-dnd",
+                a11y_label: "Toggle Hokum Do Not Disturb",
+                glyph: BarGlyph::Lucide(if dnd {
+                    IconName::VolumeMute
                 } else {
-                    kit.c.text_base
+                    IconName::Info
                 }),
-        )
+                slot: BarSlotKind::Status,
+                bar_edge: edge,
+                active: dnd,
+                icon_color: Some(dnd_color),
+                accent_color: Some(kit.c.danger.fg),
+                metrics,
+            },
+            look,
+            |host: &mut SurfaceHost| {
+                host.dispatch(ShellAction::ToggleDnd);
+            },
+        ))
+}
+
+fn controls_button(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: BarMetrics) -> El {
+    let open = ctx.is_surface_visible(QUICK_PANEL_ID) || ctx.is_popout_owner(QUICK_PANEL_ID);
+
+    bar_icon_button(
+        BarIconButtonSpec {
+            key: "bar-controls-btn",
+            a11y_label: "Open Quick Panel",
+            glyph: BarGlyph::Lucide(IconName::Sliders),
+            slot: BarSlotKind::Icon,
+            bar_edge: edge,
+            active: open,
+            icon_color: None,
+            accent_color: None,
+            metrics,
+        },
+        look,
+        |host: &mut SurfaceHost| {
+            host.dispatch(ShellAction::ToggleSurface(QUICK_PANEL_ID.to_owned()));
+        },
+    )
 }

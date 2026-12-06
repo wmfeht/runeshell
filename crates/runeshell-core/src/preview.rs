@@ -115,6 +115,13 @@ pub fn run_preview(
                 }
                 sync_preview(&app_h, &hub_c, &prefs_c, &vis_c);
             }
+            ShellAction::ToggleBarHidden
+            | ShellAction::SetBarHidden(_)
+            | ShellAction::SyncBarHidden
+            | ShellAction::RequestPopout { .. }
+            | ShellAction::DismissPopout
+            | ShellAction::ShowTooltip { .. }
+            | ShellAction::HideTooltip { .. } => {}
             ShellAction::ToggleLauncher { route } => {
                 let _ = hub_c.toggle_launcher(&route);
             }

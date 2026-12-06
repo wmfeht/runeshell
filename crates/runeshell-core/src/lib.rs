@@ -1,18 +1,38 @@
 //! Core shell runtime, declarative surface specifications, and multi-overlay Wayland host
 //! built on top of `rune` (`wgpu` + `zwlr_layer_shell_v1`) and `strata-kit`.
 
-mod exclusive_zone;
+pub mod cutout;
+pub mod exclusive_zone;
 pub mod host;
+pub mod overlay_host;
 pub mod preview;
 pub mod surface;
 
 #[cfg(test)]
 mod tests;
 
-pub use host::ShellHost;
+pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
+pub use exclusive_zone::{
+    ExclusiveZoneManager, OutputChangeEvent, OutputInfo, StrutLayerGeometry,
+    compute_output_logical_size, is_rotated_90_or_270, strut_layer_geometry,
+};
+pub use host::{
+    BarComponentFactory, ShellController, ShellHost, bar_off_state_path, effective_bar_input,
+    is_bar_off_at, set_bar_off_at,
+};
+pub use overlay_host::{
+    ActivePopout, BackdropClickOutcome, BarHitTarget, BarSection, DismissBackdropHandle,
+    FOCUS_PRIME_DURATION, FocusPrimePhase, HudOverlayHandle, HudOverlaySpec, KeyboardPanelSpec,
+    LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec, PopupCoordinator,
+    TOOLTIP_BORDER_WIDTH, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX, TOOLTIP_PAD_X, TOOLTIP_PAD_Y,
+    TOOLTIP_WARM_WINDOW, TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase,
+    TooltipRequest, TooltipStateMachine, compute_popup_rect, compute_tooltip_rect,
+    display_target_for_output, estimate_tooltip_size, is_point_in_bar_strip,
+    keyboard_panel_backdrop,
+};
 pub use surface::{
-    ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
-    SurfacePlacement, SurfaceSpec, SurfaceSummary,
+    BarEdge, ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
+    SurfacePlacement, SurfaceSpec, SurfaceSummary, monitor_logical_size, monitor_logical_width,
 };
 
 /// Wayland `app_id` registered for the shell daemon and preview host.
