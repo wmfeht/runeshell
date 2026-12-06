@@ -1,0 +1,17 @@
+[package]
+name = "runeshell-components"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Strata-styled demonstration shell components (StatusBar and QuickPanel) for runeshell"
+
+[lints]
+workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+runeshell-core.workspace = true
+runeshell-services.workspace = true
+strata-kit.workspace = true

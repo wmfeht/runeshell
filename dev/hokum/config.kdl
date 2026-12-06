@@ -1,0 +1,19 @@
+// Isolated development configuration for Anomalyco's Hokum inside runeshell's nested Hyprland.
+// Uses the custom `runeshell` theme matching StatusBar, QuickPanel, and startmenu-concept.
+theme "runeshell"
+
+behaviour {
+    position "top-right"
+    appearance "system"
+    stay 6
+    show-at-most 5
+    pause-on-hover #true
+}
+
+modules {
+    sound #true
+    bluetooth #true
+    osd #true
+    brightness #true
+    bluetooth-notifications #true
+}

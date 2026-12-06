@@ -1,0 +1,27 @@
+[package]
+name = "runeshell-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Declarative Rune layer-shell runtime and component host (Quickshell equivalent)"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+runeshell-ipc.workspace = true
+runeshell-services.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-kit.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+wayland-client.workspace = true
+wayland-protocols-wlr.workspace = true
+wgpu.workspace = true

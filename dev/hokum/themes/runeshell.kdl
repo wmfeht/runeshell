@@ -1,0 +1,48 @@
+// RuneShell: Strata-styled Hokum theme matching runeshell's StatusBar, QuickPanel, and
+// startmenu-concept (surface fill, 1pt hairlines, monospace typography, rounded pill chips,
+// and Strata's subtle accent glow).
+//
+// Starts from Hokum's built-in `omarchy` theme for live Omarchy colors when used standalone;
+// inside a running runeshell session, runeshell dynamically writes exact active strata-kit
+// palette tokens to its isolated copy of this file whenever the shell theme changes.
+name "RuneShell"
+theme "omarchy"
+
+tokens {
+    width 340
+    radius 9
+    badge-radius 5
+    padding 12 14
+    gap 8
+    spacing 8
+    icon-size 18
+    font "mono"
+    font-size 12
+    title-weight 600
+    border 1 "border"
+    shadow "glow"
+    mark "icon"
+    enter "slide"
+    motion 0.28 0.08
+}
+
+template "card" {
+    row gap=8 align="center" {
+        badge size=18 radius=5
+        text "{source|upper}" size=10 weight=600 tracking=0.8 color="accent" lines=1 grow=#true
+        row padding-x=6 padding-y=2 radius=5 fill="layer" border="border" {
+            text "{time}" size=10 color="muted"
+        }
+        close size=20 radius=5 color="faint"
+    }
+    row height=1 fill="border"
+    row gap=10 {
+        col gap=3 grow=#true {
+            if "summary" { text "{summary}" size=13 weight="title" color="text" }
+            if "body" { text "{body}" size=12 color="muted" lines=6 }
+            if "value" { progress height=5 radius=3 color="accent" }
+        }
+        if "image" { image width=44 height=44 radius=5 }
+    }
+    actions gap=6
+}

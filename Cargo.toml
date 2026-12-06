@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/runeshell-ipc",
+    "crates/runeshell-services",
+    "crates/runeshell-core",
+    "crates/runeshell-components",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+calloop = "0.13"
+calloop-wayland-source = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wgpu = { version = "30.0.1", default-features = false }
+
+# Rune is pre-release and pinned to the same dev revision as ../strata (strata-next) and
+# ../startmenu-concept. Move these together with [patch.crates-io] below when updating Rune.
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1", default-features = false, features = ["accessibility", "dbus", "svg"] }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+strata-kit = { path = "../strata/crates/strata-kit" }
+
+runeshell-ipc = { path = "crates/runeshell-ipc" }
+runeshell-services = { path = "crates/runeshell-services" }
+runeshell-core = { path = "crates/runeshell-core" }
+runeshell-components = { path = "crates/runeshell-components" }
+
+tempfile = "3.27.0"
+
+[package]
+name = "runeshell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Prototype Rune-based Wayland desktop shell runtime (Quickshell equivalent)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "runeshell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+runeshell-components.workspace = true
+runeshell-core.workspace = true
+runeshell-ipc.workspace = true
+runeshell-services.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Keep dev builds light when linking Rune + wgpu, matching Strata and startmenu-concept.
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+# Patches Rune's root Cargo.toml carries. Cargo does not inherit a dependency's [patch] table;
+# keep these revs in lockstep with `rune` and `rune-kit` above.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }

@@ -1,0 +1,109 @@
+min_version = "2026.9.0"
+
+[tools]
+rust = { version = "1.99.1", components = ["clippy", "rustfmt", "rust-analyzer"] }
+"aqua:crate-ci/typos" = "1.50.1"
+
+[env]
+CARGO_TERM_COLOR = "always"
+RUST_LOG = "runeshell=info,runeshell_core=info,runeshell_services=info"
+
+[tasks.fmt]
+description = "Check Rust formatting across the workspace"
+run = "cargo fmt --all --check"
+
+[tasks.compile]
+description = "Type-check all workspace targets"
+run = "cargo check --workspace --all-targets"
+
+[tasks.clippy]
+description = "Lint all workspace targets with Clippy"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+# Headless test isolation matching Strata and startmenu-concept: never touches the live desktop
+# Wayland display, Hyprland sockets, or user config/state directories.
+[tasks.test]
+description = "Run workspace tests headless and isolated from the desktop session"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u RUNESHELL_SOCKET \
+  WAYLAND_DISPLAY=runeshell-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/runeshell-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test --workspace --all-targets "$@"
+'''
+
+[tasks.typos]
+description = "Check spelling across the repository"
+run = "typos"
+
+[tasks.hypr-verify]
+description = "Verify dev/hyprland/hyprland-dev.conf with Hyprland --verify-config"
+run = "Hyprland --verify-config --config dev/hyprland/hyprland-dev.conf"
+
+[tasks.fetch-hokum]
+description = "Download the latest dev build of Anomalyco's Hokum into .cache/hokum"
+raw_args = true
+run = "./scripts/fetch-hokum.sh"
+
+[tasks.hokum-verify]
+description = "Validate dev/hokum/config.kdl and themes/runeshell.kdl with Hokum (when cached or installed)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+hokum_bin=""
+if [[ -x .cache/hokum/hokum ]]; then
+  hokum_bin="./.cache/hokum/hokum"
+elif command -v hokum >/dev/null 2>&1; then
+  hokum_bin="hokum"
+else
+  echo "hokum not cached yet (run `mise run fetch-hokum`)"
+  exit 0
+fi
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/hokum/themes"
+cp dev/hokum/config.kdl "$tmp/hokum/config.kdl"
+cp dev/hokum/themes/runeshell.kdl "$tmp/hokum/themes/runeshell.kdl"
+XDG_CONFIG_HOME="$tmp" "$hokum_bin" check
+XDG_CONFIG_HOME="$tmp" "$hokum_bin" check "$tmp/hokum/themes/runeshell.kdl"
+'''
+
+[tasks.check]
+description = "Run local quality checks"
+depends = ["fmt", "compile", "clippy", "test", "typos", "hypr-verify", "hokum-verify"]
+
+[tasks.dev]
+description = "Run the standalone Rune component preview window"
+raw_args = true
+run = "cargo run -- preview"
+
+[tasks.hypr-dev]
+description = "Launch an isolated windowed dev Hyprland instance hosting runeshell"
+raw_args = true
+run = "./scripts/hyprland-dev.sh"
+
+[tasks.hypr-ipc]
+description = "Send an IPC command to the running nested Hyprland runeshell instance"
+raw_args = true
+run = "./scripts/hyprland-dev-ipc.sh"
+
+[tasks.daemon]
+description = "Run the runeshell Wayland layer-shell daemon in the foreground"
+raw_args = true
+run = "cargo run -- daemon"
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --release"
