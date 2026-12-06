@@ -561,10 +561,27 @@ function M.on_action(state: ClockState, action_id: string, payload: any)
 		elseif delta < 0 then
 			step_month(state, -1)
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = extract_key(payload)
 		if key == nil then
 			return
+		end
+		if state.memento_editing then
+			if key == "Enter" or key == "Return" then
+				state.config.birthYear = state.draft_birth_year
+				state.config.lifeExpectancy = state.draft_life_expectancy
+				state.memento_editing = false
+				pcall(shell.config.update_self, {
+					birthYear = state.config.birthYear,
+					lifeExpectancy = state.config.lifeExpectancy,
+				})
+				return
+			elseif key == "Escape" or key == "Esc" then
+				state.draft_birth_year = state.config.birthYear
+				state.draft_life_expectancy = state.config.lifeExpectancy
+				state.memento_editing = false
+				return
+			end
 		end
 		if key == "h" or key == "[" or key == "ArrowLeft" or key == "Left" then
 			step_month(state, -1)

@@ -955,9 +955,8 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         }));
     });
 
-    // Drive deterministic timestamp via clock.tick: 2026-12-06 14:54:05 UTC
-    // Note: os.date("*t", ts) uses local timezone, so verify formatting consistently.
-    let fixed_ts = 1_796_568_845_i64;
+    // Drive deterministic mid-week timestamp via clock.tick: 2026-12-03 12:00:00 UTC (Thursday, W49 in all timezones UTC-12..+14)
+    let fixed_ts = 1_796_299_200_i64;
     let notified = mgr.on_event("clock.tick", json!({ "timestamp": fixed_ts }));
     assert!(notified.contains(&"omarchy.clock".to_owned()));
 
@@ -1093,15 +1092,57 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         other => panic!("expected 8-column calendar Grid, got {other:?}"),
     }
 
-    // Double-click opens Memento Mori inline editor, edit Born + Live to and commit -> Life bar appears!
+    // Double-click opens Memento Mori inline editor; NumberFields must NOT prematurely close on_commit
     mgr.on_action("omarchy.clock", "toggle_memento_editor", Value::Null)
         .expect("toggle_memento_editor failed");
     let panel_editing = mgr
         .render_panel("omarchy.clock", &panel_ctx)
         .expect("panel while editing memento mori");
-    assert!(find_by_key(&panel_editing, "memento-born-field").is_some());
-    assert!(find_by_key(&panel_editing, "memento-live-to-field").is_some());
+    match find_by_key(&panel_editing, "memento-born-field") {
+        Some(ViewNode::NumberField { on_commit, .. }) => {
+            assert!(
+                on_commit.is_none(),
+                "memento-born-field must not wire on_commit to prevent premature close"
+            );
+        }
+        other => panic!("expected memento-born-field NumberField, got {other:?}"),
+    }
+    match find_by_key(&panel_editing, "memento-live-to-field") {
+        Some(ViewNode::NumberField { on_commit, .. }) => {
+            assert!(
+                on_commit.is_none(),
+                "memento-live-to-field must not wire on_commit to prevent premature close"
+            );
+        }
+        other => panic!("expected memento-live-to-field NumberField, got {other:?}"),
+    }
 
+    // Escape while editing cancels inline editor without closing the panel
+    mgr.on_action(
+        "omarchy.clock",
+        "memento_born_change",
+        json!({ "value": 1980 }),
+    )
+    .expect("draft born change before escape");
+    mgr.on_action("omarchy.clock", "key", json!({ "key": "Escape" }))
+        .expect("Escape cancel memento editor via 'key'");
+    let panel_after_cancel = mgr
+        .render_panel("omarchy.clock", &panel_ctx)
+        .expect("panel after escape cancel");
+    assert!(find_by_key(&panel_after_cancel, "memento-born-field").is_none());
+    assert!(find_by_key(&panel_after_cancel, "clock-life-progress").is_none());
+    host.with_state(|s| {
+        assert!(
+            !s.ui_commands.iter().any(|(ext, cmd)| {
+                ext == "omarchy.clock" && matches!(cmd, UiCommand::ClosePanel { .. })
+            }),
+            "Escape while memento_editing must cancel editor, not close panel"
+        );
+    });
+
+    // Re-open editor, update both fields, and commit via Enter ("key" action_id from LuauPanelSurface)
+    mgr.on_action("omarchy.clock", "toggle_memento_editor", Value::Null)
+        .expect("reopen memento editor");
     mgr.on_action(
         "omarchy.clock",
         "memento_born_change",
@@ -1114,8 +1155,8 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         json!({ "value": 85 }),
     )
     .expect("memento_live_to_change failed");
-    mgr.on_action("omarchy.clock", "memento_commit", Value::Null)
-        .expect("memento_commit failed");
+    mgr.on_action("omarchy.clock", "key", json!({ "key": "Enter" }))
+        .expect("Enter commit via 'key' failed");
 
     let panel_with_life = mgr
         .render_panel("omarchy.clock", &panel_ctx)
@@ -1128,9 +1169,9 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         assert_eq!(cfg.get("lifeExpectancy"), Some(&json!(85)));
     });
 
-    // Keyboard & wheel navigation: l (next month), k (prev year), t (today), w (week start), Esc (close)
-    mgr.on_action("omarchy.clock", "panel_key", json!({ "key": "l" }))
-        .expect("panel_key l failed");
+    // Keyboard & wheel navigation (covering both 'key' from LuauPanelSurface and 'panel_key')
+    mgr.on_action("omarchy.clock", "key", json!({ "key": "l" }))
+        .expect("key l failed");
     let panel_next_m = mgr
         .render_panel("omarchy.clock", &panel_ctx)
         .expect("panel next month");
@@ -1644,11 +1685,25 @@ fn indicators_live_events_clicks_and_pascal_case_items() {
         .on_ipc("omarchy.indicators", "refresh", vec![])
         .expect("refresh");
 
-    // PipeWire live event updates mic pulse dot
+    // PipeWire live event updates mic pulse dot inside a stable 21x21 layout container (no jitter)
     let _ = mgr.on_event("pipewire.changed", json!({ "active": true, "dbfs": -15.0 }));
     let bar_rec = mgr
         .render_bar("omarchy.indicators", &ctx)
         .expect("bar with max mic peak");
+    match find_by_key(&bar_rec, "indicator.screen_recording") {
+        Some(ViewNode::Stack { props, .. }) => {
+            assert_eq!(props.style.width, Some(21.0));
+            assert_eq!(props.style.height, Some(21.0));
+        }
+        other => panic!("expected fixed 21x21 screen_recording Stack, got {other:?}"),
+    }
+    match find_by_key(&bar_rec, "indicator.screen_recording.mic_pulse_wrap") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.width, Some(21.0));
+            assert_eq!(props.style.height, Some(21.0));
+        }
+        other => panic!("expected fixed 21x21 mic_pulse_wrap Box, got {other:?}"),
+    }
     match find_by_key(&bar_rec, "indicator.screen_recording.mic_pulse") {
         Some(ViewNode::Dot { diameter, .. }) => {
             assert!(
@@ -1698,4 +1753,144 @@ fn indicators_live_events_clicks_and_pascal_case_items() {
                     ]
         }));
     });
+}
+
+// ============================================================================
+// 8. Regression Tests: Surrogate Pairs, Local `who` Seats, ISO-8601 Week Boundaries
+// ============================================================================
+
+#[test]
+fn reminder_decodes_utf16_surrogate_pairs_and_survives_malformed_json() {
+    let host = RichMockHost::new();
+    let mut mgr = load_all_extensions(host.clone());
+    let ctx = MonitorCtx::default();
+
+    // Valid surrogate pairs (\uD83D\uDD14 = 🔔, \uD83D\uDE80 = 🚀), lone surrogates -> U+FFFD, \b and \f
+    host.with_state(|s| {
+        s.reminder_json =
+            r#"{"count":3,"tooltip":"Alert \uD83D\uDD14 Launch \uD83D\uDE80 Lone:\uD800|\uDC00\b\f"}"#
+                .to_owned();
+    });
+    let _ = mgr
+        .on_ipc("omarchy.indicators", "refresh", vec![])
+        .expect("refresh with surrogate JSON");
+    let bar = mgr
+        .render_bar("omarchy.indicators", &ctx)
+        .expect("render bar after surrogate JSON");
+    match find_by_key(&bar, "indicator.reminder") {
+        Some(ViewNode::BarIconButton { active, props, .. }) => {
+            assert!(*active);
+            assert_eq!(
+                props.events.tooltip.as_deref(),
+                Some("Alert 🔔 Launch 🚀 Lone:\u{FFFD}|\u{FFFD}\x08\x0c")
+            );
+        }
+        other => panic!("expected active reminder with decoded emoji tooltip, got {other:?}"),
+    }
+
+    // Malformed / truncated JSON degrades safely to inactive without erroring the extension
+    for bad_json in [
+        "",
+        "{not valid json",
+        r#"{"count": 2, "tooltip": "unterminated"#,
+        r#"{"count": 1, "tooltip": "\uZZZZ"}"#,
+    ] {
+        host.with_state(|s| {
+            s.reminder_json = bad_json.to_owned();
+        });
+        let _ = mgr
+            .on_ipc("omarchy.indicators", "refresh", vec![])
+            .expect("refresh must not fail on malformed JSON");
+        assert_eq!(
+            mgr.extension_status("omarchy.indicators"),
+            Some(&ExtensionStatus::Active)
+        );
+    }
+}
+
+#[test]
+fn remote_session_ignores_local_who_seats_and_loopback() {
+    let host = RichMockHost::new();
+    let mut mgr = load_all_extensions(host.clone());
+    let ctx = MonitorCtx::default();
+
+    // Local seats, ttys, X displays, and loopback must NOT activate remote_session
+    host.with_state(|s| {
+        s.gliff_running = false;
+        s.who_stdout = concat!(
+            "wmfeht seat0 2026-12-03 09:00 (seat0)\n",
+            "wmfeht tty1  2026-12-03 09:01 (tty1)\n",
+            "wmfeht tty2  2026-12-03 09:02 (:0)\n",
+            "wmfeht pts/0 2026-12-03 09:03 (127.0.0.1)\n",
+            "wmfeht pts/1 2026-12-03 09:04 (localhost)\n",
+            "wmfeht pts/2 2026-12-03 09:05 (::1)\n",
+        )
+        .to_owned();
+    });
+    let _ = mgr
+        .on_ipc("omarchy.indicators", "refresh", vec![])
+        .expect("refresh local who");
+    let bar_local = mgr
+        .render_bar("omarchy.indicators", &ctx)
+        .expect("bar with local sessions only");
+    assert!(
+        find_by_key(&bar_local, "indicator.remote_session").is_none(),
+        "local seat/tty/display/loopback must NOT trigger remote_session"
+    );
+
+    // Real remote IPv4 / IPv6 peer DOES activate remote_session
+    host.with_state(|s| {
+        s.who_stdout = "wmfeht pts/3 2026-12-03 09:10 (2001:db8::42)\n".to_owned();
+    });
+    let _ = mgr
+        .on_ipc("omarchy.indicators", "refresh", vec![])
+        .expect("refresh remote ipv6");
+    let bar_remote = mgr
+        .render_bar("omarchy.indicators", &ctx)
+        .expect("bar with remote ipv6");
+    match find_by_key(&bar_remote, "indicator.remote_session") {
+        Some(ViewNode::BarIconButton { active, props, .. }) => {
+            assert!(*active);
+            assert!(
+                props
+                    .events
+                    .tooltip
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("2001:db8::42")
+            );
+        }
+        other => panic!("expected active remote_session for IPv6 peer, got {other:?}"),
+    }
+}
+
+#[test]
+fn clock_iso_week_year_boundaries_are_exact() {
+    let host = RichMockHost::new();
+    let mut mgr = load_all_extensions(host);
+    let ctx = MonitorCtx::default();
+
+    mgr.on_config_changed("omarchy.clock", json!({ "format": "'W'ww" }))
+        .expect("set ISO week format");
+
+    // Noon UTC timestamps whose ISO week is identical across UTC-12..UTC+14
+    let cases = [
+        ("2016-01-01", 1_451_649_600_i64, "W53"),
+        ("2020-12-31", 1_609_416_000_i64, "W53"),
+        ("2021-01-01", 1_609_502_400_i64, "W53"),
+        ("2024-12-30", 1_735_560_000_i64, "W01"),
+    ];
+
+    for (label, ts, expected_week) in cases {
+        let _ = mgr.on_event("clock.tick", json!({ "timestamp": ts }));
+        let bar = mgr
+            .render_bar("omarchy.clock", &ctx)
+            .expect("render clock bar");
+        let texts = collect_all_text(&bar);
+        assert_eq!(
+            texts,
+            vec![expected_week.to_owned()],
+            "ISO-8601 week mismatch for {label}"
+        );
+    }
 }

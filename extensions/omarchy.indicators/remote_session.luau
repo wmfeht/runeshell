@@ -21,17 +21,30 @@ local function trim(s: string): string
 	return matched or ""
 end
 
+local function is_remote_host(host: string): boolean
+	if host == "" or string.sub(host, 1, 1) == ":" then
+		return false
+	end
+	local lower = string.lower(host)
+	if lower == "localhost" or lower == "127.0.0.1" or lower == "::1" or lower == "0.0.0.0" then
+		return false
+	end
+	return string.find(host, "[%.:]") ~= nil
+end
+
 local function parse_ssh_peers(stdout: string): { string }
 	local peers: { string } = {}
 	local seen: { [string]: boolean } = {}
 	for line in string.gmatch(stdout, "[^\r\n]+") do
-		-- Match SSH_CONNECTION=<ip> ... or `who` parenthesized remote IP (1.2.3.4)
-		local ssh_ip = string.match(line, "SSH_CONNECTION=([%d%a%.:]+)")
+		-- Match SSH_CONNECTION=<ip> ... or `who` parenthesized remote host/IP (1.2.3.4)
+		local ssh_ip = string.match(line, "SSH_CONNECTION=([%d%a%.:%-]+)")
 		if ssh_ip == nil then
-			local paren = string.match(line, "%(([%d%a%.:]+)%)")
-			if paren ~= nil and paren ~= ":0" and not string.match(paren, "^:") then
+			local paren = string.match(line, "%(([%d%a%.:%-]+)%)")
+			if paren ~= nil and is_remote_host(paren) then
 				ssh_ip = paren
 			end
+		elseif not is_remote_host(ssh_ip) then
+			ssh_ip = nil
 		end
 		if ssh_ip ~= nil and ssh_ip ~= "" and not seen[ssh_ip] then
 			seen[ssh_ip] = true

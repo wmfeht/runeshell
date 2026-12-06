@@ -115,14 +115,24 @@ function M.render(sub: SubState, opacity: number): any
 
 	return ui.stack({
 		key = "indicator.screen_recording",
+		width = 21,
+		height = 21,
 		align = "center",
 		justify = "center",
 	}, {
-		ui.dot({
-			key = "indicator.screen_recording.mic_pulse",
-			diameter = pulse_diameter,
-			fill = "urgent",
-			opacity = pulse_opacity,
+		ui.box({
+			key = "indicator.screen_recording.mic_pulse_wrap",
+			width = 21,
+			height = 21,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.dot({
+				key = "indicator.screen_recording.mic_pulse",
+				diameter = pulse_diameter,
+				fill = "urgent",
+				opacity = pulse_opacity,
+			}),
 		}),
 		btn,
 	})

@@ -159,7 +159,6 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 					step = 1,
 					flex = 1,
 					on_change = "memento_born_change",
-					on_commit = "memento_commit",
 				}),
 				ui.number_field({
 					key = "memento-live-to-field",
@@ -171,7 +170,6 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 					unit = "yrs",
 					flex = 1,
 					on_change = "memento_live_to_change",
-					on_commit = "memento_commit",
 				}),
 				ui.button({
 					key = "memento-save-btn",

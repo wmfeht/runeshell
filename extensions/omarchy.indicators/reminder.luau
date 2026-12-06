@@ -43,6 +43,12 @@ local function parse_json_string(s: string, i: number): (string?, number)
 			elseif esc == "/" then
 				table.insert(out, "/")
 				i += 2
+			elseif esc == "b" then
+				table.insert(out, "\b")
+				i += 2
+			elseif esc == "f" then
+				table.insert(out, "\f")
+				i += 2
 			elseif esc == "n" then
 				table.insert(out, "\n")
 				i += 2
@@ -54,11 +60,34 @@ local function parse_json_string(s: string, i: number): (string?, number)
 				i += 2
 			elseif esc == "u" and i + 5 <= n then
 				local hex = string.sub(s, i + 2, i + 5)
-				local cp = tonumber(hex, 16)
+				local cp = if string.match(hex, "^%x%x%x%x$") ~= nil then tonumber(hex, 16) else nil
 				if cp ~= nil then
-					table.insert(out, utf8.char(cp))
+					if cp >= 0xD800 and cp <= 0xDBFF then
+						local paired = false
+						if i + 11 <= n and string.sub(s, i + 6, i + 7) == "\\u" then
+							local lo_hex = string.sub(s, i + 8, i + 11)
+							local lo = if string.match(lo_hex, "^%x%x%x%x$") ~= nil then tonumber(lo_hex, 16) else nil
+							if lo ~= nil and lo >= 0xDC00 and lo <= 0xDFFF then
+								local combined = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+								table.insert(out, utf8.char(combined))
+								i += 12
+								paired = true
+							end
+						end
+						if not paired then
+							table.insert(out, "\u{FFFD}")
+							i += 6
+						end
+					elseif cp >= 0xDC00 and cp <= 0xDFFF then
+						table.insert(out, "\u{FFFD}")
+						i += 6
+					else
+						table.insert(out, utf8.char(cp))
+						i += 6
+					end
+				else
+					i += 6
 				end
-				i += 6
 			else
 				table.insert(out, esc)
 				i += 2
