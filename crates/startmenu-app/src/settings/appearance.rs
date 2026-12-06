@@ -1,0 +1,917 @@
+//! Appearance page modeled directly on Strata's `settings_dialog/appearance_page.rs`
+//! and `settings_dialog/transparency_section.rs`.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use startmenu_style::{
+    BundledTheme, CornerRoundness, FileIconColors, IconName, LauncherLayout, Look, OmarchyVariant,
+    PaletteColors, PinnedLayout, ThemeMode, bundled_themes, normalized_surface_transparency,
+    normalized_unfocused_multiplier,
+};
+
+use super::bridge::{BASE_FONT_SIZE_STOPS, BorderSurface};
+use super::controls::{
+    ChoiceOption, ChoiceSpec, Range, RowSpec, card_surface, choice_menu, group_card,
+    keyed_number_stepper, number_field_el, option_row, panel_border, search_field, section_heading,
+    segmented_toggles, segmented_toggles_owned, slider_field_el, switch_row,
+};
+use super::{SettingsState, ThemeFilter};
+
+const UNFOCUSED_SNAPS: &[f64] = &[1.0];
+
+/// Searchable keywords for global settings search across the Appearance page.
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects glow animations reduce motion";
+
+/// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
+#[must_use]
+pub fn matches_search(needle: &str) -> bool {
+    needle.is_empty() || SEARCH_KEYWORDS.contains(needle)
+}
+
+/// Builds all visible Appearance page sections filtered by `state.search_query`.
+#[must_use]
+pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    let look = &state.look;
+    let needle = state.search_query.text.trim().to_ascii_lowercase();
+    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+
+    let mut out = Vec::new();
+    let mut first = true;
+
+    // ── THEME ─────────────────────────────────────────────────────────────────
+    let theme_card = theme_source_section(state, look, &matches, menu_layer);
+    let theme_lib = matches("theme library palette colors dark light bundled strata")
+        .then(|| theme_library_section(state, look));
+
+    if theme_card.is_some() || theme_lib.is_some() {
+        out.push(section_heading(look, "THEME", first));
+        first = false;
+        if let Some(card) = theme_card {
+            out.push(card);
+        }
+        if let Some(lib) = theme_lib {
+            out.push(lib);
+        }
+    }
+
+    // ── TEXT ──────────────────────────────────────────────────────────────────
+    let text_card = text_section(state, look, &matches, menu_layer);
+    if let Some(card) = text_card {
+        out.push(section_heading(look, "TEXT", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── LAYOUT ────────────────────────────────────────────────────────────────
+    let layout_card = layout_section(state, look, &matches);
+    if let Some(card) = layout_card {
+        out.push(section_heading(look, "LAYOUT", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── SHAPE (ROUNDED CORNERS & BORDER) ──────────────────────────────────────
+    let shape_card = shape_section(state, look, &matches);
+    if let Some(card) = shape_card {
+        out.push(section_heading(look, "SHAPE", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── TRANSPARENCY ──────────────────────────────────────────────────────────
+    let transparency_card = transparency_section(state, look, &matches);
+    if let Some(card) = transparency_card {
+        out.push(section_heading(look, "TRANSPARENCY", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── FILE ICONS ────────────────────────────────────────────────────────────
+    if matches("file icons brand catppuccin theme lucide colors") {
+        out.push(section_heading(look, "FILE ICONS", first));
+        first = false;
+        if let Some(card) = file_icons_section(state, look, menu_layer) {
+            out.push(card);
+        }
+    }
+
+    // ── EFFECTS & MOTION ──────────────────────────────────────────────────────
+    let effects_card = effects_section(state, look, &matches);
+    if let Some(card) = effects_card {
+        out.push(section_heading(look, "EFFECTS & MOTION", first));
+        out.push(card);
+    }
+
+    out
+}
+
+fn theme_source_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+    menu_layer: &mut Vec<El>,
+) -> Option<El> {
+    let omarchy_avail = state.omarchy_available();
+    let follows_omarchy = omarchy_avail && state.settings.mode == ThemeMode::Omarchy;
+    let mut rows = Vec::new();
+
+    if omarchy_avail && matches("follow omarchy quattro system theme live switch") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "omarchy",
+                "Follow Omarchy",
+                "Use the active Omarchy Quattro theme and switch when the system theme changes.",
+            ),
+            follows_omarchy,
+            |s, on, _| {
+                s.update_settings(|cfg| {
+                    cfg.mode = if on {
+                        ThemeMode::Omarchy
+                    } else {
+                        ThemeMode::Theme
+                    };
+                });
+            },
+        )));
+    }
+
+    if omarchy_avail && matches("omarchy variant lighter darker contrast surface") {
+        let slug = state.active_omarchy_slug().map(str::to_owned);
+        let current = state.settings.omarchy_variant(slug.as_deref());
+        let choices = [
+            ("Lighter", OmarchyVariant::Lighter),
+            ("Darker", OmarchyVariant::Darker),
+            ("Contrast", OmarchyVariant::Contrast),
+        ];
+        let current_label = choices
+            .iter()
+            .find_map(|&(label, variant)| (variant == current).then_some(label))
+            .unwrap_or("Darker");
+        let menu = choice_menu(
+            state,
+            look,
+            ChoiceSpec {
+                id: Cow::Borrowed("omarchy-variant"),
+                title: Cow::Borrowed("Omarchy variant"),
+                current: current_label.to_owned(),
+                disabled: !follows_omarchy,
+                options: choices
+                    .into_iter()
+                    .map(|(label, variant)| {
+                        ChoiceOption::new(label, current == variant, move |s, _| {
+                            let Some(active_slug) = s.active_omarchy_slug().map(str::to_owned)
+                            else {
+                                return;
+                            };
+                            s.update_settings(|cfg| {
+                                cfg.set_omarchy_variant(&active_slug, variant);
+                            });
+                        })
+                    })
+                    .collect(),
+            },
+            menu_layer,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "omarchy-variant",
+                "Omarchy variant",
+                "Lighter or darker launcher surfaces, or stronger contrast. Keeps following your system theme.",
+            )
+            .indented()
+            .disabled(!follows_omarchy),
+            menu,
+        )));
+    }
+
+    if matches("current theme active palette swatch") {
+        let desc = if follows_omarchy {
+            "Managed by Omarchy. Turn off Follow Omarchy to pick a theme manually."
+        } else {
+            "Choose a theme from the library below."
+        };
+        let preview = row()
+            .gap(look.space.md)
+            .items_center()
+            .child(palette_swatch(look, &look.palette))
+            .child(
+                text(look.theme_name.clone())
+                    .font(look.kit.ty.ui)
+                    .color(look.kit.c.text_base),
+            );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new("current-theme", "Current theme", desc),
+            preview,
+        )));
+    }
+
+    if matches("hokum theme kdl sync notifications colors") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "hokum-theme-sync",
+                "Sync Hokum theme (runeshell.kdl)",
+                "Automatically regenerate Hokum's theme palette whenever the active shell theme changes.",
+            ),
+            state.diagnostics.hokum_theme_sync,
+            |s, on, _| {
+                s.set_hokum_theme_sync(on);
+            },
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn theme_library_section(state: &SettingsState, look: &Look) -> El {
+    let follows_omarchy = state.omarchy_available() && state.settings.mode == ThemeMode::Omarchy;
+    let effective_id = state.look.theme_id.as_str();
+    let query = state.theme_query.text.trim().to_ascii_lowercase();
+    let filter = state.theme_filter;
+
+    let toolbar = row()
+        .w_full()
+        .gap(look.space.md)
+        .items_center()
+        .child(
+            text("THEME LIBRARY")
+                .font(look.ty.heading)
+                .color(look.kit.c.text_muted)
+                .grow(1.0),
+        )
+        .child(search_field(
+            state,
+            look,
+            "settings-theme-search",
+            "Search themes",
+            |s| &s.theme_query,
+            |s| &mut s.theme_query,
+            Some(190.0),
+        ))
+        .child(segmented_toggles(
+            look,
+            "settings-theme-filter",
+            vec![
+                (
+                    "All",
+                    filter == ThemeFilter::All,
+                    Rc::new(|s, _| s.theme_filter = ThemeFilter::All),
+                ),
+                (
+                    "Light",
+                    filter == ThemeFilter::Light,
+                    Rc::new(|s, _| s.theme_filter = ThemeFilter::Light),
+                ),
+                (
+                    "Dark",
+                    filter == ThemeFilter::Dark,
+                    Rc::new(|s, _| s.theme_filter = ThemeFilter::Dark),
+                ),
+            ],
+        ));
+
+    let divider = look
+        .kit
+        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.45);
+    let matching: Vec<&BundledTheme> = bundled_themes()
+        .iter()
+        .filter(|theme| theme_matches(theme, filter, &query))
+        .collect();
+
+    let list_body = if matching.is_empty() {
+        col()
+            .key("settings-theme-catalog-empty")
+            .w_full()
+            .px(look.space.lg)
+            .py(look.space.xl)
+            .items_center()
+            .child(
+                text("No matching themes")
+                    .font(look.kit.ty.ui)
+                    .color(look.kit.c.text_muted)
+                    .align(Align::Center),
+            )
+    } else {
+        let mut inner = col().w_full().min_w(0.0).pb(look.space.xs);
+        for (idx, theme) in matching.into_iter().enumerate() {
+            let selected = !follows_omarchy && theme.id == effective_id;
+            let card = theme_card(look, theme, selected, follows_omarchy);
+            if idx == 0 {
+                inner = inner.child(card);
+            } else {
+                inner = inner.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], divider)
+                        .child(card),
+                );
+            }
+        }
+        inner
+    };
+
+    let radius = look.round(10.0);
+    let scroller = col()
+        .key("settings-theme-catalog-scroll")
+        .w_full()
+        .max_h(296.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .radius(radius)
+        .clip_soft(radius)
+        .fill(card_surface(look))
+        .border(1.0, panel_border(look))
+        .child(list_body);
+
+    let mut section = col()
+        .w_full()
+        .pt(20.0)
+        .gap(10.0)
+        .child(toolbar)
+        .child(scroller);
+    if follows_omarchy {
+        section = section.inert().layer_opacity(0.45);
+    }
+    section
+}
+
+fn theme_matches(theme: &BundledTheme, filter: ThemeFilter, query: &str) -> bool {
+    let light = theme.is_light();
+    let mode_ok = match filter {
+        ThemeFilter::All => true,
+        ThemeFilter::Light => light,
+        ThemeFilter::Dark => !light,
+    };
+    let name_ok = query.is_empty() || theme.name.to_ascii_lowercase().contains(query);
+    mode_ok && name_ok
+}
+
+fn theme_card(look: &Look, theme: &BundledTheme, selected: bool, disabled: bool) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let id = theme.id.clone();
+    let name = theme.name.clone();
+    let kind_text = if theme.is_light() { "LIGHT" } else { "DARK" };
+    let fill = if selected {
+        kit.alpha(c.bg_accent, 0.10)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let mut right = row().gap(12.0).items_center().child(
+        text(kind_text)
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .a11y_hidden(),
+    );
+    if selected {
+        right = right.child(look.icon_el(IconName::Check, 14.0, c.icon_accent));
+    }
+
+    let mut card = row()
+        .key(format!("settings-theme-card-{}", theme.id))
+        .role("button")
+        .label(name.clone())
+        .checked(selected)
+        .w_full()
+        .px(18.0)
+        .py(13.0)
+        .gap(16.0)
+        .items_center()
+        .fill(fill)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .child(strata_swatch(look, theme))
+        .child(
+            text(name)
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .a11y_hidden(),
+        )
+        .child(right);
+
+    if !disabled {
+        card = card
+            .cursor(Cursor::Pointer)
+            .hover(kit.alpha(c.bg_accent, 0.10))
+            .press(c.pressed)
+            .press_on_return()
+            .on_press_tx(move |s: &mut SettingsState, _| {
+                let chosen = id.clone();
+                s.update_settings(|cfg| {
+                    cfg.mode = ThemeMode::Theme;
+                    cfg.theme = chosen;
+                });
+            });
+    }
+    card
+}
+
+fn palette_swatch(look: &Look, colors: &PaletteColors) -> El {
+    let pill_r = look.round(999.0).min(5.0);
+    let pills = [
+        (colors.accent.color(), 14.0),
+        (colors.danger.color(), 14.0),
+        (colors.highlight.color(), 14.0),
+        (colors.dim_text.color(), 6.0),
+    ]
+    .into_iter()
+    .map(|(color, w)| el().size(w, 10.0).radius(pill_r).fill(color));
+
+    row()
+        .size(80.0, 28.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(colors.background.color())
+        .border(1.0, colors.border.color())
+        .a11y_hidden()
+        .children(pills)
+}
+
+fn strata_swatch(look: &Look, theme: &BundledTheme) -> El {
+    let pill_r = look.round(999.0).min(5.0);
+    let colors = &theme.colors;
+    let pills = [
+        (colors.accent.color(), 14.0),
+        (colors.danger.color(), 14.0),
+        (colors.highlight.color(), 14.0),
+        (colors.dim_text.color(), 6.0),
+    ]
+    .into_iter()
+    .map(|(color, w)| el().size(w, 10.0).radius(pill_r).fill(color));
+
+    row()
+        .size(80.0, 28.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(colors.background.color())
+        .border(1.0, colors.border.color())
+        .a11y_hidden()
+        .children(pills)
+}
+
+fn text_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+    menu_layer: &mut Vec<El>,
+) -> Option<El> {
+    let mut rows = Vec::new();
+    if matches("text interface font typeface family typography") {
+        let picker = super::font_picker::build(state, look, menu_layer);
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "interface-font",
+                "Interface font",
+                "The typeface for bar, launcher menus, pinned items, and dialogs.",
+            ),
+            picker,
+        )));
+    }
+
+    if matches("text base size font scale shell.toml bar display size") {
+        let current_px = state.shell_style.font.base_size.round() as u32;
+        let stops = BASE_FONT_SIZE_STOPS
+            .iter()
+            .map(|&px| {
+                (
+                    format!("{px}"),
+                    current_px == px,
+                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                        s.set_base_font_size(px as f32);
+                    }) as super::controls::PickHandler,
+                )
+            })
+            .collect();
+        let control = segmented_toggles_owned(look, "settings-base-font-size", stops);
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "base-font-size",
+                "Shell base text size",
+                "Discrete shell.toml [font] base-size stops (px) driving live bar and popup scaling.",
+            ),
+            control,
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn layout_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let mut rows = Vec::new();
+
+    if matches("layout launcher style dialog omacast centered wide wider start menu position") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "omacast-dialog",
+                "Omacast dialog",
+                "Swap the top-left Start Menu for a wider, centered Omacast-style command dialog.",
+            ),
+            state.settings.launcher_layout == LauncherLayout::Omacast,
+            |s, on, _| {
+                s.update_settings(|cfg| {
+                    cfg.launcher_layout = if on {
+                        LauncherLayout::Omacast
+                    } else {
+                        LauncherLayout::StartMenu
+                    };
+                });
+            },
+        )));
+    }
+
+    if matches("layout pinned items shortcuts tiles grid list view") {
+        let current = state.settings.pinned_layout;
+        let toggle = segmented_toggles(
+            look,
+            "settings-pinned-layout",
+            vec![
+                (
+                    "Tiles",
+                    current == PinnedLayout::Tiles,
+                    Rc::new(|s: &mut SettingsState, _| {
+                        s.update_settings(|cfg| cfg.pinned_layout = PinnedLayout::Tiles);
+                    }),
+                ),
+                (
+                    "List",
+                    current == PinnedLayout::List,
+                    Rc::new(|s: &mut SettingsState, _| {
+                        s.update_settings(|cfg| cfg.pinned_layout = PinnedLayout::List);
+                    }),
+                ),
+            ],
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "pinned-layout",
+                "Pinned items",
+                "Display pinned applications and shortcuts as large tiles or a compact list.",
+            ),
+            toggle,
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn shape_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let mut rows = Vec::new();
+
+    if matches("shape corner roundness rounded corners square radius percent") {
+        let control = number_field_el(
+            state,
+            look,
+            "settings-corner-roundness",
+            "Corner roundness in percent",
+            |s| &s.roundness_field,
+            |s| &mut s.roundness_field,
+            true,
+            false,
+            apply_corner_roundness,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "roundness",
+                "Corner roundness",
+                "Percent of the default corner radius, 0–200. 0 squares every corner.",
+            ),
+            control,
+        )));
+    }
+
+    if matches("shape mirror hyprland decoration rounding radius sync") {
+        let desc = format!(
+            "Mirror Hyprland's decoration:rounding ({:.0}px) across shell popups and panels.",
+            state.diagnostics.hyprland_rounding
+        );
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "mirror-hyprland-rounding",
+                "Mirror Hyprland rounding",
+                &desc,
+            ),
+            state.diagnostics.mirror_hyprland_rounding,
+            |s, on, _| {
+                let anim = s.diagnostics.mirror_hyprland_animations;
+                s.set_mirror_hyprland(on, anim);
+            },
+        )));
+    }
+
+    if matches("shape hyprland border active gradient frame outline width") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "hyprland-border",
+                "Hyprland border",
+                "Apply Hyprland's active border colors and width around the launcher panel.",
+            ),
+            state.settings.hyprland_border,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.hyprland_border = on);
+            },
+        )));
+    }
+
+    if matches("shape border width shell.toml hyprland popups tooltip launcher menu notifications")
+    {
+        for surface in BorderSurface::ALL {
+            let current = surface.get(&state.shell_style).unwrap_or(1);
+            let control = keyed_number_stepper(
+                look,
+                format!("border-width-{}", surface.key()),
+                surface.label().to_owned(),
+                f64::from(current),
+                Range::new(0.0, 8.0, 1.0),
+                "px",
+                move |s, v, _| {
+                    let px = v.round().clamp(0.0, 8.0) as u32;
+                    s.set_surface_border_width(surface, Some(px));
+                },
+            );
+            rows.push(Some(option_row(
+                look,
+                RowSpec::new(
+                    surface.key(),
+                    surface.label(),
+                    "Per-surface shell.toml border width in logical pixels (0–8px).",
+                )
+                .indented(),
+                control,
+            )));
+        }
+    }
+
+    group_card(look, rows)
+}
+
+fn effects_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let mut rows = Vec::new();
+    if matches("effects element glow accent shadow aura") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "glow",
+                "Element glow",
+                "Show accent glow around the launcher panel and dialogs.",
+            ),
+            state.settings.element_glow,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.element_glow = on);
+            },
+        )));
+    }
+    if matches("effects animations motion hyprland mirror reduce motion") {
+        let hypr_state = if state.diagnostics.hyprland_animations_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let desc = format!(
+            "Follow Hyprland animations:enabled (currently {hypr_state}) to control shell transitions."
+        );
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "mirror-hyprland-animations",
+                "Mirror Hyprland animations",
+                &desc,
+            ),
+            state.diagnostics.mirror_hyprland_animations,
+            |s, on, _| {
+                let rounding = s.diagnostics.mirror_hyprland_rounding;
+                s.set_mirror_hyprland(rounding, on);
+            },
+        )));
+    }
+    group_card(look, rows)
+}
+
+fn transparency_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let t = state.settings.transparency;
+    let sub_disabled = !t.enabled;
+    let mut rows = Vec::new();
+
+    if matches("transparency effects translucent opacity clear alpha") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "transparency",
+                "Transparency effects",
+                "Make launcher and window surfaces translucent while keeping text and icons opaque.",
+            ),
+            t.enabled,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.transparency.enabled = on);
+            },
+        )));
+    }
+
+    if matches("background transparency opacity panel alpha") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-background-transparency",
+            "Background transparency",
+            |s| &s.bg_transparency,
+            |s| &mut s.bg_transparency,
+            &[],
+            sub_disabled,
+            apply_background_transparency,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "background-transparency",
+                "Background transparency",
+                "Transparency of the main launcher and settings background (0% is solid).",
+            )
+            .indented()
+            .disabled(sub_disabled),
+            control,
+        )));
+    }
+
+    if matches("raised surface transparency chrome cards search tiles") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-raised-transparency",
+            "Raised surface transparency",
+            |s| &s.raised_transparency,
+            |s| &mut s.raised_transparency,
+            &[],
+            sub_disabled,
+            apply_raised_transparency,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "raised-transparency",
+                "Raised surface transparency",
+                "Independent transparency for raised chrome such as search fields, cards, and tiles.",
+            )
+            .indented()
+            .disabled(sub_disabled),
+            control,
+        )));
+    }
+
+    if matches("frosted glass backdrop blur sheen transparency") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "frosted-glass",
+                "Frosted glass",
+                "Apply backdrop blur and a subtle frosted sheen to translucent surfaces and popovers.",
+            )
+            .indented()
+            .disabled(sub_disabled),
+            t.frosted_glass,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.transparency.frosted_glass = on);
+            },
+        )));
+    }
+
+    if matches("unfocused window multiplier transparency inactive") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-unfocused-transparency",
+            "Unfocused window multiplier",
+            |s| &s.unfocused_multiplier,
+            |s| &mut s.unfocused_multiplier,
+            UNFOCUSED_SNAPS,
+            sub_disabled,
+            apply_unfocused_multiplier,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "unfocused-transparency",
+                "Unfocused window multiplier",
+                "Multiply transparency when a window is unfocused (higher is more see-through; 1.00× keeps it unchanged).",
+            )
+            .indented()
+            .disabled(sub_disabled),
+            control,
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn file_icons_section(state: &SettingsState, look: &Look, menu_layer: &mut Vec<El>) -> Option<El> {
+    let current = state.settings.file_icon_colors;
+    let choices = [
+        ("Brand colors", FileIconColors::Brand),
+        ("Theme accent", FileIconColors::Theme),
+    ];
+    let current_label = match current {
+        FileIconColors::Brand => "Brand colors",
+        FileIconColors::Theme => "Theme accent",
+    };
+    let menu = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("file-icon-colors"),
+            title: Cow::Borrowed("File icon colors"),
+            current: current_label.to_owned(),
+            disabled: false,
+            options: choices
+                .into_iter()
+                .map(|(label, mode)| {
+                    ChoiceOption::new(label, current == mode, move |s, _| {
+                        s.update_settings(|cfg| cfg.file_icon_colors = mode);
+                    })
+                })
+                .collect(),
+        },
+        menu_layer,
+    );
+    group_card(
+        look,
+        vec![Some(option_row(
+            look,
+            RowSpec::new(
+                "file-icon-colors",
+                "File icon colors",
+                "Brand colors use each file type's own palette; theme colors use the accent.",
+            ),
+            menu,
+        ))],
+    )
+}
+
+pub(super) fn apply_corner_roundness(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let pct = value.round().clamp(0.0, f64::from(CornerRoundness::MAX)) as u16;
+    let next = CornerRoundness::new(pct);
+    if state.settings.corner_roundness == next {
+        return;
+    }
+    state.update_settings(|cfg| cfg.corner_roundness = next);
+}
+
+pub(super) fn apply_background_transparency(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let pct = normalized_surface_transparency(value.round().clamp(0.0, 100.0) as u8);
+    if state.settings.transparency.background_transparency == pct {
+        return;
+    }
+    state.update_settings(|cfg| cfg.transparency.background_transparency = pct);
+}
+
+pub(super) fn apply_raised_transparency(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let pct = normalized_surface_transparency(value.round().clamp(0.0, 100.0) as u8);
+    if state.settings.transparency.raised_surface_transparency == pct {
+        return;
+    }
+    state.update_settings(|cfg| cfg.transparency.raised_surface_transparency = pct);
+}
+
+pub(super) fn apply_unfocused_multiplier(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let mult = normalized_unfocused_multiplier(value);
+    if (state.settings.transparency.unfocused_multiplier - mult).abs() < f64::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.transparency.unfocused_multiplier = mult);
+}

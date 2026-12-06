@@ -473,6 +473,9 @@ pub enum ShellAction {
         route: String,
     },
     OpenLauncherSettings,
+    OpenSettings {
+        page: Option<String>,
+    },
     ToggleDnd,
     DismissNotification {
         all: bool,

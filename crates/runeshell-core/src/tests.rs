@@ -890,3 +890,278 @@ fn configure_size_preserves_orthogonal_monitor_dimension_for_horizontal_and_vert
         (1920.0, 1080.0)
     );
 }
+
+struct StubComponent {
+    spec: crate::surface::SurfaceSpec,
+}
+
+impl crate::surface::ShellComponent for StubComponent {
+    fn spec(&self) -> crate::surface::SurfaceSpec {
+        self.spec
+    }
+
+    fn view(
+        &self,
+        _ctx: &crate::surface::SurfaceContext,
+        _cx: &mut rune::Cx<crate::surface::SurfaceHost>,
+    ) -> rune::El {
+        rune::el()
+    }
+}
+
+#[test]
+fn shell_controller_enforces_launcher_and_popout_mutual_exclusion_and_ipc_routing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let bar_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: "status-bar",
+            namespace: "runeshell-bar",
+            placement: SurfacePlacement::Bar {
+                edge: ScreenEdge::Top,
+                height: 26.0,
+                floating_margin_x: 8.0,
+                floating_margin_y: 6.0,
+            },
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::All,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: "quick-panel",
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 34.0,
+                align: Align::End,
+                inset: 12.0,
+                size: (320.0, 360.0),
+            },
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: true,
+        },
+    });
+
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![bar_stub, panel_stub], true);
+
+    // Embedded launcher is mounted uniformly alongside component surfaces.
+    let ids: Vec<String> = ctrl.summaries().into_iter().map(|s| s.id).collect();
+    assert!(ids.iter().any(|id| id == crate::LAUNCHER_SURFACE_ID));
+    assert!(ids.iter().any(|id| id == "status-bar"));
+    assert!(ids.iter().any(|id| id == "quick-panel"));
+    assert!(!ctrl.is_launcher_visible());
+
+    // Top inset tracks mounted bar height (26.0) + default Hyprland gaps_out (8.0) = 34.0.
+    let snap = hub.snapshot();
+    assert_eq!(ctrl.compute_launcher_top_inset(&snap), 34.0);
+
+    // 1. Show `quick-panel` + open a popout; then open `launcher` -> both MUST dismiss!
+    assert!(
+        ctrl.set_surface_visible("quick-panel", true)
+            .expect("show quick-panel")
+    );
+    ctrl.execute_action_for_test(crate::ShellAction::RequestPopout {
+        owner_id: "omarchy.clock".to_owned(),
+        anchor_rect: [900.0, 0.0, 80.0, 26.0],
+        monitor_global_id: None,
+    });
+    assert!(ctrl.visible_set().contains("quick-panel"));
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+
+    let toggle_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Toggle {
+        id: crate::LAUNCHER_SURFACE_ID.to_owned(),
+    });
+    assert!(matches!(toggle_resp, runeshell_ipc::Response::Ok { .. }));
+    assert!(ctrl.is_launcher_visible());
+    assert!(ctrl.visible_set().contains(crate::LAUNCHER_SURFACE_ID));
+    assert!(
+        !ctrl.visible_set().contains("quick-panel"),
+        "opening launcher must close quick-panel"
+    );
+    assert_eq!(
+        ctrl.active_popout_owner(),
+        None,
+        "opening launcher must dismiss active popout"
+    );
+    // StatusBar must remain untouched and visible.
+    assert!(ctrl.visible_set().contains("status-bar"));
+
+    // 2. Opening `quick-panel` while launcher is visible MUST close launcher first!
+    ctrl.set_surface_visible("quick-panel", true)
+        .expect("re-show quick-panel");
+    assert!(!ctrl.is_launcher_visible());
+    assert!(ctrl.visible_set().contains("quick-panel"));
+
+    // 3. Open launcher via `call launcher summon apps`, then RequestPopout -> closes launcher!
+    let summon_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: crate::LAUNCHER_SURFACE_ID.to_owned(),
+        action: "summon".to_owned(),
+        args: vec!["apps".to_owned()],
+    });
+    assert!(matches!(summon_resp, runeshell_ipc::Response::Ok { .. }));
+    assert!(ctrl.is_launcher_visible());
+    assert!(!ctrl.visible_set().contains("quick-panel"));
+
+    ctrl.execute_action_for_test(crate::ShellAction::RequestPopout {
+        owner_id: "omarchy.weather".to_owned(),
+        anchor_rect: [640.0, 0.0, 27.0, 26.0],
+        monitor_global_id: None,
+    });
+    assert!(
+        !ctrl.is_launcher_visible(),
+        "opening a bar popout must close launcher first"
+    );
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.weather")
+    );
+
+    // 4. `call shell toggle-launcher` toggles in-process and closes the weather popout.
+    let shell_toggle = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "toggle-launcher".to_owned(),
+        args: vec!["root".to_owned()],
+    });
+    assert!(matches!(shell_toggle, runeshell_ipc::Response::Ok { .. }));
+    assert!(ctrl.is_launcher_visible());
+    assert_eq!(ctrl.active_popout_owner(), None);
+
+    // 5. `call launcher close` hides cleanly.
+    let close_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: crate::LAUNCHER_SURFACE_ID.to_owned(),
+        action: "close".to_owned(),
+        args: Vec::new(),
+    });
+    assert!(matches!(close_resp, runeshell_ipc::Response::Ok { .. }));
+    assert!(!ctrl.is_launcher_visible());
+}
+
+#[test]
+fn converts_hyprland_geometry_clients_monitor_blocks_and_luau_extension_summaries() {
+    let geom = runeshell_services::HyprlandGeometry {
+        corner_radius: 4.0,
+        gaps_out: 10.0,
+        animations_enabled: true,
+        active_border: Some("ff3ee0e8 fff2751a 45deg".to_owned()),
+        active_border_size: Some(2),
+    };
+    let border = crate::hyprland_border_from_geometry(&geom).expect("converted border");
+    assert_eq!(border.gradient.as_deref(), Some("ff3ee0e8 fff2751a 45deg"));
+    assert_eq!(border.border_size, Some(2));
+
+    let clients = vec![
+        runeshell_services::HyprlandClientInfo {
+            address: "0x111".to_owned(),
+            mapped: true,
+            hidden: false,
+            at: (0, 0),
+            size: (800, 600),
+            workspace_id: 2,
+            workspace_name: "2".to_owned(),
+            floating: false,
+            monitor: 0,
+            class: "ghostty".to_owned(),
+            title: "runeshell".to_owned(),
+            initial_class: "ghostty".to_owned(),
+            initial_title: "ghostty".to_owned(),
+            pid: 100,
+            pinned: false,
+            fullscreen: 0,
+            fullscreen_client: 0,
+        },
+        runeshell_services::HyprlandClientInfo {
+            address: "0x222".to_owned(),
+            mapped: false,
+            hidden: false,
+            at: (0, 0),
+            size: (800, 600),
+            workspace_id: 1,
+            workspace_name: "1".to_owned(),
+            floating: false,
+            monitor: 0,
+            class: "hidden".to_owned(),
+            title: "hidden".to_owned(),
+            initial_class: "hidden".to_owned(),
+            initial_title: "hidden".to_owned(),
+            pid: 101,
+            pinned: false,
+            fullscreen: 0,
+            fullscreen_client: 0,
+        },
+    ];
+    let open = crate::convert_hyprland_clients_to_open_windows(&clients);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].address, "0x111");
+    assert_eq!(open[0].workspace, "2");
+
+    let blocks = crate::parse_monitor_workspace_blocks("0\tDP-1\n# comment\n1\tHDMI-A-1\n");
+    assert_eq!(
+        blocks,
+        vec![
+            ("0".to_owned(), "DP-1".to_owned()),
+            ("1".to_owned(), "HDMI-A-1".to_owned()),
+        ]
+    );
+
+    // Verify Luau ExtensionSummary -> ExtensionSettingsDescriptor conversion merges inline overrides.
+    let mut defaults = serde_json::Map::new();
+    defaults.insert("format".to_owned(), serde_json::json!("HH:mm"));
+    let summary = runeshell_luau::ExtensionSummary {
+        id: "omarchy.clock".to_owned(),
+        manifest: runeshell_luau::ExtensionManifest {
+            id: "omarchy.clock".to_owned(),
+            name: "Clock".to_owned(),
+            version: "1.2.0".to_owned(),
+            description: "Bar clock".to_owned(),
+            entry: "init.luau".to_owned(),
+            kinds: vec![runeshell_luau::ExtensionKind::BarWidget],
+            capabilities: Vec::new(),
+            defaults,
+            settings_schema: vec![runeshell_luau::SettingFieldSchema {
+                key: "format".to_owned(),
+                label: "Format".to_owned(),
+                description: None,
+                section: None,
+                kind: runeshell_luau::SettingFieldKind::String {
+                    placeholder: None,
+                    secret: false,
+                },
+            }],
+        },
+        source: runeshell_luau::ManifestSource::Bundled,
+        dir: std::path::PathBuf::from("/tmp/clock"),
+        status: runeshell_luau::ExtensionStatus::Active,
+        diagnostics: runeshell_luau::ExtensionDiagnostics::default(),
+    };
+    let mut cfg = runeshell_services::ShellConfig::default();
+    let mut entry = runeshell_services::WidgetEntry::new("omarchy.clock");
+    entry
+        .settings
+        .insert("format".to_owned(), serde_json::json!("dddd HH:mm"));
+    cfg.bar.layout.center.push(entry);
+
+    let desc = crate::convert_luau_extension_summary(&summary, &cfg);
+    assert_eq!(desc.id, "omarchy.clock");
+    assert_eq!(desc.schema.len(), 1);
+    assert_eq!(
+        desc.values.get("format"),
+        Some(&serde_json::json!("dddd HH:mm"))
+    );
+}

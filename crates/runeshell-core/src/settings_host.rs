@@ -1,0 +1,640 @@
+//! Live [`ShellSettingsHost`] bridge connecting the Unified Interactive Shell Settings Window
+//! (`WI-08`) directly to [`ShellController`], [`ServiceHub`], [`ExtensionManager`], and the
+//! embedded Start Menu [`startmenu_app::LauncherOverlayHandle`].
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+use runeshell_luau::{
+    EnumOption as LuauEnumOption, ExtensionManager, ExtensionStatus as LuauExtensionStatus,
+    ExtensionSummary, SettingFieldKind as LuauFieldKind, SettingFieldSchema as LuauFieldSchema,
+};
+use runeshell_services::{
+    ServiceHub, ShellConfig, ShellStyleConfig,
+    config::{resolve_shell_json_path, resolve_shell_toml_path},
+};
+use serde_json::{Map, Value};
+use startmenu_app::settings::{
+    ExtensionHealth, ExtensionSettingsDescriptor, PinnedItemSummary, SettingEnumOption,
+    SettingFieldDescriptor, SettingFieldType, ShellDiagnostics, ShellSettingsHost,
+};
+use startmenu_omarchy::{OmarchyPaths, PinEntry, PinStore};
+use startmenu_style::LauncherSettings;
+
+use crate::host::ShellController;
+
+/// Live runtime toggles shared between [`ShellController`] and [`ShellControllerSettingsHost`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeShellSettings {
+    pub fullscreen_passthrough: bool,
+    pub display_cutouts_enabled: bool,
+    pub hokum_theme_sync: bool,
+    pub mirror_hyprland_rounding: bool,
+    pub mirror_hyprland_animations: bool,
+    pub top_inset_auto: bool,
+    pub top_inset_px: f32,
+    pub floating_margin_x: f32,
+    pub floating_margin_y: f32,
+    pub compat_startmenu_socket: bool,
+}
+
+impl Default for RuntimeShellSettings {
+    fn default() -> Self {
+        Self {
+            fullscreen_passthrough: true,
+            display_cutouts_enabled: true,
+            hokum_theme_sync: true,
+            mirror_hyprland_rounding: true,
+            mirror_hyprland_animations: true,
+            top_inset_auto: true,
+            top_inset_px: startmenu_app::state::DEFAULT_TOP_INSET,
+            floating_margin_x: 10.0,
+            floating_margin_y: 8.0,
+            compat_startmenu_socket: false,
+        }
+    }
+}
+
+/// Live [`ShellSettingsHost`] backed by [`ShellController`] and [`ServiceHub`].
+pub struct ShellControllerSettingsHost {
+    controller: Weak<ShellController>,
+    hub: ServiceHub,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
+    socket_path_display: String,
+    omarchy_paths: OmarchyPaths,
+}
+
+impl ShellControllerSettingsHost {
+    /// Creates a live settings bridge bound to `controller`.
+    #[must_use]
+    pub fn new(
+        controller: Weak<ShellController>,
+        hub: ServiceHub,
+        extensions: Option<Arc<Mutex<ExtensionManager>>>,
+        runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
+        socket_path_display: String,
+    ) -> Self {
+        Self {
+            controller,
+            hub,
+            extensions,
+            runtime_settings,
+            socket_path_display,
+            omarchy_paths: OmarchyPaths::discover(),
+        }
+    }
+
+    fn controller(&self) -> Option<Arc<ShellController>> {
+        self.controller.upgrade()
+    }
+}
+
+impl ShellSettingsHost for ShellControllerSettingsHost {
+    fn shell_config(&self) -> ShellConfig {
+        self.hub.snapshot().config
+    }
+
+    fn update_shell_config(&self, next: ShellConfig) -> Result<(), String> {
+        let path = resolve_shell_json_path();
+        next.save_atomic(&path)
+            .map_err(|err| format!("failed to save {}: {err}", path.display()))?;
+        self.hub.reload_config();
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn update_widget_inline(
+        &self,
+        widget_id: &str,
+        patch: &Map<String, Value>,
+    ) -> Result<bool, String> {
+        let updated = self
+            .hub
+            .update_widget_config(widget_id, patch)
+            .map_err(|err| format!("failed to update widget `{widget_id}`: {err}"))?;
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mut mgr) = ext_mgr.lock()
+        {
+            let merged = self
+                .hub
+                .snapshot()
+                .config
+                .bar
+                .layout
+                .find_entry(widget_id)
+                .map_or_else(
+                    || Value::Object(patch.clone()),
+                    |(_, e)| Value::Object(e.settings.clone()),
+                );
+            let _ = mgr.on_config_changed(widget_id, merged);
+        }
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(updated)
+    }
+
+    fn shell_style(&self) -> ShellStyleConfig {
+        self.hub.snapshot().style
+    }
+
+    fn update_shell_style(&self, next: ShellStyleConfig) -> Result<(), String> {
+        let path = resolve_shell_toml_path();
+        next.save_atomic(&path)
+            .map_err(|err| format!("failed to save {}: {err}", path.display()))?;
+        self.hub.reload_config();
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn list_extensions(&self) -> Vec<ExtensionSettingsDescriptor> {
+        let cfg = self.hub.snapshot().config;
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mgr) = ext_mgr.lock()
+        {
+            let summaries = mgr.list_extensions();
+            if !summaries.is_empty() {
+                return summaries
+                    .iter()
+                    .map(|summary| convert_luau_extension_summary(summary, &cfg))
+                    .collect();
+            }
+        }
+        startmenu_app::settings::bridge::default_sample_extensions()
+    }
+
+    fn set_extension_enabled(&self, ext_id: &str, enabled: bool) -> Result<(), String> {
+        let mut cfg = self.hub.snapshot().config;
+        if enabled {
+            cfg.disabled_plugins.retain(|id| id != ext_id);
+        } else if !cfg.disabled_plugins.iter().any(|id| id == ext_id) {
+            cfg.disabled_plugins.push(ext_id.to_owned());
+        }
+        let path = resolve_shell_json_path();
+        cfg.save_atomic(&path)
+            .map_err(|err| format!("failed to persist disabledPlugins: {err}"))?;
+        self.hub.reload_config();
+
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mut mgr) = ext_mgr.lock()
+            && mgr.extension_status(ext_id).is_some()
+        {
+            mgr.set_enabled(ext_id, enabled)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn reload_extension(&self, ext_id: &str) -> Result<(), String> {
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mut mgr) = ext_mgr.lock()
+            && mgr.extension_status(ext_id).is_some()
+        {
+            mgr.reload_extension(ext_id)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn reload_all(&self) -> Result<(), String> {
+        self.hub.reload_config();
+        self.hub.reload_theme();
+        self.hub.refresh_hyprland();
+        self.hub.refresh_geometry();
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mut mgr) = ext_mgr.lock()
+        {
+            let errors = mgr.reload_all();
+            if let Some(first) = errors.first() {
+                tracing::warn!(error = %first, count = errors.len(), "some extensions failed reload");
+            }
+        }
+        if let Some(ctrl) = self.controller() {
+            ctrl.refresh_embedded_launcher();
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn update_extension_setting(
+        &self,
+        ext_id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), String> {
+        let mut patch = Map::new();
+        patch.insert(key.to_owned(), value);
+        let _ = self.update_widget_inline(ext_id, &patch)?;
+        Ok(())
+    }
+
+    fn diagnostics(&self) -> ShellDiagnostics {
+        let snap = self.hub.snapshot();
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (bar_hidden, floating_bar) = self.controller().map_or((false, false), |ctrl| {
+            (ctrl.is_bar_hidden(), ctrl.is_bar_floating())
+        });
+        let hokum_status = if snap.hokum.daemon_ready {
+            if snap.hokum.dnd {
+                "Ready (Do Not Disturb)".to_owned()
+            } else {
+                "Ready".to_owned()
+            }
+        } else if snap.hokum.available {
+            "Installed (daemon idle)".to_owned()
+        } else {
+            "Not detected".to_owned()
+        };
+
+        let mut config_paths = vec![
+            (
+                "shell.json".to_owned(),
+                resolve_shell_json_path().display().to_string(),
+            ),
+            (
+                "shell.toml".to_owned(),
+                resolve_shell_toml_path().display().to_string(),
+            ),
+            (
+                "pins.toml".to_owned(),
+                self.omarchy_paths.pins_file.display().to_string(),
+            ),
+        ];
+        if let Some(settings_path) = LauncherSettings::default_path() {
+            config_paths.push((
+                "settings.toml".to_owned(),
+                settings_path.display().to_string(),
+            ));
+        }
+        config_paths.push((
+            "extensions".to_owned(),
+            runeshell_services::config::runeshell_config_dir()
+                .join("extensions")
+                .display()
+                .to_string(),
+        ));
+
+        ShellDiagnostics {
+            version_info: format!(
+                "runeshell {} · Rune (wgpu 30) · Strata Kit · Luau VM",
+                env!("CARGO_PKG_VERSION")
+            ),
+            config_paths,
+            ipc_socket: self.socket_path_display.clone(),
+            compat_startmenu_socket: rt.compat_startmenu_socket,
+            hokum_status,
+            hokum_theme_sync: rt.hokum_theme_sync,
+            monitor_workspace_blocks: load_monitor_workspace_blocks(&monitor_workspaces_path()),
+            bar_hidden,
+            fullscreen_passthrough: rt.fullscreen_passthrough,
+            display_cutouts_enabled: rt.display_cutouts_enabled,
+            floating_bar,
+            floating_margin_x: rt.floating_margin_x,
+            floating_margin_y: rt.floating_margin_y,
+            top_inset_auto: rt.top_inset_auto,
+            top_inset_px: rt.top_inset_px,
+            mirror_hyprland_rounding: rt.mirror_hyprland_rounding,
+            mirror_hyprland_animations: rt.mirror_hyprland_animations,
+            hyprland_rounding: snap.geometry.corner_radius,
+            hyprland_animations_enabled: snap.geometry.animations_enabled,
+        }
+    }
+
+    fn set_bar_hidden(&self, hidden: bool) -> Result<(), String> {
+        if let Some(ctrl) = self.controller() {
+            ctrl.set_bar_hidden(hidden, true);
+        }
+        Ok(())
+    }
+
+    fn set_floating_bar(&self, floating: bool, margin_x: f32, margin_y: f32) -> Result<(), String> {
+        {
+            let mut rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rt.floating_margin_x = margin_x.max(0.0);
+            rt.floating_margin_y = margin_y.max(0.0);
+        }
+        if let Some(ctrl) = self.controller() {
+            ctrl.set_bar_floating(floating);
+        }
+        Ok(())
+    }
+
+    fn set_fullscreen_passthrough(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rt.fullscreen_passthrough = enabled;
+        }
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn set_display_cutouts_enabled(&self, enabled: bool) -> Result<(), String> {
+        {
+            let mut rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rt.display_cutouts_enabled = enabled;
+        }
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn set_hokum_theme_sync(&self, enabled: bool) -> Result<(), String> {
+        self.runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hokum_theme_sync = enabled;
+        Ok(())
+    }
+
+    fn set_mirror_hyprland(&self, rounding: bool, animations: bool) -> Result<(), String> {
+        let mut rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rt.mirror_hyprland_rounding = rounding;
+        rt.mirror_hyprland_animations = animations;
+        Ok(())
+    }
+
+    fn set_launcher_top_inset(&self, auto: bool, px: f32) -> Result<(), String> {
+        {
+            let mut rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rt.top_inset_auto = auto;
+            if px.is_finite() {
+                rt.top_inset_px = px.max(0.0);
+            }
+        }
+        if let Some(ctrl) = self.controller() {
+            let snap = self.hub.snapshot();
+            ctrl.sync_after_settings_change(&snap);
+        }
+        Ok(())
+    }
+
+    fn set_compat_startmenu_socket(&self, enabled: bool) -> Result<(), String> {
+        self.runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compat_startmenu_socket = enabled;
+        Ok(())
+    }
+
+    fn pinned_items(&self) -> Vec<PinnedItemSummary> {
+        let Ok(store) = PinStore::load(&self.omarchy_paths.pins_file) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in store.entries() {
+            match entry {
+                PinEntry::Item { id, label } => {
+                    out.push(PinnedItemSummary {
+                        id: id.clone(),
+                        label: label.clone().unwrap_or_else(|| id.clone()),
+                    });
+                }
+                PinEntry::Folder { name, items, .. } => {
+                    for child in items {
+                        let base_label = child.label.clone().unwrap_or_else(|| child.id.clone());
+                        out.push(PinnedItemSummary {
+                            id: child.id.clone(),
+                            label: format!("{name} / {base_label}"),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn unpin_launcher_item(&self, id: &str) -> Result<(), String> {
+        if let Some(ctrl) = self.controller()
+            && ctrl.unpin_embedded_launcher_item(id)
+        {
+            return Ok(());
+        }
+        let mut store = PinStore::load(&self.omarchy_paths.pins_file).unwrap_or_default();
+        if store.unpin(id) {
+            store
+                .save(&self.omarchy_paths.pins_file)
+                .map_err(|err| format!("failed to save pins.toml: {err}"))?;
+        }
+        Ok(())
+    }
+
+    fn reload_launcher_menu(&self) -> Result<(), String> {
+        if let Some(ctrl) = self.controller() {
+            ctrl.refresh_embedded_launcher();
+        }
+        Ok(())
+    }
+
+    fn reset_defaults(&self, page: Option<&str>) -> Result<(), String> {
+        match page {
+            Some("bar") => {
+                let mut cfg = self.hub.snapshot().config;
+                cfg.bar = runeshell_services::BarConfig::default();
+                self.update_shell_config(cfg)?;
+                self.set_bar_hidden(false)?;
+                self.set_floating_bar(false, 10.0, 8.0)?;
+            }
+            Some("appearance") => {
+                self.update_shell_style(ShellStyleConfig::default())?;
+            }
+            Some("system") => {
+                let mut cfg = self.hub.snapshot().config;
+                cfg.idle = runeshell_services::IdleConfig::default();
+                self.update_shell_config(cfg)?;
+            }
+            _ => {
+                self.update_shell_config(ShellConfig::default())?;
+                self.update_shell_style(ShellStyleConfig::default())?;
+                *self
+                    .runtime_settings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    RuntimeShellSettings::default();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Converts a live `runeshell-luau` [`ExtensionSummary`] plus `shell.json` inline overrides into
+/// a UI-ready [`ExtensionSettingsDescriptor`].
+#[must_use]
+pub fn convert_luau_extension_summary(
+    summary: &ExtensionSummary,
+    shell_config: &ShellConfig,
+) -> ExtensionSettingsDescriptor {
+    let mut values = summary.manifest.defaults.clone();
+    if let Some((_, entry)) = shell_config.bar.layout.find_entry(&summary.id) {
+        for (k, v) in &entry.settings {
+            values.insert(k.clone(), v.clone());
+        }
+    }
+
+    let (enabled, status, error_traceback) = match &summary.status {
+        LuauExtensionStatus::Active => (
+            !shell_config.is_plugin_disabled(&summary.id),
+            ExtensionHealth::Active,
+            None,
+        ),
+        LuauExtensionStatus::Disabled => (false, ExtensionHealth::Disabled, None),
+        LuauExtensionStatus::Error { message, traceback } => (
+            !shell_config.is_plugin_disabled(&summary.id),
+            ExtensionHealth::Error(message.clone()),
+            (!traceback.is_empty()).then(|| traceback.clone()),
+        ),
+    };
+
+    ExtensionSettingsDescriptor {
+        id: summary.id.clone(),
+        name: summary.manifest.name.clone(),
+        version: summary.manifest.version.clone(),
+        description: summary.manifest.description.clone(),
+        enabled,
+        status,
+        error_traceback,
+        schema: summary
+            .manifest
+            .settings_schema
+            .iter()
+            .map(convert_luau_field_schema)
+            .collect(),
+        values,
+    }
+}
+
+fn convert_luau_field_schema(field: &LuauFieldSchema) -> SettingFieldDescriptor {
+    SettingFieldDescriptor {
+        key: field.key.clone(),
+        label: field.label.clone(),
+        description: field.description.clone(),
+        section: field.section.clone(),
+        kind: convert_luau_field_kind(&field.kind),
+    }
+}
+
+fn convert_luau_field_kind(kind: &LuauFieldKind) -> SettingFieldType {
+    match kind {
+        LuauFieldKind::Bool => SettingFieldType::Bool,
+        LuauFieldKind::Int {
+            min,
+            max,
+            step,
+            unit,
+        } => SettingFieldType::Int {
+            min: *min,
+            max: *max,
+            step: *step,
+            unit: unit.clone(),
+        },
+        LuauFieldKind::Float {
+            min,
+            max,
+            step,
+            unit,
+        } => SettingFieldType::Float {
+            min: *min,
+            max: *max,
+            step: *step,
+            unit: unit.clone(),
+        },
+        LuauFieldKind::Enum { options } => SettingFieldType::Enum {
+            options: options.iter().map(convert_luau_enum_option).collect(),
+        },
+        LuauFieldKind::String {
+            placeholder,
+            secret,
+        } => SettingFieldType::String {
+            placeholder: placeholder.clone(),
+            secret: *secret,
+        },
+        LuauFieldKind::StringList => SettingFieldType::StringList,
+        LuauFieldKind::ObjectList { item_fields } => SettingFieldType::ObjectList {
+            item_fields: item_fields.iter().map(convert_luau_field_schema).collect(),
+        },
+    }
+}
+
+fn convert_luau_enum_option(opt: &LuauEnumOption) -> SettingEnumOption {
+    SettingEnumOption {
+        value: opt.value.clone(),
+        label: opt.label.clone(),
+        description: opt.description.clone(),
+    }
+}
+
+fn monitor_workspaces_path() -> PathBuf {
+    let base = env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("omarchy/monitors/workspaces")
+}
+
+/// Parses Omarchy's tab-delimited `<block>\t<connector>` monitor workspace assignment file.
+#[must_use]
+pub fn load_monitor_workspace_blocks(path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_monitor_workspace_blocks(&raw)
+}
+
+/// Parses tab-delimited `<block>\t<connector>` lines into `(block, connector)` pairs.
+#[must_use]
+pub fn parse_monitor_workspace_blocks(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let mut parts = trimmed.split('\t');
+            let block = parts.next()?.trim();
+            let connector = parts.next()?.trim();
+            if block.is_empty() || connector.is_empty() {
+                return None;
+            }
+            Some((block.to_owned(), connector.to_owned()))
+        })
+        .collect()
+}

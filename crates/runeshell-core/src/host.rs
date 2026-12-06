@@ -12,13 +12,25 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use rune::{
     App, AppHandle, AppSpec, DisplayTarget, KeyEvent, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlaySpec, Tx, el,
+    OverlaySpec, Tx, WindowHandle, el,
 };
 use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
     sd_notify_stopping, write_response,
 };
-use runeshell_services::{HokumSection, ServiceHub, ShellSnapshot};
+use runeshell_luau::ExtensionManager;
+use runeshell_services::{
+    HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ShellSnapshot,
+};
+use startmenu_app::{
+    EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
+    settings::{
+        SettingsChangedHook, SettingsPage, ShellSettingsHost, open_settings_window_with_host,
+    },
+    state::EmbeddedCallbacks,
+};
+use startmenu_omarchy::OpenWindow;
+use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 
 use crate::APP_ID;
 use crate::cutout::DisplayCutouts;
@@ -26,10 +38,14 @@ use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo}
 use crate::overlay_host::{
     LogicalRect, PopupCoordinator, TooltipManager, TooltipRequest, display_target_for_output,
 };
+use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
     BarEdge, ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
     SurfacePlacement, SurfaceSpec, SurfaceSummary, monitor_logical_size,
 };
+
+/// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
+pub const LAUNCHER_SURFACE_ID: &str = "launcher";
 
 /// Factory producing a per-monitor bar [`ShellComponent`] for each connected Wayland output.
 pub type BarComponentFactory = Arc<dyn Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync>;
@@ -127,13 +143,44 @@ struct MountedSurface {
     last_input: Mutex<OverlayInput>,
 }
 
-/// Runtime controller coordinating mounted Wayland overlays, multi-monitor `wl_output` hotplug,
-/// per-output exclusive-zone struts, `bar-off`, fullscreen passthrough, tooltips, and popups.
+/// Heterogeneous surface kinds managed uniformly by [`ShellController`] (`WI-07`).
+#[derive(Clone)]
+enum MountedSurfaceKind {
+    Component(Arc<MountedSurface>),
+    Launcher(LauncherOverlayHandle),
+}
+
+impl MountedSurfaceKind {
+    fn id(&self) -> &str {
+        match self {
+            Self::Component(s) => &s.id,
+            Self::Launcher(_) => LAUNCHER_SURFACE_ID,
+        }
+    }
+
+    fn namespace(&self) -> &'static str {
+        match self {
+            Self::Component(s) => s.spec.namespace,
+            Self::Launcher(_) => LAUNCHER_OVERLAY_NAMESPACE,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        match self {
+            Self::Component(s) => s.visible.load(Ordering::Acquire),
+            Self::Launcher(h) => h.is_visible(),
+        }
+    }
+}
+
+/// Runtime controller coordinating mounted Wayland overlays, embedded Start Menu launcher,
+/// Unified Interactive Shell Settings window, multi-monitor `wl_output` hotplug, per-output
+/// exclusive-zone struts, `bar-off`, fullscreen passthrough, tooltips, and popups.
 pub struct ShellController {
     app: AppHandle<()>,
     hub: ServiceHub,
     prefs: Mutex<ShellPrefs>,
-    surfaces: Mutex<BTreeMap<String, Arc<MountedSurface>>>,
+    surfaces: Mutex<BTreeMap<String, MountedSurfaceKind>>,
     struts: Mutex<Option<ExclusiveZoneManager>>,
     strut_configured: AtomicBool,
     outputs: Mutex<BTreeMap<u32, OutputInfo>>,
@@ -145,13 +192,17 @@ pub struct ShellController {
     bar_drag_active: AtomicBool,
     cutouts: DisplayCutouts,
     socket_label: String,
+    socket_path_display: String,
     tooltips: Mutex<Option<Arc<TooltipManager>>>,
     popups: Mutex<PopupCoordinator>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
+    settings_window: Arc<Mutex<Option<WindowHandle>>>,
+    runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
 }
 
 impl ShellController {
-    /// Returns the set of currently visible surface IDs.
+    /// Returns the set of currently visible surface IDs (including `"launcher"` when visible).
     #[must_use]
     pub fn visible_set(&self) -> BTreeSet<String> {
         let guard = self
@@ -160,12 +211,12 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .iter()
-            .filter(|(_, surface)| surface.visible.load(Ordering::Acquire))
+            .filter(|(_, surface)| surface.is_visible())
             .map(|(id, _)| id.clone())
             .collect()
     }
 
-    /// Returns serializable summaries of all mounted surfaces.
+    /// Returns serializable summaries of all mounted surfaces (including embedded `"launcher"`).
     #[must_use]
     pub fn summaries(&self) -> Vec<SurfaceSummary> {
         let guard = self
@@ -175,11 +226,24 @@ impl ShellController {
         guard
             .values()
             .map(|surface| SurfaceSummary {
-                id: surface.id.clone(),
-                namespace: surface.spec.namespace.to_owned(),
-                visible: surface.visible.load(Ordering::Acquire),
+                id: surface.id().to_owned(),
+                namespace: surface.namespace().to_owned(),
+                visible: surface.is_visible(),
             })
             .collect()
+    }
+
+    /// Returns a cloned handle to the embedded Start Menu launcher if mounted in-process.
+    #[must_use]
+    pub fn launcher_handle(&self) -> Option<LauncherOverlayHandle> {
+        let guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(LAUNCHER_SURFACE_ID) {
+            Some(MountedSurfaceKind::Launcher(handle)) => Some(handle.clone()),
+            _ => None,
+        }
     }
 
     /// Returns a snapshot of all currently tracked Wayland outputs.
@@ -197,6 +261,28 @@ impl ShellController {
         self.bar_hidden.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if floating bar mode is currently active.
+    #[must_use]
+    pub fn is_bar_floating(&self) -> bool {
+        self.prefs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .floating_bar
+    }
+
+    /// Updates floating bar mode and refreshes mounted bar surfaces and struts.
+    pub fn set_bar_floating(&self, floating: bool) {
+        {
+            let mut prefs = self
+                .prefs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prefs.floating_bar = floating;
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+    }
+
     /// Returns the bar widget ID currently owning an active popup or panel, if any.
     #[must_use]
     pub fn active_popout_owner(&self) -> Option<String> {
@@ -205,6 +291,224 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_popout_owner()
             .map(str::to_owned)
+    }
+
+    /// Returns `true` if the embedded Start Menu launcher is currently visible.
+    #[must_use]
+    pub fn is_launcher_visible(&self) -> bool {
+        self.launcher_handle()
+            .is_some_and(|handle| handle.is_visible())
+    }
+
+    /// Computes the effective top inset for `LauncherLayout::StartMenu` from the mounted top bar
+    /// height + Hyprland `gaps_out` (or the custom pixel override when `top_inset_auto` is false).
+    #[must_use]
+    pub fn compute_launcher_top_inset(&self, snapshot: &ShellSnapshot) -> f32 {
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !rt.top_inset_auto {
+            return rt.top_inset_px.max(0.0);
+        }
+        let bar_height = self.active_top_bar_height(snapshot);
+        let gaps_out = if snapshot.geometry.gaps_out.is_finite() {
+            snapshot.geometry.gaps_out.max(0.0)
+        } else {
+            5.0
+        };
+        (bar_height + gaps_out).max(0.0)
+    }
+
+    fn active_top_bar_height(&self, snapshot: &ShellSnapshot) -> f32 {
+        let guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for kind in guard.values() {
+            if let MountedSurfaceKind::Component(surface) = kind
+                && surface.spec.placement.is_bar()
+            {
+                let last_size = *surface
+                    .last_size
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last_size.1.is_finite() && last_size.1 > 0.0 && last_size.1 < 200.0 {
+                    return last_size.1;
+                }
+            }
+        }
+        (26.0 * snapshot.style.font_scale()).round()
+    }
+
+    /// Synchronizes all surfaces and the embedded launcher after a Unified Settings mutation.
+    pub(crate) fn sync_after_settings_change(&self, snapshot: &ShellSnapshot) {
+        self.sync_all_surfaces(snapshot);
+        self.sync_launcher_from_snapshot(snapshot);
+    }
+
+    /// Triggers an in-process menu refresh on the embedded Start Menu overlay.
+    pub(crate) fn refresh_embedded_launcher(&self) {
+        if let Some(launcher) = self.launcher_handle() {
+            launcher.refresh();
+        }
+    }
+
+    /// Unpins `id` on the embedded Start Menu overlay if mounted.
+    pub(crate) fn unpin_embedded_launcher_item(&self, id: &str) -> bool {
+        if let Some(launcher) = self.launcher_handle() {
+            launcher.unpin(id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pushes live theme, Hyprland active border, `top_inset`, and open windows into the embedded
+    /// [`LauncherOverlayHandle`].
+    pub fn sync_launcher_from_snapshot(&self, snapshot: &ShellSnapshot) {
+        let Some(launcher) = self.launcher_handle() else {
+            return;
+        };
+
+        let top_inset = self.compute_launcher_top_inset(snapshot);
+        launcher.set_top_inset(top_inset);
+
+        let disk = LiveOmarchyDisk::read_live();
+        let (omarchy_slug, omarchy_colors_toml) = match disk {
+            Some(d) => (d.slug, d.colors_toml),
+            None => (None, None),
+        };
+        let border = hyprland_border_from_geometry(&snapshot.geometry);
+        launcher.apply_shell_theme(omarchy_slug, omarchy_colors_toml, border, None);
+
+        if let Some(client) = self.hub.hyprland_client().cloned() {
+            let launcher_for_wins = launcher.clone();
+            self.hub.spawn_blocking(move || {
+                if let Ok(clients) = client.clients() {
+                    let open_windows = convert_hyprland_clients_to_open_windows(&clients);
+                    launcher_for_wins.apply_open_windows(open_windows);
+                }
+            });
+        }
+    }
+
+    /// Opens (or focuses) the Unified Interactive Shell Settings window (`WI-08`) on the Rune UI
+    /// thread, dismissing launcher and popouts first for clean focus handoff.
+    pub fn open_unified_settings(self: &Arc<Self>, page_arg: Option<&str>) {
+        self.dismiss_overlays_for_settings();
+        let page = page_arg
+            .and_then(SettingsPage::parse)
+            .unwrap_or(SettingsPage::Appearance);
+
+        let slot = Arc::clone(&self.settings_window);
+        let launcher_opt = self.launcher_handle();
+        let on_changed: SettingsChangedHook = Arc::new(move |next: &LauncherSettings| {
+            if let Some(launcher) = &launcher_opt {
+                launcher.apply_settings(next.clone());
+            }
+        });
+        let settings_host: Arc<dyn ShellSettingsHost> = Arc::new(ShellControllerSettingsHost::new(
+            Arc::downgrade(self),
+            self.hub.clone(),
+            self.extensions.clone(),
+            Arc::clone(&self.runtime_settings),
+            self.socket_path_display.clone(),
+        ));
+
+        self.app.update(move |_, _| {
+            open_settings_window_with_host(&slot, on_changed, settings_host, page);
+        });
+    }
+
+    fn dismiss_overlays_for_settings(&self) {
+        self.hide_embedded_launcher_only();
+        self.dismiss_popouts_and_panels();
+    }
+
+    /// Dismisses any open `QuickPanel`, `PopupCoordinator` popout, and floating tooltip so the
+    /// embedded launcher opens cleanly without overlapping chrome (mutual exclusion).
+    fn dismiss_popouts_and_panels(&self) {
+        let now = Instant::now();
+        if let Some(tt) = self.tooltip_manager() {
+            let _ = tt.dismiss(now, false);
+        }
+        self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dismiss();
+        let non_bar_components: Vec<Arc<MountedSurface>> = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|kind| match kind {
+                MountedSurfaceKind::Component(s) if !s.spec.placement.is_bar() => {
+                    Some(Arc::clone(s))
+                }
+                _ => None,
+            })
+            .collect();
+        for surface in non_bar_components {
+            if surface.visible.swap(false, Ordering::AcqRel) {
+                if surface.spec.keys.takes_keys() {
+                    surface.handle.release_keys();
+                }
+                surface.handle.hide();
+            }
+        }
+    }
+
+    /// Hides the embedded launcher (releasing exclusive keys) when another panel or popout opens.
+    fn hide_embedded_launcher_only(&self) -> bool {
+        if let Some(launcher) = self.launcher_handle() {
+            return launcher.hide();
+        }
+        false
+    }
+
+    /// Shows the embedded Start Menu launcher on `route`, enforcing mutual exclusion against open
+    /// panels and popouts first.
+    pub fn show_launcher_route(&self, route: &str) -> bool {
+        let Some(launcher) = self.launcher_handle() else {
+            return false;
+        };
+        self.dismiss_popouts_and_panels();
+        launcher.show_route(route.to_owned());
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        true
+    }
+
+    /// Toggles the embedded Start Menu launcher on `route`, enforcing mutual exclusion when opening.
+    /// Returns `Some(now_visible)` when mounted in-process, or `None` if embedded launcher is absent.
+    pub fn toggle_launcher_route(&self, route: &str) -> Option<bool> {
+        let launcher = self.launcher_handle()?;
+        if launcher.is_visible() {
+            launcher.hide();
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+            Some(false)
+        } else {
+            self.dismiss_popouts_and_panels();
+            launcher.show_route(route.to_owned());
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+            Some(true)
+        }
+    }
+
+    fn component_surfaces(&self) -> Vec<Arc<MountedSurface>> {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|kind| match kind {
+                MountedSurfaceKind::Component(s) => Some(Arc::clone(s)),
+                MountedSurfaceKind::Launcher(_) => None,
+            })
+            .collect()
     }
 
     fn tooltip_manager(&self) -> Option<Arc<TooltipManager>> {
@@ -333,7 +637,7 @@ impl ShellController {
         self.surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, mounted);
+            .insert(id, MountedSurfaceKind::Component(mounted));
 
         self.sync_all_surfaces(&snap);
         Ok(())
@@ -347,20 +651,27 @@ impl ShellController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        let Some(surface) = removed else {
+        let Some(kind) = removed else {
             return false;
         };
 
-        surface.visible.store(false, Ordering::Release);
-        let strut_mgr = self
-            .struts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(mgr) = strut_mgr {
-            mgr.remove_zone(&surface.id);
+        match kind {
+            MountedSurfaceKind::Component(surface) => {
+                surface.visible.store(false, Ordering::Release);
+                let strut_mgr = self
+                    .struts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(mgr) = strut_mgr {
+                    mgr.remove_zone(&surface.id);
+                }
+                surface.handle.close();
+            }
+            MountedSurfaceKind::Launcher(launcher) => {
+                launcher.close();
+            }
         }
-        surface.handle.close();
         true
     }
 
@@ -368,15 +679,23 @@ impl ShellController {
     /// HUD overlay.
     ///
     /// # Errors
-    /// Returns an error if `id` is not mounted.
+    /// Returns an error if `id` is not mounted or is not a component overlay.
     pub fn set_surface_input(&self, id: &str, input: OverlayInput) -> Result<(), String> {
-        let surface = self
-            .surfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("unknown surface `{id}`"))?;
+        let surface = {
+            let guard = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.get(id) {
+                Some(MountedSurfaceKind::Component(s)) => Arc::clone(s),
+                Some(MountedSurfaceKind::Launcher(_)) => {
+                    return Err(format!(
+                        "surface `{id}` does not support dynamic input overrides"
+                    ));
+                }
+                None => return Err(format!("unknown surface `{id}`")),
+            }
+        };
 
         let changed = {
             let mut guard = surface
@@ -469,12 +788,9 @@ impl ShellController {
         }
 
         let bars: Vec<Arc<MountedSurface>> = self
-            .surfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
+            .component_surfaces()
+            .into_iter()
             .filter(|s| s.spec.placement.is_bar())
-            .cloned()
             .collect();
 
         for bar in bars {
@@ -636,13 +952,7 @@ impl ShellController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mounted: Vec<Arc<MountedSurface>> = self
-            .surfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
+        let mounted = self.component_surfaces();
 
         let strut_mgr = self
             .struts
@@ -768,8 +1078,8 @@ impl ShellController {
         }
     }
 
-    fn set_surface_visible(&self, id: &str, show: bool) -> Result<bool, String> {
-        let surface = self
+    pub fn set_surface_visible(&self, id: &str, show: bool) -> Result<bool, String> {
+        let kind = self
             .surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -777,24 +1087,47 @@ impl ShellController {
             .cloned()
             .ok_or_else(|| format!("unknown surface `{id}`"))?;
 
-        let prev = surface.visible.swap(show, Ordering::AcqRel);
-        if show {
-            surface.handle.show();
-            if surface.spec.keys.takes_keys() {
-                surface.handle.request_keys();
+        match kind {
+            MountedSurfaceKind::Launcher(launcher) => {
+                let changed = if show {
+                    let was_vis = launcher.is_visible();
+                    self.dismiss_popouts_and_panels();
+                    launcher.show_route("root");
+                    !was_vis
+                } else {
+                    launcher.hide()
+                };
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+                Ok(changed)
             }
-        } else {
-            if surface.spec.keys.takes_keys() {
-                surface.handle.release_keys();
+            MountedSurfaceKind::Component(surface) => {
+                // Mutual exclusion: opening any non-bar surface (e.g. `quick-panel`) closes the
+                // embedded Start Menu launcher first (`release_keys(); hide()`).
+                if show && !surface.spec.placement.is_bar() {
+                    self.hide_embedded_launcher_only();
+                }
+
+                let prev = surface.visible.swap(show, Ordering::AcqRel);
+                if show {
+                    surface.handle.show();
+                    if surface.spec.keys.takes_keys() {
+                        surface.handle.request_keys();
+                    }
+                } else {
+                    if surface.spec.keys.takes_keys() {
+                        surface.handle.release_keys();
+                    }
+                    surface.handle.hide();
+                }
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+                Ok(prev != show)
             }
-            surface.handle.hide();
         }
-        let snap = self.hub.snapshot();
-        self.sync_all_surfaces(&snap);
-        Ok(prev != show)
     }
 
-    fn toggle_surface(&self, id: &str) -> Result<bool, String> {
+    pub fn toggle_surface(&self, id: &str) -> Result<bool, String> {
         let currently_visible = {
             let guard = self
                 .surfaces
@@ -803,7 +1136,7 @@ impl ShellController {
             let surface = guard
                 .get(id)
                 .ok_or_else(|| format!("unknown surface `{id}`"))?;
-            surface.visible.load(Ordering::Acquire)
+            surface.is_visible()
         };
         let next = !currently_visible;
         let _ = self.set_surface_visible(id, next)?;
@@ -842,7 +1175,14 @@ impl ShellController {
             ShellAction::ReloadTheme => {
                 self.hub.reload_theme();
                 self.hub.refresh_hyprland();
-                self.hub.notify_launcher_refresh();
+                self.hub.refresh_geometry();
+                if let Some(launcher) = self.launcher_handle() {
+                    launcher.refresh();
+                    let snap = self.hub.snapshot();
+                    self.sync_launcher_from_snapshot(&snap);
+                } else {
+                    self.hub.notify_launcher_refresh();
+                }
             }
             ShellAction::ReloadHyprland => {
                 if let Err(err) = self.hub.reload_hyprland() {
@@ -870,21 +1210,19 @@ impl ShellController {
                 let _ = self.sync_bar_hidden_from_disk();
             }
             ShellAction::ToggleLauncher { route } => {
-                // Dismiss any open quick-panel drawer or popout before summoning the launcher.
-                let _ = self.set_surface_visible("quick-panel", false);
-                self.popups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .dismiss();
-                if let Err(err) = self.hub.toggle_launcher(&route) {
-                    tracing::warn!(route = %route, error = %err, "failed to toggle startmenu launcher");
+                if self.toggle_launcher_route(&route).is_none() {
+                    // Fallback when embedded launcher is explicitly disabled.
+                    self.dismiss_popouts_and_panels();
+                    if let Err(err) = self.hub.toggle_launcher(&route) {
+                        tracing::warn!(route = %route, error = %err, "failed to toggle startmenu launcher");
+                    }
                 }
             }
             ShellAction::OpenLauncherSettings => {
-                let _ = self.set_surface_visible("quick-panel", false);
-                if let Err(err) = self.hub.open_launcher_settings() {
-                    tracing::warn!(error = %err, "failed to open launcher settings");
-                }
+                self.open_unified_settings(None);
+            }
+            ShellAction::OpenSettings { page } => {
+                self.open_unified_settings(page.as_deref());
             }
             ShellAction::ToggleDnd => {
                 if let Err(err) = self.hub.toggle_dnd() {
@@ -922,6 +1260,8 @@ impl ShellController {
                 anchor_rect,
                 monitor_global_id,
             } => {
+                // Mutual exclusion: opening any bar popout/panel closes the embedded launcher first.
+                self.hide_embedded_launcher_only();
                 let now = Instant::now();
                 if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.dismiss(now, false);
@@ -985,6 +1325,11 @@ impl ShellController {
                 }
             }
             ShellAction::Quit => {
+                if let Ok(mut guard) = self.settings_window.lock()
+                    && let Some(win) = guard.take()
+                {
+                    win.close();
+                }
                 let tt = self
                     .tooltips
                     .lock()
@@ -1003,16 +1348,23 @@ impl ShellController {
                 }
                 self.hub.quit_isolated_launcher();
                 self.hub.stop();
-                let mounted: Vec<Arc<MountedSurface>> = self
+                let mounted: Vec<MountedSurfaceKind> = self
                     .surfaces
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .values()
                     .cloned()
                     .collect();
-                for surface in mounted {
-                    surface.visible.store(false, Ordering::Release);
-                    surface.handle.close();
+                for kind in mounted {
+                    match kind {
+                        MountedSurfaceKind::Component(surface) => {
+                            surface.visible.store(false, Ordering::Release);
+                            surface.handle.close();
+                        }
+                        MountedSurfaceKind::Launcher(launcher) => {
+                            launcher.close();
+                        }
+                    }
                 }
                 self.app.quit();
             }
@@ -1159,18 +1511,23 @@ impl ShellController {
                 }
                 "toggle-launcher" => {
                     let route = args.first().cloned().unwrap_or_else(|| "root".to_owned());
-                    let _ = self.set_surface_visible("quick-panel", false);
-                    match self.hub.toggle_launcher(&route) {
-                        Ok(msg) => Response::ok(msg),
-                        Err(err) => Response::err(err.to_string()),
+                    if let Some(now_visible) = self.toggle_launcher_route(&route) {
+                        Response::ok(if now_visible { "opened" } else { "closed" })
+                    } else {
+                        self.dismiss_popouts_and_panels();
+                        match self.hub.toggle_launcher(&route) {
+                            Ok(msg) => Response::ok(msg),
+                            Err(err) => Response::err(err.to_string()),
+                        }
                     }
                 }
-                "launcher-settings" => {
-                    let _ = self.set_surface_visible("quick-panel", false);
-                    match self.hub.open_launcher_settings() {
-                        Ok(()) => Response::ok("opened launcher settings"),
-                        Err(err) => Response::err(err.to_string()),
-                    }
+                "settings" | "launcher-settings" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok(match page {
+                        Some(p) => format!("opened shell settings ({p})"),
+                        None => "opened shell settings".to_owned(),
+                    })
                 }
                 "toggle-dnd" => match self.hub.toggle_dnd() {
                     Ok(dnd) => Response::ok_data(
@@ -1227,7 +1584,64 @@ impl ShellController {
             };
         }
 
-        let Some(surface) = self
+        if target == LAUNCHER_SURFACE_ID {
+            let Some(launcher) = self.launcher_handle() else {
+                return Response::err("embedded launcher is not mounted");
+            };
+            return match action {
+                "summon" | "show" => {
+                    let route = args.first().map_or("root", String::as_str);
+                    self.show_launcher_route(route);
+                    Response::ok("opened")
+                }
+                "toggle" => {
+                    let route = args.first().map_or("root", String::as_str);
+                    let opened = self.toggle_launcher_route(route).unwrap_or(false);
+                    Response::ok(if opened { "opened" } else { "closed" })
+                }
+                "close" | "hide" => {
+                    launcher.hide();
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                    Response::ok("closed")
+                }
+                "refresh" => {
+                    launcher.refresh();
+                    let snap = self.hub.snapshot();
+                    self.sync_launcher_from_snapshot(&snap);
+                    Response::ok("refreshed")
+                }
+                "pin" => {
+                    let Some(id) = args.first() else {
+                        return Response::err("missing item id argument");
+                    };
+                    launcher.pin(id.clone());
+                    Response::ok(format!("pinned {id}"))
+                }
+                "unpin" => {
+                    let Some(id) = args.first() else {
+                        return Response::err("missing item id argument");
+                    };
+                    launcher.unpin(id.clone());
+                    Response::ok(format!("unpinned {id}"))
+                }
+                "settings" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok("opened settings")
+                }
+                "status" => Response::ok_data(
+                    "ok",
+                    serde_json::json!({
+                        "embedded": true,
+                        "visible": launcher.is_visible(),
+                    }),
+                ),
+                other => Response::err(format!("unknown launcher action `{other}`")),
+            };
+        }
+
+        let Some(MountedSurfaceKind::Component(surface)) = self
             .surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1255,17 +1669,21 @@ impl ShellController {
     }
 }
 
-/// Top-level shell host (Quickshell `ShellRoot` equivalent) managing registered components.
+/// Top-level shell host (Quickshell `ShellRoot` equivalent) managing registered components,
+/// the in-process embedded Start Menu overlay (`WI-07`), and the Unified Settings window (`WI-08`).
 pub struct ShellHost {
     hub: ServiceHub,
     prefs: ShellPrefs,
     components: Vec<Box<dyn ShellComponent>>,
     bar_factory: Option<BarComponentFactory>,
     cutouts: Option<DisplayCutouts>,
+    embedded_launcher: bool,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
 }
 
 impl ShellHost {
-    /// Creates a new [`ShellHost`] backed by `hub`.
+    /// Creates a new [`ShellHost`] backed by `hub` with the in-process embedded Start Menu enabled
+    /// by default.
     #[must_use]
     pub fn new(hub: ServiceHub) -> Self {
         Self {
@@ -1274,7 +1692,23 @@ impl ShellHost {
             components: Vec::new(),
             bar_factory: None,
             cutouts: None,
+            embedded_launcher: true,
+            extensions: None,
         }
+    }
+
+    /// Configures whether the Start Menu overlay is mounted directly in-process (`true` by default).
+    #[must_use]
+    pub const fn with_embedded_launcher(mut self, enabled: bool) -> Self {
+        self.embedded_launcher = enabled;
+        self
+    }
+
+    /// Attaches a live `.luau` [`ExtensionManager`] surfaced in the Unified Settings window.
+    #[must_use]
+    pub fn with_extension_manager(mut self, extensions: Arc<Mutex<ExtensionManager>>) -> Self {
+        self.extensions = Some(extensions);
+        self
     }
 
     /// Configures initial [`ShellPrefs`].
@@ -1337,6 +1771,7 @@ impl ShellHost {
             || "runeshell.sock".to_owned(),
             |n| n.to_string_lossy().into_owned(),
         );
+        let socket_path_display = socket_path.display().to_string();
         let cutouts = self.cutouts.unwrap_or_else(DisplayCutouts::load_default);
         let initial_snap = self.hub.snapshot();
 
@@ -1356,12 +1791,16 @@ impl ShellHost {
             bar_drag_active: AtomicBool::new(false),
             cutouts,
             socket_label: socket_label.clone(),
+            socket_path_display,
             tooltips: Mutex::new(Some(Arc::new(TooltipManager::mount(
                 &app_handle,
                 Some(initial_snap.theme.look.clone()),
             )))),
             popups: Mutex::new(PopupCoordinator::new()),
             dispatcher: Mutex::new(None),
+            settings_window: Arc::new(Mutex::new(None)),
+            runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            extensions: self.extensions,
         });
 
         let dispatcher = {
@@ -1453,7 +1892,7 @@ impl ShellHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     spec.id.to_owned(),
-                    Arc::new(MountedSurface {
+                    MountedSurfaceKind::Component(Arc::new(MountedSurface {
                         id: spec.id.to_owned(),
                         spec,
                         handle,
@@ -1462,7 +1901,53 @@ impl ShellHost {
                         monitor_name: Mutex::new(focused_monitor_name.clone()),
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(spec.input),
+                    })),
+                );
+        }
+
+        // Mount Start Menu directly in-process onto `ShellHost`'s single Rune `App<()>` (`WI-07`).
+        if self.embedded_launcher {
+            let top_inset = controller.compute_launcher_top_inset(&initial_snap);
+            let callbacks = {
+                let ctrl_vis = Arc::downgrade(&controller);
+                let ctrl_settings = Arc::downgrade(&controller);
+                let hub_focus = self.hub.clone();
+                EmbeddedCallbacks {
+                    on_visibility_changed: Arc::new(move |_| {
+                        if let Some(ctrl) = ctrl_vis.upgrade() {
+                            let snap = ctrl.hub.snapshot();
+                            ctrl.sync_all_surfaces(&snap);
+                        }
                     }),
+                    on_focus_window: Some(Arc::new(move |address: &str| {
+                        hub_focus
+                            .hyprland_client()
+                            .is_some_and(|client| client.focus_window(address).is_ok())
+                    })),
+                    on_open_settings: Some(Arc::new(move |page: Option<&str>| {
+                        if let Some(ctrl) = ctrl_settings.upgrade() {
+                            ctrl.open_unified_settings(page);
+                        }
+                    })),
+                }
+            };
+            let launcher_handle = mount_overlay(
+                &mut app,
+                EmbeddedLauncherConfig {
+                    top_inset,
+                    external_theme_sync: true,
+                    manage_global_fonts: false,
+                    callbacks,
+                    ..EmbeddedLauncherConfig::default()
+                },
+            );
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    LAUNCHER_SURFACE_ID.to_owned(),
+                    MountedSurfaceKind::Launcher(launcher_handle),
                 );
         }
 
@@ -1475,8 +1960,9 @@ impl ShellHost {
             }
         }
         controller.sync_all_surfaces(&initial_snap);
+        controller.sync_launcher_from_snapshot(&initial_snap);
 
-        // Wire reactive ServiceHub broadcasts to all mounted overlays.
+        // Wire reactive ServiceHub broadcasts to all mounted overlays and the embedded launcher.
         {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe(move |snapshot| {
@@ -1484,6 +1970,7 @@ impl ShellHost {
                     tt.set_style(snapshot.theme.look.clone(), 1.0, 0.0);
                 }
                 ctrl.sync_all_surfaces(snapshot);
+                ctrl.sync_launcher_from_snapshot(snapshot);
             });
         }
         self.hub.start();
@@ -1501,6 +1988,14 @@ impl ShellHost {
 
         let run_result = app.try_run();
 
+        if let Ok(mut guard) = controller.settings_window.lock()
+            && let Some(win) = guard.take()
+        {
+            win.close();
+        }
+        if let Some(launcher) = controller.launcher_handle() {
+            launcher.close();
+        }
         let tt = controller
             .tooltips
             .lock()
@@ -1539,6 +2034,177 @@ fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::E
 
 fn handle_surface_key(host: &mut SurfaceHost, key: &KeyEvent, tx: &mut Tx) -> bool {
     host.component.on_key(&host.ctx, key, tx, &host.dispatcher)
+}
+
+/// Converts [`runeshell_services::HyprlandGeometry`] active border fields into a
+/// [`LiveHyprlandBorder`] for the embedded Start Menu overlay.
+#[must_use]
+pub fn hyprland_border_from_geometry(
+    geometry: &runeshell_services::HyprlandGeometry,
+) -> Option<LiveHyprlandBorder> {
+    if geometry.active_border.is_none() && geometry.active_border_size.is_none() {
+        return None;
+    }
+    Some(LiveHyprlandBorder {
+        gradient: geometry.active_border.clone(),
+        int_color: None,
+        border_size: geometry
+            .active_border_size
+            .and_then(|s| u16::try_from(s).ok()),
+    })
+}
+
+/// Converts mapped Hyprland client records from zero-fork IPC into Start Menu [`OpenWindow`]s.
+#[must_use]
+pub fn convert_hyprland_clients_to_open_windows(clients: &[HyprlandClientInfo]) -> Vec<OpenWindow> {
+    clients
+        .iter()
+        .filter(|c| {
+            c.mapped
+                && !c.hidden
+                && !c.address.is_empty()
+                && (!c.title.is_empty() || !c.class.is_empty())
+        })
+        .map(|c| {
+            let title = if c.title.is_empty() {
+                c.class.clone()
+            } else {
+                c.title.clone()
+            };
+            OpenWindow {
+                address: c.address.clone(),
+                title,
+                class: c.class.clone(),
+                workspace: c.workspace_name.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+impl ShellController {
+    /// Builds a headless [`ShellController`] with an embedded Start Menu overlay and optional
+    /// components for deterministic unit tests without starting a Wayland event loop.
+    pub(crate) fn headless_for_test(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+    ) -> (App<()>, Arc<Self>) {
+        let mut app =
+            App::new(AppSpec::new("TestShell", (1.0, 1.0), || (), |_, _| el())).windowless();
+        let app_handle = app.handle();
+        let initial_snap = hub.snapshot();
+        let controller = Arc::new(Self {
+            app: app_handle,
+            hub: hub.clone(),
+            prefs: Mutex::new(ShellPrefs::default()),
+            surfaces: Mutex::new(BTreeMap::new()),
+            struts: Mutex::new(None),
+            strut_configured: AtomicBool::new(false),
+            outputs: Mutex::new(BTreeMap::new()),
+            fallback_output_axes: Mutex::new((None, None)),
+            bar_factory: None,
+            bar_hidden: AtomicBool::new(false),
+            bar_off_path: PathBuf::from("/tmp/runeshell-test-bar-off"),
+            fullscreen_monitors: Mutex::new(BTreeSet::new()),
+            bar_drag_active: AtomicBool::new(false),
+            cutouts: DisplayCutouts::default(),
+            socket_label: "test.sock".to_owned(),
+            socket_path_display: "/tmp/test.sock".to_owned(),
+            tooltips: Mutex::new(Some(Arc::new(TooltipManager::headless()))),
+            popups: Mutex::new(PopupCoordinator::new()),
+            dispatcher: Mutex::new(None),
+            settings_window: Arc::new(Mutex::new(None)),
+            runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            extensions: None,
+        });
+
+        let dispatcher = {
+            let ctrl = Arc::clone(&controller);
+            ShellDispatcher::new(move |action| ctrl.execute_action(action))
+        };
+        *controller
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatcher.clone());
+
+        for component in components {
+            let spec = component.spec();
+            let (size, options) =
+                spec.overlay_options_for_size((1920.0, 1080.0), &ShellPrefs::default());
+            let configured =
+                OverlaySpec::new(spec.namespace, size, render_surface).options(options);
+            let host_state = SurfaceHost {
+                component,
+                ctx: SurfaceContext {
+                    surface_id: spec.id,
+                    snapshot: initial_snap.clone(),
+                    prefs: ShellPrefs::default(),
+                    visible_surfaces: BTreeSet::new(),
+                    preview_mode: false,
+                    socket_label: "test.sock".to_owned(),
+                    monitor_name: Some("DP-1".to_owned()),
+                    monitor_global_id: None,
+                    monitor_size: (1920.0, 1080.0),
+                    bar_hidden: false,
+                    under_fullscreen: false,
+                    active_popout_owner: None,
+                },
+                dispatcher: dispatcher.clone(),
+            };
+            let handle = app.overlay(configured, host_state);
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    spec.id.to_owned(),
+                    MountedSurfaceKind::Component(Arc::new(MountedSurface {
+                        id: spec.id.to_owned(),
+                        spec,
+                        handle,
+                        visible: Arc::new(AtomicBool::new(spec.visible_on_start)),
+                        monitor_global_id: None,
+                        monitor_name: Mutex::new(Some("DP-1".to_owned())),
+                        last_size: Mutex::new(size),
+                        last_input: Mutex::new(spec.input),
+                    })),
+                );
+        }
+
+        if embed_launcher {
+            let top_inset = controller.compute_launcher_top_inset(&initial_snap);
+            let launcher = mount_overlay(
+                &mut app,
+                EmbeddedLauncherConfig {
+                    top_inset,
+                    external_theme_sync: true,
+                    manage_global_fonts: false,
+                    ..EmbeddedLauncherConfig::default()
+                },
+            );
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    LAUNCHER_SURFACE_ID.to_owned(),
+                    MountedSurfaceKind::Launcher(launcher),
+                );
+        }
+
+        (app, controller)
+    }
+
+    /// Exposes `dispatch_ipc` for headless unit tests.
+    pub(crate) fn dispatch_ipc_for_test(self: &Arc<Self>, req: Request) -> Response {
+        self.dispatch_ipc(req)
+    }
+
+    /// Exposes `execute_action` for headless unit tests.
+    pub(crate) fn execute_action_for_test(self: &Arc<Self>, action: ShellAction) {
+        self.execute_action(action);
+    }
 }
 
 fn spawn_ipc_server(listener: std::os::unix::net::UnixListener, controller: Arc<ShellController>) {

@@ -1,0 +1,26 @@
+[package]
+name = "startmenu-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rune UI, Strata-styled start menu view, and warm wgpu daemon host"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+runeshell-services.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+startmenu-omarchy.workspace = true
+startmenu-style.workspace = true
+toml.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,6 +6,7 @@ pub mod exclusive_zone;
 pub mod host;
 pub mod overlay_host;
 pub mod preview;
+pub mod settings_host;
 pub mod surface;
 
 #[cfg(test)]
@@ -17,7 +18,8 @@ pub use exclusive_zone::{
     compute_output_logical_size, is_rotated_90_or_270, strut_layer_geometry,
 };
 pub use host::{
-    BarComponentFactory, ShellController, ShellHost, bar_off_state_path, effective_bar_input,
+    BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
+    convert_hyprland_clients_to_open_windows, effective_bar_input, hyprland_border_from_geometry,
     is_bar_off_at, merge_configure_size, set_bar_off_at,
 };
 pub use overlay_host::{
@@ -29,6 +31,10 @@ pub use overlay_host::{
     TooltipRequest, TooltipStateMachine, compute_popup_rect, compute_tooltip_rect,
     display_target_for_output, estimate_tooltip_size, is_point_in_bar_strip,
     keyboard_panel_backdrop,
+};
+pub use settings_host::{
+    RuntimeShellSettings, ShellControllerSettingsHost, convert_luau_extension_summary,
+    load_monitor_workspace_blocks, parse_monitor_workspace_blocks,
 };
 pub use surface::{
     BarEdge, ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
