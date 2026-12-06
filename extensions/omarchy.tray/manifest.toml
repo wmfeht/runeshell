@@ -1,0 +1,33 @@
+id = "omarchy.tray"
+name = "System Tray"
+version = "0.1.0"
+description = "StatusNotifierItem system tray with pinned items, collapsible hover drawer, DBusMenu popup, and Manage Tray controls"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["tray", "ui"]
+
+[defaults]
+pinned = ["hokum"]
+hidden = []
+hideOmarchyOwned = true
+
+[[settings_schema]]
+key = "pinned"
+label = "Pinned tray items"
+description = "Tray application IDs always visible outside the collapsible drawer"
+section = "Visibility"
+type = "string_list"
+
+[[settings_schema]]
+key = "hidden"
+label = "Hidden tray items"
+description = "Tray application IDs hidden from the bar"
+section = "Visibility"
+type = "string_list"
+
+[[settings_schema]]
+key = "hideOmarchyOwned"
+label = "Hide Omarchy-owned items"
+description = "Hide tray icons owned by native Omarchy bar widgets (Dropbox, Superwhisper, LocalSend)"
+section = "Filtering"
+type = "bool"
