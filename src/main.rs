@@ -4,7 +4,6 @@
 use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use runeshell::cli::{
@@ -20,10 +19,6 @@ use runeshell_ipc::{Response, default_socket_path, send_request};
 use runeshell_luau::ExtensionManager;
 use runeshell_services::{ServiceHub, ThemeSource};
 use tracing_subscriber::EnvFilter;
-
-/// Per-callback Luau interrupt budget for live desktop daemon turns (accommodating fast initial
-/// host IPC / process probes without stalling the UI thread).
-const DAEMON_LUAU_INTERRUPT_BUDGET: Duration = Duration::from_millis(250);
 
 fn main() -> Result<()> {
     init_tracing();
@@ -134,14 +129,11 @@ fn build_shell_host(
         .or_else(discover_bundled_extensions_dir);
     let user_dir = discover_user_extensions_dir();
 
-    let extensions = Arc::new(Mutex::new(
-        ExtensionManager::with_dirs(
-            Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>,
-            bundled_dir.clone(),
-            Some(user_dir.clone()),
-        )
-        .with_interrupt_budget(DAEMON_LUAU_INTERRUPT_BUDGET),
-    ));
+    let extensions = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>,
+        bundled_dir.clone(),
+        Some(user_dir.clone()),
+    )));
     bridge.attach_extensions(Arc::downgrade(&extensions));
 
     {

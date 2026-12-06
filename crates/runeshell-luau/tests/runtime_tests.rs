@@ -2406,3 +2406,103 @@ return M
     assert_eq!(spawns[0].cwd.as_deref(), Some("/var/tmp"));
     assert_eq!(spawns[0].line_topic.as_deref(), Some("rgb.lines"));
 }
+
+#[test]
+fn interrupt_budget_excludes_slow_host_io_while_still_aborting_luau_infinite_loops() {
+    struct SlowHttpBridge;
+
+    impl HostBridge for SlowHttpBridge {
+        fn http_get(&self, _ext_id: &str, request: HttpRequest) -> HostResult<HttpResponse> {
+            std::thread::sleep(Duration::from_millis(120));
+            Ok(HttpResponse {
+                status: 200,
+                body: format!("fetched:{}", request.url),
+                headers: std::collections::BTreeMap::new(),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "slow_io",
+        r#"
+id = "test.slow_io"
+name = "Slow Host IO"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["http"]
+"#,
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    -- Blocking host HTTP takes 120ms (> 50ms Luau CPU budget) and must succeed.
+    local resp = shell.http.get("https://example.invalid/weather")
+    local count = 0
+    for i = 1, 1000 do
+        count = count + i
+    end
+    return { body = resp.body, count = count }
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(state.body .. ":" .. tostring(state.count))
+end
+
+function M.on_action(state, action_id, _payload)
+    if action_id == "slow_fetch" then
+        local resp = shell.http.get("https://example.invalid/refresh")
+        state.body = resp.body
+    elseif action_id == "spin" then
+        while true do
+        end
+    end
+end
+
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(SlowHttpBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    )
+    .with_interrupt_budget(Duration::from_millis(50));
+
+    let load_errs = mgr.discover_and_load();
+    assert!(
+        load_errs.is_empty(),
+        "120ms host HTTP during init() must not trip 50ms Luau CPU interrupt budget: {load_errs:?}"
+    );
+    assert_eq!(
+        mgr.extension_status("test.slow_io"),
+        Some(&ExtensionStatus::Active)
+    );
+    match mgr.render_bar("test.slow_io", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => {
+            assert_eq!(text, "fetched:https://example.invalid/weather:500500");
+        }
+        other => panic!("expected Text after slow init, got {other:?}"),
+    }
+
+    // A second 120ms host I/O call inside on_action also succeeds under the 50ms CPU budget.
+    mgr.on_action("test.slow_io", "slow_fetch", json!(null))
+        .expect("120ms host HTTP inside on_action must succeed");
+    match mgr.render_bar("test.slow_io", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => {
+            assert_eq!(text, "fetched:https://example.invalid/refresh:500500");
+        }
+        other => panic!("expected refreshed Text, got {other:?}"),
+    }
+
+    // Pure-Luau infinite loop MUST still abort promptly with InterruptTimeout at 50ms!
+    let spin_err = mgr
+        .on_action("test.slow_io", "spin", json!(null))
+        .expect_err("pure-Luau infinite loop must trip InterruptTimeout");
+    assert!(
+        matches!(spin_err, LuauError::InterruptTimeout { budget_ms: 50, .. }),
+        "expected InterruptTimeout(50ms), got {spin_err:?}"
+    );
+}

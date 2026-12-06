@@ -24,10 +24,10 @@ pub use host::{
     is_bar_off_at, merge_configure_size, set_bar_off_at,
 };
 pub use luau_host::{
-    EXTENSION_EVENT_SLICES, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    RealHostBridge, detect_local_iana_zone, discover_xdg_paths, dispatch_tz_query,
-    read_merged_extension_config, spawn_extension_hot_reload, theme_tokens_from_snapshot,
-    wire_service_events_to_extensions,
+    EXTENSION_EVENT_SLICES, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
+    LUAU_PANEL_SURFACE_ID, RealHostBridge, detect_local_iana_zone, discover_xdg_paths,
+    dispatch_tz_query, read_merged_extension_config, spawn_extension_hot_reload,
+    theme_tokens_from_snapshot, wire_service_events_to_bridge, wire_service_events_to_extensions,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarHitTarget, BarSection, DismissBackdropHandle,

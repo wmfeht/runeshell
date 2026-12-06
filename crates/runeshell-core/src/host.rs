@@ -38,8 +38,9 @@ use crate::APP_ID;
 use crate::cutout::DisplayCutouts;
 use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
 use crate::luau_host::{
-    ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID, RealHostBridge,
-    spawn_extension_hot_reload, wire_service_events_to_extensions,
+    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
+    RealHostBridge, spawn_extension_hot_reload, wire_service_events_to_bridge,
+    wire_service_events_to_extensions,
 };
 use crate::overlay_host::{
     BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCardSpec,
@@ -218,6 +219,7 @@ pub struct ShellController {
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     luau_bridge: Option<Arc<RealHostBridge>>,
     hot_reload: Mutex<Option<ExtensionHotReloadGuard>>,
+    service_events: Mutex<Option<ExtensionEventGuard>>,
 }
 
 impl ShellController {
@@ -894,15 +896,30 @@ impl ShellController {
         }
 
         let snap = self.hub.snapshot();
-        if let Some(ext_mgr) = &self.extensions
-            && let Ok(mut mgr) = ext_mgr.try_lock()
-        {
-            let _ = mgr.on_event(
-                "bar.visibility",
-                serde_json::json!({ "visible": !hidden, "hidden": hidden }),
-            );
-        }
+        self.emit_extension_event(
+            "bar.visibility",
+            serde_json::json!({ "visible": !hidden, "hidden": hidden }),
+        );
         self.sync_all_surfaces(&snap);
+    }
+
+    /// Enqueues a reactive topic event to `.luau` extensions via the serialized FIFO bridge
+    /// worker (or a blocking task fallback when no [`RealHostBridge`] is attached) so events are
+    /// never dropped on `try_lock()` contention and never deadlock on the caller's thread.
+    fn emit_extension_event(&self, topic: &'static str, payload: serde_json::Value) {
+        if let Some(bridge) = &self.luau_bridge {
+            bridge.enqueue_event(topic, payload);
+            return;
+        }
+        if let Some(ext_mgr) = &self.extensions {
+            let ext_clone = Arc::clone(ext_mgr);
+            self.hub.spawn_blocking(move || {
+                let mut mgr = ext_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = mgr.on_event(topic, payload);
+            });
+        }
     }
 
     /// Toggles global `bar-off` state and persists it to disk. Returns the new hidden state.
@@ -1449,9 +1466,11 @@ impl ShellController {
                 Ok(changed)
             }
             MountedSurfaceKind::Component(surface) => {
-                // Mutual exclusion: opening any non-bar surface (e.g. `quick-panel`) closes the
-                // embedded Start Menu launcher first (`release_keys(); hide()`).
-                if show && !surface.spec.placement.is_bar() {
+                // Mutual exclusion: opening any interactive non-bar surface (e.g. `quick-panel`,
+                // `luau-panel`) closes the embedded Start Menu launcher first (`release_keys();
+                // hide()`), while passive HUD overlays (`luau-hud`, e.g. `key-visualizer`) never
+                // dismiss an open Start Menu.
+                if show && !surface.spec.placement.is_bar() && surface.id != LUAU_HUD_SURFACE_ID {
                     self.hide_embedded_launcher_only();
                 }
 
@@ -1682,6 +1701,14 @@ impl ShellController {
             ShellAction::Quit => {
                 if let Some(mut guard) = self
                     .hot_reload
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    guard.stop();
+                }
+                if let Some(guard) = self
+                    .service_events
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
@@ -2267,6 +2294,7 @@ impl ShellHost {
             extensions: self.extensions.clone(),
             luau_bridge: self.luau_bridge.clone(),
             hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
         });
 
         if let Some(bridge) = &self.luau_bridge {
@@ -2388,14 +2416,10 @@ impl ShellHost {
                 EmbeddedCallbacks {
                     on_visibility_changed: Arc::new(move |visible| {
                         if let Some(ctrl) = ctrl_vis.upgrade() {
-                            if let Some(ext_mgr) = &ctrl.extensions
-                                && let Ok(mut mgr) = ext_mgr.try_lock()
-                            {
-                                let _ = mgr.on_event(
-                                    "launcher.visibility",
-                                    serde_json::json!({ "visible": visible }),
-                                );
-                            }
+                            ctrl.emit_extension_event(
+                                "launcher.visibility",
+                                serde_json::json!({ "visible": visible }),
+                            );
                             let snap = ctrl.hub.snapshot();
                             ctrl.sync_all_surfaces(&snap);
                         }
@@ -2477,11 +2501,19 @@ impl ShellHost {
         }
         // Wire reactive ServiceHub domain slices and `inotify` hot-reload to Luau extensions.
         if let Some(ext_mgr) = &self.extensions {
-            wire_service_events_to_extensions(
-                &self.hub,
-                Arc::clone(ext_mgr),
-                Arc::downgrade(&controller),
-            );
+            if let Some(bridge) = &self.luau_bridge {
+                wire_service_events_to_bridge(&self.hub, Arc::clone(bridge));
+            } else {
+                let svc_guard = wire_service_events_to_extensions(
+                    &self.hub,
+                    Arc::clone(ext_mgr),
+                    Arc::downgrade(&controller),
+                );
+                *controller
+                    .service_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(svc_guard);
+            }
             let hot_reload = spawn_extension_hot_reload(
                 self.hub.clone(),
                 Arc::clone(ext_mgr),
@@ -2517,6 +2549,14 @@ impl ShellHost {
 
         if let Some(mut guard) = controller
             .hot_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            guard.stop();
+        }
+        if let Some(guard) = controller
+            .service_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -2673,6 +2713,7 @@ impl ShellController {
             extensions: None,
             luau_bridge: None,
             hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
         });
 
         let dispatcher = {

@@ -8,8 +8,8 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value, VmState};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, merge_config, register_shell_module,
-    required_capability_for_topic, to_lua_value,
+    ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, merge_config,
+    register_shell_module_with_budget, required_capability_for_topic, to_lua_value,
 };
 use crate::error::LuauError;
 use crate::host_bridge::HostBridge;
@@ -149,26 +149,136 @@ struct ExtensionInstance {
     dir: PathBuf,
     lua: Option<Lua>,
     bindings: Arc<Mutex<ExtensionBindings>>,
+    interrupt_budget: Arc<InterruptBudget>,
     status: ExtensionStatus,
     diagnostics: ExtensionDiagnostics,
     bar_cache: HashMap<String, CachedBarRender>,
     dirty: bool,
 }
 
-/// RAII guard that enforces an instruction-level wall-clock interrupt budget on a Luau VM.
+#[derive(Debug, Default)]
+struct InterruptBudgetState {
+    started_at: Option<Instant>,
+    budget: Duration,
+    paused_total: Duration,
+    pause_depth: usize,
+    paused_since: Option<Instant>,
+}
+
+/// Shared CPU-time interrupt budget for a single Luau VM instance.
+///
+/// Pausing the budget around synchronous `HostBridge` I/O calls (HTTP, subprocesses, sockets,
+/// filesystem, D-Bus) excludes host I/O wait time from Luau's per-turn CPU budget while still
+/// aborting pure-Luau infinite loops promptly once the budget elapses.
+#[derive(Debug, Default)]
+pub(crate) struct InterruptBudget {
+    state: Mutex<InterruptBudgetState>,
+}
+
+impl InterruptBudget {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn begin_turn(&self, budget: Duration) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.started_at = Some(Instant::now());
+        s.budget = budget;
+        s.paused_total = Duration::ZERO;
+        s.pause_depth = 0;
+        s.paused_since = None;
+    }
+
+    fn end_turn(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.started_at = None;
+        s.paused_total = Duration::ZERO;
+        s.pause_depth = 0;
+        s.paused_since = None;
+    }
+
+    /// Pauses CPU budget accounting while a synchronous Rust `HostBridge` call runs.
+    /// Supports nesting safely and always resumes via [`HostPauseGuard::drop`].
+    pub(crate) fn pause(self: &Arc<Self>) -> HostPauseGuard {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pause_depth == 0 {
+            s.paused_since = Some(Instant::now());
+        }
+        s.pause_depth = s.pause_depth.saturating_add(1);
+        HostPauseGuard {
+            budget: Arc::clone(self),
+        }
+    }
+
+    fn resume(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.pause_depth > 0 {
+            s.pause_depth -= 1;
+            if s.pause_depth == 0
+                && let Some(since) = s.paused_since.take()
+            {
+                s.paused_total = s.paused_total.saturating_add(since.elapsed());
+            }
+        }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(started) = s.started_at else {
+            return false;
+        };
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        let current_pause = s
+            .paused_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        let paused = s.paused_total.saturating_add(current_pause);
+        elapsed.saturating_sub(paused) >= s.budget
+    }
+}
+
+/// RAII guard returned by [`InterruptBudget::pause`] that automatically resumes CPU accounting.
+pub(crate) struct HostPauseGuard {
+    budget: Arc<InterruptBudget>,
+}
+
+impl Drop for HostPauseGuard {
+    fn drop(&mut self) {
+        self.budget.resume();
+    }
+}
+
+/// RAII guard that enforces an instruction-level CPU-time interrupt budget on a Luau VM.
 struct InterruptGuard<'a> {
     lua: &'a Lua,
+    tracker: Arc<InterruptBudget>,
     timed_out: Arc<AtomicBool>,
 }
 
 impl<'a> InterruptGuard<'a> {
-    fn new(lua: &'a Lua, budget: Duration) -> Self {
-        let deadline = Instant::now() + budget;
+    fn new(lua: &'a Lua, tracker: &Arc<InterruptBudget>, budget: Duration) -> Self {
+        tracker.begin_turn(budget);
         let timed_out = Arc::new(AtomicBool::new(false));
         let flag = timed_out.clone();
+        let tracker_for_cb = Arc::clone(tracker);
         let budget_ms = budget.as_millis();
         lua.set_interrupt(move |_| {
-            if Instant::now() >= deadline {
+            if tracker_for_cb.is_exceeded() {
                 flag.store(true, Ordering::Relaxed);
                 Err(mlua::Error::RuntimeError(format!(
                     "Luau execution exceeded interrupt budget ({budget_ms}ms)"
@@ -177,7 +287,11 @@ impl<'a> InterruptGuard<'a> {
                 Ok(VmState::Continue)
             }
         });
-        Self { lua, timed_out }
+        Self {
+            lua,
+            tracker: Arc::clone(tracker),
+            timed_out,
+        }
     }
 
     fn was_timed_out(&self) -> bool {
@@ -203,6 +317,7 @@ impl<'a> InterruptGuard<'a> {
 impl Drop for InterruptGuard<'_> {
     fn drop(&mut self) {
         self.lua.remove_interrupt();
+        self.tracker.end_turn();
     }
 }
 
@@ -621,7 +736,7 @@ impl ExtensionManager {
             };
             let lua_payload =
                 to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
-            let guard = InterruptGuard::new(lua, budget);
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
             on_action_fn
                 .call::<()>((state, action_id, lua_payload))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
@@ -701,7 +816,7 @@ impl ExtensionManager {
                 let lua_payload =
                     to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
 
-                let guard = InterruptGuard::new(lua, budget);
+                let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
 
                 // Invoke any per-topic closure callbacks registered via `shell.on(topic, fn)`
                 for pattern in &subscribed_patterns {
@@ -810,7 +925,7 @@ impl ExtensionManager {
             let lua_args = to_lua_value(lua, &serde_json::Value::Array(args))
                 .map_err(|e| split_lua_error(&e, false))?;
 
-            let guard = InterruptGuard::new(lua, budget);
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
             let ret: Value = if let Value::Function(cb) = handlers
                 .get::<Value>(target)
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
@@ -898,7 +1013,7 @@ impl ExtensionManager {
                 return Ok(());
             };
             let lua_cfg = to_lua_value(lua, &merged).map_err(|e| split_lua_error(&e, false))?;
-            let guard = InterruptGuard::new(lua, budget);
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
             on_cfg_fn
                 .call::<()>((state, lua_cfg))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
@@ -952,7 +1067,7 @@ impl ExtensionManager {
                 let module: Table = lua.named_registry_value(MODULE_KEY)?;
                 let state: Value = lua.named_registry_value(STATE_KEY)?;
                 if let Some(destroy_fn) = module.get::<Option<Function>>("destroy")? {
-                    let _guard = InterruptGuard::new(lua, budget);
+                    let _guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
                     destroy_fn.call::<()>(state)?;
                 }
                 Ok(())
@@ -991,12 +1106,14 @@ impl ExtensionManager {
         dir: PathBuf,
     ) -> (ExtensionInstance, Option<LuauError>) {
         let bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
+        let interrupt_budget = InterruptBudget::new();
         let mut instance = ExtensionInstance {
             manifest: manifest.clone(),
             source,
             dir: dir.clone(),
             lua: None,
             bindings: bindings.clone(),
+            interrupt_budget: Arc::clone(&interrupt_budget),
             status: ExtensionStatus::Active,
             diagnostics: ExtensionDiagnostics::default(),
             bar_cache: HashMap::new(),
@@ -1006,13 +1123,14 @@ impl ExtensionManager {
         let lua = Lua::new();
         let init_res = (|| -> Result<(), (bool, String, String)> {
             let ui_table = register_ui_module(&lua).map_err(|e| split_lua_error(&e, false))?;
-            let shell_table = register_shell_module(
+            let shell_table = register_shell_module_with_budget(
                 &lua,
                 &manifest.id,
                 &manifest.capabilities,
                 &manifest.defaults,
                 self.host.clone(),
                 bindings.clone(),
+                Arc::clone(&interrupt_budget),
             )
             .map_err(|e| split_lua_error(&e, false))?;
             let require_fn =
@@ -1069,7 +1187,7 @@ impl ExtensionManager {
             })?;
 
             let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
-            let guard = InterruptGuard::new(&lua, self.interrupt_budget);
+            let guard = InterruptGuard::new(&lua, &interrupt_budget, self.interrupt_budget);
             let module_val: Value = lua
                 .load(&script)
                 .set_name(&chunk_name)
@@ -1096,10 +1214,12 @@ impl ExtensionManager {
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
 
             // Merge manifest defaults with host config overrides
-            let host_cfg = self
-                .host
-                .config_get(&manifest.id)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let host_cfg = {
+                let _pause = interrupt_budget.pause();
+                self.host
+                    .config_get(&manifest.id)
+                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+            };
             let merged_cfg = merge_config(&manifest.defaults, host_cfg);
 
             let init_ctx = lua
@@ -1205,7 +1325,7 @@ fn invoke_render<C: Serialize>(
 
     let lua_ctx = to_lua_value(lua, ctx).map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
 
-    let guard = InterruptGuard::new(lua, budget);
+    let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
     let ret: Value = render_fn
         .call::<Value>((state, lua_ctx))
         .map_err(|e| drop_timeout(split_lua_error(&e, guard.was_timed_out())))?;

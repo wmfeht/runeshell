@@ -1,7 +1,7 @@
 //! Production [`HostBridge`] implementation ([`RealHostBridge`]) wiring `runeshell-luau`
 //! extensions to [`ServiceHub`], [`ShellController`], async Tokio timers, `inotify` file
-//! watchers, HTTP/process/socket I/O, IANA timezone/astronomy queries, and live extension
-//! hot-reload (`WI-23`).
+//! watchers, HTTP/process/socket I/O, IANA timezone/astronomy queries, serialized FIFO event
+//! dispatch, and live extension hot-reload (`WI-23`).
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -10,6 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,12 +65,134 @@ pub const EXTENSION_EVENT_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Fcitx5,
 ];
 
+type ControllerSlot = Arc<RwLock<Option<Weak<ShellController>>>>;
+type ExtensionsSlot = Arc<RwLock<Option<Weak<Mutex<ExtensionManager>>>>>;
+
+/// Ordered event envelope drained sequentially on a dedicated blocking worker thread so Luau
+/// callbacks never lock [`ExtensionManager`] inside [`ServiceHub`] notification callbacks or on
+/// Tokio's 2-thread async worker pool.
+enum ExtensionDispatchMsg {
+    Event { topic: String, payload: Value },
+    ConfigSync { config: Box<ShellConfig> },
+    Shutdown,
+}
+
+/// Handle keeping a standalone serialized extension event worker alive until stopped.
+pub struct ExtensionEventGuard {
+    tx: Mutex<Option<Sender<ExtensionDispatchMsg>>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl ExtensionEventGuard {
+    fn spawn(
+        thread_name: &'static str,
+        hub: ServiceHub,
+        running: Arc<AtomicBool>,
+        extensions: ExtensionsSlot,
+        controller: ControllerSlot,
+    ) -> (Sender<ExtensionDispatchMsg>, Self) {
+        let (tx, rx) = mpsc::channel::<ExtensionDispatchMsg>();
+        let worker_tx = tx.clone();
+
+        let join_handle = thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match msg {
+                        ExtensionDispatchMsg::Shutdown => break,
+                        ExtensionDispatchMsg::Event { topic, payload } => {
+                            let Some(ext_arc) = upgrade_extensions(&extensions) else {
+                                continue;
+                            };
+                            let notified = {
+                                let mut mgr = ext_arc
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                mgr.on_event(&topic, payload)
+                            };
+                            if !notified.is_empty()
+                                && let Some(ctrl) = upgrade_controller(&controller)
+                            {
+                                let snap = hub.snapshot();
+                                ctrl.sync_all_surfaces(&snap);
+                            }
+                        }
+                        ExtensionDispatchMsg::ConfigSync { config } => {
+                            let Some(ext_arc) = upgrade_extensions(&extensions) else {
+                                continue;
+                            };
+                            {
+                                let mut mgr = ext_arc
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let ext_ids: Vec<String> = mgr
+                                    .list_extensions()
+                                    .into_iter()
+                                    .map(|summary| summary.id)
+                                    .collect();
+                                for id in ext_ids {
+                                    let merged = read_merged_extension_config(&config, &id);
+                                    let _ = mgr.on_config_changed(&id, Value::Object(merged));
+                                }
+                            }
+                            if let Some(ctrl) = upgrade_controller(&controller) {
+                                let snap = hub.snapshot();
+                                ctrl.sync_all_surfaces(&snap);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        (
+            worker_tx,
+            Self {
+                tx: Mutex::new(Some(tx)),
+                worker: Mutex::new(join_handle),
+            },
+        )
+    }
+
+    /// Signals the serialized event worker to exit and joins it cleanly.
+    pub fn stop(&self) {
+        if let Some(tx) = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(ExtensionDispatchMsg::Shutdown);
+        }
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ExtensionEventGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Production [`HostBridge`] connecting `.luau` extensions to [`ServiceHub`] and late-bound
 /// [`ShellController`] / [`ExtensionManager`] handles.
 pub struct RealHostBridge {
     hub: ServiceHub,
-    controller: RwLock<Option<Weak<ShellController>>>,
-    extensions: RwLock<Option<Weak<Mutex<ExtensionManager>>>>,
+    controller: ControllerSlot,
+    extensions: ExtensionsSlot,
+    event_tx: Sender<ExtensionDispatchMsg>,
+    event_worker: ExtensionEventGuard,
     tcp_sockets: TcpSocketManager,
     unix_sockets: UnixSocketManager,
     timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
@@ -94,17 +217,30 @@ impl RealHostBridge {
     pub fn new(hub: ServiceHub) -> Self {
         let rt = hub.runtime_handle();
         let offline_io_sandbox = hub.is_offline();
+        let running = Arc::new(AtomicBool::new(true));
+        let controller: ControllerSlot = Arc::new(RwLock::new(None));
+        let extensions: ExtensionsSlot = Arc::new(RwLock::new(None));
+        let (event_tx, event_worker) = ExtensionEventGuard::spawn(
+            "runeshell-ext-ev",
+            hub.clone(),
+            Arc::clone(&running),
+            Arc::clone(&extensions),
+            Arc::clone(&controller),
+        );
+
         Self {
             hub,
-            controller: RwLock::new(None),
-            extensions: RwLock::new(None),
+            controller,
+            extensions,
+            event_tx,
+            event_worker,
             tcp_sockets: TcpSocketManager::new(rt.clone()),
             unix_sockets: UnixSocketManager::new(rt),
             timers: Arc::new(Mutex::new(HashMap::new())),
             fs_watches: Mutex::new(HashMap::new()),
             process_watchers: Mutex::new(Vec::new()),
             next_handle_id: AtomicU64::new(1),
-            running: Arc::new(AtomicBool::new(true)),
+            running,
             shell_json_path: None,
             xdg_override: None,
             cache_dir_override: None,
@@ -167,8 +303,29 @@ impl RealHostBridge {
         }
     }
 
-    /// Delivers a topic event to subscribed `.luau` extensions and wakes visible surfaces when
-    /// at least one extension handled the event.
+    /// Enqueues a topic event onto the serialized FIFO extension worker without locking
+    /// [`ExtensionManager`] on the caller's thread (safe from `ServiceHub` callbacks, Tokio async
+    /// tasks, and UI callbacks).
+    pub fn enqueue_event(&self, topic: impl Into<String>, payload: Value) {
+        if self.running.load(Ordering::Acquire) {
+            let _ = self.event_tx.send(ExtensionDispatchMsg::Event {
+                topic: topic.into(),
+                payload,
+            });
+        }
+    }
+
+    /// Enqueues an `on_config_changed` fan-out onto the serialized FIFO extension worker.
+    pub fn enqueue_config_sync(&self, config: ShellConfig) {
+        if self.running.load(Ordering::Acquire) {
+            let _ = self.event_tx.send(ExtensionDispatchMsg::ConfigSync {
+                config: Box::new(config),
+            });
+        }
+    }
+
+    /// Synchronously delivers a topic event to subscribed `.luau` extensions and wakes visible
+    /// surfaces when at least one extension handled the event.
     pub fn emit_event(&self, topic: &str, payload: Value) -> Vec<String> {
         let Some(ext_mgr) = self.extensions() else {
             return Vec::new();
@@ -204,7 +361,7 @@ impl RealHostBridge {
     }
 
     /// Cleanly cancels all active timers, drops filesystem watches, aborts streaming processes,
-    /// and closes all open TCP and Unix socket handles.
+    /// stops the serialized event worker, and closes all open TCP and Unix socket handles.
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::Release);
         for (_, handle) in self
@@ -227,24 +384,17 @@ impl RealHostBridge {
         {
             handle.abort();
         }
+        self.event_worker.stop();
         self.tcp_sockets.close_all();
         self.unix_sockets.close_all();
     }
 
     fn controller(&self) -> Option<Arc<ShellController>> {
-        self.controller
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade)
+        upgrade_controller(&self.controller)
     }
 
     fn extensions(&self) -> Option<Arc<Mutex<ExtensionManager>>> {
-        self.extensions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(Weak::upgrade)
+        upgrade_extensions(&self.extensions)
     }
 
     fn resolved_shell_json_path(&self) -> PathBuf {
@@ -525,17 +675,36 @@ impl HostBridge for RealHostBridge {
             .collect();
 
         if let Some(ctrl) = self.controller() {
-            // Core Rust targets never lock `ExtensionManager`, so synchronous dispatch is always
-            // deadlock-free even when invoked from inside a Luau callback.
-            if matches!(target, "shell" | "launcher" | "omarchy.bar" | "settings")
-                || ctrl.has_component_surface(target)
-            {
+            // Core Rust targets never lock `ExtensionManager` and never wait on the Rune UI
+            // event loop, so synchronous dispatch is deadlock-free.
+            if matches!(target, "shell" | "launcher" | "omarchy.bar" | "settings") {
                 return match ctrl.dispatch_target(target, action, &str_args) {
                     Response::Ok { message, data } => {
                         Ok(data.unwrap_or_else(|| json!({ "ok": true, "message": message })))
                     }
                     Response::Err { message } => Err(HostError::OperationFailed(message)),
                 };
+            }
+
+            // Mounted Rust component surfaces round-trip through Rune's UI thread via
+            // `surface.handle.update` + `recv_timeout`; offload onto the blocking pool so calling
+            // from a Luau `on_action` on the Rune UI thread can never deadlock.
+            if ctrl.has_component_surface(target) || target == "status-bar" {
+                let target_owned = target.to_owned();
+                let action_owned = action.to_owned();
+                self.hub.spawn_blocking(move || {
+                    if let Response::Err { message } =
+                        ctrl.dispatch_target(&target_owned, &action_owned, &str_args)
+                    {
+                        tracing::debug!(
+                            target = %target_owned,
+                            action = %action_owned,
+                            error = %message,
+                            "queued component IPC call failed"
+                        );
+                    }
+                });
+                return Ok(json!({ "queued": true }));
             }
         }
 
@@ -552,11 +721,7 @@ impl HostBridge for RealHostBridge {
             }
             let target_owned = target.to_owned();
             let action_owned = action.to_owned();
-            let ctrl_weak = self
-                .controller
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let ctrl_slot = Arc::clone(&self.controller);
             let hub = self.hub.clone();
             self.hub.spawn_blocking(move || {
                 let res = {
@@ -572,7 +737,7 @@ impl HostBridge for RealHostBridge {
                         error = %err,
                         "deferred Luau IPC call failed"
                     );
-                } else if let Some(ctrl) = ctrl_weak.and_then(|w| w.upgrade()) {
+                } else if let Some(ctrl) = upgrade_controller(&ctrl_slot) {
                     let snap = hub.snapshot();
                     ctrl.sync_all_surfaces(&snap);
                 }
@@ -590,46 +755,17 @@ impl HostBridge for RealHostBridge {
         let id_for_task = timer_id.clone();
         let running = Arc::clone(&self.running);
         let timers_map = Arc::clone(&self.timers);
-        let hub = self.hub.clone();
-        let ext_weak = self
-            .extensions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let ctrl_weak = self
-            .controller
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
-        let fire_event = move |topic: &str, payload: Value| {
-            let Some(ext_arc) = ext_weak.as_ref().and_then(Weak::upgrade) else {
-                return;
-            };
-            let notified = {
-                let mut mgr = ext_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                mgr.on_event(topic, payload)
-            };
-            if !notified.is_empty()
-                && let Some(ctrl) = ctrl_weak.as_ref().and_then(Weak::upgrade)
-            {
-                let snap = hub.snapshot();
-                ctrl.sync_all_surfaces(&snap);
-            }
-        };
+        let event_tx = self.event_tx.clone();
 
         let rt = self.hub.runtime_handle();
         let handle = match spec {
             TimerSpec::AfterMs { delay_ms, topic } => rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(delay_ms.max(1))).await;
                 if running.load(Ordering::Acquire) {
-                    let id_payload = id_for_task.clone();
-                    fire_event(
-                        &topic,
-                        json!({ "timer_id": id_payload, "kind": "after_ms" }),
-                    );
+                    let _ = event_tx.send(ExtensionDispatchMsg::Event {
+                        topic,
+                        payload: json!({ "timer_id": id_for_task, "kind": "after_ms" }),
+                    });
                 }
                 timers_map
                     .lock()
@@ -643,10 +779,10 @@ impl HostBridge for RealHostBridge {
                     if !running.load(Ordering::Acquire) {
                         break;
                     }
-                    fire_event(
-                        &topic,
-                        json!({ "timer_id": id_for_task, "kind": "every_ms" }),
-                    );
+                    let _ = event_tx.send(ExtensionDispatchMsg::Event {
+                        topic: topic.clone(),
+                        payload: json!({ "timer_id": id_for_task, "kind": "every_ms" }),
+                    });
                 }
             }),
             TimerSpec::WallClock { step_ms, topic } => rt.spawn(async move {
@@ -657,14 +793,14 @@ impl HostBridge for RealHostBridge {
                         break;
                     }
                     let unix_ms = current_unix_ms();
-                    fire_event(
-                        &topic,
-                        json!({
+                    let _ = event_tx.send(ExtensionDispatchMsg::Event {
+                        topic: topic.clone(),
+                        payload: json!({
                             "timer_id": id_for_task,
                             "kind": "wall_clock",
                             "unix_ms": unix_ms,
                         }),
-                    );
+                    });
                 }
             }),
         };
@@ -716,17 +852,8 @@ impl HostBridge for RealHostBridge {
         };
         let topic_owned = topic.to_owned();
         let path_owned = path.to_owned();
-        let hub = self.hub.clone();
-        let ext_weak = self
-            .extensions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let ctrl_weak = self
-            .controller
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let event_tx = self.event_tx.clone();
+        let running = Arc::clone(&self.running);
 
         let guard = spawn_debounced_watcher(
             &self.hub.runtime_handle(),
@@ -734,20 +861,11 @@ impl HostBridge for RealHostBridge {
             DEFAULT_DEBOUNCE,
             Arc::clone(&self.running),
             move || {
-                let Some(ext_arc) = ext_weak.as_ref().and_then(Weak::upgrade) else {
-                    return;
-                };
-                let notified = {
-                    let mut mgr = ext_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    mgr.on_event(&topic_owned, json!({ "path": path_owned }))
-                };
-                if !notified.is_empty()
-                    && let Some(ctrl) = ctrl_weak.as_ref().and_then(Weak::upgrade)
-                {
-                    let snap = hub.snapshot();
-                    ctrl.sync_all_surfaces(&snap);
+                if running.load(Ordering::Acquire) {
+                    let _ = event_tx.send(ExtensionDispatchMsg::Event {
+                        topic: topic_owned.clone(),
+                        payload: json!({ "path": path_owned }),
+                    });
                 }
             },
         )
@@ -806,17 +924,7 @@ impl HostBridge for RealHostBridge {
 
         if let Some(topic) = request.line_topic {
             let running = Arc::clone(&self.running);
-            let hub = self.hub.clone();
-            let ext_weak = self
-                .extensions
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let ctrl_weak = self
-                .controller
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let event_tx = self.event_tx.clone();
 
             let mut cmd = Command::new(&request.program);
             cmd.args(&request.args)
@@ -851,20 +959,14 @@ impl HostBridge for RealHostBridge {
                 while running.load(Ordering::Acquire) {
                     match lines.next_line().await {
                         Ok(Some(line)) => {
-                            let Some(ext_arc) = ext_weak.as_ref().and_then(Weak::upgrade) else {
-                                break;
-                            };
-                            let notified = {
-                                let mut mgr = ext_arc
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                mgr.on_event(&topic, json!({ "line": line }))
-                            };
-                            if !notified.is_empty()
-                                && let Some(ctrl) = ctrl_weak.as_ref().and_then(Weak::upgrade)
+                            if event_tx
+                                .send(ExtensionDispatchMsg::Event {
+                                    topic: topic.clone(),
+                                    payload: json!({ "line": line }),
+                                })
+                                .is_err()
                             {
-                                let snap = hub.snapshot();
-                                ctrl.sync_all_surfaces(&snap);
+                                break;
                             }
                         }
                         Ok(None) | Err(_) => break,
@@ -1021,13 +1123,10 @@ impl HostBridge for RealHostBridge {
 // Live ServiceHub Slice Fan-Out & ExtensionWatcher Hot-Reload Helpers
 // ============================================================================
 
-/// Subscribes `extensions` to reactive [`ServiceHub`] slice changes, fanning out domain events
-/// via [`ExtensionManager::on_event`] and waking visible Rune surfaces selectively.
-pub fn wire_service_events_to_extensions(
-    hub: &ServiceHub,
-    extensions: Arc<Mutex<ExtensionManager>>,
-    controller: Weak<ShellController>,
-) {
+/// Subscribes [`ServiceHub`] domain slice updates directly into `bridge`'s serialized FIFO
+/// extension worker without ever acquiring `ExtensionManager`'s mutex inside `ServiceHub`
+/// notification callbacks (eliminating same-thread re-entrant deadlocks).
+pub fn wire_service_events_to_bridge(hub: &ServiceHub, bridge: Arc<RealHostBridge>) {
     let last_slices: Arc<Mutex<Option<SliceRevisions>>> =
         Arc::new(Mutex::new(Some(hub.snapshot().slices)));
 
@@ -1043,105 +1142,142 @@ pub fn wire_service_events_to_extensions(
         if changed.is_empty() {
             return;
         }
-
-        let mut events: Vec<(&'static str, Value)> = Vec::new();
-        let mut config_changed = false;
-
-        for slice in changed {
-            match slice {
-                ServiceSlice::Theme => {
-                    events.push(("theme.changed", theme_tokens_from_snapshot(snap)));
-                }
-                ServiceSlice::Hyprland => {
-                    if let Ok(val) = serde_json::to_value(&snap.hyprland) {
-                        events.push(("hyprland.changed", val));
-                    }
-                }
-                ServiceSlice::Geometry => {
-                    if let Ok(val) = serde_json::to_value(&snap.geometry) {
-                        events.push(("hyprland.configreloaded", val));
-                    }
-                }
-                ServiceSlice::Hokum => {
-                    if let Ok(val) = serde_json::to_value(&snap.hokum) {
-                        events.push(("hokum.changed", val));
-                    }
-                }
-                ServiceSlice::Tray => {
-                    events.push(("tray.changed", snap.tray.to_json()));
-                }
-                ServiceSlice::Media => {
-                    if let Ok(val) = serde_json::to_value(&snap.media) {
-                        events.push(("mpris.changed", val));
-                    }
-                }
-                ServiceSlice::Network => {
-                    if let Ok(val) = serde_json::to_value(&snap.network) {
-                        events.push(("network.changed", val));
-                    }
-                    if let Ok(conn) = serde_json::to_value(snap.network.connectivity) {
-                        events.push(("network.connectivity", json!({ "connectivity": conn })));
-                    }
-                }
-                ServiceSlice::Power => {
-                    if let Ok(val) = serde_json::to_value(&snap.power) {
-                        events.push(("upower.changed", val));
-                    }
-                    if let Ok(val) = serde_json::to_value(&snap.power.power_profiles) {
-                        events.push(("power_profiles.changed", val));
-                    }
-                }
-                ServiceSlice::PipeWire => {
-                    if let Ok(val) = serde_json::to_value(&snap.pipewire) {
-                        events.push(("pipewire.changed", val));
-                    }
-                }
-                ServiceSlice::Idle => {
-                    if let Ok(val) = serde_json::to_value(&snap.idle) {
-                        events.push(("idle.changed", val));
-                    }
-                }
-                ServiceSlice::Fcitx5 => {
-                    if let Ok(val) = serde_json::to_value(&snap.fcitx5) {
-                        events.push(("fcitx5.changed", val));
-                    }
-                }
-                ServiceSlice::Config => {
-                    config_changed = true;
-                }
-                ServiceSlice::Clock | ServiceSlice::Launcher => {}
-            }
+        let (events, config_changed) = collect_slice_events(snap, &changed);
+        for (topic, payload) in events {
+            bridge.enqueue_event(topic, payload);
         }
-
-        let mut any_notified = false;
-        {
-            let mut mgr = extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (topic, payload) in events {
-                let notified = mgr.on_event(topic, payload);
-                if !notified.is_empty() {
-                    any_notified = true;
-                }
-            }
-            if config_changed {
-                let ext_ids: Vec<String> = mgr
-                    .list_extensions()
-                    .into_iter()
-                    .map(|summary| summary.id)
-                    .collect();
-                for id in ext_ids {
-                    let merged = read_merged_extension_config(&snap.config, &id);
-                    let _ = mgr.on_config_changed(&id, Value::Object(merged));
-                }
-                any_notified = true;
-            }
-        }
-
-        if any_notified && let Some(ctrl) = controller.upgrade() {
-            ctrl.sync_all_surfaces(snap);
+        if config_changed {
+            bridge.enqueue_config_sync(snap.config.clone());
         }
     });
+}
+
+/// Subscribes `extensions` to reactive [`ServiceHub`] slice changes, fanning out domain events
+/// asynchronously via an ordered FIFO blocking worker so `ServiceHub` callbacks never lock
+/// `extensions` synchronously on the caller's thread.
+#[must_use]
+pub fn wire_service_events_to_extensions(
+    hub: &ServiceHub,
+    extensions: Arc<Mutex<ExtensionManager>>,
+    controller: Weak<ShellController>,
+) -> ExtensionEventGuard {
+    let running = Arc::new(AtomicBool::new(true));
+    let ext_slot: ExtensionsSlot = Arc::new(RwLock::new(Some(Arc::downgrade(&extensions))));
+    let ctrl_slot: ControllerSlot = Arc::new(RwLock::new(Some(controller)));
+    let (tx, guard) = ExtensionEventGuard::spawn(
+        "runeshell-svc-ev",
+        hub.clone(),
+        running,
+        ext_slot,
+        ctrl_slot,
+    );
+
+    let last_slices: Arc<Mutex<Option<SliceRevisions>>> =
+        Arc::new(Mutex::new(Some(hub.snapshot().slices)));
+
+    hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
+        let changed = {
+            let mut slice_guard = last_slices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = slice_guard.unwrap_or(snap.slices);
+            *slice_guard = Some(snap.slices);
+            snap.slices.changed_slices(&prev)
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let (events, config_changed) = collect_slice_events(snap, &changed);
+        for (topic, payload) in events {
+            let _ = tx.send(ExtensionDispatchMsg::Event {
+                topic: topic.to_owned(),
+                payload,
+            });
+        }
+        if config_changed {
+            let _ = tx.send(ExtensionDispatchMsg::ConfigSync {
+                config: Box::new(snap.config.clone()),
+            });
+        }
+    });
+
+    guard
+}
+
+fn collect_slice_events(
+    snap: &ShellSnapshot,
+    changed: &[ServiceSlice],
+) -> (Vec<(&'static str, Value)>, bool) {
+    let mut events: Vec<(&'static str, Value)> = Vec::new();
+    let mut config_changed = false;
+
+    for &slice in changed {
+        match slice {
+            ServiceSlice::Theme => {
+                events.push(("theme.changed", theme_tokens_from_snapshot(snap)));
+            }
+            ServiceSlice::Hyprland => {
+                if let Ok(val) = serde_json::to_value(&snap.hyprland) {
+                    events.push(("hyprland.changed", val));
+                }
+            }
+            ServiceSlice::Geometry => {
+                if let Ok(val) = serde_json::to_value(&snap.geometry) {
+                    events.push(("hyprland.configreloaded", val));
+                }
+            }
+            ServiceSlice::Hokum => {
+                if let Ok(val) = serde_json::to_value(&snap.hokum) {
+                    events.push(("hokum.changed", val));
+                }
+            }
+            ServiceSlice::Tray => {
+                events.push(("tray.changed", snap.tray.to_json()));
+            }
+            ServiceSlice::Media => {
+                if let Ok(val) = serde_json::to_value(&snap.media) {
+                    events.push(("mpris.changed", val));
+                }
+            }
+            ServiceSlice::Network => {
+                if let Ok(val) = serde_json::to_value(&snap.network) {
+                    events.push(("network.changed", val));
+                }
+                if let Ok(conn) = serde_json::to_value(snap.network.connectivity) {
+                    events.push(("network.connectivity", json!({ "connectivity": conn })));
+                }
+            }
+            ServiceSlice::Power => {
+                if let Ok(val) = serde_json::to_value(&snap.power) {
+                    events.push(("upower.changed", val));
+                }
+                if let Ok(val) = serde_json::to_value(&snap.power.power_profiles) {
+                    events.push(("power_profiles.changed", val));
+                }
+            }
+            ServiceSlice::PipeWire => {
+                if let Ok(val) = serde_json::to_value(&snap.pipewire) {
+                    events.push(("pipewire.changed", val));
+                }
+            }
+            ServiceSlice::Idle => {
+                if let Ok(val) = serde_json::to_value(&snap.idle) {
+                    events.push(("idle.changed", val));
+                }
+            }
+            ServiceSlice::Fcitx5 => {
+                if let Ok(val) = serde_json::to_value(&snap.fcitx5) {
+                    events.push(("fcitx5.changed", val));
+                }
+            }
+            ServiceSlice::Config => {
+                config_changed = true;
+            }
+            ServiceSlice::Clock | ServiceSlice::Launcher => {}
+        }
+    }
+
+    (events, config_changed)
 }
 
 /// Handle keeping the background [`ExtensionWatcher`] hot-reload thread alive until stopped.
@@ -1154,7 +1290,9 @@ impl ExtensionHotReloadGuard {
     /// Signals the hot-reload watcher thread to stop and waits briefly for clean exit.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.join_handle.take() {
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -1269,6 +1407,20 @@ pub fn spawn_extension_hot_reload(
         running,
         join_handle: Some(join_handle),
     })
+}
+
+fn upgrade_controller(slot: &ControllerSlot) -> Option<Arc<ShellController>> {
+    slot.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(Weak::upgrade)
+}
+
+fn upgrade_extensions(slot: &ExtensionsSlot) -> Option<Arc<Mutex<ExtensionManager>>> {
+    slot.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(Weak::upgrade)
 }
 
 // ============================================================================
