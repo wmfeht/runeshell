@@ -1,0 +1,7 @@
+id = "omarchy.system-update"
+name = "System Update"
+version = "1.0.0"
+description = "Shows a bar status indicator when Omarchy system updates are available"
+entry = "init.luau"
+kinds = ["bar-widget"]
+capabilities = ["process", "timer", "network", "ipc"]
