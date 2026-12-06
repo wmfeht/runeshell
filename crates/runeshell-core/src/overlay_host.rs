@@ -1,0 +1,1564 @@
+//! Anchored popups, `KeyboardPanel`, floating tooltip overlay host, and dynamic-input HUD overlays.
+//!
+//! Rune does not use Wayland `xdg_popup`, so bar tooltips, anchored popups, keyboard-driven panels,
+//! and click-through HUDs are hosted as coordinated `zwlr_layer_shell_v1` overlays:
+//! - [`TooltipManager`]: Dedicated floating tooltip overlay (`OverlayInput::None`, `KeyPolicy::None`,
+//!   `OverlayPlacement::Rect`, `fit_content_height`) positioned `6px` off the hovered bar element
+//!   with exact Omarchy timing (**400ms** initial delay, **400ms** warm-handoff window for **0ms**
+//!   neighbor transitions, and **100ms** stale-hover watchdog).
+//! - [`PopupCoordinator`]: Enforces a single active popup/panel across the entire bar, tracks
+//!   `active_popout_owner` for the bar's `2px` accent indicator, clamps anchored card coordinates
+//!   within monitor bounds, manages **75ms** `KeyPolicy::Exclusive` → `KeyPolicy::OnDemand` focus
+//!   priming for [`KeyboardPanelSpec`], forwards bar-strip clicks to hit-tested bar targets,
+//!   mounts secondary-monitor dismiss backdrops, and handles `Tab` / `Shift+Tab` same-section
+//!   panel cycling.
+//! - [`HudOverlaySpec`] / [`HudOverlayHandle`]: Fullscreen HUD overlays with dynamic runtime
+//!   [`OverlayInput`] switching (`None` / `Regions` / `All`, e.g. for `key-visualizer`).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rune::{
+    AppHandle, Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, col, el, text,
+};
+use serde::{Deserialize, Serialize};
+use strata_kit::look::Look;
+
+use crate::exclusive_zone::OutputInfo;
+use crate::surface::BarEdge;
+
+/// Initial hover delay before a bar tooltip opens (Omarchy parity: 400ms).
+pub const TOOLTIP_INITIAL_DELAY: Duration = Duration::from_millis(400);
+/// Warm-handoff window after a tooltip hides during which hovering a neighbor opens at 0ms.
+pub const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(400);
+/// Watchdog interval for detecting stale hover state on bar tooltips (100ms).
+pub const TOOLTIP_WATCHDOG_INTERVAL: Duration = Duration::from_millis(100);
+/// Gap between a hovered bar element's rect and the floating tooltip overlay.
+pub const TOOLTIP_OFFSET_PX: f32 = 6.0;
+/// Horizontal padding inside the floating tooltip bubble.
+pub const TOOLTIP_PAD_X: f32 = 10.0;
+/// Vertical padding inside the floating tooltip bubble.
+pub const TOOLTIP_PAD_Y: f32 = 7.0;
+/// Border width for floating tooltips (`[tooltip] border-width` default).
+pub const TOOLTIP_BORDER_WIDTH: f32 = 1.0;
+
+/// Duration for which a newly opened [`KeyboardPanelSpec`] primes keyboard focus with
+/// `KeyPolicy::Exclusive` before relaxing to `KeyPolicy::OnDemand`.
+pub const FOCUS_PRIME_DURATION: Duration = Duration::from_millis(75);
+
+/// Logical rectangle `[x, y, width, height]` in monitor-local Wayland points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogicalRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LogicalRect {
+    /// Constructs a [`LogicalRect`] from an `El::on_layout` `[x, y, w, h]` array.
+    #[must_use]
+    pub const fn from_array(rect: [f32; 4]) -> Self {
+        Self {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+        }
+    }
+
+    /// Converts this rectangle to `[x, y, width, height]`.
+    #[must_use]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+
+    /// Returns `true` if point `(px, py)` lies inside this rectangle (inclusive of start edges).
+    #[must_use]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+
+    /// Converts this rectangle into a Rune [`OverlayPlacement::Rect`].
+    #[must_use]
+    pub const fn to_overlay_placement(self) -> OverlayPlacement {
+        OverlayPlacement::Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+/// Resolves an optional Wayland `wl_output` global name to a Rune [`DisplayTarget`].
+#[must_use]
+pub const fn display_target_for_output(monitor_global_id: Option<u32>) -> DisplayTarget {
+    match monitor_global_id {
+        Some(global_name) => DisplayTarget::Native(NativeDisplayId::Wayland(global_name)),
+        None => DisplayTarget::Primary,
+    }
+}
+
+// ============================================================================
+// Floating Tooltip State Machine & Overlay Host
+// ============================================================================
+
+/// Tooltip display request captured from a bar element's hover + `El::on_layout` rect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TooltipRequest {
+    pub owner_id: String,
+    pub text: String,
+    pub anchor_rect: LogicalRect,
+    pub bar_edge: BarEdge,
+    pub monitor_size: (f32, f32),
+    pub monitor_global_id: Option<u32>,
+}
+
+/// Lifecycle phase of [`TooltipStateMachine`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TooltipPhase {
+    Idle,
+    Pending {
+        request: TooltipRequest,
+        show_at: Instant,
+        last_seen: Instant,
+    },
+    Visible {
+        request: TooltipRequest,
+        shown_at: Instant,
+        last_seen: Instant,
+    },
+    Cooldown {
+        warm_until: Instant,
+    },
+}
+
+/// Side-effect instruction returned by [`TooltipStateMachine`] transitions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TooltipCommand {
+    Noop,
+    ScheduleTick(Instant),
+    Show(TooltipRequest),
+    Hide,
+}
+
+/// Pure, deterministic state machine implementing Omarchy bar tooltip timing:
+/// - **400ms** initial hover delay
+/// - **400ms** warm-handoff window (hovering a neighbor opens at **0ms**)
+/// - **100ms** stale-hover watchdog
+#[derive(Clone, Debug)]
+pub struct TooltipStateMachine {
+    phase: TooltipPhase,
+    initial_delay: Duration,
+    warm_window: Duration,
+    watchdog_timeout: Duration,
+}
+
+impl Default for TooltipStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TooltipStateMachine {
+    /// Creates a new [`TooltipStateMachine`] configured with Omarchy's default timings.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            phase: TooltipPhase::Idle,
+            initial_delay: TOOLTIP_INITIAL_DELAY,
+            warm_window: TOOLTIP_WARM_WINDOW,
+            watchdog_timeout: TOOLTIP_WATCHDOG_INTERVAL,
+        }
+    }
+
+    /// Returns the current [`TooltipPhase`].
+    #[must_use]
+    pub const fn phase(&self) -> &TooltipPhase {
+        &self.phase
+    }
+
+    /// Returns the currently visible tooltip request, if any.
+    #[must_use]
+    pub fn visible_request(&self) -> Option<&TooltipRequest> {
+        match &self.phase {
+            TooltipPhase::Visible { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the tooltip is actively shown.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        matches!(self.phase, TooltipPhase::Visible { .. })
+    }
+
+    /// Returns `true` when the state machine is within its warm-handoff window (either currently
+    /// visible or inside the 400ms post-hide cooldown).
+    #[must_use]
+    pub fn is_warm(&self, now: Instant) -> bool {
+        match &self.phase {
+            TooltipPhase::Visible { .. } => true,
+            TooltipPhase::Cooldown { warm_until } => now < *warm_until,
+            TooltipPhase::Idle | TooltipPhase::Pending { .. } => false,
+        }
+    }
+
+    /// Handles pointer hover entering a bar widget.
+    ///
+    /// Shows immediately (0ms) during warm handoff, otherwise schedules a 400ms reveal.
+    pub fn on_hover_enter(&mut self, request: TooltipRequest, now: Instant) -> TooltipCommand {
+        if request.text.trim().is_empty() {
+            return self.dismiss(now, false);
+        }
+
+        if self.is_warm(now) {
+            self.phase = TooltipPhase::Visible {
+                request: request.clone(),
+                shown_at: now,
+                last_seen: now,
+            };
+            return TooltipCommand::Show(request);
+        }
+
+        let show_at = now + self.initial_delay;
+        self.phase = TooltipPhase::Pending {
+            request,
+            show_at,
+            last_seen: now,
+        };
+        TooltipCommand::ScheduleTick(show_at)
+    }
+
+    /// Refreshes hover liveness for `owner_id` so the 100ms stale-hover watchdog keeps the
+    /// tooltip open while the pointer remains over the bar widget.
+    pub fn on_hover_heartbeat(&mut self, owner_id: &str, now: Instant) {
+        match &mut self.phase {
+            TooltipPhase::Pending {
+                request, last_seen, ..
+            }
+            | TooltipPhase::Visible {
+                request, last_seen, ..
+            } if request.owner_id == owner_id => {
+                *last_seen = now;
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles pointer leaving `owner_id`.
+    ///
+    /// Leaving a visible tooltip starts the 400ms warm-handoff cooldown so adjacent widgets open
+    /// instantaneously on entry.
+    pub fn on_hover_leave(&mut self, owner_id: &str, now: Instant) -> TooltipCommand {
+        match &self.phase {
+            TooltipPhase::Visible { request, .. } if request.owner_id == owner_id => {
+                self.phase = TooltipPhase::Cooldown {
+                    warm_until: now + self.warm_window,
+                };
+                TooltipCommand::Hide
+            }
+            TooltipPhase::Pending { request, .. } if request.owner_id == owner_id => {
+                self.phase = TooltipPhase::Idle;
+                TooltipCommand::Noop
+            }
+            _ => TooltipCommand::Noop,
+        }
+    }
+
+    /// Immediately dismisses any pending or visible tooltip (e.g. when opening a popup/panel).
+    pub fn dismiss(&mut self, now: Instant, preserve_warm: bool) -> TooltipCommand {
+        let was_visible = self.is_visible();
+        self.phase = if was_visible && preserve_warm {
+            TooltipPhase::Cooldown {
+                warm_until: now + self.warm_window,
+            }
+        } else {
+            TooltipPhase::Idle
+        };
+        if was_visible {
+            TooltipCommand::Hide
+        } else {
+            TooltipCommand::Noop
+        }
+    }
+
+    /// Advances scheduled reveal and cooldown timers to `now`.
+    pub fn tick(&mut self, now: Instant) -> TooltipCommand {
+        match &self.phase {
+            TooltipPhase::Pending {
+                request, show_at, ..
+            } if now >= *show_at => {
+                let req = request.clone();
+                self.phase = TooltipPhase::Visible {
+                    request: req.clone(),
+                    shown_at: now,
+                    last_seen: now,
+                };
+                TooltipCommand::Show(req)
+            }
+            TooltipPhase::Cooldown { warm_until } if now >= *warm_until => {
+                self.phase = TooltipPhase::Idle;
+                TooltipCommand::Noop
+            }
+            _ => TooltipCommand::Noop,
+        }
+    }
+
+    /// Runs the 100ms stale-hover watchdog check.
+    ///
+    /// If `hover_alive` is `false` or a visible tooltip has not been confirmed alive within
+    /// `TOOLTIP_WATCHDOG_INTERVAL`, the tooltip is hidden and transitions into warm cooldown.
+    pub fn watchdog_tick(&mut self, now: Instant, hover_alive: bool) -> TooltipCommand {
+        match &self.phase {
+            TooltipPhase::Visible { last_seen, .. } => {
+                let stale = now.saturating_duration_since(*last_seen) >= self.watchdog_timeout;
+                if !hover_alive || stale {
+                    self.phase = TooltipPhase::Cooldown {
+                        warm_until: now + self.warm_window,
+                    };
+                    TooltipCommand::Hide
+                } else {
+                    TooltipCommand::Noop
+                }
+            }
+            TooltipPhase::Pending { .. } if !hover_alive => {
+                self.phase = TooltipPhase::Idle;
+                TooltipCommand::Noop
+            }
+            TooltipPhase::Cooldown { warm_until } if now >= *warm_until => {
+                self.phase = TooltipPhase::Idle;
+                TooltipCommand::Noop
+            }
+            _ => TooltipCommand::Noop,
+        }
+    }
+
+    /// Returns the next deadline at which [`Self::tick`] or [`Self::watchdog_tick`] should run.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            TooltipPhase::Idle => None,
+            TooltipPhase::Pending { show_at, .. } => Some(*show_at),
+            TooltipPhase::Visible { last_seen, .. } => Some(*last_seen + self.watchdog_timeout),
+            TooltipPhase::Cooldown { warm_until } => Some(*warm_until),
+        }
+    }
+}
+
+/// Computes the clamped floating tooltip placement rectangle `offset` px off `anchor_rect`.
+#[must_use]
+pub fn compute_tooltip_rect(
+    anchor_rect: LogicalRect,
+    tooltip_size: (f32, f32),
+    bar_edge: BarEdge,
+    monitor_size: (f32, f32),
+    offset: f32,
+) -> LogicalRect {
+    let tw = tooltip_size.0.max(24.0);
+    let th = tooltip_size.1.max(20.0);
+    let mon_w = monitor_size.0.max(tw + 16.0);
+    let mon_h = monitor_size.1.max(th + 16.0);
+    let edge_pad = 6.0_f32;
+    let max_x = (mon_w - tw - edge_pad).max(edge_pad);
+    let max_y = (mon_h - th - edge_pad).max(edge_pad);
+
+    let (raw_x, raw_y) = match bar_edge {
+        BarEdge::Top => (
+            anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5,
+            anchor_rect.y + anchor_rect.height + offset,
+        ),
+        BarEdge::Bottom => (
+            anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5,
+            anchor_rect.y - offset - th,
+        ),
+        BarEdge::Left => (
+            anchor_rect.x + anchor_rect.width + offset,
+            anchor_rect.y + anchor_rect.height * 0.5 - th * 0.5,
+        ),
+        BarEdge::Right => (
+            anchor_rect.x - offset - tw,
+            anchor_rect.y + anchor_rect.height * 0.5 - th * 0.5,
+        ),
+    };
+
+    LogicalRect {
+        x: raw_x.round().clamp(edge_pad, max_x),
+        y: raw_y.round().clamp(edge_pad, max_y),
+        width: tw,
+        height: th,
+    }
+}
+
+/// Estimates an initial bounding width/height for a tooltip label so Rune's `OverlayPlacement::Rect`
+/// centers cleanly before `fit_content_height` settles.
+#[must_use]
+pub fn estimate_tooltip_size(label: &str) -> (f32, f32) {
+    let max_line_chars = label
+        .lines()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let line_count = label.lines().count().max(1);
+    let est_w = (max_line_chars as f32 * 7.2 + TOOLTIP_PAD_X * 2.0 + 4.0).clamp(48.0, 360.0);
+    let est_h = (line_count as f32 * 16.0 + TOOLTIP_PAD_Y * 2.0 + 2.0).clamp(28.0, 180.0);
+    (est_w, est_h)
+}
+
+#[derive(Clone)]
+struct TooltipOverlayState {
+    text: String,
+    border_width: f32,
+    corner_radius: f32,
+    look: Option<Look>,
+}
+
+fn render_tooltip_overlay(state: &TooltipOverlayState, _cx: &mut Cx<TooltipOverlayState>) -> El {
+    let (bg, border, fg, font) = match &state.look {
+        Some(look) => (
+            look.kit.alpha(look.kit.c.bg_base, 0.96),
+            look.kit.c.border_base,
+            look.kit.c.text_base,
+            look.kit.ty.small,
+        ),
+        None => (
+            Color {
+                r: 0.094,
+                g: 0.094,
+                b: 0.118,
+                a: 0.96,
+            },
+            Color {
+                r: 0.353,
+                g: 0.376,
+                b: 0.447,
+                a: 1.0,
+            },
+            Color {
+                r: 0.925,
+                g: 0.941,
+                b: 0.973,
+                a: 1.0,
+            },
+            rune::TextStyle::new(11.5, 400.0),
+        ),
+    };
+
+    el().key("floating-tooltip-root")
+        .px(TOOLTIP_PAD_X)
+        .py(TOOLTIP_PAD_Y)
+        .fill(bg)
+        .border(state.border_width, border)
+        .radius(state.corner_radius)
+        .child(text(&state.text).font(font).color(fg))
+}
+
+/// Dedicated floating tooltip overlay host backed by a single reusable click-through Rune overlay
+/// (`OverlayInput::None`, `KeyPolicy::None`, `OverlayPlacement::Rect`, `fit_content_height`).
+pub struct TooltipManager {
+    machine: Arc<Mutex<TooltipStateMachine>>,
+    wake: Arc<Condvar>,
+    stopped: Arc<AtomicBool>,
+    closed: AtomicBool,
+    generation: Arc<AtomicU64>,
+    dispatch_lock: Arc<Mutex<()>>,
+    overlay: Option<OverlayHandle<TooltipOverlayState>>,
+}
+
+impl TooltipManager {
+    /// Creates a headless [`TooltipManager`] without a Rune overlay or background timer thread
+    /// (for deterministic unit tests).
+    #[must_use]
+    pub fn headless() -> Self {
+        Self {
+            machine: Arc::new(Mutex::new(TooltipStateMachine::new())),
+            wake: Arc::new(Condvar::new()),
+            stopped: Arc::new(AtomicBool::new(true)),
+            closed: AtomicBool::new(true),
+            generation: Arc::new(AtomicU64::new(0)),
+            dispatch_lock: Arc::new(Mutex::new(())),
+            overlay: None,
+        }
+    }
+
+    /// Mounts the dedicated floating tooltip overlay on `app` and starts its idle-sleeping timer
+    /// thread (0% CPU while idle).
+    #[must_use]
+    pub fn mount(app: &AppHandle<()>, initial_look: Option<Look>) -> Self {
+        let initial_state = TooltipOverlayState {
+            text: String::new(),
+            border_width: TOOLTIP_BORDER_WIDTH,
+            corner_radius: 0.0,
+            look: initial_look,
+        };
+        let handle = app.overlay(move || {
+            let options = OverlayOptions {
+                placement: Some(OverlayPlacement::Rect {
+                    x: 0.0,
+                    y: 32.0,
+                    width: 120.0,
+                    height: 30.0,
+                }),
+                display: DisplayTarget::Primary,
+                level: OverlayLevel::AboveStatus,
+                keys: KeyPolicy::None,
+                input: OverlayInput::None,
+                prewarm: true,
+                ..OverlayOptions::default()
+            };
+            let spec = OverlaySpec::new("runeshell-tooltip", (120.0, 30.0), render_tooltip_overlay)
+                .options(options)
+                .fit_content_height()
+                .max_size((360.0, 180.0));
+            (spec, initial_state)
+        });
+
+        let machine = Arc::new(Mutex::new(TooltipStateMachine::new()));
+        let wake = Arc::new(Condvar::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let dispatch_lock = Arc::new(Mutex::new(()));
+
+        {
+            let m = Arc::clone(&machine);
+            let cv = Arc::clone(&wake);
+            let stop = Arc::clone(&stopped);
+            let gen_counter = Arc::clone(&generation);
+            let dispatch = Arc::clone(&dispatch_lock);
+            let ov = handle.clone();
+            let _ = thread::Builder::new()
+                .name("runeshell-tooltip-timer".to_owned())
+                .spawn(move || {
+                    loop {
+                        let mut guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        let next = match guard.phase() {
+                            TooltipPhase::Pending { show_at, .. } => Some(*show_at),
+                            TooltipPhase::Cooldown { warm_until } => Some(*warm_until),
+                            TooltipPhase::Idle | TooltipPhase::Visible { .. } => None,
+                        };
+                        match next {
+                            None => {
+                                // `stop` was verified under `guard` right before waiting, so a
+                                // concurrent `close()` that sets `stop` under `machine` cannot
+                                // miss this waiter.
+                                drop(cv.wait(guard));
+                            }
+                            Some(deadline) if now >= deadline => {
+                                let cmd = guard.tick(now);
+                                let cmd_gen = if is_overlay_cmd(&cmd) {
+                                    Some(gen_counter.fetch_add(1, Ordering::AcqRel) + 1)
+                                } else {
+                                    None
+                                };
+                                drop(guard);
+                                if let Some(expected_gen) = cmd_gen {
+                                    apply_tooltip_command_serialized(
+                                        &dispatch,
+                                        &gen_counter,
+                                        &ov,
+                                        expected_gen,
+                                        &cmd,
+                                    );
+                                }
+                            }
+                            Some(deadline) => {
+                                let wait_for = deadline.saturating_duration_since(now);
+                                drop(cv.wait_timeout(guard, wait_for));
+                            }
+                        }
+                    }
+                });
+        }
+
+        Self {
+            machine,
+            wake,
+            stopped,
+            closed: AtomicBool::new(false),
+            generation,
+            dispatch_lock,
+            overlay: Some(handle),
+        }
+    }
+
+    /// Updates theme tokens and border/radius settings on the floating tooltip overlay.
+    pub fn set_style(&self, look: Look, border_width: f32, corner_radius: f32) {
+        if let Some(overlay) = &self.overlay {
+            overlay.update(move |state, _| {
+                state.look = Some(look);
+                state.border_width = border_width;
+                state.corner_radius = corner_radius;
+            });
+        }
+    }
+
+    /// Records a pointer hover entry on a bar element and applies any immediate overlay update.
+    pub fn hover_enter(&self, request: TooltipRequest, now: Instant) -> TooltipCommand {
+        let (cmd, cmd_gen) = self.transition(|sm| sm.on_hover_enter(request, now), true);
+        self.apply_command(cmd_gen, &cmd);
+        cmd
+    }
+
+    /// Refreshes hover heartbeat for the active widget.
+    pub fn hover_heartbeat(&self, owner_id: &str, now: Instant) {
+        self.machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_hover_heartbeat(owner_id, now);
+    }
+
+    /// Records a pointer hover exit and hides the tooltip if owned by `owner_id`.
+    pub fn hover_leave(&self, owner_id: &str, now: Instant) -> TooltipCommand {
+        let (cmd, cmd_gen) = self.transition(|sm| sm.on_hover_leave(owner_id, now), true);
+        self.apply_command(cmd_gen, &cmd);
+        cmd
+    }
+
+    /// Advances timers to `now` (revealing pending tooltips at 400ms or expiring cooldown).
+    pub fn tick(&self, now: Instant) -> TooltipCommand {
+        let (cmd, cmd_gen) = self.transition(|sm| sm.tick(now), false);
+        self.apply_command(cmd_gen, &cmd);
+        cmd
+    }
+
+    /// Runs the 100ms stale-hover watchdog check.
+    pub fn watchdog_tick(&self, now: Instant, hover_alive: bool) -> TooltipCommand {
+        let (cmd, cmd_gen) = self.transition(|sm| sm.watchdog_tick(now, hover_alive), true);
+        self.apply_command(cmd_gen, &cmd);
+        cmd
+    }
+
+    /// Dismisses any visible or pending tooltip immediately.
+    pub fn dismiss(&self, now: Instant, preserve_warm: bool) -> TooltipCommand {
+        let (cmd, cmd_gen) = self.transition(|sm| sm.dismiss(now, preserve_warm), true);
+        self.apply_command(cmd_gen, &cmd);
+        cmd
+    }
+
+    /// Closes the underlying Rune overlay and stops the timer thread during daemon shutdown.
+    pub fn close(&self) {
+        {
+            let _guard = self
+                .machine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.wake.notify_all();
+        }
+        if !self.closed.swap(true, Ordering::AcqRel)
+            && let Some(overlay) = &self.overlay
+        {
+            let _dispatch = self
+                .dispatch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            overlay.close();
+        }
+    }
+
+    fn transition(
+        &self,
+        f: impl FnOnce(&mut TooltipStateMachine) -> TooltipCommand,
+        notify_timer: bool,
+    ) -> (TooltipCommand, Option<u64>) {
+        let mut guard = self
+            .machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cmd = f(&mut guard);
+        let cmd_gen = if is_overlay_cmd(&cmd) {
+            Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+        } else {
+            None
+        };
+        if notify_timer {
+            self.wake.notify_one();
+        }
+        (cmd, cmd_gen)
+    }
+
+    fn apply_command(&self, cmd_gen: Option<u64>, cmd: &TooltipCommand) {
+        if let (Some(overlay), Some(expected_gen)) = (&self.overlay, cmd_gen) {
+            apply_tooltip_command_serialized(
+                &self.dispatch_lock,
+                &self.generation,
+                overlay,
+                expected_gen,
+                cmd,
+            );
+        }
+    }
+}
+
+impl Drop for TooltipManager {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+const fn is_overlay_cmd(cmd: &TooltipCommand) -> bool {
+    matches!(cmd, TooltipCommand::Show(_) | TooltipCommand::Hide)
+}
+
+fn apply_tooltip_command_serialized(
+    dispatch_lock: &Mutex<()>,
+    generation: &AtomicU64,
+    overlay: &OverlayHandle<TooltipOverlayState>,
+    expected_gen: u64,
+    cmd: &TooltipCommand,
+) {
+    let _dispatch = dispatch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if expected_gen != generation.load(Ordering::Acquire) {
+        return;
+    }
+    apply_tooltip_command(overlay, cmd);
+}
+
+fn apply_tooltip_command(overlay: &OverlayHandle<TooltipOverlayState>, cmd: &TooltipCommand) {
+    match cmd {
+        TooltipCommand::Show(req) => {
+            let est = estimate_tooltip_size(&req.text);
+            let rect = compute_tooltip_rect(
+                req.anchor_rect,
+                est,
+                req.bar_edge,
+                req.monitor_size,
+                TOOLTIP_OFFSET_PX,
+            );
+            let label = req.text.clone();
+            overlay.set_display(display_target_for_output(req.monitor_global_id));
+            overlay.set_placement(Some(rect.to_overlay_placement()));
+            overlay.resize((rect.width, rect.height));
+            overlay.update(move |state, _| {
+                state.text = label;
+            });
+            overlay.show();
+        }
+        TooltipCommand::Hide => {
+            overlay.hide();
+        }
+        TooltipCommand::Noop | TooltipCommand::ScheduleTick(_) => {}
+    }
+}
+
+// ============================================================================
+// Anchored PopupCard, KeyboardPanel & PopupCoordinator
+// ============================================================================
+
+/// Logical bar zone / section used to group panels for `Tab` / `Shift+Tab` cycling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BarSection {
+    Left,
+    CenterBegin,
+    Center,
+    CenterEnd,
+    Right,
+}
+
+/// Computes an anchored popup or panel card rectangle clamped within `monitor_size` with `gaps_out`
+/// screen-edge margins.
+#[must_use]
+pub fn compute_popup_rect(
+    anchor_rect: LogicalRect,
+    popup_size: (f32, f32),
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    gaps_out: f32,
+    monitor_size: (f32, f32),
+) -> LogicalRect {
+    let margin = gaps_out.max(0.0);
+    let mon_w = monitor_size.0.max(320.0);
+    let mon_h = monitor_size.1.max(240.0);
+    let pw = popup_size.0.clamp(120.0, (mon_w - margin * 2.0).max(120.0));
+    let ph = popup_size.1.clamp(48.0, (mon_h - margin * 2.0).max(48.0));
+
+    let max_x = (mon_w - pw - margin).max(margin);
+    let max_y = (mon_h - ph - margin).max(margin);
+
+    let (raw_x, raw_y) = match bar_edge {
+        BarEdge::Top => (
+            anchor_rect.x + anchor_rect.width * 0.5 - pw * 0.5,
+            bar_thickness + margin,
+        ),
+        BarEdge::Bottom => (
+            anchor_rect.x + anchor_rect.width * 0.5 - pw * 0.5,
+            mon_h - bar_thickness - margin - ph,
+        ),
+        BarEdge::Left => (
+            bar_thickness + margin,
+            anchor_rect.y + anchor_rect.height * 0.5 - ph * 0.5,
+        ),
+        BarEdge::Right => (
+            mon_w - bar_thickness - margin - pw,
+            anchor_rect.y + anchor_rect.height * 0.5 - ph * 0.5,
+        ),
+    };
+
+    LogicalRect {
+        x: raw_x.round().clamp(margin, max_x),
+        y: raw_y.round().clamp(margin, max_y),
+        width: pw,
+        height: ph,
+    }
+}
+
+/// Specification for a lightweight anchored popup card (e.g. Tray DBusMenu, Manage Tray, Media).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopupCardSpec {
+    pub owner_id: String,
+    pub namespace: String,
+    pub section: BarSection,
+    pub anchor_rect: LogicalRect,
+    pub size: (f32, f32),
+    pub max_height: Option<f32>,
+    pub bar_edge: BarEdge,
+    pub bar_thickness: f32,
+    pub gaps_out: f32,
+    pub monitor_size: (f32, f32),
+    pub monitor_global_id: Option<u32>,
+    pub fit_height: bool,
+    pub outside_click_dismiss: bool,
+}
+
+impl PopupCardSpec {
+    /// Computes the clamped screen-local rectangle for this popup card.
+    #[must_use]
+    pub fn resolved_rect(&self) -> LogicalRect {
+        compute_popup_rect(
+            self.anchor_rect,
+            self.size,
+            self.bar_edge,
+            self.bar_thickness,
+            self.gaps_out,
+            self.monitor_size,
+        )
+    }
+
+    /// Builds Rune [`OverlayOptions`] for this lightweight anchored popup card.
+    #[must_use]
+    pub fn overlay_options(&self) -> OverlayOptions {
+        OverlayOptions {
+            placement: Some(self.resolved_rect().to_overlay_placement()),
+            display: display_target_for_output(self.monitor_global_id),
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            prewarm: false,
+            ..OverlayOptions::default()
+        }
+    }
+}
+
+/// Specification for a full keyboard-navigable anchored panel (Clock, Weather, Elsewhen, Network,
+/// MV7+, Power, Monitor, OmaRGB, Key Visualizer).
+///
+/// Mounted as a fullscreen transparent dismiss backdrop (`OverlayPlacement::FullScreen`,
+/// `OverlayInput::All`) with the anchored panel card positioned at [`Self::card_rect`], 75ms
+/// `KeyPolicy::Exclusive` → `KeyPolicy::OnDemand` focus priming, single-click bar-strip
+/// forwarding, multi-monitor dismiss twins, and `Tab` / `Shift+Tab` same-section panel cycling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyboardPanelSpec {
+    pub owner_id: String,
+    pub namespace: String,
+    pub section: BarSection,
+    pub anchor_rect: LogicalRect,
+    pub card_size: (f32, f32),
+    pub bar_edge: BarEdge,
+    pub bar_thickness: f32,
+    pub gaps_out: f32,
+    pub monitor_size: (f32, f32),
+    pub monitor_global_id: Option<u32>,
+    pub focus_prime_duration: Duration,
+}
+
+impl KeyboardPanelSpec {
+    /// Computes the anchored card's position inside the fullscreen dismiss backdrop.
+    #[must_use]
+    pub fn card_rect(&self) -> LogicalRect {
+        compute_popup_rect(
+            self.anchor_rect,
+            self.card_size,
+            self.bar_edge,
+            self.bar_thickness,
+            self.gaps_out,
+            self.monitor_size,
+        )
+    }
+
+    /// Builds Rune [`OverlayOptions`] for the fullscreen dismiss backdrop starting in
+    /// `KeyPolicy::Exclusive` focus-priming mode.
+    #[must_use]
+    pub fn backdrop_overlay_options(&self) -> OverlayOptions {
+        OverlayOptions {
+            placement: Some(OverlayPlacement::FullScreen),
+            display: display_target_for_output(self.monitor_global_id),
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::Exclusive,
+            input: OverlayInput::All,
+            prewarm: false,
+            ..OverlayOptions::default()
+        }
+    }
+
+    /// Returns the effective [`KeyPolicy`] at `now` given the panel's `opened_at` timestamp.
+    #[must_use]
+    pub fn key_policy_at(&self, opened_at: Instant, now: Instant) -> KeyPolicy {
+        if now.saturating_duration_since(opened_at) < self.focus_prime_duration {
+            KeyPolicy::Exclusive
+        } else {
+            KeyPolicy::OnDemand
+        }
+    }
+}
+
+/// Unified descriptor for an active anchored popout managed by [`PopupCoordinator`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopoutKind {
+    Card(PopupCardSpec),
+    KeyboardPanel(KeyboardPanelSpec),
+}
+
+impl PopoutKind {
+    /// Returns the bar widget/extension ID that owns this popout.
+    #[must_use]
+    pub fn owner_id(&self) -> &str {
+        match self {
+            Self::Card(c) => &c.owner_id,
+            Self::KeyboardPanel(p) => &p.owner_id,
+        }
+    }
+
+    /// Returns the bar section containing the owner widget.
+    #[must_use]
+    pub const fn section(&self) -> BarSection {
+        match self {
+            Self::Card(c) => c.section,
+            Self::KeyboardPanel(p) => p.section,
+        }
+    }
+
+    /// Returns the target `wl_output` global ID, if bound to a specific monitor.
+    #[must_use]
+    pub const fn monitor_global_id(&self) -> Option<u32> {
+        match self {
+            Self::Card(c) => c.monitor_global_id,
+            Self::KeyboardPanel(p) => p.monitor_global_id,
+        }
+    }
+
+    /// Returns the anchored card's resolved monitor-local rectangle.
+    #[must_use]
+    pub fn card_rect(&self) -> LogicalRect {
+        match self {
+            Self::Card(c) => c.resolved_rect(),
+            Self::KeyboardPanel(p) => p.card_rect(),
+        }
+    }
+
+    /// Returns the host bar edge and thickness.
+    #[must_use]
+    pub const fn bar_geometry(&self) -> (BarEdge, f32, (f32, f32)) {
+        match self {
+            Self::Card(c) => (c.bar_edge, c.bar_thickness, c.monitor_size),
+            Self::KeyboardPanel(p) => (p.bar_edge, p.bar_thickness, p.monitor_size),
+        }
+    }
+}
+
+/// Focus-priming lifecycle for an active [`KeyboardPanelSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusPrimePhase {
+    /// Within the 75ms exclusive focus-priming window.
+    PrimingExclusive { until: Instant },
+    /// Priming complete; panel operates with `KeyPolicy::OnDemand`.
+    OnDemand,
+    /// Not a keyboard panel (no focus priming required).
+    NotApplicable,
+}
+
+/// State tracked for the single active popup/panel in [`PopupCoordinator`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePopout {
+    pub kind: PopoutKind,
+    pub opened_at: Instant,
+    pub focus_phase: FocusPrimePhase,
+}
+
+impl ActivePopout {
+    /// Returns the active [`KeyPolicy`] for this popout.
+    #[must_use]
+    pub const fn active_key_policy(&self) -> KeyPolicy {
+        match self.focus_phase {
+            FocusPrimePhase::PrimingExclusive { .. } => KeyPolicy::Exclusive,
+            FocusPrimePhase::OnDemand => KeyPolicy::OnDemand,
+            FocusPrimePhase::NotApplicable => KeyPolicy::OnDemand,
+        }
+    }
+}
+
+/// Transition returned by [`PopupCoordinator::request_popout`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopoutTransition {
+    /// Opened a new popout when none was previously active.
+    Opened { active: ActivePopout },
+    /// Closed a previous popout (owned by `previous_owner`) and opened the new one.
+    Replaced {
+        previous_owner: String,
+        active: ActivePopout,
+    },
+    /// Request targeted the currently active owner with `toggle = true`, closing it.
+    ToggledOff { previous_owner: String },
+}
+
+/// Hit-testable bar widget target registered via `El::on_layout` for single-click bar switching
+/// and `Tab` / `Shift+Tab` panel cycling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarHitTarget {
+    pub owner_id: String,
+    pub section: BarSection,
+    /// Ordering index within `section` (left-to-right or top-to-bottom).
+    pub order: usize,
+    pub rect: LogicalRect,
+    pub monitor_global_id: Option<u32>,
+    /// Whether this bar widget opens a panel that participates in `Tab` / `Shift+Tab` cycling.
+    pub has_panel: bool,
+}
+
+/// Result of clicking on a [`KeyboardPanelSpec`] fullscreen backdrop.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackdropClickOutcome {
+    /// Click landed inside the anchored panel card itself (do not dismiss).
+    InsideCard,
+    /// Click landed on another bar widget inside the bar strip; dismiss current panel and forward
+    /// the click to `target_owner_id` in a single click.
+    ForwardToBarWidget {
+        target_owner_id: String,
+        target_rect: LogicalRect,
+        point: (f32, f32),
+    },
+    /// Click landed outside the card (either desktop backdrop, empty bar strip, or same owner).
+    Dismiss,
+}
+
+/// Coordinates single-active-popup state, `active_popout_owner` tracking, 75ms focus priming,
+/// single-click bar-strip forwarding, secondary-monitor dismiss helpers, and `Tab` / `Shift+Tab`
+/// same-section panel cycling.
+#[derive(Clone, Debug, Default)]
+pub struct PopupCoordinator {
+    active: Option<ActivePopout>,
+    bar_targets: Vec<BarHitTarget>,
+}
+
+impl PopupCoordinator {
+    /// Creates an empty [`PopupCoordinator`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the currently active popout, if any.
+    #[must_use]
+    pub const fn active(&self) -> Option<&ActivePopout> {
+        self.active.as_ref()
+    }
+
+    /// Returns the ID of the bar widget currently owning an open popup/panel (used by the bar to
+    /// draw the `2px` accent indicator under that widget).
+    #[must_use]
+    pub fn active_popout_owner(&self) -> Option<&str> {
+        self.active.as_ref().map(|a| a.kind.owner_id())
+    }
+
+    /// Requests opening (or toggling) a popup or keyboard panel.
+    ///
+    /// Enforces the single-active-popup invariant: opening a popout for a new owner always
+    /// replaces/closes the previously active popup/panel.
+    pub fn request_popout(
+        &mut self,
+        kind: PopoutKind,
+        toggle_if_same: bool,
+        now: Instant,
+    ) -> PopoutTransition {
+        let next_owner = kind.owner_id().to_owned();
+        if let Some(prev) = self.active.take() {
+            let prev_owner = prev.kind.owner_id().to_owned();
+            if toggle_if_same && prev_owner == next_owner {
+                return PopoutTransition::ToggledOff {
+                    previous_owner: prev_owner,
+                };
+            }
+            let active = build_active_popout(kind, now);
+            self.active = Some(active.clone());
+            return PopoutTransition::Replaced {
+                previous_owner: prev_owner,
+                active,
+            };
+        }
+
+        let active = build_active_popout(kind, now);
+        self.active = Some(active.clone());
+        PopoutTransition::Opened { active }
+    }
+
+    /// Convenience helper matching `request_popout(owner_id, anchor_rect, monitor_global_id)`
+    /// for quick popup cards using default bar thickness (`26px`) and gaps (`8px`).
+    ///
+    /// Automatically inherits [`BarSection`] from any matching registered [`BarHitTarget`].
+    pub fn request_anchored_card(
+        &mut self,
+        owner_id: impl Into<String>,
+        anchor_rect: LogicalRect,
+        size: (f32, f32),
+        monitor_size: (f32, f32),
+        monitor_global_id: Option<u32>,
+        now: Instant,
+    ) -> PopoutTransition {
+        let owner = owner_id.into();
+        let section = self
+            .bar_targets
+            .iter()
+            .find(|t| t.owner_id == owner && t.monitor_global_id == monitor_global_id)
+            .map_or(BarSection::Right, |t| t.section);
+        let spec = PopupCardSpec {
+            namespace: format!("runeshell-popup-{owner}"),
+            owner_id: owner,
+            section,
+            anchor_rect,
+            size,
+            max_height: None,
+            bar_edge: BarEdge::Top,
+            bar_thickness: 26.0,
+            gaps_out: 8.0,
+            monitor_size,
+            monitor_global_id,
+            fit_height: true,
+            outside_click_dismiss: true,
+        };
+        self.request_popout(PopoutKind::Card(spec), true, now)
+    }
+
+    /// Dismisses the currently active popout, returning it if one was open.
+    pub fn dismiss(&mut self) -> Option<ActivePopout> {
+        self.active.take()
+    }
+
+    /// Dismisses the active popout only if it is owned by `owner_id`.
+    pub fn dismiss_if_owner(&mut self, owner_id: &str) -> bool {
+        if self.active_popout_owner() == Some(owner_id) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismisses the active popout if it is anchored on `monitor_global_id` (e.g. when that
+    /// Wayland output is unplugged).
+    pub fn dismiss_for_monitor(&mut self, monitor_global_id: u32) -> Option<ActivePopout> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.kind.monitor_global_id() == Some(monitor_global_id))
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
+    /// Advances the 75ms `KeyPolicy::Exclusive` → `KeyPolicy::OnDemand` focus-priming state
+    /// machine to `now`. Returns `true` on the exact transition from `PrimingExclusive` to
+    /// `OnDemand`.
+    pub fn advance_focus_prime(&mut self, now: Instant) -> bool {
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        if let FocusPrimePhase::PrimingExclusive { until } = active.focus_phase
+            && now >= until
+        {
+            active.focus_phase = FocusPrimePhase::OnDemand;
+            return true;
+        }
+        false
+    }
+
+    /// Registers or updates a hit-testable bar widget target for single-click bar switching and
+    /// same-section panel cycling.
+    pub fn register_bar_target(&mut self, target: BarHitTarget) {
+        if let Some(existing) = self.bar_targets.iter_mut().find(|t| {
+            t.owner_id == target.owner_id && t.monitor_global_id == target.monitor_global_id
+        }) {
+            *existing = target;
+        } else {
+            self.bar_targets.push(target);
+        }
+    }
+
+    /// Removes all registered bar hit targets associated with `monitor_global_id`.
+    pub fn clear_bar_targets_for_monitor(&mut self, monitor_global_id: Option<u32>) {
+        self.bar_targets
+            .retain(|t| t.monitor_global_id != monitor_global_id);
+    }
+
+    /// Resolves a click at `(x, y)` on the active panel's fullscreen dismiss backdrop:
+    /// - Inside the panel card → [`BackdropClickOutcome::InsideCard`]
+    /// - Inside the bar strip over a different bar widget → [`BackdropClickOutcome::ForwardToBarWidget`]
+    /// - Anywhere else (desktop, empty bar strip, or same owner) → [`BackdropClickOutcome::Dismiss`]
+    #[must_use]
+    pub fn handle_backdrop_click(&self, x: f32, y: f32) -> BackdropClickOutcome {
+        let Some(active) = &self.active else {
+            return BackdropClickOutcome::Dismiss;
+        };
+        if active.kind.card_rect().contains(x, y) {
+            return BackdropClickOutcome::InsideCard;
+        }
+
+        let (bar_edge, bar_thickness, monitor_size) = active.kind.bar_geometry();
+        if is_point_in_bar_strip(x, y, bar_edge, bar_thickness, monitor_size) {
+            let monitor = active.kind.monitor_global_id();
+            let current_owner = active.kind.owner_id();
+            if let Some(hit) = self
+                .bar_targets
+                .iter()
+                .find(|t| t.monitor_global_id == monitor && t.rect.contains(x, y))
+            {
+                if hit.owner_id == current_owner {
+                    return BackdropClickOutcome::Dismiss;
+                }
+                return BackdropClickOutcome::ForwardToBarWidget {
+                    target_owner_id: hit.owner_id.clone(),
+                    target_rect: hit.rect,
+                    point: (x, y),
+                };
+            }
+        }
+
+        BackdropClickOutcome::Dismiss
+    }
+
+    /// Cycles to the next (`forward = true`, `Tab`) or previous (`forward = false`, `Shift+Tab`)
+    /// panel-capable widget in the same [`BarSection`] on the active panel's monitor.
+    #[must_use]
+    pub fn cycle_same_section_panel(&self, forward: bool) -> Option<&BarHitTarget> {
+        let active = self.active.as_ref()?;
+        let section = active.kind.section();
+        let monitor = active.kind.monitor_global_id();
+        let current_owner = active.kind.owner_id();
+
+        let mut peers: Vec<&BarHitTarget> = self
+            .bar_targets
+            .iter()
+            .filter(|t| t.has_panel && t.section == section && t.monitor_global_id == monitor)
+            .collect();
+        if peers.len() < 2 {
+            return None;
+        }
+        peers.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.owner_id.cmp(&b.owner_id))
+        });
+
+        let idx = peers.iter().position(|t| t.owner_id == current_owner)?;
+        let next_idx = if forward {
+            (idx + 1) % peers.len()
+        } else {
+            (idx + peers.len() - 1) % peers.len()
+        };
+        peers.get(next_idx).copied()
+    }
+
+    /// Returns all connected secondary outputs (excluding the active panel's monitor) that should
+    /// mount transparent fullscreen outside-click dismiss overlays while a keyboard panel is open.
+    ///
+    /// Returns an empty list if no popout is active or if the active popout does not specify a
+    /// concrete `monitor_global_id` (avoiding covering the active panel's own monitor).
+    #[must_use]
+    pub fn secondary_dismiss_monitors<'a>(
+        &self,
+        outputs: &'a BTreeMap<u32, OutputInfo>,
+    ) -> Vec<&'a OutputInfo> {
+        let Some(active) = &self.active else {
+            return Vec::new();
+        };
+        let Some(active_gid) = active.kind.monitor_global_id() else {
+            return Vec::new();
+        };
+        outputs
+            .values()
+            .filter(|out| out.global_name != active_gid)
+            .collect()
+    }
+}
+
+fn build_active_popout(kind: PopoutKind, now: Instant) -> ActivePopout {
+    let focus_phase = match &kind {
+        PopoutKind::KeyboardPanel(panel) => {
+            if panel.focus_prime_duration.is_zero() {
+                FocusPrimePhase::OnDemand
+            } else {
+                FocusPrimePhase::PrimingExclusive {
+                    until: now + panel.focus_prime_duration,
+                }
+            }
+        }
+        PopoutKind::Card(_) => FocusPrimePhase::NotApplicable,
+    };
+    ActivePopout {
+        kind,
+        opened_at: now,
+        focus_phase,
+    }
+}
+
+/// Returns `true` if monitor-local point `(x, y)` lies inside the bar's screen-edge strip.
+#[must_use]
+pub fn is_point_in_bar_strip(
+    x: f32,
+    y: f32,
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    monitor_size: (f32, f32),
+) -> bool {
+    let t = bar_thickness.max(0.0);
+    match bar_edge {
+        BarEdge::Top => y >= 0.0 && y < t,
+        BarEdge::Bottom => y >= (monitor_size.1 - t) && y <= monitor_size.1,
+        BarEdge::Left => x >= 0.0 && x < t,
+        BarEdge::Right => x >= (monitor_size.0 - t) && x <= monitor_size.0,
+    }
+}
+
+/// Secondary-monitor transparent fullscreen backdrop overlay used to dismiss an active
+/// [`KeyboardPanelSpec`] when the user clicks on another monitor.
+pub struct DismissBackdropHandle {
+    handles: Vec<OverlayHandle<DismissBackdropState>>,
+}
+
+struct DismissBackdropState {
+    on_dismiss: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn render_dismiss_backdrop(
+    _state: &DismissBackdropState,
+    _cx: &mut Cx<DismissBackdropState>,
+) -> El {
+    el().key("secondary-dismiss-backdrop")
+        .w_full()
+        .h_full()
+        .on_press(|state: &mut DismissBackdropState| {
+            (state.on_dismiss)();
+        })
+}
+
+impl DismissBackdropHandle {
+    /// Mounts transparent fullscreen dismiss overlays on every secondary monitor in `monitors`.
+    #[must_use]
+    pub fn mount_for_monitors(
+        app: &AppHandle<()>,
+        monitors: &[&OutputInfo],
+        on_dismiss: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(on_dismiss);
+        let mut handles = Vec::with_capacity(monitors.len());
+        for mon in monitors {
+            let gid = mon.global_name;
+            let size = mon.logical_size();
+            let cb = Arc::clone(&callback);
+            let handle = app.overlay(move || {
+                let options = OverlayOptions {
+                    placement: Some(OverlayPlacement::FullScreen),
+                    display: DisplayTarget::Native(NativeDisplayId::Wayland(gid)),
+                    level: OverlayLevel::AboveStatus,
+                    keys: KeyPolicy::None,
+                    input: OverlayInput::All,
+                    prewarm: false,
+                    ..OverlayOptions::default()
+                };
+                let spec = OverlaySpec::new("runeshell-dismiss", size, render_dismiss_backdrop)
+                    .options(options);
+                (spec, DismissBackdropState { on_dismiss: cb })
+            });
+            handle.show();
+            handles.push(handle);
+        }
+        Self { handles }
+    }
+
+    /// Closes all mounted secondary-monitor dismiss backdrops.
+    pub fn close_all(mut self) {
+        for handle in self.handles.drain(..) {
+            handle.close();
+        }
+    }
+}
+
+impl Drop for DismissBackdropHandle {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            handle.close();
+        }
+    }
+}
+
+// ============================================================================
+// Fullscreen HUD Overlay Host (Dynamic OverlayInput Switching)
+// ============================================================================
+
+/// Specification for a fullscreen HUD overlay (such as `key-visualizer`) that can switch its
+/// [`OverlayInput`] dynamically between `None` (click-through), `Regions` (interactive drag
+/// handles via `El::hit()`), and `All`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudOverlaySpec {
+    pub id: String,
+    pub namespace: &'static str,
+    pub monitor_global_id: Option<u32>,
+    pub monitor_size: (f32, f32),
+    pub initial_input: OverlayInput,
+    pub level: OverlayLevel,
+}
+
+impl HudOverlaySpec {
+    /// Builds Rune [`OverlayOptions`] for this fullscreen HUD overlay.
+    #[must_use]
+    pub fn overlay_options(&self) -> OverlayOptions {
+        OverlayOptions {
+            placement: Some(OverlayPlacement::FullScreen),
+            display: display_target_for_output(self.monitor_global_id),
+            level: self.level,
+            keys: KeyPolicy::None,
+            input: self.initial_input,
+            prewarm: false,
+            ..OverlayOptions::default()
+        }
+    }
+}
+
+/// Handle for a mounted fullscreen HUD overlay supporting live `OverlayInput` transitions.
+pub struct HudOverlayHandle<T: 'static> {
+    spec: HudOverlaySpec,
+    handle: OverlayHandle<T>,
+    current_input: Mutex<OverlayInput>,
+}
+
+impl<T: Send + 'static> HudOverlayHandle<T> {
+    /// Mounts a fullscreen HUD overlay on `app` with `render` and `initial_state`.
+    #[must_use]
+    pub fn mount(
+        app: &AppHandle<()>,
+        spec: HudOverlaySpec,
+        render: fn(&T, &mut Cx<T>) -> El,
+        initial_state: T,
+    ) -> Self {
+        let initial_input = spec.initial_input;
+        let options = spec.overlay_options();
+        let ns = spec.namespace;
+        let size = spec.monitor_size;
+        let handle = app.overlay(move || {
+            let configured = OverlaySpec::new(ns, size, render).options(options);
+            (configured, initial_state)
+        });
+        Self {
+            spec,
+            handle,
+            current_input: Mutex::new(initial_input),
+        }
+    }
+
+    /// Returns the overlay's stable identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.spec.id
+    }
+
+    /// Returns the most recently applied [`OverlayInput`] mode.
+    #[must_use]
+    pub fn input_mode(&self) -> OverlayInput {
+        *self
+            .current_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Dynamically switches this HUD overlay between `OverlayInput::None`,
+    /// `OverlayInput::Regions`, and `OverlayInput::All`.
+    pub fn set_input(&self, input: OverlayInput) {
+        let changed = {
+            let mut guard = self
+                .current_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard != input {
+                *guard = input;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.handle.set_input(input);
+        }
+    }
+
+    /// Reveals the HUD overlay.
+    pub fn show(&self) {
+        self.handle.show();
+    }
+
+    /// Hides the HUD overlay.
+    pub fn hide(&self) {
+        self.handle.hide();
+    }
+
+    /// Updates the HUD overlay state on Rune's UI thread.
+    pub fn update(&self, f: impl FnOnce(&mut T, &mut rune::Tx) + Send + 'static) {
+        self.handle.update(f);
+    }
+
+    /// Closes and unmounts the HUD overlay.
+    pub fn close(self) {
+        self.handle.close();
+    }
+}
+
+/// Helper building a fullscreen [`KeyboardPanelSpec`] backdrop element that places `card` at
+/// `card_rect` via `El::absolute` and forwards outside/bar-strip clicks to `on_backdrop_click`.
+#[must_use]
+pub fn keyboard_panel_backdrop<S: 'static>(
+    key: &str,
+    card_rect: LogicalRect,
+    card: El,
+    on_backdrop_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let backdrop = el()
+        .key(format!("{key}-scrim"))
+        .w_full()
+        .h_full()
+        .on_press(on_backdrop_press);
+
+    let positioned_card = col()
+        .key(format!("{key}-card-anchor"))
+        .absolute(card_rect.x, card_rect.y)
+        .w(card_rect.width)
+        .child(card);
+
+    el().key(key)
+        .w_full()
+        .h_full()
+        .child(backdrop)
+        .child(positioned_card)
+}

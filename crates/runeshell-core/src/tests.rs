@@ -1,6 +1,27 @@
-use rune::{Align, OverlayPlacement, ScreenEdge};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
-use crate::surface::{ShellPrefs, SurfacePlacement};
+use rune::{
+    Align, DisplayTarget, KeyPolicy, NativeDisplayId, OverlayInput, OverlayLevel, OverlayPlacement,
+    ScreenEdge,
+};
+use wayland_client::protocol::wl_output;
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
+
+use crate::cutout::{DisplayCutouts, NotchSpec};
+use crate::exclusive_zone::{
+    ExclusiveZoneManager, OutputInfo, compute_output_logical_size, is_rotated_90_or_270,
+    strut_layer_geometry,
+};
+use crate::host::{effective_bar_input, is_bar_off_at, merge_configure_size, set_bar_off_at};
+use crate::overlay_host::{
+    BackdropClickOutcome, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, FocusPrimePhase,
+    HudOverlaySpec, KeyboardPanelSpec, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
+    PopupCoordinator, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX, TOOLTIP_WARM_WINDOW,
+    TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase, TooltipRequest,
+    TooltipStateMachine, compute_popup_rect, compute_tooltip_rect, display_target_for_output,
+};
+use crate::surface::{BarEdge, ShellPrefs, SurfacePlacement};
 
 #[test]
 fn resolves_bar_placement_for_docked_and_floating_modes() {
@@ -110,6 +131,40 @@ fn computes_exclusive_zone_only_for_bars() {
         Some((ScreenEdge::Top, 46))
     );
 
+    let left_bar = SurfacePlacement::BarEdge {
+        edge: BarEdge::Left,
+        thickness: 28.0,
+        floating_margin_x: 6.0,
+        floating_margin_y: 12.0,
+    };
+    assert_eq!(
+        left_bar.exclusive_zone_edge(&ShellPrefs {
+            floating_bar: false,
+        }),
+        Some((BarEdge::Left, 28))
+    );
+    assert_eq!(
+        left_bar.exclusive_zone_edge(&ShellPrefs { floating_bar: true }),
+        Some((BarEdge::Left, 34))
+    );
+    let (v_size, v_place) = left_bar.resolve_with_size(
+        (1920.0, 1080.0),
+        &ShellPrefs {
+            floating_bar: false,
+        },
+        false,
+    );
+    assert_eq!(v_size, (28.0, 1080.0));
+    assert_eq!(
+        v_place,
+        OverlayPlacement::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 28.0,
+            height: 1080.0,
+        }
+    );
+
     let drawer = SurfacePlacement::Edge {
         edge: ScreenEdge::Top,
         margin: 50.0,
@@ -128,5 +183,710 @@ fn computes_exclusive_zone_only_for_bars() {
             floating_bar: false,
         }),
         None
+    );
+}
+
+#[test]
+fn exclusive_zone_strut_geometry_supports_all_four_edges_and_hidden_mode() {
+    let top = strut_layer_geometry(BarEdge::Top, 26, false);
+    assert_eq!(top.anchor, Anchor::Top | Anchor::Left | Anchor::Right);
+    assert_eq!(top.size, (0, 26));
+    assert_eq!(top.exclusive_zone, 26);
+
+    let bottom = strut_layer_geometry(BarEdge::Bottom, 26, false);
+    assert_eq!(bottom.anchor, Anchor::Bottom | Anchor::Left | Anchor::Right);
+    assert_eq!(bottom.size, (0, 26));
+    assert_eq!(bottom.exclusive_zone, 26);
+
+    let left = strut_layer_geometry(BarEdge::Left, 28, false);
+    assert_eq!(left.anchor, Anchor::Left | Anchor::Top | Anchor::Bottom);
+    assert_eq!(left.size, (28, 0));
+    assert_eq!(left.exclusive_zone, 28);
+
+    let right = strut_layer_geometry(BarEdge::Right, 28, false);
+    assert_eq!(right.anchor, Anchor::Right | Anchor::Top | Anchor::Bottom);
+    assert_eq!(right.size, (28, 0));
+    assert_eq!(right.exclusive_zone, 28);
+
+    // `bar-off` forces exclusive_zone = 0 while preserving anchor geometry.
+    let hidden_top = strut_layer_geometry(BarEdge::Top, 26, true);
+    assert_eq!(
+        hidden_top.anchor,
+        Anchor::Top | Anchor::Left | Anchor::Right
+    );
+    assert_eq!(hidden_top.exclusive_zone, 0);
+
+    let mgr = ExclusiveZoneManager::noop();
+    assert!(!mgr.is_hidden());
+    mgr.set_hidden(true);
+    assert!(mgr.is_hidden());
+    assert!(mgr.outputs().is_empty());
+}
+
+#[test]
+fn output_logical_size_accounts_for_scale_and_rotation() {
+    assert_eq!(
+        compute_output_logical_size(2560, 1440, 1, false),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(
+        compute_output_logical_size(3840, 2160, 2, false),
+        (1920.0, 1080.0)
+    );
+    assert_eq!(
+        compute_output_logical_size(2560, 1440, 2, true),
+        (720.0, 1280.0)
+    );
+    assert!(!is_rotated_90_or_270(wl_output::Transform::Normal));
+    assert!(!is_rotated_90_or_270(wl_output::Transform::_180));
+    assert!(is_rotated_90_or_270(wl_output::Transform::_90));
+    assert!(is_rotated_90_or_270(wl_output::Transform::_270));
+    assert!(is_rotated_90_or_270(wl_output::Transform::Flipped90));
+    assert!(is_rotated_90_or_270(wl_output::Transform::Flipped270));
+}
+
+#[test]
+fn bar_off_toggle_file_and_fullscreen_passthrough_behave_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let toggle = dir.path().join("omarchy/toggles/bar-off");
+    assert!(!is_bar_off_at(&toggle));
+
+    set_bar_off_at(&toggle, true).expect("create bar-off");
+    assert!(is_bar_off_at(&toggle));
+
+    set_bar_off_at(&toggle, false).expect("remove bar-off");
+    assert!(!is_bar_off_at(&toggle));
+
+    // Fullscreen passthrough disables bar pointer input unless a bar drag is in progress.
+    assert_eq!(
+        effective_bar_input(OverlayInput::All, false, false),
+        OverlayInput::All
+    );
+    assert_eq!(
+        effective_bar_input(OverlayInput::All, true, false),
+        OverlayInput::None
+    );
+    assert_eq!(
+        effective_bar_input(OverlayInput::All, true, true),
+        OverlayInput::All
+    );
+}
+
+#[test]
+fn parses_display_cutouts_json_formats_and_computes_notch_behavior() {
+    let map_json = r#"{
+        "eDP-1": { "height": 37, "width": 204, "edge": "top" },
+        "DP-2": { "notch_height": 32, "notch_floor": 34 }
+    }"#;
+    let cutouts = DisplayCutouts::from_json(map_json).expect("parse map cutouts");
+    assert_eq!(cutouts.len(), 2);
+    assert_eq!(
+        cutouts.effective_bar_size("eDP-1", BarEdge::Top, 26.0),
+        37.0
+    );
+    assert_eq!(
+        cutouts.effective_bar_size("eDP-1", BarEdge::Top, 42.0),
+        42.0
+    );
+    assert_eq!(
+        cutouts.effective_bar_size("eDP-1", BarEdge::Bottom, 26.0),
+        26.0
+    );
+    assert_eq!(cutouts.effective_bar_size("DP-2", BarEdge::Top, 26.0), 34.0);
+    assert!(cutouts.center_beside_right("eDP-1", BarEdge::Top, 26.0));
+    assert!(!cutouts.center_beside_right("eDP-1", BarEdge::Bottom, 26.0));
+    assert!(!cutouts.center_beside_right("HDMI-A-1", BarEdge::Top, 26.0));
+
+    let wrapped_json = r#"{
+        "cutouts": [
+            { "connector": "eDP-1", "height": 38, "width": 180 },
+            { "connector": "*", "height": 30 }
+        ]
+    }"#;
+    let wrapped = DisplayCutouts::from_json(wrapped_json).expect("parse wrapped cutouts");
+    assert_eq!(
+        wrapped.effective_bar_size("eDP-1", BarEdge::Top, 26.0),
+        38.0
+    );
+    // Wildcard fallback applies to unlisted connectors.
+    assert_eq!(wrapped.effective_bar_size("DP-9", BarEdge::Top, 26.0), 30.0);
+    assert!(wrapped.center_beside_right("DP-9", BarEdge::Top, 26.0));
+
+    let shorthand = DisplayCutouts::from_json(r#"{ "eDP-1": 36 }"#).expect("shorthand");
+    assert_eq!(
+        shorthand.get("eDP-1"),
+        Some(&NotchSpec {
+            connector: "eDP-1".to_owned(),
+            height: 36.0,
+            width: 0.0,
+            edge: BarEdge::Top,
+            notch_floor: None,
+        })
+    );
+
+    assert!(DisplayCutouts::from_json("not json").is_err());
+    assert!(DisplayCutouts::from_json("42").is_err());
+}
+
+fn sample_tooltip(owner: &str, text: &str, x: f32) -> TooltipRequest {
+    TooltipRequest {
+        owner_id: owner.to_owned(),
+        text: text.to_owned(),
+        anchor_rect: LogicalRect {
+            x,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        bar_edge: BarEdge::Top,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id: Some(7),
+    }
+}
+
+#[test]
+fn tooltip_state_machine_enforces_400ms_delay_0ms_warm_handoff_cooldown_and_100ms_watchdog() {
+    let t0 = Instant::now();
+    let mut sm = TooltipStateMachine::new();
+    assert_eq!(sm.phase(), &TooltipPhase::Idle);
+
+    // Initial hover schedules a 400ms reveal.
+    let req_a = sample_tooltip("weather", "19°C Clear", 600.0);
+    let cmd = sm.on_hover_enter(req_a.clone(), t0);
+    assert_eq!(
+        cmd,
+        TooltipCommand::ScheduleTick(t0 + TOOLTIP_INITIAL_DELAY)
+    );
+    assert!(!sm.is_visible());
+
+    // At 399ms, still pending.
+    assert_eq!(
+        sm.tick(t0 + Duration::from_millis(399)),
+        TooltipCommand::Noop
+    );
+    assert!(!sm.is_visible());
+
+    // At 400ms, tooltip reveals.
+    let t_show = t0 + TOOLTIP_INITIAL_DELAY;
+    assert_eq!(sm.tick(t_show), TooltipCommand::Show(req_a));
+    assert!(sm.is_visible());
+
+    // Hovering a neighbor widget directly while visible shows immediately (0ms warm handoff).
+    let req_b = sample_tooltip("clock", "Toggle clock format", 720.0);
+    let t_handoff = t_show + Duration::from_millis(20);
+    assert_eq!(
+        sm.on_hover_enter(req_b.clone(), t_handoff),
+        TooltipCommand::Show(req_b)
+    );
+
+    // Watchdog heartbeat keeps the tooltip alive.
+    let t_hb = t_handoff + Duration::from_millis(60);
+    sm.on_hover_heartbeat("clock", t_hb);
+    assert_eq!(
+        sm.watchdog_tick(t_hb + Duration::from_millis(50), true),
+        TooltipCommand::Noop
+    );
+    assert!(sm.is_visible());
+
+    // Missing heartbeat past 100ms stale watchdog auto-hides into warm cooldown.
+    let t_stale = t_hb + TOOLTIP_WATCHDOG_INTERVAL;
+    assert_eq!(sm.watchdog_tick(t_stale, true), TooltipCommand::Hide);
+    assert!(!sm.is_visible());
+    assert!(sm.is_warm(t_stale + Duration::from_millis(200)));
+
+    // Re-entering within the 400ms warm cooldown shows at 0ms.
+    let req_c = sample_tooltip("elsewhen", "World Clock", 820.0);
+    let t_reenter = t_stale + Duration::from_millis(350);
+    assert_eq!(
+        sm.on_hover_enter(req_c.clone(), t_reenter),
+        TooltipCommand::Show(req_c)
+    );
+
+    // Leaving starts a fresh 400ms cooldown; at the exact boundary (`t == warm_until`) it expires
+    // back to Idle with zero spin, and hovering again requires the full 400ms delay.
+    let t_leave = t_reenter + Duration::from_millis(10);
+    assert_eq!(sm.on_hover_leave("elsewhen", t_leave), TooltipCommand::Hide);
+    let t_boundary = t_leave + TOOLTIP_WARM_WINDOW;
+    assert!(sm.is_warm(t_boundary - Duration::from_millis(1)));
+    assert!(!sm.is_warm(t_boundary));
+    assert_eq!(sm.tick(t_boundary), TooltipCommand::Noop);
+    assert_eq!(sm.phase(), &TooltipPhase::Idle);
+
+    let req_d = sample_tooltip("network", "Ethernet Connected", 1400.0);
+    assert_eq!(
+        sm.on_hover_enter(req_d, t_boundary),
+        TooltipCommand::ScheduleTick(t_boundary + TOOLTIP_INITIAL_DELAY)
+    );
+
+    // Verify headless TooltipManager wrapper works cleanly.
+    let mgr = TooltipManager::headless();
+    assert_eq!(
+        mgr.hover_enter(sample_tooltip("power", "92%", 1500.0), t_boundary),
+        TooltipCommand::ScheduleTick(t_boundary + TOOLTIP_INITIAL_DELAY)
+    );
+    assert!(matches!(
+        mgr.tick(t_boundary + TOOLTIP_INITIAL_DELAY),
+        TooltipCommand::Show(_)
+    ));
+    assert_eq!(
+        mgr.dismiss(t_boundary + Duration::from_millis(500), false),
+        TooltipCommand::Hide
+    );
+}
+
+#[test]
+fn tooltip_rect_offsets_6px_and_clamps_to_monitor_bounds() {
+    let rect = compute_tooltip_rect(
+        LogicalRect {
+            x: 950.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        (120.0, 30.0),
+        BarEdge::Top,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(rect.y, 32.0); // 26 + 6
+    assert_eq!(rect.x, 904.0); // round(950 + 13.5 - 60)
+
+    // Left-edge clamping when widget sits near x = 0.
+    let clamped_left = compute_tooltip_rect(
+        LogicalRect {
+            x: 4.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        (140.0, 30.0),
+        BarEdge::Top,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(clamped_left.x, 6.0);
+
+    // Bottom bar places tooltip 6px above the bar.
+    let bottom = compute_tooltip_rect(
+        LogicalRect {
+            x: 500.0,
+            y: 1054.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        (100.0, 30.0),
+        BarEdge::Bottom,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(bottom.y, 1018.0); // 1054 - 6 - 30
+}
+
+#[test]
+fn popup_coordinator_enforces_single_active_popup_anchor_clamping_focus_priming_and_cycling() {
+    let t0 = Instant::now();
+    let mut coord = PopupCoordinator::new();
+
+    // Register hit-tested bar widgets in the `Right` section.
+    coord.register_bar_target(BarHitTarget {
+        owner_id: "media".to_owned(),
+        section: BarSection::Right,
+        order: 0,
+        rect: LogicalRect {
+            x: 1500.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        monitor_global_id: Some(10),
+        has_panel: true,
+    });
+    coord.register_bar_target(BarHitTarget {
+        owner_id: "network".to_owned(),
+        section: BarSection::Right,
+        order: 1,
+        rect: LogicalRect {
+            x: 1625.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        monitor_global_id: Some(10),
+        has_panel: true,
+    });
+    coord.register_bar_target(BarHitTarget {
+        owner_id: "power".to_owned(),
+        section: BarSection::Right,
+        order: 2,
+        rect: LogicalRect {
+            x: 1860.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        monitor_global_id: Some(10),
+        has_panel: true,
+    });
+
+    // Open a KeyboardPanel anchored near the far-right edge -> clamps within monitor - gaps_out.
+    let power_panel = KeyboardPanelSpec {
+        owner_id: "power".to_owned(),
+        namespace: "runeshell-panel-power".to_owned(),
+        section: BarSection::Right,
+        anchor_rect: LogicalRect {
+            x: 1860.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        card_size: (380.0, 320.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 10.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id: Some(10),
+        focus_prime_duration: FOCUS_PRIME_DURATION,
+    };
+    let card_rect = power_panel.card_rect();
+    assert_eq!(card_rect.x, 1920.0 - 380.0 - 10.0); // 1530.0
+    assert_eq!(card_rect.y, 36.0); // 26 + 10
+
+    let opened = coord.request_popout(PopoutKind::KeyboardPanel(power_panel), true, t0);
+    assert!(matches!(opened, PopoutTransition::Opened { .. }));
+    assert_eq!(coord.active_popout_owner(), Some("power"));
+
+    // Focus priming starts Exclusive for 75ms, then transitions to OnDemand.
+    assert_eq!(
+        coord.active().expect("active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+    assert!(!coord.advance_focus_prime(t0 + Duration::from_millis(74)));
+    assert!(coord.advance_focus_prime(t0 + FOCUS_PRIME_DURATION));
+    assert_eq!(
+        coord.active().expect("active").focus_phase,
+        FocusPrimePhase::OnDemand
+    );
+    assert_eq!(
+        coord.active().expect("active").active_key_policy(),
+        KeyPolicy::OnDemand
+    );
+
+    // Single-click backdrop routing: inside card vs another bar widget vs outside.
+    assert_eq!(
+        coord.handle_backdrop_click(1600.0, 100.0),
+        BackdropClickOutcome::InsideCard
+    );
+    assert_eq!(
+        coord.handle_backdrop_click(1635.0, 12.0),
+        BackdropClickOutcome::ForwardToBarWidget {
+            target_owner_id: "network".to_owned(),
+            target_rect: LogicalRect {
+                x: 1625.0,
+                y: 0.0,
+                width: 27.0,
+                height: 26.0,
+            },
+            point: (1635.0, 12.0),
+        }
+    );
+    // Clicking the active owner's own bar button dismisses (toggles off).
+    assert_eq!(
+        coord.handle_backdrop_click(1870.0, 12.0),
+        BackdropClickOutcome::Dismiss
+    );
+    // Clicking empty desktop dismisses.
+    assert_eq!(
+        coord.handle_backdrop_click(400.0, 400.0),
+        BackdropClickOutcome::Dismiss
+    );
+
+    // Tab / Shift+Tab cycles panels within `BarSection::Right`.
+    assert_eq!(
+        coord
+            .cycle_same_section_panel(true)
+            .map(|t| t.owner_id.as_str()),
+        Some("media")
+    );
+    assert_eq!(
+        coord
+            .cycle_same_section_panel(false)
+            .map(|t| t.owner_id.as_str()),
+        Some("network")
+    );
+
+    // Multi-monitor dismiss helper excludes monitor 10 and selects all secondary outputs.
+    let mut outputs = BTreeMap::new();
+    outputs.insert(
+        10,
+        OutputInfo {
+            global_name: 10,
+            connector_name: "DP-1".to_owned(),
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale: 1.0,
+        },
+    );
+    outputs.insert(
+        11,
+        OutputInfo {
+            global_name: 11,
+            connector_name: "HDMI-A-1".to_owned(),
+            logical_width: 2560.0,
+            logical_height: 1440.0,
+            scale: 1.0,
+        },
+    );
+    let secondary = coord.secondary_dismiss_monitors(&outputs);
+    assert_eq!(secondary.len(), 1);
+    assert_eq!(secondary[0].global_name, 11);
+
+    // Opening another popup replaces the active one (single-active-popup invariant).
+    let media_card = PopupCardSpec {
+        owner_id: "media".to_owned(),
+        namespace: "runeshell-popup-media".to_owned(),
+        section: BarSection::Right,
+        anchor_rect: LogicalRect {
+            x: 1500.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        size: (320.0, 220.0),
+        max_height: Some(420.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 8.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id: Some(10),
+        fit_height: true,
+        outside_click_dismiss: true,
+    };
+    let replaced = coord.request_popout(PopoutKind::Card(media_card.clone()), true, t0);
+    assert!(matches!(
+        replaced,
+        PopoutTransition::Replaced {
+            ref previous_owner,
+            ..
+        } if previous_owner == "power"
+    ));
+    assert_eq!(coord.active_popout_owner(), Some("media"));
+
+    // Requesting the same owner again with `toggle_if_same = true` closes it.
+    let toggled_off = coord.request_popout(PopoutKind::Card(media_card), true, t0);
+    assert_eq!(
+        toggled_off,
+        PopoutTransition::ToggledOff {
+            previous_owner: "media".to_owned(),
+        }
+    );
+    assert_eq!(coord.active_popout_owner(), None);
+
+    // Verify popup clamping on left edge & vertical bar.
+    let left_clamped = compute_popup_rect(
+        LogicalRect {
+            x: 10.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        (300.0, 200.0),
+        BarEdge::Top,
+        26.0,
+        12.0,
+        (1920.0, 1080.0),
+    );
+    assert_eq!(left_clamped.x, 12.0);
+    assert_eq!(left_clamped.y, 38.0);
+
+    // Verify HUD overlay options target explicit Wayland output global & input mode.
+    let hud = HudOverlaySpec {
+        id: "key-visualizer".to_owned(),
+        namespace: "runeshell-key-visualizer",
+        monitor_global_id: Some(11),
+        monitor_size: (2560.0, 1440.0),
+        initial_input: OverlayInput::None,
+        level: OverlayLevel::AboveStatus,
+    };
+    let hud_opts = hud.overlay_options();
+    assert_eq!(
+        hud_opts.display,
+        DisplayTarget::Native(NativeDisplayId::Wayland(11))
+    );
+    assert_eq!(hud_opts.input, OverlayInput::None);
+    assert_eq!(hud_opts.keys, KeyPolicy::None);
+    assert_eq!(display_target_for_output(None), DisplayTarget::Primary);
+}
+
+#[test]
+fn replacing_or_closing_keyboard_panel_within_75ms_cancels_old_prime_and_restarts_for_replacement()
+{
+    let t0 = Instant::now();
+    let mut coord = PopupCoordinator::new();
+
+    let make_panel = |owner: &str, monitor_global_id: Option<u32>| KeyboardPanelSpec {
+        owner_id: owner.to_owned(),
+        namespace: format!("runeshell-panel-{owner}"),
+        section: BarSection::Right,
+        anchor_rect: LogicalRect {
+            x: 1600.0,
+            y: 0.0,
+            width: 27.0,
+            height: 26.0,
+        },
+        card_size: (360.0, 300.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 8.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id,
+        focus_prime_duration: FOCUS_PRIME_DURATION,
+    };
+
+    // Open panel A at t0 (priming Exclusive until t0 + 75ms).
+    let _ = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("clock", Some(10))),
+        true,
+        t0,
+    );
+    assert_eq!(
+        coord.active().expect("clock active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // Replace with panel B at t0 + 40ms (still inside A's 75ms window).
+    let t_replace = t0 + Duration::from_millis(40);
+    let replaced = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("weather", Some(10))),
+        true,
+        t_replace,
+    );
+    assert!(matches!(
+        replaced,
+        PopoutTransition::Replaced {
+            ref previous_owner,
+            ..
+        } if previous_owner == "clock"
+    ));
+
+    // At t0 + 75ms (A's old deadline), B must STILL be Exclusive because B's deadline is t0 + 115ms!
+    assert!(!coord.advance_focus_prime(t0 + FOCUS_PRIME_DURATION));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // At t_replace + 74ms, B is still Exclusive.
+    assert!(!coord.advance_focus_prime(t_replace + Duration::from_millis(74)));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+
+    // At t_replace + 75ms, B transitions to OnDemand.
+    assert!(coord.advance_focus_prime(t_replace + FOCUS_PRIME_DURATION));
+    assert_eq!(
+        coord.active().expect("weather active").active_key_policy(),
+        KeyPolicy::OnDemand
+    );
+
+    // Closing a panel within its 75ms window cancels priming cleanly (advance returns false).
+    let t_open_c = t_replace + Duration::from_millis(200);
+    let _ = coord.request_popout(
+        PopoutKind::KeyboardPanel(make_panel("network", Some(10))),
+        true,
+        t_open_c,
+    );
+    assert_eq!(
+        coord.active().expect("network active").active_key_policy(),
+        KeyPolicy::Exclusive
+    );
+    assert!(coord.dismiss_for_monitor(99).is_none());
+    assert!(coord.dismiss_for_monitor(10).is_some());
+    assert!(coord.active().is_none());
+    assert!(!coord.advance_focus_prime(t_open_c + FOCUS_PRIME_DURATION));
+}
+
+#[test]
+fn secondary_dismiss_monitors_returns_empty_when_active_monitor_global_id_is_none() {
+    let t0 = Instant::now();
+    let mut coord = PopupCoordinator::new();
+
+    let mut outputs = BTreeMap::new();
+    outputs.insert(
+        10,
+        OutputInfo {
+            global_name: 10,
+            connector_name: "DP-1".to_owned(),
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale: 1.0,
+        },
+    );
+    outputs.insert(
+        11,
+        OutputInfo {
+            global_name: 11,
+            connector_name: "HDMI-A-1".to_owned(),
+            logical_width: 2560.0,
+            logical_height: 1440.0,
+            scale: 1.0,
+        },
+    );
+
+    let panel_without_gid = KeyboardPanelSpec {
+        owner_id: "clock".to_owned(),
+        namespace: "runeshell-panel-clock".to_owned(),
+        section: BarSection::Center,
+        anchor_rect: LogicalRect {
+            x: 900.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        card_size: (560.0, 420.0),
+        bar_edge: BarEdge::Top,
+        bar_thickness: 26.0,
+        gaps_out: 8.0,
+        monitor_size: (1920.0, 1080.0),
+        monitor_global_id: None,
+        focus_prime_duration: FOCUS_PRIME_DURATION,
+    };
+    let _ = coord.request_popout(PopoutKind::KeyboardPanel(panel_without_gid), true, t0);
+
+    // Must NOT return any monitor when the active panel's output is unknown (`None`), otherwise
+    // a fullscreen dismiss overlay would cover the active panel itself.
+    assert!(coord.secondary_dismiss_monitors(&outputs).is_empty());
+}
+
+#[test]
+fn configure_size_preserves_orthogonal_monitor_dimension_for_horizontal_and_vertical_struts() {
+    // Horizontal top/bottom strut configures `(2560, 26)` -> updates width to 2560, keeps height 1440.
+    assert_eq!(
+        merge_configure_size((1920.0, 1440.0), BarEdge::Top, 2560.0, 26.0),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Bottom, 1920.0, 26.0),
+        (1920.0, 1080.0)
+    );
+
+    // Vertical left/right strut configures `(28, 1440)` -> updates height to 1440, keeps width 2560.
+    assert_eq!(
+        merge_configure_size((2560.0, 1080.0), BarEdge::Left, 28.0, 1440.0),
+        (2560.0, 1440.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 900.0), BarEdge::Right, 28.0, 1080.0),
+        (1920.0, 1080.0)
+    );
+
+    // Degenerate/too-small stretched axis falls back to base_size cleanly.
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Top, 0.0, 26.0),
+        (1920.0, 1080.0)
+    );
+    assert_eq!(
+        merge_configure_size((1920.0, 1080.0), BarEdge::Left, 28.0, 0.0),
+        (1920.0, 1080.0)
     );
 }
