@@ -1,0 +1,790 @@
+use std::fs;
+use std::path::Path;
+
+use rune::{Color, El, Icon, TextStyle};
+use rune_kit::{Kit, PaletteFocus, PaletteSeed, Radius, StateColors};
+use serde::{Deserialize, Serialize};
+use strata_kit::look::Families;
+use strata_kit::transparency::Transparency;
+
+use crate::color::{Rgba8, contrast, readable};
+use crate::hyprland::{
+    HyprlandBorder, LiveHyprlandBorder, MIN_HYPRLAND_BORDER_WIDTH, read_live_hyprland_border_raw,
+};
+use crate::icons::{self, IconName, IconSet};
+use crate::omarchy::{
+    OmarchyTheme, OmarchyVariant, PaletteColors, omarchy_current_dir, read_omarchy_raw_from,
+};
+use crate::settings::{LauncherLayout, LauncherSettings, PinnedLayout, ThemeMode};
+
+/// Strata's base corner radii at 100% roundness.
+pub const BASE_RADIUS: Radius = Radius {
+    xs: 3.0,
+    sm: 5.0,
+    md: 6.0,
+    lg: 9.0,
+    xl: 14.0,
+};
+
+/// Default roundness factor (`0.0` matches the crisp geometric Start Menu concept and Strata `0%`).
+pub const DEFAULT_ROUNDNESS: f32 = 0.0;
+
+/// Strata's file icon coloring preference (`brand` = Catppuccin, `theme` = Lucide accent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileIconColors {
+    #[default]
+    Brand,
+    Theme,
+}
+
+/// Raw on-disk snapshot of Omarchy's active theme + launcher settings for live change detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveThemeSnapshot {
+    pub omarchy_slug: Option<String>,
+    pub omarchy_colors_toml: Option<String>,
+    pub settings_toml: Option<String>,
+    pub strata_seed_toml: Option<String>,
+    pub hyprland_border: Option<LiveHyprlandBorder>,
+}
+
+impl LiveThemeSnapshot {
+    /// Reads the current Omarchy theme and launcher settings from disk.
+    ///
+    /// Returns `None` only when Omarchy's `theme.name` exists while `theme/colors.toml` is
+    /// momentarily missing mid-switch.
+    #[must_use]
+    pub fn read_live() -> Option<Self> {
+        let mut snap = Self::read_from(
+            &omarchy_current_dir(),
+            LauncherSettings::default_path().as_deref(),
+            LauncherSettings::strata_seed_path().as_deref(),
+        )?;
+        snap.hyprland_border = read_live_hyprland_border_raw();
+        Some(snap)
+    }
+
+    /// Reads a snapshot from explicit paths (for deterministic unit tests).
+    #[must_use]
+    pub fn read_from(
+        current_dir: &Path,
+        launcher_settings: Option<&Path>,
+        strata_seed: Option<&Path>,
+    ) -> Option<Self> {
+        let name_path = current_dir.join("theme.name");
+        let colors_path = current_dir.join("theme/colors.toml");
+        let omarchy = if name_path.is_file() {
+            // If `theme.name` exists, wait for a complete `colors.toml` rather than flashing fallback.
+            Some(read_omarchy_raw_from(current_dir)?)
+        } else if colors_path.is_file() {
+            read_omarchy_raw_from(current_dir)
+        } else {
+            None
+        };
+
+        let settings_toml = launcher_settings.and_then(|p| fs::read_to_string(p).ok());
+        let strata_seed_toml = if settings_toml.is_none() {
+            strata_seed.and_then(|p| fs::read_to_string(p).ok())
+        } else {
+            None
+        };
+
+        let (omarchy_slug, omarchy_colors_toml) = match omarchy {
+            Some((slug, colors)) => (Some(slug), Some(colors)),
+            None => (None, None),
+        };
+
+        Some(Self {
+            omarchy_slug,
+            omarchy_colors_toml,
+            settings_toml,
+            strata_seed_toml,
+            hyprland_border: None,
+        })
+    }
+
+    /// Returns the raw Omarchy `(slug, colors_toml)` pair when present.
+    #[must_use]
+    pub fn omarchy_raw(&self) -> Option<(&str, &str)> {
+        Some((
+            self.omarchy_slug.as_deref()?,
+            self.omarchy_colors_toml.as_deref()?,
+        ))
+    }
+
+    /// Parses the effective [`LauncherSettings`] from this snapshot.
+    #[must_use]
+    pub fn parse_settings(&self) -> LauncherSettings {
+        if let Some(raw) = self.settings_toml.as_deref() {
+            LauncherSettings::parse_tolerant(raw)
+        } else if let Some(seed) = self.strata_seed_toml.as_deref() {
+            LauncherSettings::parse_tolerant(seed)
+        } else {
+            LauncherSettings::default()
+        }
+    }
+}
+
+/// Strata's spacing ramp in logical points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    pub xxs: f32,
+    pub xs: f32,
+    pub sm: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub xl: f32,
+    pub xxl: f32,
+}
+
+/// Type styles Strata adds on top of `rune_kit::Kit::ty`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ramp {
+    pub title: TextStyle,
+    pub heading: TextStyle,
+}
+
+/// Strata's signature panel accent glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    pub on: bool,
+    pub color: Color,
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+/// Extra surface fills used by selected rows, tiles, and badges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fills {
+    pub muted: Color,
+    pub highlight: Color,
+    pub panel_scrim: Color,
+    pub tile: Color,
+    pub folder_header: Color,
+}
+
+/// Complete Strata-styled visual token bundle derived from the active theme and launcher settings.
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub theme_id: String,
+    pub theme_name: String,
+    pub is_light: bool,
+    pub palette: PaletteColors,
+    pub kit: Kit,
+    pub icons: IconSet,
+    pub font: Option<Families>,
+    pub file_icon_colors: FileIconColors,
+    pub pinned_layout: PinnedLayout,
+    pub launcher_layout: LauncherLayout,
+    pub hyprland_border: Option<HyprlandBorder>,
+    pub ty: Ramp,
+    pub space: Space,
+    pub row_height: f32,
+    pub detail_row_height: f32,
+    pub roundness: f32,
+    pub glow: Glow,
+    pub transparency: Transparency,
+    pub fill: Fills,
+}
+
+impl Look {
+    /// Loads the active theme and launcher settings from disk, falling back cleanly when
+    /// Omarchy is unavailable.
+    #[must_use]
+    pub fn from_live_omarchy(variant: OmarchyVariant) -> Self {
+        if let Some(snapshot) = LiveThemeSnapshot::read_live()
+            && let Some(look) = Self::from_live_snapshot(&snapshot, variant)
+        {
+            return look;
+        }
+        let settings = LauncherSettings::load_live();
+        Self::resolve(&settings, None, true)
+    }
+
+    /// Parses a [`LiveThemeSnapshot`] into a [`Look`], returning `None` if Omarchy is active
+    /// and `colors.toml` is momentarily invalid mid-write during a staged theme switch.
+    #[must_use]
+    pub fn from_live_snapshot(
+        snapshot: &LiveThemeSnapshot,
+        default_variant: OmarchyVariant,
+    ) -> Option<Self> {
+        let settings = snapshot.parse_settings();
+        Self::resolve_from_snapshot_with_hyprland(
+            &settings,
+            snapshot.omarchy_raw(),
+            snapshot.hyprland_border.as_ref(),
+            default_variant,
+            true,
+        )
+    }
+
+    /// Resolves a [`Look`] for explicit `settings`, optional raw Omarchy `(slug, colors_toml)`,
+    /// and window focus state (`window_active`).
+    ///
+    /// Returns `None` if `settings.mode == ThemeMode::Omarchy` and `omarchy_raw` is present
+    /// but transiently unparsable.
+    #[must_use]
+    pub fn resolve_from_snapshot(
+        settings: &LauncherSettings,
+        omarchy_raw: Option<(&str, &str)>,
+        default_variant: OmarchyVariant,
+        window_active: bool,
+    ) -> Option<Self> {
+        Self::resolve_from_snapshot_with_hyprland(
+            settings,
+            omarchy_raw,
+            None,
+            default_variant,
+            window_active,
+        )
+    }
+
+    /// Resolves a [`Look`] with an optional live Hyprland IPC border override.
+    #[must_use]
+    pub fn resolve_from_snapshot_with_hyprland(
+        settings: &LauncherSettings,
+        omarchy_raw: Option<(&str, &str)>,
+        live_hyprland_border: Option<&LiveHyprlandBorder>,
+        default_variant: OmarchyVariant,
+        window_active: bool,
+    ) -> Option<Self> {
+        let theme = match settings.mode {
+            ThemeMode::Omarchy => {
+                if let Some((slug, colors_toml)) = omarchy_raw {
+                    let variant = settings
+                        .omarchy_variants
+                        .get(slug)
+                        .copied()
+                        .unwrap_or(default_variant);
+                    OmarchyTheme::parse(slug, colors_toml, variant)?
+                } else {
+                    resolve_bundled_theme(&settings.theme)
+                }
+            }
+            ThemeMode::Theme => resolve_bundled_theme(&settings.theme),
+        };
+        Some(Self::from_theme_and_settings_with_hyprland(
+            &theme,
+            settings,
+            live_hyprland_border,
+            window_active,
+        ))
+    }
+
+    /// Resolves a [`Look`] for explicit `settings`, falling back cleanly to bundled/default themes
+    /// if Omarchy data is absent or unparsable.
+    #[must_use]
+    pub fn resolve(
+        settings: &LauncherSettings,
+        omarchy_raw: Option<(&str, &str)>,
+        window_active: bool,
+    ) -> Self {
+        Self::resolve_with_hyprland(settings, omarchy_raw, None, window_active)
+    }
+
+    /// Resolves a [`Look`] for explicit `settings` and an optional live Hyprland IPC border.
+    #[must_use]
+    pub fn resolve_with_hyprland(
+        settings: &LauncherSettings,
+        omarchy_raw: Option<(&str, &str)>,
+        live_hyprland_border: Option<&LiveHyprlandBorder>,
+        window_active: bool,
+    ) -> Self {
+        Self::resolve_from_snapshot_with_hyprland(
+            settings,
+            omarchy_raw,
+            live_hyprland_border,
+            OmarchyVariant::Darker,
+            window_active,
+        )
+        .unwrap_or_else(|| {
+            Self::from_theme_and_settings_with_hyprland(
+                &resolve_bundled_theme(&settings.theme),
+                settings,
+                live_hyprland_border,
+                window_active,
+            )
+        })
+    }
+
+    /// Maps an [`OmarchyTheme`] into a Strata-style [`Look`] using default launcher settings.
+    #[must_use]
+    pub fn from_theme(theme: &OmarchyTheme) -> Self {
+        Self::from_theme_and_settings(theme, &LauncherSettings::default(), true)
+    }
+
+    /// Maps an [`OmarchyTheme`] and [`LauncherSettings`] into a complete [`Look`].
+    #[must_use]
+    pub fn from_theme_and_settings(
+        theme: &OmarchyTheme,
+        settings: &LauncherSettings,
+        window_active: bool,
+    ) -> Self {
+        Self::from_theme_and_settings_with_hyprland(theme, settings, None, window_active)
+    }
+
+    /// Maps an [`OmarchyTheme`], [`LauncherSettings`], and optional live Hyprland border into a [`Look`].
+    #[must_use]
+    pub fn from_theme_and_settings_with_hyprland(
+        theme: &OmarchyTheme,
+        settings: &LauncherSettings,
+        live_hyprland_border: Option<&LiveHyprlandBorder>,
+        window_active: bool,
+    ) -> Self {
+        let colors = &theme.colors;
+        let mut kit = map_kit(colors);
+        let roundness = settings.corner_roundness.factor();
+        kit.radius = scale_radii(BASE_RADIUS, roundness);
+
+        let transparency = Transparency::resolve(
+            settings.transparency.to_params(window_active),
+            !colors.is_light,
+        );
+        if transparency.enabled {
+            apply_transparency(&mut kit, transparency);
+        }
+
+        let icons = match settings.file_icon_colors {
+            FileIconColors::Brand => icons::catppuccin::for_background(!colors.is_light),
+            FileIconColors::Theme => icons::lucide::SET,
+        };
+        let font = strata_kit::typography::families(
+            settings.interface_font.as_deref(),
+            &crate::default_families(),
+        );
+
+        let ty = Ramp {
+            title: TextStyle {
+                size: 14.0,
+                weight: 600.0,
+                ..kit.ty.ui
+            }
+            .lh(20.0),
+            heading: TextStyle {
+                size: 11.0,
+                weight: 600.0,
+                tracking: 1.2,
+                ..kit.ty.small_medium
+            }
+            .lh(16.0),
+        };
+
+        let panel_scrim = if colors.is_light {
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.22,
+            }
+        } else {
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.36,
+            }
+        };
+
+        let tile_alpha = if transparency.enabled {
+            (0.72 * transparency.raised_alpha).clamp(0.0, 1.0)
+        } else {
+            0.72
+        };
+        let tile = kit.alpha(colors.muted.color(), tile_alpha);
+        let folder_header = kit.alpha(colors.accent.color(), 0.11);
+        let hyprland_border = if settings.hyprland_border {
+            live_hyprland_border
+                .and_then(|live| live.resolve(theme.hyprland_border.as_ref()))
+                .or_else(|| theme.hyprland_border.clone())
+                .or_else(|| {
+                    Some(HyprlandBorder::solid(
+                        colors.accent,
+                        MIN_HYPRLAND_BORDER_WIDTH,
+                    ))
+                })
+        } else {
+            None
+        };
+
+        Self {
+            theme_id: theme.slug.clone(),
+            theme_name: theme.name.clone(),
+            is_light: colors.is_light,
+            palette: *colors,
+            icons,
+            font,
+            file_icon_colors: settings.file_icon_colors,
+            pinned_layout: settings.pinned_layout,
+            launcher_layout: settings.launcher_layout,
+            hyprland_border,
+            ty,
+            space: Space {
+                xxs: 2.0,
+                xs: 4.0,
+                sm: 6.0,
+                md: 8.0,
+                lg: 12.0,
+                xl: 16.0,
+                xxl: 24.0,
+            },
+            row_height: 36.0,
+            detail_row_height: 48.0,
+            roundness,
+            glow: Glow {
+                on: settings.element_glow,
+                color: colors.accent.color(),
+                radius: 18.0,
+                opacity: 0.20,
+            },
+            transparency,
+            fill: Fills {
+                muted: colors.muted.color(),
+                highlight: colors.highlight.color(),
+                panel_scrim,
+                tile,
+                folder_header,
+            },
+            kit,
+        }
+    }
+
+    /// Scales a base corner radius by the active roundness factor.
+    #[must_use]
+    pub fn round(&self, base: f32) -> f32 {
+        scale_radius(base, self.roundness)
+    }
+
+    /// Returns the effective `(sans, mono)` CSS font family lists for Rune's `Tx::set_font_families`.
+    #[must_use]
+    pub fn font_families(&self) -> (&str, &str) {
+        match &self.font {
+            Some(families) => (families.ui.as_str(), families.mono.as_str()),
+            None => crate::FAMILIES,
+        }
+    }
+
+    /// Returns the catalog's vector [`Icon`] for a semantic [`IconName`].
+    #[must_use]
+    pub fn icon(&self, name: IconName) -> &'static Icon {
+        (self.icons.icon)(name)
+    }
+
+    /// Looks up a catalog icon by its `strata-*` or `strata-ctp-*` name.
+    #[must_use]
+    pub fn icon_named(&self, key: &str) -> Option<&'static Icon> {
+        (self.icons.named)(key)
+    }
+
+    /// Renders a semantic Strata [`IconName`] with Strata's optical stroke-weight scaling.
+    #[must_use]
+    pub fn icon_el(&self, name: IconName, points: f32, color: Color) -> El {
+        icons::render_icon(self.icon(name), points, color)
+    }
+
+    /// Renders a file or folder icon matching `../strata-next`'s exact file-type icon pipeline.
+    #[must_use]
+    pub fn file_icon_el(&self, filename: &str, is_dir: bool, points: f32) -> El {
+        icons::render_file_icon(self.icons, filename, is_dir, points, self.kit.c.icon_accent)
+    }
+}
+
+fn resolve_bundled_theme(id: &str) -> OmarchyTheme {
+    let bundled = strata_kit::theme::bundled_theme(id)
+        .or_else(|| strata_kit::theme::bundled_theme(strata_kit::theme::UNKNOWN_ID_FALLBACK))
+        .or_else(|| strata_kit::theme::bundled_theme(strata_kit::theme::DEFAULT_ID));
+    bundled
+        .map(OmarchyTheme::from_strata_theme)
+        .unwrap_or_else(OmarchyTheme::fallback_dark)
+}
+
+fn scale_alpha(color: Color, factor: f32) -> Color {
+    Color {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+fn apply_transparency(kit: &mut Kit, transparency: Transparency) {
+    let p = &mut kit.c;
+    p.page = scale_alpha(p.page, transparency.background_alpha);
+    p.bg_base = scale_alpha(p.bg_base, transparency.background_alpha);
+
+    p.bg_deep = scale_alpha(p.bg_deep, transparency.raised_alpha);
+    p.surface_raised = scale_alpha(p.surface_raised, transparency.raised_alpha);
+    p.surface_raised_base = scale_alpha(p.surface_raised_base, transparency.raised_alpha);
+    p.surface_weak = scale_alpha(p.surface_weak, transparency.raised_alpha);
+    p.layer_01 = scale_alpha(p.layer_01, transparency.raised_alpha);
+    p.layer_02 = scale_alpha(p.layer_02, transparency.raised_alpha);
+    p.layer_03 = scale_alpha(p.layer_03, transparency.raised_alpha);
+    p.layer_04 = scale_alpha(p.layer_04, transparency.raised_alpha);
+}
+
+fn scale_radius(base: f32, factor: f32) -> f32 {
+    (base * factor * 100.0).round() / 100.0
+}
+
+fn scale_radii(base: Radius, factor: f32) -> Radius {
+    Radius {
+        xs: scale_radius(base.xs, factor),
+        sm: scale_radius(base.sm, factor),
+        md: scale_radius(base.md, factor),
+        lg: scale_radius(base.lg, factor),
+        xl: scale_radius(base.xl, factor),
+    }
+}
+
+/// Maps Strata's Quattro [`PaletteColors`] onto `rune_kit::Kit` (mirroring `strata-kit/src/theme/map.rs`).
+fn map_kit(colors: &PaletteColors) -> Kit {
+    let bg = colors.background.color();
+    let surface = colors.surface.color();
+    let text = colors.text.color();
+    let accent = colors.accent.color();
+    let danger = colors.danger.color();
+    let muted = colors.muted.color();
+    let border = colors.border.color();
+    let dim = colors.dim_text.color();
+
+    let mut kit = Kit::from_palette_focus(
+        PaletteSeed {
+            bg,
+            fg: text,
+            accent,
+        },
+        PaletteFocus::Accent,
+    );
+    let raised = Kit::from_palette(PaletteSeed {
+        bg: surface,
+        fg: text,
+        accent,
+    })
+    .c;
+    let a = |c: Color, x: f32| kit.alpha(c, c.a * x);
+    let mut p = kit.c;
+
+    p.page = bg;
+    p.bg_base = bg;
+    p.bg_deep = surface;
+    p.layer_01 = surface;
+    p.layer_02 = raised.layer_01;
+    p.layer_03 = raised.layer_02;
+    p.layer_04 = raised.layer_03;
+    p.surface_raised = surface;
+    p.surface_raised_base = surface;
+    p.surface_weak = surface;
+
+    p.bg_button_neutral = muted;
+    p.surface_base = muted;
+    p.surface_disabled = a(muted, 0.30);
+
+    p.bg_accent = accent;
+    p.text_accent = accent;
+    p.icon_accent = accent;
+    p.border_active = accent;
+    p.border_focus = accent;
+    p.hover = a(accent, 0.14);
+    p.surface_hover = p.hover;
+    p.surface_raised_hover = p.hover;
+    p.pressed = a(accent, 0.22);
+
+    p.border_muted = a(border, 0.26);
+    p.border_base = a(border, 0.60);
+    p.border_strong = a(border, 0.80);
+    p.border_weak = control_border(colors).color();
+    p.border_disabled = a(border, 0.38);
+    p.border_hover = a(accent, 0.68);
+    p.std_border = border;
+
+    for c in [
+        &mut p.text_base,
+        &mut p.text_strong,
+        &mut p.std_text,
+        &mut p.icon_base,
+        &mut p.std_icon_strong,
+    ] {
+        *c = text;
+    }
+    for c in [
+        &mut p.text_muted,
+        &mut p.text_weak,
+        &mut p.text_faint,
+        &mut p.icon_muted,
+        &mut p.icon_faint,
+        &mut p.icon_weaker,
+        &mut p.std_icon,
+    ] {
+        *c = dim;
+    }
+    for c in [
+        &mut p.text_inverse,
+        &mut p.text_contrast,
+        &mut p.text_invert_strong,
+        &mut p.icon_inverse,
+        &mut p.icon_contrast,
+        &mut p.std_icon_invert,
+        &mut p.submit_fg,
+        &mut p.submit_icon,
+    ] {
+        *c = bg;
+    }
+
+    p.danger = StateColors {
+        bg: a(danger, 0.14),
+        fg: danger,
+        border: a(danger, 0.32),
+        icon: danger,
+    };
+    p.info = StateColors {
+        bg: a(accent, 0.10),
+        fg: accent,
+        border: a(accent, 0.42),
+        icon: accent,
+    };
+
+    kit.c = p;
+    kit
+}
+
+fn control_border(colors: &PaletteColors) -> Rgba8 {
+    let surface = colors.surface.opaque();
+    let bg = colors.background.opaque();
+    let text = colors.text.opaque();
+    let pole = if contrast(text, surface) >= 3.0 {
+        text
+    } else if contrast(Rgba8::WHITE, surface) >= contrast(Rgba8::BLACK, surface) {
+        Rgba8::WHITE
+    } else {
+        Rgba8::BLACK
+    };
+    let on_surface = readable(colors.border.opaque(), &[surface], pole, 3.0);
+    if contrast(pole, bg) >= 3.0 {
+        readable(on_surface, &[surface, bg], pole, 3.0)
+    } else {
+        on_surface
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{CornerRoundness, TransparencySettings};
+
+    #[test]
+    fn dark_theme_uses_catppuccin_mocha_and_resolves_strata_file_icons() {
+        let look = Look::from_theme(&OmarchyTheme::fallback_dark());
+        assert_eq!(look.icons.name, "catppuccin-mocha");
+
+        for filename in [
+            "Q4-capacity-review.pdf",
+            "rack-B7-cabling.jpg",
+            "values-prod.yaml",
+            "incident-2291-timeline.md",
+            "Cargo.toml",
+            "lib.rs",
+        ] {
+            let key = crate::entry_icon::icon_for_name(filename);
+            assert!(
+                look.icon_named(key).is_some(),
+                "expected Strata catalog icon `{key}` for `{filename}`"
+            );
+        }
+    }
+
+    #[test]
+    fn live_snapshot_switches_dark_to_light_and_ignores_transient_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("current");
+        let theme_dir = current.join("theme");
+        fs::create_dir_all(&theme_dir).expect("mkdir");
+
+        fs::write(current.join("theme.name"), "mirai\n").expect("write slug");
+        fs::write(
+            theme_dir.join("colors.toml"),
+            "mode = \"dark\"\nbackground = \"#071114\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\n",
+        )
+        .expect("write dark colors");
+        let dark_snap = LiveThemeSnapshot::read_from(&current, None, None).expect("dark snap");
+        let dark_look =
+            Look::from_live_snapshot(&dark_snap, OmarchyVariant::Darker).expect("dark look");
+        assert!(!dark_look.is_light);
+        assert_eq!(dark_look.icons.name, "catppuccin-mocha");
+
+        // Switch to light theme
+        fs::write(current.join("theme.name"), "flexoki-light\n").expect("write light slug");
+        fs::write(
+            theme_dir.join("colors.toml"),
+            "mode = \"light\"\nbackground = \"#fffcf0\"\nforeground = \"#100f0f\"\naccent = \"#205ea6\"\n",
+        )
+        .expect("write light colors");
+        let light_snap = LiveThemeSnapshot::read_from(&current, None, None).expect("light snap");
+        assert_ne!(dark_snap, light_snap);
+        let light_look =
+            Look::from_live_snapshot(&light_snap, OmarchyVariant::Darker).expect("light look");
+        assert!(light_look.is_light);
+        assert_eq!(light_look.theme_name, "Flexoki Light");
+        assert_eq!(light_look.icons.name, "catppuccin-latte");
+
+        // Transient corrupt/partial colors.toml mid-switch returns None instead of flashing fallback
+        fs::write(theme_dir.join("colors.toml"), "mode = \"light").expect("write partial");
+        let partial_snap =
+            LiveThemeSnapshot::read_from(&current, None, None).expect("partial snap");
+        assert!(Look::from_live_snapshot(&partial_snap, OmarchyVariant::Darker).is_none());
+    }
+
+    #[test]
+    fn resolves_bundled_theme_roundness_and_transparency() {
+        let settings = LauncherSettings {
+            mode: ThemeMode::Theme,
+            theme: strata_kit::theme::DEFAULT_ID.to_owned(),
+            corner_roundness: CornerRoundness::new(150),
+            transparency: TransparencySettings {
+                enabled: true,
+                background_transparency: 25,
+                raised_surface_transparency: 15,
+                frosted_glass: true,
+                unfocused_multiplier: 1.5,
+            },
+            ..LauncherSettings::default()
+        };
+
+        let active = Look::resolve(&settings, None, true);
+        assert_eq!(active.theme_id, strata_kit::theme::DEFAULT_ID);
+        assert!((active.roundness - 1.5).abs() < 0.001);
+        assert!((active.round(10.0) - 15.0).abs() < 0.01);
+        assert!(active.transparency.enabled);
+        assert!(active.transparency.frosted_glass);
+        assert!((active.kit.c.bg_base.a - 0.75).abs() < 0.01);
+        assert!((active.kit.c.layer_01.a - 0.85).abs() < 0.01);
+
+        let unfocused = Look::resolve(&settings, None, false);
+        // 25% * 1.5 = 37.5% transparent -> 0.625 alpha
+        assert!((unfocused.kit.c.bg_base.a - 0.625).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolves_custom_interface_font_with_default_fallback() {
+        let default_look = Look::resolve(&LauncherSettings::default(), None, true);
+        assert!(default_look.font.is_none());
+        assert_eq!(default_look.font_families(), crate::FAMILIES);
+
+        let custom = LauncherSettings {
+            interface_font: Some("IBM Plex Sans".to_owned()),
+            ..LauncherSettings::default()
+        };
+        let custom_look = Look::resolve(&custom, None, true);
+        assert_eq!(
+            custom_look.font_families(),
+            (
+                "\"IBM Plex Sans\", JetBrainsMono Nerd Font",
+                "JetBrainsMono Nerd Font"
+            )
+        );
+
+        let invalid = LauncherSettings {
+            interface_font: Some("Both \"and' Font".to_owned()),
+            ..LauncherSettings::default()
+        };
+        let fallback_look = Look::resolve(&invalid, None, true);
+        assert!(fallback_look.font.is_none());
+        assert_eq!(fallback_look.font_families(), crate::FAMILIES);
+    }
+}

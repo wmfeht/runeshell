@@ -6,6 +6,9 @@ members = [
     "crates/runeshell-core",
     "crates/runeshell-components",
     "crates/runeshell-luau",
+    "crates/startmenu-omarchy",
+    "crates/startmenu-style",
+    "crates/startmenu-app",
 ]
 
 [workspace.package]
@@ -47,6 +50,9 @@ runeshell-services = { path = "crates/runeshell-services" }
 runeshell-core = { path = "crates/runeshell-core" }
 runeshell-components = { path = "crates/runeshell-components" }
 runeshell-luau = { path = "crates/runeshell-luau" }
+startmenu-omarchy = { path = "crates/startmenu-omarchy" }
+startmenu-style = { path = "crates/startmenu-style" }
+startmenu-app = { path = "crates/startmenu-app" }
 
 tempfile = "3.27.0"
 

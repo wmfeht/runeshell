@@ -253,6 +253,29 @@ impl SurfacePlacement {
         }
     }
 
+    /// Returns a copy of this placement with overridden floating island margins (`x`, `y`).
+    /// Non-bar placements are returned unchanged.
+    #[must_use]
+    pub const fn with_floating_margins(self, margin_x: f32, margin_y: f32) -> Self {
+        match self {
+            Self::Bar { edge, height, .. } => Self::Bar {
+                edge,
+                height,
+                floating_margin_x: margin_x,
+                floating_margin_y: margin_y,
+            },
+            Self::BarEdge {
+                edge, thickness, ..
+            } => Self::BarEdge {
+                edge,
+                thickness,
+                floating_margin_x: margin_x,
+                floating_margin_y: margin_y,
+            },
+            other => other,
+        }
+    }
+
     /// Returns the Wayland `zwlr_layer_shell_v1` `(ScreenEdge, exclusive_zone_px)` for horizontal
     /// bars. Prefer [`Self::exclusive_zone_edge`] for four-edge (`Top`/`Bottom`/`Left`/`Right`)
     /// strut reservation.
@@ -473,6 +496,9 @@ pub enum ShellAction {
         route: String,
     },
     OpenLauncherSettings,
+    OpenSettings {
+        page: Option<String>,
+    },
     ToggleDnd,
     DismissNotification {
         all: bool,
