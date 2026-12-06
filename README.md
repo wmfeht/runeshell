@@ -33,7 +33,33 @@ User extensions in `~/.config/runeshell/extensions/<id>/` override bundled defau
 - `runeshell settings [page]` opens the Unified Interactive Shell Settings window (`appearance`, `bar`, `launcher`, `extensions`, `system`, `about`).
 - Symlinking `omarchy-startmenu -> /usr/bin/runeshell` activates transparent CLI shim mode, translating `toggle [route]`, `summon [route]`, `close`, `refresh`, `pin <id>`, `unpin <id>`, `settings [page]`, `status`, `ping`, and `quit` onto the unified `runeshell.sock` daemon.
 
-## Production Cutover (`systemd/runeshell.service`)
+## Local Install & Uninstall (`mise`)
+
+For single-command local user installation (into `~/.local/bin`, `~/.local/share/runeshell`, and `~/.config/systemd/user/runeshell.service`):
+
+```bash
+# Preview every action without touching disk or services
+./scripts/install-local.sh --dry-run
+
+# Build release binary, install RuneShell + bundled extensions + Luau types,
+# disable standalone omarchy-startmenu.service, disable Quickshell's omarchy.bar
+# in ~/.config/omarchy/shell.json, enable runeshell.service, and rebind SUPER + SPACE
+mise run install-local
+
+# Inspect or restart the user service
+mise run service-status
+mise run service-restart
+
+# Uninstall RuneShell and restore the full default Omarchy bar, menu, and SUPER + SPACE binding
+# (preserves ~/.config/runeshell unless `--purge-config` is passed)
+mise run uninstall-local
+# or purge user config too:
+mise run uninstall-local -- --purge-config
+```
+
+Both `scripts/install-local.sh` and `scripts/uninstall-local.sh` support `--dry-run` and `BIN_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `OMARCHY_PATH` overrides.
+
+## Manual System-Wide Cutover (`systemd/runeshell.service`)
 
 ```bash
 cargo build --release
@@ -41,7 +67,10 @@ sudo install -Dm755 target/release/runeshell /usr/bin/runeshell
 sudo ln -sf /usr/bin/runeshell /usr/bin/omarchy-startmenu
 sudo mkdir -p /usr/share/runeshell
 sudo cp -r extensions /usr/share/runeshell/extensions
-install -Dm644 systemd/runeshell.service ~/.config/systemd/user/runeshell.service
+sed -e 's|@BIN@|/usr/bin/runeshell|g' \
+    -e 's|@EXTENSIONS_DIR@|/usr/share/runeshell/extensions|g' \
+    systemd/runeshell.service \
+  | install -Dm644 /dev/stdin ~/.config/systemd/user/runeshell.service
 systemctl --user disable --now omarchy-startmenu.service 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable --now runeshell.service
@@ -87,9 +116,10 @@ mise run hypr-ipc -- call shell cycle-theme
 ## Standalone Preview & Quality Checks
 
 ```bash
-mise run dev         # Floating preview window (no nested compositor needed)
-mise run check       # fmt, compile, clippy, test, ext-test, luau-check, typos, hypr-verify, hokum-verify
-mise run test        # Isolated headless workspace test suite
-mise run ext-test    # Full 16-extension end-to-end integration test
-mise run hypr-verify # Validate dev/hyprland/hyprland-dev.conf with Hyprland --verify-config
+mise run dev                  # Floating preview window (no nested compositor needed)
+mise run check                # fmt, compile, clippy, test, ext-test, luau-check, typos, hypr-verify, hokum-verify
+mise run test                 # Isolated headless workspace test suite
+mise run ext-test             # Full 16-extension end-to-end integration test
+mise run install-scripts-test # Isolated TempDir tests for install-local.sh and uninstall-local.sh
+mise run hypr-verify          # Validate dev/hyprland/hyprland-dev.conf with Hyprland --verify-config
 ```
