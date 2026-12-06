@@ -1,0 +1,9 @@
+id = "omarchy.mv7plus"
+name = "Shure MV7+"
+version = "1.0.0"
+description = "Shure MV7+ USB microphone status indicator and hardware DSP control panel (auto-hidden when disconnected)"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["pipewire", "process", "ui", "timer", "ipc"]
+
+[defaults]

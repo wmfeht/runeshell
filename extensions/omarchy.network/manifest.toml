@@ -1,0 +1,30 @@
+id = "omarchy.network"
+name = "Network"
+version = "1.0.0"
+description = "NetworkManager status bar widget and 380px panel with live stats, Wi-Fi band, DNS, captive portal, and passphrase prompt"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["network", "ui", "clipboard", "process", "timer", "ipc"]
+
+[defaults]
+region = "global"
+ping_host = "1.1.1.1"
+
+[[settings_schema]]
+key = "region"
+label = "DNS region preset"
+description = "Controls whether region-specific DNS presets such as AliDNS are shown"
+section = "DNS"
+type = "enum"
+options = [
+  { value = "global", label = "Global" },
+  { value = "cn", label = "China (include AliDNS)" },
+]
+
+[[settings_schema]]
+key = "ping_host"
+label = "Latency probe host"
+description = "Target address used for live ping and packet-loss checks"
+section = "Diagnostics"
+type = "string"
+placeholder = "1.1.1.1"
