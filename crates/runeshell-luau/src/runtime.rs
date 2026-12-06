@@ -1,0 +1,1335 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value, VmState};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, register_shell_module};
+use crate::error::LuauError;
+use crate::host_bridge::HostBridge;
+use crate::manifest::{ExtensionManifest, ManifestSource};
+use crate::view_node::{ViewNode, register_ui_module};
+
+const MODULE_KEY: &str = "__runeshell_ext_module";
+const STATE_KEY: &str = "__runeshell_ext_state";
+const LOADED_MODULES_KEY: &str = "__runeshell_loaded_modules";
+
+/// Default per-callback Luau instruction interrupt budget (50ms).
+pub const DEFAULT_INTERRUPT_BUDGET: Duration = Duration::from_millis(50);
+
+/// Per-monitor bar rendering context passed to `render_bar(state, monitor_ctx)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorCtx {
+    pub monitor_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub bar_position: String,
+    pub bar_thickness: f32,
+    pub font_scale: f32,
+    pub vertical: bool,
+    pub panel_open: bool,
+    pub fullscreen: bool,
+    pub reduce_motion: bool,
+}
+
+impl Default for MonitorCtx {
+    fn default() -> Self {
+        Self {
+            monitor_name: "primary".to_owned(),
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            bar_position: "top".to_owned(),
+            bar_thickness: 26.0,
+            font_scale: 1.0,
+            vertical: false,
+            panel_open: false,
+            fullscreen: false,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Panel rendering context passed to `render_panel(state, panel_ctx)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelCtx {
+    pub monitor_name: String,
+    #[serde(default)]
+    pub panel_id: Option<String>,
+    pub width: f32,
+    pub max_height: f32,
+    pub font_scale: f32,
+    pub reduce_motion: bool,
+}
+
+impl Default for PanelCtx {
+    fn default() -> Self {
+        Self {
+            monitor_name: "primary".to_owned(),
+            panel_id: None,
+            width: 380.0,
+            max_height: 680.0,
+            font_scale: 1.0,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Fullscreen HUD overlay context passed to `render_overlay(state, overlay_ctx)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayCtx {
+    pub monitor_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub font_scale: f32,
+    pub reduce_motion: bool,
+}
+
+impl Default for OverlayCtx {
+    fn default() -> Self {
+        Self {
+            monitor_name: "primary".to_owned(),
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            font_scale: 1.0,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Health status of a loaded `.luau` extension (surfaced in `WI-08` Settings → Widgets & Extensions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum ExtensionStatus {
+    Active,
+    Disabled,
+    Error { message: String, traceback: String },
+}
+
+/// Per-extension performance and lifecycle telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionDiagnostics {
+    pub bar_renders: u64,
+    pub bar_cache_hits: u64,
+    pub panel_renders: u64,
+    pub overlay_renders: u64,
+    pub last_render_us: u64,
+    pub reloads: u64,
+    pub errors: u64,
+}
+
+/// Read-only snapshot of an extension for Unified Settings (`WI-08`) and IPC introspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionSummary {
+    pub id: String,
+    pub manifest: ExtensionManifest,
+    pub source: ManifestSource,
+    pub dir: PathBuf,
+    pub status: ExtensionStatus,
+    pub diagnostics: ExtensionDiagnostics,
+}
+
+struct CachedBarRender {
+    ctx: MonitorCtx,
+    node: Option<ViewNode>,
+}
+
+struct ExtensionInstance {
+    manifest: ExtensionManifest,
+    source: ManifestSource,
+    dir: PathBuf,
+    lua: Option<Lua>,
+    bindings: Arc<Mutex<ExtensionBindings>>,
+    status: ExtensionStatus,
+    diagnostics: ExtensionDiagnostics,
+    bar_cache: HashMap<String, CachedBarRender>,
+    dirty: bool,
+}
+
+/// RAII guard that enforces an instruction-level wall-clock interrupt budget on a Luau VM.
+struct InterruptGuard<'a> {
+    lua: &'a Lua,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl<'a> InterruptGuard<'a> {
+    fn new(lua: &'a Lua, budget: Duration) -> Self {
+        let deadline = Instant::now() + budget;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let flag = timed_out.clone();
+        let budget_ms = budget.as_millis();
+        lua.set_interrupt(move |_| {
+            if Instant::now() >= deadline {
+                flag.store(true, Ordering::Relaxed);
+                Err(mlua::Error::RuntimeError(format!(
+                    "Luau execution exceeded interrupt budget ({budget_ms}ms)"
+                )))
+            } else {
+                Ok(VmState::Continue)
+            }
+        });
+        Self { lua, timed_out }
+    }
+
+    fn was_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for InterruptGuard<'_> {
+    fn drop(&mut self) {
+        self.lua.remove_interrupt();
+    }
+}
+
+/// Manages discovery, sandboxed execution, caching, error isolation, and hot-reloading of `.luau` extensions.
+pub struct ExtensionManager {
+    host: Arc<dyn HostBridge>,
+    bundled_dir: Option<PathBuf>,
+    user_dir: Option<PathBuf>,
+    interrupt_budget: Duration,
+    extensions: BTreeMap<String, ExtensionInstance>,
+}
+
+impl ExtensionManager {
+    /// Creates an empty [`ExtensionManager`] with no discovery directories configured.
+    #[must_use]
+    pub fn new(host: Arc<dyn HostBridge>) -> Self {
+        Self {
+            host,
+            bundled_dir: None,
+            user_dir: None,
+            interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an [`ExtensionManager`] configured with optional bundled and user extension directories.
+    ///
+    /// Extensions in `user_dir` override bundled extensions with the same `manifest.id`.
+    #[must_use]
+    pub fn with_dirs(
+        host: Arc<dyn HostBridge>,
+        bundled_dir: Option<PathBuf>,
+        user_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            host,
+            bundled_dir,
+            user_dir,
+            interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    /// Configures the per-turn Luau instruction interrupt budget (default: 50ms).
+    #[must_use]
+    pub fn with_interrupt_budget(mut self, budget: Duration) -> Self {
+        self.interrupt_budget = budget;
+        self
+    }
+
+    /// Returns the configured bundled extensions directory, if any.
+    #[must_use]
+    pub fn bundled_dir(&self) -> Option<&Path> {
+        self.bundled_dir.as_deref()
+    }
+
+    /// Returns the configured user extensions directory, if any.
+    #[must_use]
+    pub fn user_dir(&self) -> Option<&Path> {
+        self.user_dir.as_deref()
+    }
+
+    /// Discovers extensions in `bundled_dir` and `user_dir`, loading user overrides by `manifest.id`.
+    ///
+    /// Faulty extensions are isolated into [`ExtensionStatus::Error`] and reported in the returned
+    /// list of non-fatal load errors while valid extensions continue loading normally.
+    pub fn discover_and_load(&mut self) -> Vec<LuauError> {
+        let mut candidates: BTreeMap<String, (PathBuf, ManifestSource)> = BTreeMap::new();
+        let mut errors = Vec::new();
+
+        for (dir_opt, source) in [
+            (self.bundled_dir.clone(), ManifestSource::Bundled),
+            (self.user_dir.clone(), ManifestSource::User),
+        ] {
+            let Some(root) = dir_opt else {
+                continue;
+            };
+            if !root.is_dir() {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&root) {
+                Ok(e) => e,
+                Err(io_err) => {
+                    errors.push(LuauError::Io {
+                        path: root,
+                        source: io_err,
+                    });
+                    continue;
+                }
+            };
+
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            subdirs.sort();
+
+            for ext_dir in subdirs {
+                let manifest_path = ext_dir.join("manifest.toml");
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                match ExtensionManifest::from_file(&manifest_path) {
+                    Ok(manifest) => {
+                        candidates.insert(manifest.id, (ext_dir, source));
+                    }
+                    Err(err) => {
+                        tracing::error!(path = %manifest_path.display(), "failed to parse manifest: {err}");
+                        errors.push(err);
+                    }
+                }
+            }
+        }
+
+        for (_id, (ext_dir, source)) in candidates {
+            if let Err(err) = self.load_extension_dir(&ext_dir, source) {
+                errors.push(err);
+            }
+        }
+
+        errors
+    }
+
+    /// Loads (or replaces) a single extension from `dir` containing `manifest.toml`.
+    pub fn load_extension_dir(
+        &mut self,
+        dir: &Path,
+        source: ManifestSource,
+    ) -> Result<String, LuauError> {
+        let manifest_path = dir.join("manifest.toml");
+        let manifest = ExtensionManifest::from_file(&manifest_path)?;
+        let ext_id = manifest.id.clone();
+
+        let previous_reloads = self
+            .extensions
+            .get(&ext_id)
+            .map_or(0, |old| old.diagnostics.reloads);
+
+        if self.extensions.contains_key(&ext_id) {
+            self.destroy_extension(&ext_id);
+        }
+
+        let mut instance = self.instantiate_extension(manifest, source, dir.to_path_buf());
+        instance.diagnostics.reloads = previous_reloads;
+
+        let load_err = match &instance.status {
+            ExtensionStatus::Error { message, traceback } => Some(LuauError::Runtime {
+                extension_id: ext_id.clone(),
+                message: message.clone(),
+                traceback: traceback.clone(),
+            }),
+            _ => None,
+        };
+
+        self.extensions.insert(ext_id.clone(), instance);
+
+        if let Some(err) = load_err {
+            Err(err)
+        } else {
+            Ok(ext_id)
+        }
+    }
+
+    /// Reloads an already-known extension from disk (re-evaluating user-over-bundled precedence).
+    pub fn reload_extension(&mut self, ext_id: &str) -> Result<(), LuauError> {
+        let (target_dir, target_source) = self.resolve_extension_location(ext_id)?;
+
+        self.destroy_extension(ext_id);
+
+        let manifest_path = target_dir.join("manifest.toml");
+        let manifest = match ExtensionManifest::from_file(&manifest_path) {
+            Ok(m) => m,
+            Err(err) => {
+                if let Some(existing) = self.extensions.get_mut(ext_id) {
+                    existing.lua = None;
+                    existing.status = ExtensionStatus::Error {
+                        message: err.to_string(),
+                        traceback: String::new(),
+                    };
+                    existing.diagnostics.errors += 1;
+                    existing.dirty = true;
+                    existing.bar_cache.clear();
+                }
+                return Err(err);
+            }
+        };
+
+        let prev_reloads = self
+            .extensions
+            .get(ext_id)
+            .map_or(0, |old| old.diagnostics.reloads);
+
+        let mut instance = self.instantiate_extension(manifest, target_source, target_dir);
+        instance.diagnostics.reloads = prev_reloads + 1;
+
+        let reload_err = match &instance.status {
+            ExtensionStatus::Error { message, traceback } => Some(LuauError::Runtime {
+                extension_id: ext_id.to_owned(),
+                message: message.clone(),
+                traceback: traceback.clone(),
+            }),
+            _ => None,
+        };
+
+        self.extensions.insert(ext_id.to_owned(), instance);
+
+        if let Some(err) = reload_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reloads all loaded extensions. Returns any per-extension errors without aborting others.
+    pub fn reload_all(&mut self) -> Vec<LuauError> {
+        let ids: Vec<String> = self.extensions.keys().cloned().collect();
+        let mut errors = Vec::new();
+        for id in ids {
+            if let Err(err) = self.reload_extension(&id) {
+                errors.push(err);
+            }
+        }
+        errors
+    }
+
+    /// Enables or disables an extension by ID.
+    pub fn set_enabled(&mut self, ext_id: &str, enabled: bool) -> Result<(), LuauError> {
+        let ext = self
+            .extensions
+            .get_mut(ext_id)
+            .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+        if enabled {
+            if matches!(ext.status, ExtensionStatus::Disabled) {
+                ext.status = ExtensionStatus::Active;
+                ext.dirty = true;
+            }
+        } else {
+            ext.status = ExtensionStatus::Disabled;
+            ext.bar_cache.clear();
+        }
+        Ok(())
+    }
+
+    /// Marks an extension's bar render cache dirty so the next `render_bar` re-evaluates Luau.
+    pub fn invalidate_render_cache(&mut self, ext_id: &str) {
+        if let Some(ext) = self.extensions.get_mut(ext_id) {
+            ext.dirty = true;
+            ext.bar_cache.clear();
+        }
+    }
+
+    /// Returns a summary of all loaded extensions for Unified Settings (`WI-08`).
+    #[must_use]
+    pub fn list_extensions(&self) -> Vec<ExtensionSummary> {
+        self.extensions
+            .values()
+            .map(|ext| ExtensionSummary {
+                id: ext.manifest.id.clone(),
+                manifest: ext.manifest.clone(),
+                source: ext.source,
+                dir: ext.dir.clone(),
+                status: ext.status.clone(),
+                diagnostics: ext.diagnostics.clone(),
+            })
+            .collect()
+    }
+
+    /// Returns the status of a loaded extension.
+    #[must_use]
+    pub fn extension_status(&self, ext_id: &str) -> Option<&ExtensionStatus> {
+        self.extensions.get(ext_id).map(|e| &e.status)
+    }
+
+    /// Returns the parsed manifest of a loaded extension.
+    #[must_use]
+    pub fn extension_manifest(&self, ext_id: &str) -> Option<&ExtensionManifest> {
+        self.extensions.get(ext_id).map(|e| &e.manifest)
+    }
+
+    /// Returns diagnostics for a loaded extension.
+    #[must_use]
+    pub fn extension_diagnostics(&self, ext_id: &str) -> Option<&ExtensionDiagnostics> {
+        self.extensions.get(ext_id).map(|e| &e.diagnostics)
+    }
+
+    /// Returns the source (`Bundled` or `User`) of a loaded extension.
+    #[must_use]
+    pub fn extension_source(&self, ext_id: &str) -> Option<ManifestSource> {
+        self.extensions.get(ext_id).map(|e| e.source)
+    }
+
+    /// Renders an extension's bar `ViewNode` for `monitor_ctx`, using its cached `ViewNode` when clean.
+    pub fn render_bar(&mut self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
+        let budget = self.interrupt_budget;
+        let ext = self.extensions.get_mut(ext_id)?;
+
+        match &ext.status {
+            ExtensionStatus::Disabled => return None,
+            ExtensionStatus::Error { message, .. } => {
+                return Some(ViewNode::error_badge(ext_id, message));
+            }
+            ExtensionStatus::Active => {}
+        }
+
+        if !ext.dirty
+            && let Some(cached) = ext.bar_cache.get(&monitor_ctx.monitor_name)
+            && &cached.ctx == monitor_ctx
+        {
+            ext.diagnostics.bar_cache_hits += 1;
+            return cached.node.clone();
+        }
+
+        let started = Instant::now();
+        let result = invoke_render(ext, "render_bar", monitor_ctx, budget);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+
+        match result {
+            Ok(node) => {
+                ext.diagnostics.bar_renders += 1;
+                ext.diagnostics.last_render_us = elapsed_us;
+                ext.bar_cache.insert(
+                    monitor_ctx.monitor_name.clone(),
+                    CachedBarRender {
+                        ctx: monitor_ctx.clone(),
+                        node: node.clone(),
+                    },
+                );
+                ext.dirty = false;
+                node
+            }
+            Err((message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                Some(ViewNode::error_badge(ext_id, &message))
+            }
+        }
+    }
+
+    /// Lazily renders an extension's panel body (`PopupCard` or `KeyboardPanel`).
+    pub fn render_panel(&mut self, ext_id: &str, panel_ctx: &PanelCtx) -> Option<ViewNode> {
+        let budget = self.interrupt_budget;
+        let ext = self.extensions.get_mut(ext_id)?;
+
+        match &ext.status {
+            ExtensionStatus::Disabled => return None,
+            ExtensionStatus::Error { message, .. } => {
+                return Some(ViewNode::error_badge(ext_id, message));
+            }
+            ExtensionStatus::Active => {}
+        }
+
+        let started = Instant::now();
+        let result = invoke_render(ext, "render_panel", panel_ctx, budget);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+
+        match result {
+            Ok(node) => {
+                ext.diagnostics.panel_renders += 1;
+                ext.diagnostics.last_render_us = elapsed_us;
+                node
+            }
+            Err((message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                Some(ViewNode::error_badge(ext_id, &message))
+            }
+        }
+    }
+
+    /// Renders an extension's fullscreen HUD overlay.
+    pub fn render_overlay(&mut self, ext_id: &str, overlay_ctx: &OverlayCtx) -> Option<ViewNode> {
+        let budget = self.interrupt_budget;
+        let ext = self.extensions.get_mut(ext_id)?;
+
+        match &ext.status {
+            ExtensionStatus::Disabled => return None,
+            ExtensionStatus::Error { message, .. } => {
+                return Some(ViewNode::error_badge(ext_id, message));
+            }
+            ExtensionStatus::Active => {}
+        }
+
+        let started = Instant::now();
+        let result = invoke_render(ext, "render_overlay", overlay_ctx, budget);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+
+        match result {
+            Ok(node) => {
+                ext.diagnostics.overlay_renders += 1;
+                ext.diagnostics.last_render_us = elapsed_us;
+                node
+            }
+            Err((message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                Some(ViewNode::error_badge(ext_id, &message))
+            }
+        }
+    }
+
+    /// Dispatches a UI interaction (`on_action`) to an extension and invalidates its render cache.
+    pub fn on_action(
+        &mut self,
+        ext_id: &str,
+        action_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), LuauError> {
+        let budget = self.interrupt_budget;
+        let ext = self
+            .extensions
+            .get_mut(ext_id)
+            .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            return Ok(());
+        }
+
+        let Some(lua) = ext.lua.as_ref() else {
+            return Ok(());
+        };
+
+        let call_res = (|| -> Result<(), (bool, String, String)> {
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let func: Option<Function> = module
+                .get("on_action")
+                .map_err(|e| split_lua_error(&e, false))?;
+            let Some(on_action_fn) = func else {
+                return Ok(());
+            };
+            let lua_payload = lua
+                .to_value(&payload)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let guard = InterruptGuard::new(lua, budget);
+            on_action_fn
+                .call::<()>((state, action_id, lua_payload))
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            Ok(())
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        match call_res {
+            Ok(()) => Ok(()),
+            Err((timed_out, message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                if timed_out {
+                    Err(LuauError::InterruptTimeout {
+                        extension_id: ext_id.to_owned(),
+                        budget_ms: budget.as_millis() as u64,
+                    })
+                } else {
+                    Err(LuauError::Runtime {
+                        extension_id: ext_id.to_owned(),
+                        message,
+                        traceback,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Fans out a topic event only to extensions subscribed to `topic`, returning notified extension IDs.
+    pub fn on_event(&mut self, topic: &str, payload: serde_json::Value) -> Vec<String> {
+        let budget = self.interrupt_budget;
+        let mut notified = Vec::new();
+
+        for (ext_id, ext) in &mut self.extensions {
+            if !matches!(ext.status, ExtensionStatus::Active) {
+                continue;
+            }
+            let subscribed_patterns: Vec<String> = ext
+                .bindings
+                .lock()
+                .map(|b| {
+                    b.subscribed_topics
+                        .iter()
+                        .filter(|pat| topic_matches(pat, topic))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if subscribed_patterns.is_empty() {
+                continue;
+            }
+
+            let Some(lua) = ext.lua.as_ref() else {
+                continue;
+            };
+
+            let call_res = (|| -> Result<(), (bool, String, String)> {
+                let state: Value = lua
+                    .named_registry_value(STATE_KEY)
+                    .map_err(|e| split_lua_error(&e, false))?;
+                let module: Table = lua
+                    .named_registry_value(MODULE_KEY)
+                    .map_err(|e| split_lua_error(&e, false))?;
+                let handlers: Table = lua
+                    .named_registry_value(TOPIC_HANDLERS_KEY)
+                    .map_err(|e| split_lua_error(&e, false))?;
+                let lua_payload = lua
+                    .to_value(&payload)
+                    .map_err(|e| split_lua_error(&e, false))?;
+
+                let guard = InterruptGuard::new(lua, budget);
+
+                // Invoke any per-topic closure callbacks registered via `shell.on(topic, fn)`
+                for pattern in &subscribed_patterns {
+                    if let Value::Table(list) = handlers
+                        .get::<Value>(pattern.as_str())
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                    {
+                        for i in 1..=list.raw_len() {
+                            if let Value::Function(cb) = list
+                                .raw_get::<Value>(i)
+                                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                            {
+                                cb.call::<()>((lua_payload.clone(), topic, state.clone()))
+                                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                            }
+                        }
+                    }
+                }
+
+                // Invoke module-level `on_event(state, topic, payload)` if defined
+                if let Some(on_event_fn) = module
+                    .get::<Option<Function>>("on_event")
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                {
+                    on_event_fn
+                        .call::<()>((state, topic, lua_payload))
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                }
+
+                Ok(())
+            })();
+
+            ext.dirty = true;
+            ext.bar_cache.clear();
+            notified.push(ext_id.clone());
+
+            if let Err((_, message, traceback)) = call_res {
+                record_extension_error(ext, &message, &traceback);
+            }
+        }
+
+        notified
+    }
+
+    /// Dispatches an IPC command to the extension that registered `target` (or whose ID matches `target`).
+    pub fn on_ipc(
+        &mut self,
+        target: &str,
+        action: &str,
+        args: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value, LuauError> {
+        let budget = self.interrupt_budget;
+        let owner_id = self
+            .extensions
+            .iter()
+            .find_map(|(id, ext)| {
+                let owns_target = ext
+                    .bindings
+                    .lock()
+                    .map(|b| b.ipc_targets.contains(target))
+                    .unwrap_or(false);
+                if owns_target || id == target {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| LuauError::IpcTargetNotFound(target.to_owned()))?;
+
+        let ext = self
+            .extensions
+            .get_mut(&owner_id)
+            .ok_or_else(|| LuauError::ExtensionNotFound(owner_id.clone()))?;
+
+        if let ExtensionStatus::Error { message, traceback } = &ext.status {
+            return Err(LuauError::Runtime {
+                extension_id: owner_id,
+                message: message.clone(),
+                traceback: traceback.clone(),
+            });
+        }
+
+        let Some(lua) = ext.lua.as_ref() else {
+            return Ok(serde_json::Value::Null);
+        };
+
+        let call_res = (|| -> Result<serde_json::Value, (bool, String, String)> {
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let handlers: Table = lua
+                .named_registry_value(IPC_HANDLERS_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+
+            let lua_args = lua
+                .to_value(&serde_json::Value::Array(args))
+                .map_err(|e| split_lua_error(&e, false))?;
+
+            let guard = InterruptGuard::new(lua, budget);
+            let ret: Value = if let Value::Function(cb) = handlers
+                .get::<Value>(target)
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+            {
+                cb.call::<Value>((action, lua_args, state))
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+            } else if let Some(on_ipc_fn) = module
+                .get::<Option<Function>>("on_ipc")
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+            {
+                on_ipc_fn
+                    .call::<Value>((state, action, lua_args))
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+            } else {
+                Value::Nil
+            };
+
+            if matches!(ret, Value::Nil) {
+                Ok(serde_json::Value::Null)
+            } else {
+                lua.from_value(ret)
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))
+            }
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        match call_res {
+            Ok(val) => Ok(val),
+            Err((timed_out, message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                if timed_out {
+                    Err(LuauError::InterruptTimeout {
+                        extension_id: owner_id,
+                        budget_ms: budget.as_millis() as u64,
+                    })
+                } else {
+                    Err(LuauError::Runtime {
+                        extension_id: owner_id,
+                        message,
+                        traceback,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Notifies an extension that its inline configuration changed (`on_config_changed`).
+    pub fn on_config_changed(
+        &mut self,
+        ext_id: &str,
+        new_config: serde_json::Value,
+    ) -> Result<(), LuauError> {
+        let budget = self.interrupt_budget;
+        let ext = self
+            .extensions
+            .get_mut(ext_id)
+            .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            return Ok(());
+        }
+
+        let merged = merge_config(&ext.manifest.defaults, new_config);
+        let Some(lua) = ext.lua.as_ref() else {
+            return Ok(());
+        };
+
+        let call_res = (|| -> Result<(), (bool, String, String)> {
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let Some(on_cfg_fn) = module
+                .get::<Option<Function>>("on_config_changed")
+                .map_err(|e| split_lua_error(&e, false))?
+            else {
+                return Ok(());
+            };
+            let lua_cfg = lua
+                .to_value(&merged)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let guard = InterruptGuard::new(lua, budget);
+            on_cfg_fn
+                .call::<()>((state, lua_cfg))
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            Ok(())
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        match call_res {
+            Ok(()) => Ok(()),
+            Err((timed_out, message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                if timed_out {
+                    Err(LuauError::InterruptTimeout {
+                        extension_id: ext_id.to_owned(),
+                        budget_ms: budget.as_millis() as u64,
+                    })
+                } else {
+                    Err(LuauError::Runtime {
+                        extension_id: ext_id.to_owned(),
+                        message,
+                        traceback,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Finds the extension ID owning a filesystem path (for hot-reload mapping).
+    #[must_use]
+    pub fn extension_id_for_path(&self, path: &Path) -> Option<String> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for (id, ext) in &self.extensions {
+            let ext_root = std::fs::canonicalize(&ext.dir).unwrap_or_else(|_| ext.dir.clone());
+            if canonical.starts_with(&ext_root) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    fn destroy_extension(&mut self, ext_id: &str) {
+        let budget = self.interrupt_budget;
+        let Some(ext) = self.extensions.get_mut(ext_id) else {
+            return;
+        };
+        if let Some(lua) = ext.lua.as_ref() {
+            let res: mlua::Result<()> = (|| {
+                let module: Table = lua.named_registry_value(MODULE_KEY)?;
+                let state: Value = lua.named_registry_value(STATE_KEY)?;
+                if let Some(destroy_fn) = module.get::<Option<Function>>("destroy")? {
+                    let _guard = InterruptGuard::new(lua, budget);
+                    destroy_fn.call::<()>(state)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                tracing::warn!(extension = %ext_id, "error during destroy(): {err}");
+            }
+        }
+    }
+
+    fn resolve_extension_location(
+        &self,
+        ext_id: &str,
+    ) -> Result<(PathBuf, ManifestSource), LuauError> {
+        // Check user_dir first so newly added user overrides take precedence on reload
+        if let Some(user_root) = &self.user_dir
+            && let Some(dir) = find_extension_dir_by_id(user_root, ext_id)
+        {
+            return Ok((dir, ManifestSource::User));
+        }
+        if let Some(bundled_root) = &self.bundled_dir
+            && let Some(dir) = find_extension_dir_by_id(bundled_root, ext_id)
+        {
+            return Ok((dir, ManifestSource::Bundled));
+        }
+        if let Some(existing) = self.extensions.get(ext_id) {
+            return Ok((existing.dir.clone(), existing.source));
+        }
+        Err(LuauError::ExtensionNotFound(ext_id.to_owned()))
+    }
+
+    fn instantiate_extension(
+        &self,
+        manifest: ExtensionManifest,
+        source: ManifestSource,
+        dir: PathBuf,
+    ) -> ExtensionInstance {
+        let bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
+        let mut instance = ExtensionInstance {
+            manifest: manifest.clone(),
+            source,
+            dir: dir.clone(),
+            lua: None,
+            bindings: bindings.clone(),
+            status: ExtensionStatus::Active,
+            diagnostics: ExtensionDiagnostics::default(),
+            bar_cache: HashMap::new(),
+            dirty: true,
+        };
+
+        let lua = Lua::new();
+        let init_res = (|| -> Result<(), (bool, String, String)> {
+            let ui_table = register_ui_module(&lua).map_err(|e| split_lua_error(&e, false))?;
+            let shell_table = register_shell_module(
+                &lua,
+                &manifest.id,
+                &manifest.capabilities,
+                self.host.clone(),
+                bindings.clone(),
+            )
+            .map_err(|e| split_lua_error(&e, false))?;
+            let require_fn =
+                register_sandboxed_require(&lua, &dir).map_err(|e| split_lua_error(&e, false))?;
+
+            let globals = lua.globals();
+            globals
+                .set("ui", ui_table)
+                .map_err(|e| split_lua_error(&e, false))?;
+            globals
+                .set("shell", shell_table)
+                .map_err(|e| split_lua_error(&e, false))?;
+            globals
+                .set("require", require_fn)
+                .map_err(|e| split_lua_error(&e, false))?;
+
+            // Freeze stdlib and host tables before executing untrusted Luau code
+            lua.sandbox(true).map_err(|e| split_lua_error(&e, false))?;
+
+            let entry_path = dir.join(&manifest.entry);
+            let script = std::fs::read_to_string(&entry_path).map_err(|io_err| {
+                (
+                    false,
+                    format!("failed to read {}: {io_err}", entry_path.display()),
+                    String::new(),
+                )
+            })?;
+
+            let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
+            let guard = InterruptGuard::new(&lua, self.interrupt_budget);
+            let module_val: Value = lua
+                .load(&script)
+                .set_name(&chunk_name)
+                .eval()
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+
+            let module = match module_val {
+                Value::Table(t) => t,
+                other => {
+                    return Err((
+                        false,
+                        format!(
+                            "extension entry '{}' must return a module table, got {}",
+                            manifest.entry,
+                            other.type_name()
+                        ),
+                        String::new(),
+                    ));
+                }
+            };
+
+            lua.set_named_registry_value(MODULE_KEY, module.clone())
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+
+            // Merge manifest defaults with host config overrides
+            let host_cfg = self
+                .host
+                .config_get(&manifest.id)
+                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let merged_cfg = merge_config(&manifest.defaults, host_cfg);
+
+            let init_ctx = lua
+                .create_table()
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            init_ctx
+                .set("id", manifest.id.as_str())
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            init_ctx
+                .set("name", manifest.name.as_str())
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            init_ctx
+                .set("version", manifest.version.as_str())
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            init_ctx
+                .set("dir", dir.to_string_lossy().as_ref())
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            init_ctx
+                .set(
+                    "config",
+                    lua.to_value(&merged_cfg)
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?,
+                )
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+
+            let state = if let Some(init_fn) = module
+                .get::<Option<Function>>("init")
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+            {
+                let res = init_fn
+                    .call::<Value>(init_ctx)
+                    .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+                if matches!(res, Value::Nil) {
+                    Value::Table(
+                        lua.create_table()
+                            .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?,
+                    )
+                } else {
+                    res
+                }
+            } else {
+                Value::Table(
+                    lua.create_table()
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?,
+                )
+            };
+
+            lua.set_named_registry_value(STATE_KEY, state)
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+
+            Ok(())
+        })();
+
+        match init_res {
+            Ok(()) => {
+                instance.lua = Some(lua);
+            }
+            Err((_, message, traceback)) => {
+                record_extension_error(&mut instance, &message, &traceback);
+            }
+        }
+
+        instance
+    }
+}
+
+fn invoke_render<C: Serialize>(
+    ext: &ExtensionInstance,
+    hook: &str,
+    ctx: &C,
+    budget: Duration,
+) -> Result<Option<ViewNode>, (String, String)> {
+    let Some(lua) = ext.lua.as_ref() else {
+        return Ok(None);
+    };
+
+    let module: Table = lua
+        .named_registry_value(MODULE_KEY)
+        .map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
+    let state: Value = lua
+        .named_registry_value(STATE_KEY)
+        .map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
+    let Some(render_fn) = module
+        .get::<Option<Function>>(hook)
+        .map_err(|e| drop_timeout(split_lua_error(&e, false)))?
+    else {
+        return Ok(None);
+    };
+
+    let lua_ctx = lua
+        .to_value(ctx)
+        .map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
+
+    let guard = InterruptGuard::new(lua, budget);
+    let ret: Value = render_fn
+        .call::<Value>((state, lua_ctx))
+        .map_err(|e| drop_timeout(split_lua_error(&e, guard.was_timed_out())))?;
+    drop(guard);
+
+    ViewNode::from_lua_optional(lua, ret).map_err(|err| (err.to_string(), String::new()))
+}
+
+fn record_extension_error(ext: &mut ExtensionInstance, message: &str, traceback: &str) {
+    tracing::error!(
+        extension = %ext.manifest.id,
+        error = %message,
+        traceback = %traceback,
+        "Luau extension runtime error"
+    );
+    ext.status = ExtensionStatus::Error {
+        message: message.to_owned(),
+        traceback: traceback.to_owned(),
+    };
+    ext.diagnostics.errors += 1;
+    ext.bar_cache.clear();
+    ext.dirty = true;
+}
+
+fn split_lua_error(err: &mlua::Error, timed_out: bool) -> (bool, String, String) {
+    match err {
+        mlua::Error::CallbackError { traceback, cause } => {
+            (timed_out, cause.to_string(), traceback.clone())
+        }
+        other => (timed_out, other.to_string(), String::new()),
+    }
+}
+
+fn drop_timeout((_, message, traceback): (bool, String, String)) -> (String, String) {
+    (message, traceback)
+}
+
+fn merge_config(
+    defaults: &serde_json::Map<String, serde_json::Value>,
+    overrides: serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = defaults.clone();
+    if let serde_json::Value::Object(map) = overrides {
+        for (k, v) in map {
+            merged.insert(k, v);
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
+fn topic_matches(pattern: &str, topic: &str) -> bool {
+    if pattern == "*" || pattern == topic {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return topic == prefix
+            || topic
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'));
+    }
+    false
+}
+
+fn find_extension_dir_by_id(root: &Path, ext_id: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join("manifest.toml");
+        if let Ok(manifest) = ExtensionManifest::from_file(&manifest_path)
+            && manifest.id == ext_id
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Registers a sandboxed `require(module_name)` that strictly resolves `.luau` files inside `ext_root`.
+fn register_sandboxed_require(lua: &Lua, ext_root: &Path) -> mlua::Result<Function> {
+    lua.set_named_registry_value(LOADED_MODULES_KEY, lua.create_table()?)?;
+    let canonical_root = std::fs::canonicalize(ext_root).map_err(|e| {
+        mlua::Error::RuntimeError(format!(
+            "failed to canonicalize extension root {}: {e}",
+            ext_root.display()
+        ))
+    })?;
+
+    lua.create_function(move |lua, module_name: String| {
+        let resolved = resolve_sandboxed_module_path(&canonical_root, &module_name)?;
+        let cache_key = resolved.to_string_lossy().into_owned();
+
+        let loaded: Table = lua.named_registry_value(LOADED_MODULES_KEY)?;
+        if let Ok(cached) = loaded.get::<Value>(cache_key.as_str())
+            && !matches!(cached, Value::Nil)
+        {
+            return Ok(cached);
+        }
+
+        let source = std::fs::read_to_string(&resolved).map_err(|e| {
+            mlua::Error::RuntimeError(format!("require('{module_name}') failed to read file: {e}"))
+        })?;
+
+        // Mark sentinel to break infinite recursion on circular require
+        loaded.set(cache_key.as_str(), Value::Boolean(true))?;
+
+        let chunk_name = format!("@{module_name}.luau");
+        let results: MultiValue = lua.load(&source).set_name(&chunk_name).eval()?;
+        let export = results.into_iter().next().unwrap_or(Value::Boolean(true));
+        loaded.set(cache_key.as_str(), export.clone())?;
+        Ok(export)
+    })
+}
+
+fn resolve_sandboxed_module_path(
+    canonical_root: &Path,
+    module_name: &str,
+) -> mlua::Result<PathBuf> {
+    let trimmed = module_name.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(mlua::Error::RuntimeError(
+            "require() module name must be a non-empty valid path".to_owned(),
+        ));
+    }
+
+    // Strip optional leading `./` and optional `.luau` extension
+    let normalized = trimmed
+        .strip_prefix("./")
+        .unwrap_or(trimmed)
+        .strip_suffix(".luau")
+        .unwrap_or_else(|| trimmed.strip_prefix("./").unwrap_or(trimmed));
+
+    // Reject path traversal attempts up front (both slash-based and dot-based)
+    if normalized.starts_with('/')
+        || normalized.starts_with('\\')
+        || normalized.contains("..")
+        || normalized.contains('\\')
+    {
+        return Err(mlua::Error::RuntimeError(format!(
+            "require('{module_name}') denied: path traversal outside extension directory is forbidden"
+        )));
+    }
+
+    // Convert dot notation (`sub.mod`) to path separators if no `/` is present
+    let rel_str = if normalized.contains('/') {
+        normalized.to_owned()
+    } else {
+        normalized.replace('.', "/")
+    };
+
+    let rel_path = Path::new(&rel_str);
+    for component in rel_path.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "require('{module_name}') denied: invalid path component"
+            )));
+        }
+    }
+
+    let candidates = [
+        canonical_root.join(format!("{rel_str}.luau")),
+        canonical_root.join(&rel_str).join("init.luau"),
+    ];
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            let canonical_file = std::fs::canonicalize(&candidate).map_err(|e| {
+                mlua::Error::RuntimeError(format!(
+                    "require('{module_name}') canonicalize error: {e}"
+                ))
+            })?;
+            if !canonical_file.starts_with(canonical_root) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "require('{module_name}') denied: resolved symlink escapes extension directory"
+                )));
+            }
+            return Ok(canonical_file);
+        }
+    }
+
+    Err(mlua::Error::RuntimeError(format!(
+        "require('{module_name}') not found inside extension directory"
+    )))
+}

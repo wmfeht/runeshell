@@ -5,6 +5,7 @@ members = [
     "crates/runeshell-services",
     "crates/runeshell-core",
     "crates/runeshell-components",
+    "crates/runeshell-luau",
 ]
 
 [workspace.package]
@@ -18,9 +19,12 @@ anyhow = "1.0"
 calloop = "0.13"
 calloop-wayland-source = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] }
+notify = "8.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+toml = "1.2"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 wayland-client = "0.31"
@@ -37,6 +41,7 @@ runeshell-ipc = { path = "crates/runeshell-ipc" }
 runeshell-services = { path = "crates/runeshell-services" }
 runeshell-core = { path = "crates/runeshell-core" }
 runeshell-components = { path = "crates/runeshell-components" }
+runeshell-luau = { path = "crates/runeshell-luau" }
 
 tempfile = "3.27.0"
 
