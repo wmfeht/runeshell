@@ -1,0 +1,55 @@
+id = "io.github.ilkaydnc.omargb"
+name = "OmaRGB"
+version = "1.0.0"
+description = "Pure-Luau OpenRGB SDK v0-v4 hardware lighting client and control panel"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["socket.tcp", "ui", "ipc", "timer", "process"]
+
+[defaults]
+themeSync = false
+vividAccent = true
+autoStartServer = true
+host = "127.0.0.1"
+port = 6742
+
+[defaults.off]
+
+[[settings_schema]]
+key = "themeSync"
+label = "Follow theme accent"
+description = "Repaint every active device with the theme accent whenever the theme changes"
+section = "Lighting"
+type = "bool"
+
+[[settings_schema]]
+key = "vividAccent"
+label = "Vivid LED accent"
+description = "Lift saturation and brightness so muted theme accents read clearly on hardware LEDs"
+section = "Lighting"
+type = "bool"
+
+[[settings_schema]]
+key = "autoStartServer"
+label = "Auto-start OpenRGB server"
+description = "Launch openrgb --server automatically after two connection refusals"
+section = "Connection"
+type = "bool"
+
+[[settings_schema]]
+key = "host"
+label = "SDK host"
+description = "Hostname or IP address of the OpenRGB SDK server"
+section = "Connection"
+type = "string"
+placeholder = "127.0.0.1"
+
+[[settings_schema]]
+key = "port"
+label = "SDK port"
+description = "TCP port of the OpenRGB SDK server"
+section = "Connection"
+type = "int"
+min = 1
+max = 65535
+step = 1
