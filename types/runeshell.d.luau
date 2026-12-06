@@ -1,0 +1,850 @@
+--!strict
+-- RuneShell Luau Extension API Type Definitions (WI-06)
+--
+-- Used by `luau-lsp` and `luau-analyze --strict` for all bundled and user extensions
+-- under `extensions/**/*.luau` and `~/.config/runeshell/extensions/**/*.luau`.
+
+--------------------------------------------------------------------------------
+-- Common JSON & Action Types
+--------------------------------------------------------------------------------
+
+export type JsonValue = nil | boolean | number | string | { JsonValue } | { [string]: JsonValue }
+export type JsonObject = { [string]: JsonValue }
+
+export type ActionRef = string | {
+	handler: string,
+	payload: JsonValue?,
+}
+
+export type EdgeInsets = number | {
+	top: number?,
+	right: number?,
+	bottom: number?,
+	left: number?,
+	v: number?,
+	h: number?,
+	vertical: number?,
+	horizontal: number?,
+}
+
+export type Align = "start" | "center" | "end" | "stretch"
+export type Justify = "start" | "center" | "end" | "space-between" | "space-around" | "space-evenly"
+export type ScrollAxis = "vertical" | "horizontal" | "both"
+export type FontWeight = "thin" | "light" | "normal" | "medium" | "semibold" | "bold" | "extrabold"
+export type TextAlign = "left" | "center" | "right"
+export type ImageFit = "contain" | "cover" | "fill" | "none"
+export type BarSlotKind = "icon" | "status"
+export type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "pill"
+export type OverlayInputMode = "none" | "regions" | "all"
+
+export type NodeStyleBase = {
+	width: number?,
+	height: number?,
+	min_width: number?,
+	max_width: number?,
+	min_height: number?,
+	max_height: number?,
+	flex: number?,
+	padding: EdgeInsets?,
+	margin: EdgeInsets?,
+	gap: number?,
+	justify: Justify?,
+	clip: boolean?,
+	opacity: number?,
+	bg: string?,
+	border_color: string?,
+	border_width: number?,
+	radius: number?,
+	color: string?,
+	font_family: string?,
+	font_size: number?,
+	font_weight: FontWeight?,
+	italic: boolean?,
+	wrap: boolean?,
+	ellipsize: boolean?,
+	z_index: number?,
+}
+
+export type NodeStyle = NodeStyleBase & {
+	align: Align?,
+}
+
+export type EventProps = {
+	key: string?,
+	tooltip: string?,
+	hit_region: boolean?,
+	on_press: ActionRef?,
+	on_secondary_press: ActionRef?,
+	on_middle_press: ActionRef?,
+	on_double_press: ActionRef?,
+	on_wheel: ActionRef?,
+	on_hover_change: ActionRef?,
+	on_drag: ActionRef?,
+	on_key: ActionRef?,
+	style: NodeStyle?,
+}
+
+--------------------------------------------------------------------------------
+-- Declarative ViewNode IR & 2D Canvas Primitives
+--------------------------------------------------------------------------------
+
+export type CanvasPoint = { x: number, y: number } | { number }
+
+export type CanvasRectOp = {
+	op: "rect",
+	x: number?,
+	y: number?,
+	width: number,
+	height: number,
+	fill: string?,
+	stroke: string?,
+	stroke_width: number?,
+	radius: number?,
+}
+
+export type CanvasCircleOp = {
+	op: "circle",
+	cx: number?,
+	cy: number?,
+	x: number?,
+	y: number?,
+	radius: number,
+	fill: string?,
+	stroke: string?,
+	stroke_width: number?,
+}
+
+export type CanvasArcOp = {
+	op: "arc",
+	cx: number?,
+	cy: number?,
+	x: number?,
+	y: number?,
+	radius: number,
+	start_angle: number,
+	end_angle: number,
+	fill: string?,
+	stroke: string?,
+	stroke_width: number?,
+}
+
+export type CanvasLineOp = {
+	op: "line",
+	x1: number,
+	y1: number,
+	x2: number,
+	y2: number,
+	stroke: string?,
+	stroke_width: number?,
+}
+
+export type CanvasPolylineOp = {
+	op: "polyline",
+	points: { CanvasPoint },
+	stroke: string?,
+	stroke_width: number?,
+	closed: boolean?,
+}
+
+export type CanvasPolygonOp = {
+	op: "polygon" | "poly",
+	points: { CanvasPoint },
+	fill: string?,
+	stroke: string?,
+	stroke_width: number?,
+}
+
+export type CanvasTextOp = {
+	op: "text",
+	x: number?,
+	y: number?,
+	text: string,
+	color: string?,
+	font_size: number?,
+	font_family: string?,
+	align: TextAlign?,
+}
+
+export type CanvasPixelsOp = {
+	op: "pixels",
+	x: number?,
+	y: number?,
+	width: number,
+	height: number,
+	draw_width: number?,
+	draw_height: number?,
+	rgba: buffer | string | { number },
+}
+
+export type CanvasOp =
+	CanvasRectOp
+	| CanvasCircleOp
+	| CanvasArcOp
+	| CanvasLineOp
+	| CanvasPolylineOp
+	| CanvasPolygonOp
+	| CanvasTextOp
+	| CanvasPixelsOp
+
+export type ChoiceOption = string | {
+	value: string,
+	label: string?,
+	icon: string?,
+	disabled: boolean?,
+}
+
+export type SliderTick = number | {
+	value: number,
+	label: string?,
+}
+
+export type ViewNode = {
+	__node: string,
+	[string]: any,
+}
+
+export type ContainerProps = NodeStyle & EventProps & {
+	children: { ViewNode? }?,
+	child: ViewNode?,
+}
+
+export type ScrollProps = ContainerProps & {
+	axis: ScrollAxis?,
+}
+
+export type GridProps = ContainerProps & {
+	columns: number?,
+	row_gap: number?,
+	col_gap: number?,
+}
+
+export type BarIconButtonProps = NodeStyle & EventProps & {
+	glyph: string?,
+	svg: string?,
+	font_family: string?,
+	slot: BarSlotKind?,
+	active: boolean?,
+	opacity: number?,
+	color: string?,
+	label: string?,
+}
+
+export type TextProps = NodeStyleBase & EventProps & {
+	text: string?,
+	align: TextAlign?,
+}
+
+export type IconProps = NodeStyle & EventProps & {
+	glyph: string?,
+	svg: string?,
+	name: string?,
+	size: number?,
+	font_family: string?,
+	color: string?,
+}
+
+export type MarqueeProps = NodeStyle & EventProps & {
+	text: string,
+	max_width: number?,
+	speed_px_per_sec: number?,
+	paused: boolean?,
+	gap: number?,
+}
+
+export type ImageProps = NodeStyle & EventProps & {
+	source: string,
+	width: number?,
+	height: number?,
+	symbolic_tint: boolean?,
+	fit: ImageFit?,
+}
+
+export type DotProps = NodeStyle & EventProps & {
+	diameter: number?,
+	fill: string?,
+	border_color: string?,
+	border_width: number?,
+}
+
+export type ButtonProps = NodeStyle & EventProps & {
+	label: string,
+	icon: string?,
+	variant: ButtonVariant?,
+	disabled: boolean?,
+	active: boolean?,
+}
+
+export type ToggleProps = NodeStyle & EventProps & {
+	label: string,
+	description: string?,
+	checked: boolean?,
+	disabled: boolean?,
+	on_change: ActionRef?,
+}
+
+export type SliderProps = NodeStyle & EventProps & {
+	label: string?,
+	min: number?,
+	max: number?,
+	step: number?,
+	value: number?,
+	unit: string?,
+	ticks: { SliderTick }?,
+	disabled: boolean?,
+	on_change: ActionRef?,
+	on_commit: ActionRef?,
+}
+
+export type DropdownProps = NodeStyle & EventProps & {
+	label: string?,
+	selected: string?,
+	options: { ChoiceOption },
+	placeholder: string?,
+	disabled: boolean?,
+	on_change: ActionRef?,
+}
+
+export type SegmentedProps = NodeStyle & EventProps & {
+	selected: string?,
+	options: { ChoiceOption },
+	disabled: boolean?,
+	on_change: ActionRef?,
+}
+
+export type TextFieldProps = NodeStyle & EventProps & {
+	value: string?,
+	placeholder: string?,
+	secret: boolean?,
+	autofocus: boolean?,
+	disabled: boolean?,
+	on_change: ActionRef?,
+	on_submit: ActionRef?,
+}
+
+export type NumberFieldProps = NodeStyle & EventProps & {
+	label: string?,
+	value: number?,
+	min: number?,
+	max: number?,
+	step: number?,
+	unit: string?,
+	disabled: boolean?,
+	on_change: ActionRef?,
+	on_commit: ActionRef?,
+}
+
+export type ProgressProps = NodeStyle & EventProps & {
+	fraction: number,
+	tick: number?,
+	pulsing: boolean?,
+	height: number?,
+	color: string?,
+	track_color: string?,
+}
+
+export type PanelHeroProps = NodeStyle & EventProps & {
+	icon: string?,
+	icon_font_family: string?,
+	icon_size: number?,
+	title: string,
+	subtitle: string?,
+	trailing: ViewNode?,
+}
+
+export type SectionHeaderProps = NodeStyle & EventProps & {
+	title: string,
+	trailing: ViewNode?,
+}
+
+export type SeparatorProps = NodeStyle & EventProps & {
+	vertical: boolean?,
+}
+
+export type MenuRowProps = NodeStyle & EventProps & {
+	label: string,
+	subtitle: string?,
+	icon: string?,
+	trailing_text: string?,
+	checked: boolean?,
+	has_submenu: boolean?,
+	disabled: boolean?,
+	danger: boolean?,
+}
+
+export type CanvasProps = NodeStyle & EventProps & {
+	width: number,
+	height: number,
+	ops: { CanvasOp }?,
+	draw: { CanvasOp }?,
+}
+
+export type UiDrawModule = {
+	rect: (props: {
+		x: number?,
+		y: number?,
+		width: number,
+		height: number,
+		fill: string?,
+		stroke: string?,
+		stroke_width: number?,
+		radius: number?,
+	}) -> CanvasRectOp,
+	circle: (props: {
+		cx: number?,
+		cy: number?,
+		x: number?,
+		y: number?,
+		radius: number,
+		fill: string?,
+		stroke: string?,
+		stroke_width: number?,
+	}) -> CanvasCircleOp,
+	arc: (props: {
+		cx: number?,
+		cy: number?,
+		x: number?,
+		y: number?,
+		radius: number,
+		start_angle: number,
+		end_angle: number,
+		fill: string?,
+		stroke: string?,
+		stroke_width: number?,
+	}) -> CanvasArcOp,
+	line: (props: {
+		x1: number,
+		y1: number,
+		x2: number,
+		y2: number,
+		stroke: string?,
+		stroke_width: number?,
+	}) -> CanvasLineOp,
+	polyline: (props: {
+		points: { CanvasPoint },
+		stroke: string?,
+		stroke_width: number?,
+		closed: boolean?,
+	}) -> CanvasPolylineOp,
+	polygon: (props: {
+		points: { CanvasPoint },
+		fill: string?,
+		stroke: string?,
+		stroke_width: number?,
+	}) -> CanvasPolygonOp,
+	text: (props: {
+		x: number?,
+		y: number?,
+		text: string,
+		color: string?,
+		font_size: number?,
+		font_family: string?,
+		align: TextAlign?,
+	}) -> CanvasTextOp,
+	pixels: (props: {
+		x: number?,
+		y: number?,
+		width: number,
+		height: number,
+		draw_width: number?,
+		draw_height: number?,
+		rgba: buffer | string | { number },
+	}) -> CanvasPixelsOp,
+}
+
+export type UiModule = {
+	row: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
+	col: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
+	stack: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
+	box: (props: ContainerProps?, children: { ViewNode? }?) -> ViewNode,
+	scroll: (props: ScrollProps?, children: { ViewNode? }?) -> ViewNode,
+	grid: (props: GridProps?, children: { ViewNode? }?) -> ViewNode,
+	spacer: (flexOrProps: (number | (NodeStyle & EventProps))?) -> ViewNode,
+	bar_icon_button: (props: BarIconButtonProps) -> ViewNode,
+	text: (textOrProps: string | TextProps, props: TextProps?) -> ViewNode,
+	icon: (props: IconProps) -> ViewNode,
+	marquee: (props: MarqueeProps) -> ViewNode,
+	image: (props: ImageProps) -> ViewNode,
+	dot: (props: DotProps) -> ViewNode,
+	button: (props: ButtonProps) -> ViewNode,
+	toggle: (props: ToggleProps) -> ViewNode,
+	slider: (props: SliderProps) -> ViewNode,
+	dropdown: (props: DropdownProps) -> ViewNode,
+	segmented: (props: SegmentedProps) -> ViewNode,
+	text_field: (props: TextFieldProps) -> ViewNode,
+	number_field: (props: NumberFieldProps) -> ViewNode,
+	progress: (props: ProgressProps) -> ViewNode,
+	panel_hero: (props: PanelHeroProps) -> ViewNode,
+	section_header: (props: SectionHeaderProps) -> ViewNode,
+	separator: (props: SeparatorProps?) -> ViewNode,
+	menu_row: (props: MenuRowProps) -> ViewNode,
+	canvas: (props: CanvasProps) -> ViewNode,
+	action: (handler: string, payload: JsonValue?) -> { handler: string, payload: JsonValue? },
+	draw: UiDrawModule,
+}
+
+--------------------------------------------------------------------------------
+-- Extension Lifecycle Contexts & Module Interface
+--------------------------------------------------------------------------------
+
+export type InitCtx = {
+	id: string,
+	name: string,
+	version: string,
+	dir: string,
+	config: JsonObject,
+}
+
+export type MonitorCtx = {
+	monitor_name: string,
+	width: number,
+	height: number,
+	scale: number,
+	bar_position: "top" | "bottom" | "left" | "right",
+	bar_thickness: number,
+	font_scale: number,
+	vertical: boolean,
+	panel_open: boolean,
+	fullscreen: boolean,
+	reduce_motion: boolean,
+}
+
+export type PanelCtx = {
+	monitor_name: string,
+	panel_id: string?,
+	width: number,
+	max_height: number,
+	font_scale: number,
+	reduce_motion: boolean,
+}
+
+export type OverlayCtx = {
+	monitor_name: string,
+	width: number,
+	height: number,
+	scale: number,
+	font_scale: number,
+	reduce_motion: boolean,
+}
+
+export type ExtensionModule<State = any> = {
+	init: ((ctx: InitCtx) -> State)?,
+	render_bar: ((state: State, monitor_ctx: MonitorCtx) -> ViewNode?)?,
+	render_panel: ((state: State, panel_ctx: PanelCtx) -> ViewNode?)?,
+	render_overlay: ((state: State, overlay_ctx: OverlayCtx) -> ViewNode?)?,
+	on_action: ((state: State, action_id: string, payload: JsonValue) -> ())?,
+	on_event: ((state: State, topic: string, payload: JsonValue) -> ())?,
+	on_ipc: ((state: State, action: string, args: { JsonValue }) -> JsonValue)?,
+	on_config_changed: ((state: State, new_config: JsonObject) -> ())?,
+	destroy: ((state: State) -> ())?,
+}
+
+--------------------------------------------------------------------------------
+-- Host Capability Modules (`shell.*`)
+--------------------------------------------------------------------------------
+
+export type TopicCallback = (payload: JsonValue, topic: string, state: any) -> ()
+export type IpcCallback = (action: string, args: { JsonValue }, state: any) -> JsonValue
+
+export type XdgPaths = {
+	home: string,
+	config_home: string,
+	state_home: string,
+	cache_home: string,
+	data_home: string,
+	runtime_dir: string?,
+}
+
+export type ProcessRunOpts = {
+	stdin: string?,
+	timeout_ms: number?,
+	cwd: string?,
+	env: { [string]: string }?,
+}
+
+export type ProcessRunOutput = {
+	exit_code: number,
+	stdout: string,
+	stderr: string,
+	timed_out: boolean,
+}
+
+export type ProcessSpawnOpts = {
+	detached: boolean?,
+	cwd: string?,
+	env: { [string]: string }?,
+	topic: string?,
+}
+
+export type HttpGetOpts = {
+	headers: { [string]: string }?,
+	timeout_ms: number?,
+}
+
+export type HttpResponse = {
+	status: number,
+	body: string,
+	headers: { [string]: string },
+}
+
+export type TcpConnectOpts = {
+	nodelay: boolean?,
+}
+
+export type ShellLogModule = {
+	debug: (msg: string) -> (),
+	info: (msg: string) -> (),
+	warn: (msg: string) -> (),
+	error: (msg: string) -> (),
+}
+
+export type ShellConfigModule = {
+	get: () -> JsonObject,
+	update_self: (patch: JsonObject) -> JsonObject,
+}
+
+export type ShellThemeModule = {
+	tokens: () -> JsonObject,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellUiModule = {
+	toggle_panel: (panel_id: string?, monitor: string?) -> JsonValue,
+	open_panel: (panel_id: string?, monitor: string?) -> JsonValue,
+	close_panel: (panel_id: string?) -> JsonValue,
+	toggle_popup: (popup_id: string?, monitor: string?) -> JsonValue,
+	open_popup: (popup_id: string?, monitor: string?) -> JsonValue,
+	close_popup: (popup_id: string?) -> JsonValue,
+	set_overlay: (visible: boolean, monitor: string?) -> JsonValue,
+	set_input_mode: (mode: OverlayInputMode) -> JsonValue,
+	request_redraw: () -> JsonValue,
+	show_tooltip: (text: string) -> JsonValue,
+	hide_tooltip: () -> JsonValue,
+	command: (name: string, payload: JsonValue?) -> JsonValue,
+}
+
+export type ShellClipboardModule = {
+	copy: (text: string) -> JsonValue,
+	read: () -> JsonValue,
+}
+
+export type ShellIpcModule = {
+	register: (target: string, handler: IpcCallback?) -> (),
+	call: (target: string, action: string, args: { JsonValue }?) -> JsonValue,
+}
+
+export type ShellTimerModule = {
+	after_ms: (delay_ms: number, topic: string, cb: TopicCallback?) -> string,
+	every_ms: (interval_ms: number, topic: string, cb: TopicCallback?) -> string,
+	wall_clock: (step_ms: number, topic: string?, cb: TopicCallback?) -> string,
+	cancel: (timer_id: string) -> boolean,
+}
+
+export type ShellFsModule = {
+	read: (path: string) -> string,
+	read_bytes: (path: string) -> buffer,
+	write_atomic: (path: string, data: buffer | string) -> (),
+	exists: (path: string) -> boolean,
+	watch: (path: string, topic: string?, cb: TopicCallback?) -> string,
+	xdg_paths: () -> XdgPaths,
+}
+
+export type ShellProcessModule = {
+	run: (
+		cmdOrTable: string | { string } | ({ program: string, args: { string }? } & ProcessRunOpts),
+		args: { string }?,
+		opts: ProcessRunOpts?
+	) -> ProcessRunOutput,
+	spawn: (
+		cmdOrTable: string | { string } | ({ program: string, args: { string }? } & ProcessSpawnOpts),
+		args: { string }?,
+		opts: ProcessSpawnOpts?
+	) -> number,
+	spawn_detached: (
+		cmdOrTable: string | { string } | ({ program: string, args: { string }? } & ProcessSpawnOpts),
+		args: { string }?,
+		opts: ProcessSpawnOpts?
+	) -> number,
+	watch_lines: (program: string, args: { string }?, topic: string, cb: TopicCallback?) -> number,
+}
+
+export type ShellHttpModule = {
+	get: (url: string, opts: HttpGetOpts?) -> HttpResponse,
+	download_cached: (url: string, ttl_secs: number?) -> string,
+}
+
+export type ShellTcpSocketModule = {
+	connect: (host: string, port: number, opts: TcpConnectOpts?) -> string,
+	send: (handle: string, data: buffer | string) -> number,
+	send_bytes: (handle: string, data: buffer | string) -> number,
+	recv: (handle: string, max_bytes: number?, timeout_ms: number?) -> buffer,
+	recv_bytes: (handle: string, max_bytes: number?, timeout_ms: number?) -> buffer,
+	close: (handle: string) -> (),
+}
+
+export type ShellUnixSocketModule = {
+	connect: (path: string) -> string,
+	send: (handle: string, data: buffer | string) -> number,
+	send_bytes: (handle: string, data: buffer | string) -> number,
+	recv: (handle: string, max_bytes: number?, timeout_ms: number?) -> buffer,
+	recv_bytes: (handle: string, max_bytes: number?, timeout_ms: number?) -> buffer,
+	close: (handle: string) -> (),
+}
+
+export type ShellSocketModule = {
+	tcp: ShellTcpSocketModule,
+	unix: ShellUnixSocketModule,
+	tcp_connect: (host: string, port: number, opts: TcpConnectOpts?) -> string,
+	unix_connect: (path: string) -> string,
+}
+
+export type ShellTzModule = {
+	query: (action: string, params: JsonValue?) -> JsonValue,
+	offset: (params: JsonValue?) -> JsonValue,
+	list_zones: () -> { string },
+	coordinates: (zone: string) -> JsonValue,
+	transitions: (params: JsonValue?) -> JsonValue,
+	local_zone: () -> string,
+}
+
+export type ShellHyprlandModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	workspaces: () -> JsonValue,
+	monitors: () -> JsonValue,
+	clients: () -> JsonValue,
+	devices: () -> JsonValue,
+	active_window: () -> JsonValue,
+	dispatch: (dispatcher: string, arg: string?) -> JsonValue,
+	focus_window: (address: string) -> JsonValue,
+	get_option: (key: string) -> JsonValue,
+	switch_xkb_layout: (device: string, cmd: string) -> JsonValue,
+	eval: (cmd: string) -> JsonValue,
+	on_event: (eventOrCb: string | TopicCallback?, cb: TopicCallback?) -> (),
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellLauncherModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	toggle: (route: string?) -> JsonValue,
+	summon: (route: string?) -> JsonValue,
+	close: () -> JsonValue,
+	settings: (page: string?) -> JsonValue,
+	is_visible: () -> boolean,
+	on_visibility_change: (cb: TopicCallback?) -> (),
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellHokumModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	is_dnd: () -> boolean,
+	set_dnd: (enabled: boolean) -> JsonValue,
+	toggle_dnd: () -> JsonValue,
+	notify: (payload: JsonValue) -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellTrayModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	items: () -> JsonValue,
+	activate: (id: string, x: number?, y: number?) -> JsonValue,
+	secondary_activate: (id: string, x: number?, y: number?) -> JsonValue,
+	scroll: (id: string, delta: number, orientation: string?) -> JsonValue,
+	open_dbusmenu: (id: string) -> JsonValue,
+	click_menu_item: (id: string, menu_id: number) -> JsonValue,
+	context_menu_fallback: (id: string, x: number?, y: number?) -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellMprisModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	players: () -> JsonValue,
+	active: () -> JsonValue,
+	select: (key: string) -> JsonValue,
+	play_pause: () -> JsonValue,
+	play: () -> JsonValue,
+	pause: () -> JsonValue,
+	next: () -> JsonValue,
+	previous: () -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellNetworkModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> JsonValue,
+	wifi_list: () -> JsonValue,
+	scan: () -> JsonValue,
+	connect: (params: JsonValue) -> JsonValue,
+	disconnect: (iface: string?) -> JsonValue,
+	forget: (ssid: string) -> JsonValue,
+	set_radio: (enabled: boolean) -> JsonValue,
+	stats: () -> JsonValue,
+	on_connectivity: (cb: TopicCallback?) -> (),
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellUPowerModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	state: () -> JsonValue,
+	set_charge_limit: (enabled: boolean, percent: number?) -> JsonValue,
+	top_up_once: () -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellPowerProfilesModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	active: () -> string,
+	list: () -> { string },
+	set: (profile: string) -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellPipeWireModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	nodes: () -> JsonValue,
+	peak_level: (node_id: number?) -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellIdleModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	is_inhibited: () -> boolean,
+	set_inhibited: (inhibited: boolean) -> JsonValue,
+	toggle: () -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellFcitx5Module = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	state: () -> JsonValue,
+	cycle: () -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellModule = {
+	on: (topic: string, cb: TopicCallback?) -> (),
+	log: ShellLogModule,
+	config: ShellConfigModule,
+	theme: ShellThemeModule,
+	ui: ShellUiModule,
+	clipboard: ShellClipboardModule,
+	ipc: ShellIpcModule,
+	timer: ShellTimerModule,
+	fs: ShellFsModule,
+	process: ShellProcessModule,
+	http: ShellHttpModule,
+	socket: ShellSocketModule,
+	tz: ShellTzModule,
+	hyprland: ShellHyprlandModule,
+	launcher: ShellLauncherModule,
+	hokum: ShellHokumModule,
+	tray: ShellTrayModule,
+	mpris: ShellMprisModule,
+	network: ShellNetworkModule,
+	upower: ShellUPowerModule,
+	power_profiles: ShellPowerProfilesModule,
+	pipewire: ShellPipeWireModule,
+	idle: ShellIdleModule,
+	fcitx5: ShellFcitx5Module,
+}
+
+declare ui: UiModule
+declare shell: ShellModule
