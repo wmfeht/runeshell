@@ -353,17 +353,9 @@ impl LuauPanelSurface {
             | Key::End
             | Key::PageUp
             | Key::PageDown
-            | Key::Backspace => {
-                self.sink
-                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
-                true
-            }
-            Key::Text(s) if matches!(s.as_str(), "j" | "k" | "h" | "l" | " ") => {
-                self.sink
-                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
-                true
-            }
-            Key::Text(_) => {
+            | Key::Backspace
+            | Key::Delete
+            | Key::Text(_) => {
                 self.sink
                     .dispatch_action(&owner_id, "key", key_event_to_json(key));
                 true

@@ -27,10 +27,10 @@ pub use luau_bar::{
 };
 pub use luau_panel::{LUAU_HUD_ID, LUAU_PANEL_ID, LuauHudSurface, LuauPanelSurface};
 pub use luau_renderer::{
-    DEFAULT_WHEEL_STEP_THRESHOLD, ExtensionActionSink, LuauActionSink, NoopActionSink,
-    RenderViewCtx, WheelAccumulator, build_canvas_shape, compute_marquee_offset, describe_key,
-    key_event_to_json, merge_event_payload, parse_hex_color, render_view_node, resolve_color,
-    resolve_font_family, resolve_named_icon, snap_slider_value,
+    CanvasLayerKind, DEFAULT_WHEEL_STEP_THRESHOLD, ExtensionActionSink, LuauActionSink,
+    NoopActionSink, RenderViewCtx, WheelAccumulator, build_canvas_shape, compute_marquee_offset,
+    describe_key, key_event_to_json, merge_event_payload, parse_hex_color, partition_canvas_layers,
+    render_view_node, resolve_color, resolve_font_family, resolve_named_icon, snap_slider_value,
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelSliderSpec, SegmentOption, menu_row, normalize_slider_position,

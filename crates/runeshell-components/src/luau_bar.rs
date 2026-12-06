@@ -427,48 +427,21 @@ const fn bar_edge_name(edge: BarEdge) -> &'static str {
 }
 
 fn node_contains_key(node: &ViewNode, target: &str) -> bool {
-    let matches_self = match node {
-        ViewNode::Row { props, .. }
-        | ViewNode::Col { props, .. }
-        | ViewNode::Stack { props, .. }
-        | ViewNode::Spacer { props, .. }
-        | ViewNode::Scroll { props, .. }
-        | ViewNode::Grid { props, .. }
-        | ViewNode::Box { props, .. }
-        | ViewNode::BarIconButton { props, .. }
-        | ViewNode::Text { props, .. }
-        | ViewNode::Icon { props, .. }
-        | ViewNode::Marquee { props, .. }
-        | ViewNode::Image { props, .. }
-        | ViewNode::Dot { props, .. }
-        | ViewNode::Button { props, .. }
-        | ViewNode::Toggle { props, .. }
-        | ViewNode::Slider { props, .. }
-        | ViewNode::Dropdown { props, .. }
-        | ViewNode::Segmented { props, .. }
-        | ViewNode::TextField { props, .. }
-        | ViewNode::NumberField { props, .. }
-        | ViewNode::Progress { props, .. }
-        | ViewNode::PanelHero { props, .. }
-        | ViewNode::SectionHeader { props, .. }
-        | ViewNode::Separator { props, .. }
-        | ViewNode::MenuRow { props, .. }
-        | ViewNode::Canvas { props, .. } => {
-            props.events.key.as_deref() == Some(target)
-                || props.events.key.as_deref() == Some("tray_drawer_slot")
-        }
-    };
-    if matches_self {
-        return true;
-    }
-
     match node {
-        ViewNode::Row { children, .. }
-        | ViewNode::Col { children, .. }
-        | ViewNode::Stack { children, .. }
-        | ViewNode::Scroll { children, .. }
-        | ViewNode::Grid { children, .. }
-        | ViewNode::Box { children, .. } => children.iter().any(|c| node_contains_key(c, target)),
+        ViewNode::Row { props, children }
+        | ViewNode::Col { props, children }
+        | ViewNode::Stack { props, children }
+        | ViewNode::Scroll {
+            props, children, ..
+        }
+        | ViewNode::Grid {
+            props, children, ..
+        }
+        | ViewNode::Box { props, children } => {
+            let matches_self = props.events.key.as_deref() == Some(target)
+                || props.events.key.as_deref() == Some("tray_drawer_slot");
+            matches_self || children.iter().any(|c| node_contains_key(c, target))
+        }
         ViewNode::PanelHero { trailing, .. } | ViewNode::SectionHeader { trailing, .. } => trailing
             .as_deref()
             .is_some_and(|t| node_contains_key(t, target)),

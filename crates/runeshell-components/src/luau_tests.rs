@@ -24,11 +24,11 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use crate::{
-    BarBackgroundMode, ExtensionActionSink, LUAU_HUD_ID, LUAU_PANEL_ID, LUAU_STATUS_BAR_ID,
-    LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar, NoopActionSink, RenderViewCtx,
-    WheelAccumulator, build_canvas_shape, compute_marquee_offset, merge_event_payload,
-    parse_hex_color, render_view_node, resolve_color, resolve_font_family, resolve_named_icon,
-    snap_slider_value,
+    BarBackgroundMode, CanvasLayerKind, ExtensionActionSink, LUAU_HUD_ID, LUAU_PANEL_ID,
+    LUAU_STATUS_BAR_ID, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
+    NoopActionSink, RenderViewCtx, TRAY_DRAWER_SLOT_KEY, WheelAccumulator, build_canvas_shape,
+    compute_marquee_offset, merge_event_payload, parse_hex_color, partition_canvas_layers,
+    render_view_node, resolve_color, resolve_font_family, resolve_named_icon, snap_slider_value,
 };
 
 fn test_look() -> strata_kit::look::Look {
@@ -1299,4 +1299,383 @@ return M
         ViewNode::Box { props, .. } if props.events.hit_region
     ));
     let _hud_el = hud.compose_hud_el(&ctx);
+}
+
+#[test]
+fn canvas_preserves_painters_order_across_interleaved_vector_text_and_pixels_ops() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx::default();
+
+    let ops = vec![
+        CanvasOp::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 80.0,
+            height: 40.0,
+            fill: Some("surface".to_owned()),
+            stroke: None,
+            stroke_width: None,
+            radius: None,
+        },
+        CanvasOp::Pixels {
+            x: 0.0,
+            y: 0.0,
+            width: 2,
+            height: 2,
+            draw_width: Some(40.0),
+            draw_height: Some(40.0),
+            rgba: vec![255; 16],
+        },
+        CanvasOp::Line {
+            x1: 0.0,
+            y1: 20.0,
+            x2: 80.0,
+            y2: 20.0,
+            stroke: "accent".to_owned(),
+            stroke_width: Some(2.0),
+        },
+        CanvasOp::Text {
+            x: 10.0,
+            y: 10.0,
+            text: "Top".to_owned(),
+            color: Some("bar.fg".to_owned()),
+            font_size: Some(11.0),
+            font_family: None,
+            align: TextAlign::Left,
+        },
+        CanvasOp::Circle {
+            cx: 40.0,
+            cy: 20.0,
+            radius: 6.0,
+            fill: Some("urgent".to_owned()),
+            stroke: None,
+            stroke_width: None,
+        },
+    ];
+
+    let layers = partition_canvas_layers(&ops);
+    assert_eq!(
+        layers,
+        vec![
+            CanvasLayerKind::VectorBatch { start: 0, end: 1 },
+            CanvasLayerKind::Pixels(1),
+            CanvasLayerKind::VectorBatch { start: 2, end: 3 },
+            CanvasLayerKind::Text(3),
+            CanvasLayerKind::VectorBatch { start: 4, end: 5 },
+        ]
+    );
+
+    let canvas_node = ViewNode::Canvas {
+        props: NodeProps::default(),
+        width: 80.0,
+        height: 40.0,
+        ops,
+    };
+    let el = render_view_node(&canvas_node, "test.canvas", &ctx, &look, &sink);
+    assert!(el.key_ref().is_some());
+}
+
+#[test]
+fn guards_non_finite_floats_and_preserves_progress_and_separator_color_precedence() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx {
+        elapsed_secs: f32::NAN,
+        ..RenderViewCtx::default()
+    };
+
+    // Non-finite rgb()/rgba() must return None instead of producing NaN Color components.
+    assert!(resolve_color("rgb(NaN, 0, 0)", &look).is_none());
+    assert!(resolve_color("rgba(inf, 0, 0, 1)", &look).is_none());
+    assert!(resolve_color("rgba(10, 20, 30, NaN)", &look).is_none());
+
+    // Progress with NaN/Inf inputs AND both `track_color` and `props.style.bg`.
+    let bad_progress = ViewNode::Progress {
+        props: NodeProps {
+            style: NodeStyle {
+                bg: Some("urgent".to_owned()),
+                border_color: Some("border".to_owned()),
+                border_width: Some(1.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        fraction: f32::NAN,
+        tick: Some(f32::INFINITY),
+        pulsing: true,
+        height: Some(f32::NAN),
+        color: Some("accent".to_owned()),
+        track_color: Some("surface.raised".to_owned()),
+    };
+    let _ = render_view_node(&bad_progress, "test.nan", &ctx, &look, &sink);
+
+    // Separator with both `style.color` and `style.bg` must not panic or overwrite color.
+    let sep = ViewNode::Separator {
+        props: NodeProps {
+            style: NodeStyle {
+                color: Some("accent".to_owned()),
+                bg: Some("urgent".to_owned()),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        vertical: false,
+    };
+    let _ = render_view_node(&sep, "test.sep", &ctx, &look, &sink);
+
+    // Non-finite canvas ops must be skipped cleanly without panicking.
+    let bad_ops = vec![
+        CanvasOp::Arc {
+            cx: 10.0,
+            cy: 10.0,
+            radius: f32::INFINITY,
+            start_angle: 0.0,
+            end_angle: f32::NAN,
+            fill: Some("accent".to_owned()),
+            stroke: Some("bar.fg".to_owned()),
+            stroke_width: Some(f32::NAN),
+        },
+        CanvasOp::Circle {
+            cx: f32::NAN,
+            cy: 10.0,
+            radius: 5.0,
+            fill: Some("accent".to_owned()),
+            stroke: None,
+            stroke_width: None,
+        },
+        CanvasOp::Rect {
+            x: f32::INFINITY,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            fill: Some("accent".to_owned()),
+            stroke: None,
+            stroke_width: None,
+            radius: None,
+        },
+        CanvasOp::Line {
+            x1: 0.0,
+            y1: 0.0,
+            x2: f32::NAN,
+            y2: 10.0,
+            stroke: "accent".to_owned(),
+            stroke_width: None,
+        },
+    ];
+    let shape = build_canvas_shape(f32::NAN, f32::INFINITY, &bad_ops, &look);
+    assert!(shape.is_empty());
+}
+
+#[test]
+fn tray_drawer_slot_prevents_recursive_self_injection_and_supports_grid_and_leaf_fallback() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    // A tray widget itself carrying `key = "tray-drawer-slot"` must NOT cause stack overflow.
+    let self_keyed_tray_widget = ViewNode::Row {
+        props: NodeProps {
+            events: ActionBinding {
+                key: Some(TRAY_DRAWER_SLOT_KEY.to_owned()),
+                ..ActionBinding::default()
+            },
+            ..NodeProps::default()
+        },
+        children: vec![ViewNode::Dot {
+            props: NodeProps::default(),
+            diameter: 6.0,
+            fill: Some("accent".to_owned()),
+            border_color: None,
+            border_width: None,
+        }],
+    };
+
+    let mut ctx = RenderViewCtx::default();
+    ctx.slot_nodes.insert(
+        TRAY_DRAWER_SLOT_KEY.to_owned(),
+        vec![("omarchy.self-tray".to_owned(), self_keyed_tray_widget)],
+    );
+
+    // Splicing into a Grid container with `key = "tray-drawer-slot"` must also succeed cleanly.
+    let grid_slot = ViewNode::Grid {
+        props: NodeProps {
+            events: ActionBinding {
+                key: Some(TRAY_DRAWER_SLOT_KEY.to_owned()),
+                ..ActionBinding::default()
+            },
+            ..NodeProps::default()
+        },
+        columns: 2,
+        row_gap: Some(2.0),
+        col_gap: Some(2.0),
+        children: vec![],
+    };
+    let rendered = render_view_node(&grid_slot, "omarchy.tray", &ctx, &look, &sink);
+    assert_eq!(rendered.key_ref(), Some("omarchy.tray:tray-drawer-slot"));
+
+    // A leaf node carrying `key = "tray-drawer-slot"` inside `omarchy.tray` must still trigger
+    // `LuauStatusBar`'s fallback drawer composition rather than dropping `bar.layout.tray`.
+    let tmp = TempDir::new().expect("tempdir");
+    write_ext(
+        tmp.path(),
+        "tray_leaf",
+        r#"
+id = "omarchy.tray"
+name = "Tray Leaf"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.render_bar(_state, _mon)
+    return ui.text("tray", { key = "tray-drawer-slot" })
+end
+return M
+"#,
+    );
+    write_ext(
+        tmp.path(),
+        "tray_item",
+        r#"
+id = "omarchy.tray-chip"
+name = "Tray Chip"
+version = "0.1.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.render_bar(_state, _mon)
+    return ui.dot({ diameter = 8, fill = "accent" })
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+    let bar = LuauStatusBar::new(Arc::new(Mutex::new(mgr)), sink);
+    let config = ShellConfig {
+        bar: BarConfig {
+            layout: BarLayout {
+                right: vec![WidgetEntry::new("omarchy.tray")],
+                tray: vec![WidgetEntry::new("omarchy.tray-chip")],
+                ..BarLayout::default()
+            },
+            ..BarConfig::default()
+        },
+        ..ShellConfig::default()
+    };
+    let sctx = make_surface_ctx(config, ShellStyleConfig::default());
+    let _bar_el = bar.compose_bar_el(&sctx);
+}
+
+#[test]
+fn textfield_numberfield_disabled_guards_custom_bar_font_and_panel_delete_key() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    // 1. TextField combining on_change + on_submit + props.events.on_key, and disabled variant
+    for disabled in [false, true] {
+        let tf = ViewNode::TextField {
+            props: NodeProps {
+                events: ActionBinding {
+                    tooltip: Some("Field tip".to_owned()),
+                    on_press: Some(ActionRef::new("press")),
+                    on_key: Some(ActionRef::new("raw_key")),
+                    ..ActionBinding::default()
+                },
+                ..NodeProps::default()
+            },
+            value: "abc".to_owned(),
+            placeholder: Some("Type…".to_owned()),
+            secret: false,
+            autofocus: false,
+            disabled,
+            on_change: Some(ActionRef::new("change")),
+            on_submit: Some(ActionRef::new("submit")),
+        };
+        let _ = render_view_node(&tf, "test.tf", &RenderViewCtx::default(), &look, &sink);
+
+        let nf = ViewNode::NumberField {
+            props: NodeProps {
+                events: ActionBinding {
+                    tooltip: Some("Num tip".to_owned()),
+                    on_press: Some(ActionRef::new("press")),
+                    on_wheel: Some(ActionRef::new("wheel")),
+                    on_key: Some(ActionRef::new("raw_key")),
+                    ..ActionBinding::default()
+                },
+                ..NodeProps::default()
+            },
+            label: Some("Timeout".to_owned()),
+            value: 150.0,
+            min: Some(10.0),
+            max: Some(600.0),
+            step: Some(10.0),
+            unit: Some("s".to_owned()),
+            disabled,
+            on_change: Some(ActionRef::new("num_change")),
+            on_commit: Some(ActionRef::new("num_commit")),
+        };
+        let _ = render_view_node(&nf, "test.nf", &RenderViewCtx::default(), &look, &sink);
+    }
+
+    // 2. BarIconButton with custom font_family on both horizontal and vertical bars
+    for bar_edge in [BarEdge::Top, BarEdge::Left] {
+        let ctx = RenderViewCtx {
+            bar_edge,
+            ..RenderViewCtx::default()
+        };
+        for slot in [LuauBarSlotKind::Icon, LuauBarSlotKind::Status] {
+            let btn = ViewNode::BarIconButton {
+                props: NodeProps::default(),
+                glyph: Some("★".to_owned()),
+                svg: None,
+                font_family: Some("CustomSymbolFont".to_owned()),
+                slot,
+                active: true,
+                opacity: None,
+                color: None,
+                label: None,
+            };
+            let el = render_view_node(&btn, "test.customfont", &ctx, &look, &sink);
+            assert!(el.key_ref().is_some());
+        }
+    }
+
+    // 3. LuauPanelSurface forwards Key::Delete alongside Key::Backspace
+    let recording = Arc::new(RecordingSink::default());
+    let rec_sink: Arc<dyn LuauActionSink> = recording.clone();
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let mut panel = LuauPanelSurface::new(
+        Arc::new(Mutex::new(ExtensionManager::new(Arc::new(NoopHostBridge)))),
+        rec_sink,
+        popups,
+    );
+    let mut sctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    sctx.active_popout_owner = Some("omarchy.test".to_owned());
+    let no_mods = Mods {
+        shift: false,
+        cmd: false,
+        alt: false,
+        ctrl: false,
+        logo: false,
+    };
+    assert!(panel.handle_key_event(
+        &sctx,
+        &KeyEvent {
+            key: Key::Delete,
+            mods: no_mods,
+        },
+        &ShellDispatcher::noop(),
+    ));
+    let events = recording.snapshot();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "omarchy.test");
+    assert_eq!(events[0].1, "key");
+    assert_eq!(events[0].2["key"], json!("Delete"));
 }

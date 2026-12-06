@@ -406,7 +406,7 @@ fn parse_rgb_function(raw: &str) -> Option<Color> {
         .strip_suffix(')')?;
     let parts: Vec<f32> = inner
         .split(',')
-        .map(|s| s.trim().parse::<f32>().ok())
+        .map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
         .collect::<Option<Vec<_>>>()?;
     match parts.as_slice() {
         [r, g, b] => Some(Color {
@@ -599,8 +599,16 @@ fn format_numeric_value(value: f64, step: Option<f64>, unit: Option<&str>) -> St
 /// a Rune [`Shape`] sized to `view_box(width, height)`.
 #[must_use]
 pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look) -> Shape {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
+    let w = if width.is_finite() {
+        width.max(1.0)
+    } else {
+        1.0
+    };
+    let h = if height.is_finite() {
+        height.max(1.0)
+    } else {
+        1.0
+    };
     let mut shape = Shape::new().view_box(w, h);
     let default_fg = look.kit.c.text_strong;
 
@@ -616,10 +624,16 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke_width,
                 radius,
             } => {
-                if *rw <= 0.0 || *rh <= 0.0 {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !rw.is_finite()
+                    || !rh.is_finite()
+                    || *rw <= 0.0
+                    || *rh <= 0.0
+                {
                     continue;
                 }
-                let r = radius.unwrap_or(0.0).max(0.0);
+                let r = radius.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
                 if let Some(fill_tok) = fill
                     && let Some(c) = resolve_color(fill_tok, look)
                 {
@@ -632,7 +646,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 if let Some(stroke_tok) = stroke
                     && let Some(c) = resolve_color(stroke_tok, look)
                 {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = stroke_width
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1.0)
+                        .max(0.5);
                     let pts = rect_outline_points(*x, *y, *rw, *rh, r);
                     shape = shape.stroke_with(pts, true, sw, LineCap::Butt, c);
                 }
@@ -645,10 +662,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke,
                 stroke_width,
             } => {
-                if *radius <= 0.0 {
+                let pts = sample_circle_points(*cx, *cy, *radius);
+                if pts.is_empty() {
                     continue;
                 }
-                let pts = sample_circle_points(*cx, *cy, *radius);
                 if let Some(fill_tok) = fill
                     && let Some(c) = resolve_color(fill_tok, look)
                 {
@@ -657,7 +674,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 if let Some(stroke_tok) = stroke
                     && let Some(c) = resolve_color(stroke_tok, look)
                 {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = stroke_width
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1.0)
+                        .max(0.5);
                     shape = shape.stroke_with(pts, true, sw, LineCap::Round, c);
                 }
             }
@@ -671,9 +691,6 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke,
                 stroke_width,
             } => {
-                if *radius <= 0.0 {
-                    continue;
-                }
                 let arc_pts = sample_arc_points(*cx, *cy, *radius, *start_angle, *end_angle);
                 if arc_pts.len() < 2 {
                     continue;
@@ -689,7 +706,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 if let Some(stroke_tok) = stroke
                     && let Some(c) = resolve_color(stroke_tok, look)
                 {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = stroke_width
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1.0)
+                        .max(0.5);
                     shape = shape.stroke_with(arc_pts, false, sw, LineCap::Round, c);
                 }
             }
@@ -701,8 +721,14 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke,
                 stroke_width,
             } => {
+                if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                    continue;
+                }
                 let c = resolve_color(stroke, look).unwrap_or(default_fg);
-                let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                let sw = stroke_width
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .max(0.5);
                 shape = shape.line([*x1, *y1], [*x2, *y2], sw, LineCap::Round, c);
             }
             CanvasOp::Polyline {
@@ -711,12 +737,19 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke_width,
                 closed,
             } => {
-                if points.len() < 2 {
+                let pts: Vec<[f32; 2]> = points
+                    .iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                if pts.len() < 2 {
                     continue;
                 }
                 let c = resolve_color(stroke, look).unwrap_or(default_fg);
-                let sw = stroke_width.unwrap_or(1.0).max(0.5);
-                let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+                let sw = stroke_width
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .max(0.5);
                 shape = shape.stroke_with(pts, *closed, sw, LineCap::Round, c);
             }
             CanvasOp::Polygon {
@@ -725,10 +758,14 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 stroke,
                 stroke_width,
             } => {
-                if points.len() < 3 {
+                let pts: Vec<[f32; 2]> = points
+                    .iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                if pts.len() < 3 {
                     continue;
                 }
-                let pts: Vec<[f32; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
                 if let Some(fill_tok) = fill
                     && let Some(c) = resolve_color(fill_tok, look)
                 {
@@ -737,7 +774,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 if let Some(stroke_tok) = stroke
                     && let Some(c) = resolve_color(stroke_tok, look)
                 {
-                    let sw = stroke_width.unwrap_or(1.0).max(0.5);
+                    let sw = stroke_width
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1.0)
+                        .max(0.5);
                     shape = shape.stroke_with(pts, true, sw, LineCap::Round, c);
                 }
             }
@@ -747,6 +787,56 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
     }
 
     shape
+}
+
+/// Painter's-order layer partition produced from a [`ViewNode::Canvas`] op stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasLayerKind {
+    /// Contiguous slice `ops[start..end]` of vector drawing ops batched into one Rune `Shape`.
+    VectorBatch { start: usize, end: usize },
+    /// Positioned text overlay at `ops[index]`.
+    Text(usize),
+    /// Positioned RGBA pixel grid overlay at `ops[index]`.
+    Pixels(usize),
+}
+
+/// Partitions `ops` in declaration order into contiguous vector batches interleaved with `Text`
+/// and `Pixels` overlay items so painter's order is preserved faithfully.
+#[must_use]
+pub fn partition_canvas_layers(ops: &[CanvasOp]) -> Vec<CanvasLayerKind> {
+    let mut layers = Vec::new();
+    let mut batch_start: Option<usize> = None;
+
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            CanvasOp::Text { .. } => {
+                if let Some(start) = batch_start.take() {
+                    layers.push(CanvasLayerKind::VectorBatch { start, end: idx });
+                }
+                layers.push(CanvasLayerKind::Text(idx));
+            }
+            CanvasOp::Pixels { .. } => {
+                if let Some(start) = batch_start.take() {
+                    layers.push(CanvasLayerKind::VectorBatch { start, end: idx });
+                }
+                layers.push(CanvasLayerKind::Pixels(idx));
+            }
+            _ => {
+                if batch_start.is_none() {
+                    batch_start = Some(idx);
+                }
+            }
+        }
+    }
+
+    if let Some(start) = batch_start {
+        layers.push(CanvasLayerKind::VectorBatch {
+            start,
+            end: ops.len(),
+        });
+    }
+
+    layers
 }
 
 fn rect_outline_points(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<[f32; 2]> {
@@ -768,6 +858,9 @@ fn rect_outline_points(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<[f32;
 }
 
 fn sample_circle_points(cx: f32, cy: f32, radius: f32) -> Vec<[f32; 2]> {
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
     let circumference = 2.0 * PI * radius;
     let steps = (circumference / 2.5).ceil().clamp(16.0, 96.0) as usize;
     let mut pts = Vec::with_capacity(steps);
@@ -785,8 +878,23 @@ fn sample_arc_points(
     start_angle: f32,
     end_angle: f32,
 ) -> Vec<[f32; 2]> {
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !start_angle.is_finite()
+        || !end_angle.is_finite()
+    {
+        return Vec::new();
+    }
     let span = end_angle - start_angle;
+    if !span.is_finite() {
+        return Vec::new();
+    }
     let arc_len = span.abs() * radius;
+    if !arc_len.is_finite() {
+        return Vec::new();
+    }
     let steps = (arc_len / 2.5).ceil().clamp(4.0, 96.0) as usize;
     let mut pts = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
@@ -825,29 +933,44 @@ fn render_node_at(
     let props = node_props(node);
     let node_key = stable_node_key(ext_id, path, props.events.key.as_deref());
 
-    // Check if this node is a named slot injection point (e.g. `omarchy.tray`'s `"tray-drawer-slot"`).
-    let injected_children: Vec<El> = props
-        .events
-        .key
-        .as_deref()
-        .and_then(|k| ctx.slot_nodes.get(k))
-        .map(|entries| {
-            entries
-                .iter()
-                .enumerate()
-                .map(|(idx, (child_ext_id, child_node))| {
-                    render_node_at(
-                        child_node,
-                        child_ext_id,
-                        &format!("{path}.slot.{idx}"),
-                        ctx,
-                        look,
-                        dispatch,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Check if this container node is a named slot injection point (e.g. `omarchy.tray`'s
+    // `"tray-drawer-slot"`). Clear `slot_nodes` on the child context so injected widgets carrying
+    // the same key can never trigger infinite recursive re-injection.
+    let is_slot_container = matches!(
+        node,
+        ViewNode::Row { .. }
+            | ViewNode::Col { .. }
+            | ViewNode::Stack { .. }
+            | ViewNode::Scroll { .. }
+            | ViewNode::Grid { .. }
+            | ViewNode::Box { .. }
+    );
+    let injected_children: Vec<El> = if is_slot_container
+        && let Some(entries) = props
+            .events
+            .key
+            .as_deref()
+            .and_then(|k| ctx.slot_nodes.get(k))
+    {
+        let mut child_ctx = ctx.clone();
+        child_ctx.slot_nodes.clear();
+        entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (child_ext_id, child_node))| {
+                render_node_at(
+                    child_node,
+                    child_ext_id,
+                    &format!("{path}.slot.{idx}"),
+                    &child_ctx,
+                    look,
+                    dispatch,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     match node {
         // --- Layout (7 variants) ---
@@ -913,7 +1036,8 @@ fn render_node_at(
             let cols = (*columns).max(1) as usize;
             let r_gap = row_gap.or(props.style.gap).unwrap_or(4.0);
             let c_gap = col_gap.or(props.style.gap).unwrap_or(4.0);
-            let rendered = render_ordered_children(children, ext_id, path, ctx, look, dispatch);
+            let mut rendered = render_ordered_children(children, ext_id, path, ctx, look, dispatch);
+            rendered.extend(injected_children);
             let mut grid_col = col().w_full().gap(r_gap);
             let mut iter = rendered.into_iter().peekable();
             let mut row_idx = 0_usize;
@@ -973,7 +1097,7 @@ fn render_node_at(
                 ctx,
                 look,
             );
-            let element = apply_node_style(element, &props.style, look, true);
+            let element = apply_node_style(element, &props.style, look, true, true);
             apply_action_binding(
                 element,
                 &props.events,
@@ -981,7 +1105,7 @@ fn render_node_at(
                 ext_id,
                 ctx,
                 dispatch,
-                true,
+                ActionWireOptions::all(),
             )
         }
         ViewNode::Text {
@@ -1073,8 +1197,16 @@ fn render_node_at(
                     .unwrap_or(look.kit.c.border_base);
                 dot = dot.border(if bw > 0.0 { bw } else { 1.0 }, bc);
             }
-            let dot = apply_node_style(dot, &props.style, look, false);
-            apply_action_binding(dot, &props.events, &node_key, ext_id, ctx, dispatch, true)
+            let dot = apply_node_style(dot, &props.style, look, false, false);
+            apply_action_binding(
+                dot,
+                &props.events,
+                &node_key,
+                ext_id,
+                ctx,
+                dispatch,
+                ActionWireOptions::all(),
+            )
         }
 
         // --- Panel Controls (12 variants) ---
@@ -1260,7 +1392,17 @@ fn render_node_at(
                 ctx,
                 look,
             );
-            finish_element(element, props, &node_key, ext_id, ctx, look, dispatch)
+            let element =
+                apply_node_style(element, &props.style, look, track_color.is_none(), true);
+            apply_action_binding(
+                element,
+                &props.events,
+                &node_key,
+                ext_id,
+                ctx,
+                dispatch,
+                ActionWireOptions::all(),
+            )
         }
         ViewNode::PanelHero {
             props,
@@ -1314,7 +1456,16 @@ fn render_node_at(
             } else {
                 panel_separator(look)
             };
-            finish_element(sep, props, &node_key, ext_id, ctx, look, dispatch)
+            let sep = apply_node_style(sep, &props.style, look, false, true);
+            apply_action_binding(
+                sep,
+                &props.events,
+                &node_key,
+                ext_id,
+                ctx,
+                dispatch,
+                ActionWireOptions::all(),
+            )
         }
         ViewNode::MenuRow {
             props,
@@ -1391,11 +1542,22 @@ fn render_bar_icon_button(
     let has_label = label.is_some_and(|l| !l.is_empty());
 
     let resolved_svg_icon = svg.and_then(|s| resolve_named_icon(s, look));
-    let mut btn = if !has_label && (resolved_svg_icon.is_some() || svg.is_none()) {
+    let uses_builtin_glyph_font = matches!(
+        font_family.map(str::trim),
+        None | Some("")
+            | Some(OMARCHY_ICON_FONT_FAMILY)
+            | Some(NERD_FONT_FAMILY)
+            | Some("nerd")
+            | Some("nerdfont")
+            | Some("nerd-font")
+    );
+    let mut btn = if !has_label
+        && (resolved_svg_icon.is_some() || (svg.is_none() && uses_builtin_glyph_font))
+    {
         let bar_glyph = if let Some(svg_icon) = resolved_svg_icon {
             BarGlyph::Svg(svg_icon)
         } else if let Some(g) = glyph {
-            if font_family == Some(OMARCHY_ICON_FONT_FAMILY) {
+            if font_family.map(str::trim) == Some(OMARCHY_ICON_FONT_FAMILY) {
                 BarGlyph::OmarchyIcon(g)
             } else {
                 BarGlyph::NerdFont(g)
@@ -1491,7 +1653,16 @@ fn render_bar_icon_button(
                 }
             }
         } else {
-            custom_btn.w(thickness).py(4.0 * ctx.metrics.font_scale)
+            let b = custom_btn.w(thickness);
+            if has_label {
+                b.py(4.0 * ctx.metrics.font_scale)
+            } else {
+                match chrome_slot {
+                    ChromeBarSlotKind::Icon => b.h(ctx.metrics.icon_slot),
+                    ChromeBarSlotKind::Status => b.h(ctx.metrics.status_slot),
+                    ChromeBarSlotKind::Auto => b.py(6.0 * ctx.metrics.font_scale),
+                }
+            }
         };
 
         if is_active {
@@ -1944,9 +2115,17 @@ fn render_button_node(
         }
     };
 
-    btn = apply_node_style(btn, &props.style, look, true);
+    btn = apply_node_style(btn, &props.style, look, true, true);
     // Attach non-press events (secondary/middle/wheel/hover/tooltip/hit_region) without duplicating on_press.
-    apply_action_binding(btn, &props.events, node_key, ext_id, ctx, dispatch, false)
+    apply_action_binding(
+        btn,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::without_press(disabled),
+    )
 }
 
 #[expect(
@@ -2008,8 +2187,16 @@ fn render_toggle_node(
         sw
     };
 
-    let root = apply_node_style(root, &props.style, look, true);
-    apply_action_binding(root, &props.events, node_key, ext_id, ctx, dispatch, false)
+    let root = apply_node_style(root, &props.style, look, true, true);
+    apply_action_binding(
+        root,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::without_press(disabled),
+    )
 }
 
 #[expect(
@@ -2140,7 +2327,7 @@ fn render_slider_node(
     }
 
     container = container.child(track);
-    let container = apply_node_style(container, &props.style, look, true);
+    let container = apply_node_style(container, &props.style, look, true, true);
     apply_action_binding(
         container,
         &props.events,
@@ -2148,7 +2335,7 @@ fn render_slider_node(
         ext_id,
         ctx,
         dispatch,
-        false,
+        ActionWireOptions::without_press(disabled),
     )
 }
 
@@ -2266,8 +2453,16 @@ fn render_dropdown_node(
         trigger
     };
 
-    let root = apply_node_style(root, &props.style, look, true);
-    apply_action_binding(root, &props.events, node_key, ext_id, ctx, dispatch, false)
+    let root = apply_node_style(root, &props.style, look, true, true);
+    apply_action_binding(
+        root,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::without_press(disabled),
+    )
 }
 
 fn next_enabled_choice(
@@ -2366,8 +2561,16 @@ fn render_segmented_node(
         seg = seg.disabled(true).opacity(0.45);
     }
 
-    let seg = apply_node_style(seg, &props.style, look, true);
-    apply_action_binding(seg, &props.events, node_key, ext_id, ctx, dispatch, false)
+    let seg = apply_node_style(seg, &props.style, look, true, true);
+    apply_action_binding(
+        seg,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::without_press(disabled),
+    )
 }
 
 #[expect(
@@ -2436,12 +2639,13 @@ fn render_text_field_node(
         let current_val = value.to_owned();
         let change_act = on_change.cloned();
         let submit_act = on_submit.cloned();
+        let key_act = props.events.on_key.clone();
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
 
         field = field.cursor(Cursor::Text).on_key(
             move |_host: &mut SurfaceHost, ev: &KeyEvent, _tx: &mut Tx| -> bool {
-                match &ev.key {
+                let mut handled = match &ev.key {
                     Key::Enter => {
                         if let Some(act) = &submit_act {
                             let payload = merge_event_payload(
@@ -2449,9 +2653,10 @@ fn render_text_field_node(
                                 json!({ "value": current_val }),
                             );
                             sink.dispatch_action(&ext, &act.handler, payload);
-                            return true;
+                            true
+                        } else {
+                            false
                         }
-                        false
                     }
                     Key::Backspace => {
                         if let Some(act) = &change_act {
@@ -2460,9 +2665,10 @@ fn render_text_field_node(
                             let payload =
                                 merge_event_payload(act.payload.as_ref(), json!({ "value": next }));
                             sink.dispatch_action(&ext, &act.handler, payload);
-                            return true;
+                            true
+                        } else {
+                            false
                         }
-                        false
                     }
                     Key::Text(ch) if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo => {
                         if let Some(act) = &change_act {
@@ -2471,18 +2677,37 @@ fn render_text_field_node(
                             let payload =
                                 merge_event_payload(act.payload.as_ref(), json!({ "value": next }));
                             sink.dispatch_action(&ext, &act.handler, payload);
-                            return true;
+                            true
+                        } else {
+                            false
                         }
-                        false
                     }
                     _ => false,
+                };
+                if let Some(act) = &key_act {
+                    let merged = merge_event_payload(act.payload.as_ref(), key_event_to_json(ev));
+                    sink.dispatch_action(&ext, &act.handler, merged);
+                    handled = true;
                 }
+                handled
             },
         );
     }
 
-    let field = apply_node_style(field, &props.style, look, true);
-    apply_action_binding(field, &props.events, node_key, ext_id, ctx, dispatch, true)
+    let field = apply_node_style(field, &props.style, look, true, true);
+    apply_action_binding(
+        field,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions {
+            wire_press: !disabled,
+            wire_key: false,
+            disabled,
+        },
+    )
 }
 
 #[expect(
@@ -2592,8 +2817,9 @@ fn render_number_field_node(
     }
     container = container.child(stepper);
 
-    if !disabled && props.events.on_wheel.is_none() && (on_change.is_some() || on_commit.is_some())
-    {
+    if disabled {
+        container = container.disabled(true).opacity(0.45);
+    } else if props.events.on_wheel.is_none() && (on_change.is_some() || on_commit.is_some()) {
         let change_act = on_change.cloned();
         let commit_act = on_commit.cloned();
         let sink = Arc::clone(dispatch);
@@ -2626,7 +2852,7 @@ fn render_number_field_node(
         );
     }
 
-    let container = apply_node_style(container, &props.style, look, true);
+    let container = apply_node_style(container, &props.style, look, true, true);
     apply_action_binding(
         container,
         &props.events,
@@ -2634,7 +2860,11 @@ fn render_number_field_node(
         ext_id,
         ctx,
         dispatch,
-        true,
+        ActionWireOptions {
+            wire_press: !disabled,
+            wire_key: !disabled,
+            disabled,
+        },
     )
 }
 
@@ -2654,9 +2884,22 @@ fn render_progress_node(
     look: &Look,
 ) -> El {
     let kit = &look.kit;
-    let clamped = fraction.clamp(0.0, 1.0);
-    let rail_h = height.or(props.style.height).unwrap_or(6.0).max(2.0);
-    let rail_radius = props.style.radius.unwrap_or(rail_h * 0.5);
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rail_h = height
+        .or(props.style.height)
+        .filter(|h| h.is_finite())
+        .unwrap_or(6.0)
+        .max(2.0);
+    let rail_radius = props
+        .style
+        .radius
+        .filter(|r| r.is_finite())
+        .unwrap_or(rail_h * 0.5)
+        .max(0.0);
     let bar_fill = color
         .or(props.style.color.as_deref())
         .and_then(|tok| resolve_color(tok, look))
@@ -2666,7 +2909,7 @@ fn render_progress_node(
         .and_then(|tok| resolve_color(tok, look))
         .unwrap_or(kit.c.layer_02);
 
-    let pulse_alpha = if pulsing && !ctx.reduce_motion {
+    let pulse_alpha = if pulsing && !ctx.reduce_motion && ctx.elapsed_secs.is_finite() {
         0.65 + 0.35 * (ctx.elapsed_secs * 3.0).sin().abs()
     } else {
         1.0
@@ -2695,7 +2938,7 @@ fn render_progress_node(
         .fill(bg_fill)
         .child(fill_row);
 
-    if let Some(tick_pos) = tick {
+    if let Some(tick_pos) = tick.filter(|t| t.is_finite()) {
         let t = tick_pos.clamp(0.0, 1.0);
         let mut tick_overlay = row()
             .absolute(0.0, -2.0)
@@ -2937,8 +3180,16 @@ fn render_menu_row_node(
         r
     };
 
-    item = apply_node_style(item, &props.style, look, true);
-    apply_action_binding(item, &props.events, node_key, ext_id, ctx, dispatch, false)
+    item = apply_node_style(item, &props.style, look, true, true);
+    apply_action_binding(
+        item,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::without_press(disabled),
+    )
 }
 
 fn render_canvas_node(
@@ -2949,81 +3200,119 @@ fn render_canvas_node(
     node_key: &str,
     look: &Look,
 ) -> El {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
-    let shape = build_canvas_shape(w, h, ops, look);
-    let clip_r = props.style.radius.unwrap_or(0.0);
+    let w = if width.is_finite() {
+        width.max(1.0)
+    } else {
+        1.0
+    };
+    let h = if height.is_finite() {
+        height.max(1.0)
+    } else {
+        1.0
+    };
+    let clip_r = props
+        .style
+        .radius
+        .filter(|r| r.is_finite())
+        .unwrap_or(0.0)
+        .max(0.0);
 
-    let mut root = el()
-        .key(node_key)
-        .size(w, h)
-        .clip_rounded(clip_r)
-        .child(canvas(shape).size(w, h));
+    let mut root = el().key(node_key).size(w, h).clip_rounded(clip_r);
 
-    for (idx, op) in ops.iter().enumerate() {
-        match op {
-            CanvasOp::Text {
-                x,
-                y,
-                text: content,
-                color,
-                font_size,
-                font_family,
-                align,
-            } => {
-                let sz = font_size.unwrap_or(11.0).max(1.0);
-                let mut ts = TextStyle::new(sz, 400.0);
-                if let Some(fam) = font_family.as_deref() {
-                    ts = ts.family(resolve_font_family(fam));
+    // Emit contiguous vector batches, Text, and Pixels in exact declaration (painter's) order so
+    // vector overlays drawn after Pixels/Text remain visible on top.
+    for (layer_idx, layer) in partition_canvas_layers(ops).into_iter().enumerate() {
+        match layer {
+            CanvasLayerKind::VectorBatch { start, end } => {
+                let shape = build_canvas_shape(w, h, &ops[start..end], look);
+                if !shape.is_empty() {
+                    root = root.child(
+                        el().key(format!("{node_key}-vec-{layer_idx}"))
+                            .absolute(0.0, 0.0)
+                            .size(w, h)
+                            .child(canvas(shape).size(w, h)),
+                    );
                 }
-                let ink = color
-                    .as_deref()
-                    .and_then(|tok| resolve_color(tok, look))
-                    .unwrap_or(look.kit.c.text_strong);
-                let rune_align = match align {
-                    TextAlign::Left => RuneAlign::Start,
-                    TextAlign::Center => RuneAlign::Center,
-                    TextAlign::Right => RuneAlign::End,
-                };
-                let est_w = content.chars().count() as f32 * sz * 0.6;
-                let adj_x = match align {
-                    TextAlign::Left => *x,
-                    TextAlign::Center => *x - est_w * 0.5,
-                    TextAlign::Right => *x - est_w,
-                };
-                root = root.child(
-                    el().key(format!("{node_key}-txt-{idx}"))
-                        .absolute(adj_x, *y)
-                        .child(text(content).font(ts).color(ink).align(rune_align)),
-                );
             }
-            CanvasOp::Pixels {
-                x,
-                y,
-                width: pw,
-                height: ph,
-                draw_width,
-                draw_height,
-                rgba,
-            } => {
-                let expected = (*pw as usize)
-                    .saturating_mul(*ph as usize)
-                    .saturating_mul(4);
-                if *pw == 0 || *ph == 0 || rgba.len() != expected {
-                    continue;
+            CanvasLayerKind::Text(idx) => {
+                if let Some(CanvasOp::Text {
+                    x,
+                    y,
+                    text: content,
+                    color,
+                    font_size,
+                    font_family,
+                    align,
+                }) = ops.get(idx)
+                {
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
+                    let sz = font_size.filter(|v| v.is_finite()).unwrap_or(11.0).max(1.0);
+                    let mut ts = TextStyle::new(sz, 400.0);
+                    if let Some(fam) = font_family.as_deref() {
+                        ts = ts.family(resolve_font_family(fam));
+                    }
+                    let ink = color
+                        .as_deref()
+                        .and_then(|tok| resolve_color(tok, look))
+                        .unwrap_or(look.kit.c.text_strong);
+                    let rune_align = match align {
+                        TextAlign::Left => RuneAlign::Start,
+                        TextAlign::Center => RuneAlign::Center,
+                        TextAlign::Right => RuneAlign::End,
+                    };
+                    let est_w = content.chars().count() as f32 * sz * 0.6;
+                    let adj_x = match align {
+                        TextAlign::Left => *x,
+                        TextAlign::Center => *x - est_w * 0.5,
+                        TextAlign::Right => *x - est_w,
+                    };
+                    root = root.child(
+                        el().key(format!("{node_key}-txt-{idx}"))
+                            .absolute(adj_x, *y)
+                            .child(text(content).font(ts).color(ink).align(rune_align)),
+                    );
                 }
-                let pixels = Pixels::new();
-                pixels.set(*pw, *ph, rgba.clone());
-                let dw = draw_width.unwrap_or(*pw as f32).max(1.0);
-                let dh = draw_height.unwrap_or(*ph as f32).max(1.0);
-                root = root.child(
-                    el().key(format!("{node_key}-px-{idx}"))
-                        .absolute(*x, *y)
-                        .size(dw, dh)
-                        .pixels_fit(&pixels, SurfaceFit::Fill),
-                );
             }
-            _ => {}
+            CanvasLayerKind::Pixels(idx) => {
+                if let Some(CanvasOp::Pixels {
+                    x,
+                    y,
+                    width: pw,
+                    height: ph,
+                    draw_width,
+                    draw_height,
+                    rgba,
+                }) = ops.get(idx)
+                {
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
+                    let expected = (*pw as usize)
+                        .saturating_mul(*ph as usize)
+                        .saturating_mul(4);
+                    if *pw == 0 || *ph == 0 || rgba.len() != expected {
+                        continue;
+                    }
+                    let pixels = Pixels::new();
+                    pixels.set(*pw, *ph, rgba.clone());
+                    let dw = draw_width
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(*pw as f32)
+                        .max(1.0);
+                    let dh = draw_height
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(*ph as f32)
+                        .max(1.0);
+                    root = root.child(
+                        el().key(format!("{node_key}-px-{idx}"))
+                            .absolute(*x, *y)
+                            .size(dw, dh)
+                            .pixels_fit(&pixels, SurfaceFit::Fill),
+                    );
+                }
+            }
         }
     }
 
@@ -3118,6 +3407,31 @@ fn render_ordered_children(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActionWireOptions {
+    wire_press: bool,
+    wire_key: bool,
+    disabled: bool,
+}
+
+impl ActionWireOptions {
+    const fn all() -> Self {
+        Self {
+            wire_press: true,
+            wire_key: true,
+            disabled: false,
+        }
+    }
+
+    const fn without_press(disabled: bool) -> Self {
+        Self {
+            wire_press: false,
+            wire_key: !disabled,
+            disabled,
+        }
+    }
+}
+
 fn finish_element(
     element: El,
     props: &NodeProps,
@@ -3127,15 +3441,24 @@ fn finish_element(
     look: &Look,
     dispatch: &Arc<dyn LuauActionSink>,
 ) -> El {
-    let styled = apply_node_style(element, &props.style, look, true);
-    apply_action_binding(styled, &props.events, node_key, ext_id, ctx, dispatch, true)
+    let styled = apply_node_style(element, &props.style, look, true, true);
+    apply_action_binding(
+        styled,
+        &props.events,
+        node_key,
+        ext_id,
+        ctx,
+        dispatch,
+        ActionWireOptions::all(),
+    )
 }
 
 fn apply_node_style(
     mut element: El,
     style: &NodeStyle,
     look: &Look,
-    apply_fill_border: bool,
+    apply_bg: bool,
+    apply_border: bool,
 ) -> El {
     if let Some(w) = style.width {
         element = element.w(w);
@@ -3218,22 +3541,22 @@ fn apply_node_style(
     if let Some(opacity) = style.opacity {
         element = element.opacity(opacity.clamp(0.0, 1.0));
     }
-    if apply_fill_border {
-        if let Some(bg_tok) = style.bg.as_deref()
-            && let Some(bg) = resolve_color(bg_tok, look)
-        {
-            element = element.fill(bg);
-        }
-        if style.border_width.is_some_and(|w| w > 0.0) || style.border_color.is_some() {
-            let bw = style.border_width.unwrap_or(1.0).max(0.0);
-            if bw > 0.0 {
-                let bc = style
-                    .border_color
-                    .as_deref()
-                    .and_then(|tok| resolve_color(tok, look))
-                    .unwrap_or(look.kit.c.border_base);
-                element = element.border(bw, bc);
-            }
+    if apply_bg
+        && let Some(bg_tok) = style.bg.as_deref()
+        && let Some(bg) = resolve_color(bg_tok, look)
+    {
+        element = element.fill(bg);
+    }
+    if apply_border && (style.border_width.is_some_and(|w| w > 0.0) || style.border_color.is_some())
+    {
+        let bw = style.border_width.unwrap_or(1.0).max(0.0);
+        if bw > 0.0 {
+            let bc = style
+                .border_color
+                .as_deref()
+                .and_then(|tok| resolve_color(tok, look))
+                .unwrap_or(look.kit.c.border_base);
+            element = element.border(bw, bc);
         }
     }
     element
@@ -3246,7 +3569,7 @@ fn apply_action_binding(
     ext_id: &str,
     ctx: &RenderViewCtx,
     dispatch: &Arc<dyn LuauActionSink>,
-    wire_press: bool,
+    opts: ActionWireOptions,
 ) -> El {
     element = element.key(node_key);
 
@@ -3254,7 +3577,10 @@ fn apply_action_binding(
         element = element.hit();
     }
 
-    if wire_press && let Some(act) = &events.on_press {
+    if !opts.disabled
+        && opts.wire_press
+        && let Some(act) = &events.on_press
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3266,7 +3592,9 @@ fn apply_action_binding(
             });
     }
 
-    if let Some(act) = &events.on_secondary_press {
+    if !opts.disabled
+        && let Some(act) = &events.on_secondary_press
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3282,7 +3610,9 @@ fn apply_action_binding(
         );
     }
 
-    if let Some(act) = &events.on_middle_press {
+    if !opts.disabled
+        && let Some(act) = &events.on_middle_press
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3292,7 +3622,9 @@ fn apply_action_binding(
         });
     }
 
-    if let Some(act) = &events.on_double_press {
+    if !opts.disabled
+        && let Some(act) = &events.on_double_press
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3302,7 +3634,9 @@ fn apply_action_binding(
         });
     }
 
-    if let Some(act) = &events.on_wheel {
+    if !opts.disabled
+        && let Some(act) = &events.on_wheel
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3346,7 +3680,9 @@ fn apply_action_binding(
         );
     }
 
-    if let Some(act) = &events.on_drag {
+    if !opts.disabled
+        && let Some(act) = &events.on_drag
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3373,7 +3709,10 @@ fn apply_action_binding(
         );
     }
 
-    if let Some(act) = &events.on_key {
+    if !opts.disabled
+        && opts.wire_key
+        && let Some(act) = &events.on_key
+    {
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
         let handler = act.handler.clone();
@@ -3404,10 +3743,15 @@ fn apply_action_binding(
     }
 
     // Combine tooltip hover + explicit `on_hover_change` into a single Rune handler so neither
-    // overwrites the other.
-    if events.tooltip.is_some() || events.on_hover_change.is_some() {
+    // overwrites the other. Disabled controls still surface tooltips while suppressing hover actions.
+    let active_hover_act = if opts.disabled {
+        None
+    } else {
+        events.on_hover_change.clone()
+    };
+    if events.tooltip.is_some() || active_hover_act.is_some() {
         let tooltip_text = events.tooltip.clone();
-        let hover_act = events.on_hover_change.clone();
+        let hover_act = active_hover_act;
         let rects = Arc::clone(&ctx.layout_rects);
         let sink = Arc::clone(dispatch);
         let ext = ext_id.to_owned();
