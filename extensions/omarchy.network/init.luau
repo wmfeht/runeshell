@@ -64,23 +64,30 @@ local function apply_snapshot(state: NetworkState, snap: any)
 	elseif state.active_kind ~= "wifi" then
 		state.active_ssid = nil
 	end
+	if state.active_kind == "disconnected" then
+		state.stats = nil
+		state.ping_ms = nil
+		state.packet_loss_pct = nil
+	end
 	if type(snap.signal_strength) == "number" then
 		state.signal_strength = snap.signal_strength
 	end
-	if type(snap.ping_ms) == "number" then
-		state.ping_ms = snap.ping_ms
-	end
-	if type(snap.packet_loss_pct) == "number" then
-		state.packet_loss_pct = snap.packet_loss_pct
+	if state.active_kind ~= "disconnected" then
+		if type(snap.ping_ms) == "number" then
+			state.ping_ms = snap.ping_ms
+		end
+		if type(snap.packet_loss_pct) == "number" then
+			state.packet_loss_pct = snap.packet_loss_pct
+		end
+		if type(snap.stats) == "table" then
+			state.stats = snap.stats
+		end
 	end
 	if type(snap.band) == "string" and snap.band ~= "" then
 		state.selected_band = string.lower(snap.band)
 	end
 	if type(snap.dns) == "string" and snap.dns ~= "" then
 		state.selected_dns = string.lower(snap.dns)
-	end
-	if type(snap.stats) == "table" then
-		state.stats = snap.stats
 	end
 	if type(snap.access_points) == "table" then
 		local list: { AccessPoint } = {}
@@ -241,6 +248,9 @@ end
 
 function M.render_bar(state: NetworkState, monitor_ctx: any): any
 	state.panel_open = monitor_ctx.panel_open == true
+	if not state.panel_open then
+		stop_stats_timer(state)
+	end
 	local glyph, color, opacity = Panel.status_glyph(state)
 	return ui.bar_icon_button({
 		key = "network_bar_btn",
@@ -390,7 +400,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: any)
 		if state.prompt_ssid ~= nil then
 			connect_wifi(state, state.prompt_ssid, state.prompt_password, state.prompt_bssid)
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then (payload.key or "") else tostring(payload or "")
 		local aps = flat_aps(state)
 		if key == "j" or key == "Down" then
@@ -502,6 +512,10 @@ function M.on_ipc(state: NetworkState, action: string, args: { any }): any
 		shell.ui.toggle_panel("omarchy.network")
 		if state.panel_open then
 			trigger_scan(state)
+			refresh_stats(state)
+			start_stats_timer(state)
+		else
+			stop_stats_timer(state)
 		end
 		return { open = state.panel_open }
 	elseif action == "scan" then

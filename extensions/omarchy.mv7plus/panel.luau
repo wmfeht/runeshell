@@ -31,6 +31,9 @@ export type Mv7State = {
 	focused_control_idx: number,
 	queue_busy: boolean,
 	pending_queue: { { key: string, args: { string } } },
+	slider_timers: { [string]: string },
+	slider_pending: { [string]: { args: { string }, sig: string } },
+	last_written_slider: { [string]: string },
 }
 
 local Panel = {}
@@ -103,7 +106,9 @@ function Panel.render(state: Mv7State, panel_ctx: any): any
 				key = "mv7_permission_hint",
 				padding = 10,
 				gap = 6,
-				bg = "urgent",
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
 				radius = 4,
 			}, {
 				ui.text("USB HID permission denied", { font_size = 12, font_weight = "semibold" }),

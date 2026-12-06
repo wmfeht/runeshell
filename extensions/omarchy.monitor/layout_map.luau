@@ -46,6 +46,14 @@ export type LayoutMapTransform = {
 	rects: { CanvasRect },
 }
 
+export type DragSession = {
+	monitor_index: number,
+	inv_scale: number,
+	origin_x: number,
+	origin_y: number,
+	snapshot: { { x: number, y: number } },
+}
+
 local LayoutMap = {}
 
 function LayoutMap.logical_size(mon: MonitorInfo): (number, number)
@@ -227,9 +235,96 @@ function LayoutMap.snap_direction(monitors: { MonitorInfo }, selected_idx: numbe
 	return true
 end
 
--- Apply a canvas drag delta (in canvas pixels) to `selected_idx` and snap edges flush when near a neighbor
-function LayoutMap.apply_drag(
+local function snap_target_edges(monitors: { MonitorInfo }, selected_idx: number)
+	local target = monitors[selected_idx]
+	if target == nil or #monitors < 2 then
+		return
+	end
+	local tw, th = LayoutMap.logical_size(target)
+	local snap_threshold = 180
+	for i, other in ipairs(monitors) do
+		if i ~= selected_idx then
+			local ow, oh = LayoutMap.logical_size(other)
+			local ox = other.x or 0
+			local oy = other.y or 0
+			-- Snap horizontal edges
+			if math.abs(target.x - (ox + ow)) < snap_threshold then
+				target.x = math.floor(ox + ow + 0.5)
+			elseif math.abs((target.x + tw) - ox) < snap_threshold then
+				target.x = math.floor(ox - tw + 0.5)
+			elseif math.abs(target.x - ox) < snap_threshold then
+				target.x = ox
+			end
+			-- Snap vertical edges
+			if math.abs(target.y - (oy + oh)) < snap_threshold then
+				target.y = math.floor(oy + oh + 0.5)
+			elseif math.abs((target.y + th) - oy) < snap_threshold then
+				target.y = math.floor(oy - th + 0.5)
+			elseif math.abs(target.y - oy) < snap_threshold then
+				target.y = oy
+			end
+		end
+	end
+	LayoutMap.normalize_origin(monitors)
+end
+
+-- Start a drag session by hit-testing (px, py) and snapshotting world coordinates & inv_scale
+function LayoutMap.begin_drag(
 	monitors: { MonitorInfo },
+	selected_idx: number,
+	canvas_w: number,
+	canvas_h: number,
+	px: number?,
+	py: number?
+): (DragSession?, number)
+	if #monitors == 0 then
+		return nil, selected_idx
+	end
+	local target_idx = selected_idx
+	if px ~= nil and py ~= nil then
+		local hit = LayoutMap.hit_test(monitors, canvas_w, canvas_h, px, py)
+		if hit ~= nil then
+			target_idx = hit
+		end
+	end
+	local target = monitors[target_idx]
+	if target == nil then
+		return nil, selected_idx
+	end
+	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
+	local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
+	local snapshot: { { x: number, y: number } } = {}
+	for i, mon in ipairs(monitors) do
+		snapshot[i] = { x = mon.x or 0, y = mon.y or 0 }
+	end
+	return {
+		monitor_index = target_idx,
+		inv_scale = inv_scale,
+		origin_x = target.x or 0,
+		origin_y = target.y or 0,
+		snapshot = snapshot,
+	},
+		target_idx
+end
+
+-- Restore snapshotted coordinates when a drag is cancelled
+function LayoutMap.cancel_drag(monitors: { MonitorInfo }, session: DragSession?)
+	if session == nil then
+		return
+	end
+	for i, saved in ipairs(session.snapshot) do
+		local mon = monitors[i]
+		if mon ~= nil then
+			mon.x = saved.x
+			mon.y = saved.y
+		end
+	end
+end
+
+-- Apply cumulative drag delta (dx_px, dy_px from drag start) relative to the drag-start snapshot
+function LayoutMap.apply_drag_session(
+	monitors: { MonitorInfo },
+	session: DragSession?,
 	selected_idx: number,
 	canvas_w: number,
 	canvas_h: number,
@@ -237,42 +332,24 @@ function LayoutMap.apply_drag(
 	dy_px: number,
 	finalize: boolean
 ): boolean
-	local target = monitors[selected_idx]
+	local target_idx = if session ~= nil then session.monitor_index else selected_idx
+	local target = monitors[target_idx]
 	if target == nil then
 		return false
 	end
-	local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
-	local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
-	target.x = math.floor((target.x or 0) + dx_px * inv_scale + 0.5)
-	target.y = math.floor((target.y or 0) + dy_px * inv_scale + 0.5)
 
-	if finalize and #monitors > 1 then
-		local tw, th = LayoutMap.logical_size(target)
-		local snap_threshold = 180
-		for i, other in ipairs(monitors) do
-			if i ~= selected_idx then
-				local ow, oh = LayoutMap.logical_size(other)
-				local ox = other.x or 0
-				local oy = other.y or 0
-				-- Snap horizontal edges
-				if math.abs(target.x - (ox + ow)) < snap_threshold then
-					target.x = math.floor(ox + ow + 0.5)
-				elseif math.abs((target.x + tw) - ox) < snap_threshold then
-					target.x = math.floor(ox - tw + 0.5)
-				elseif math.abs(target.x - ox) < snap_threshold then
-					target.x = ox
-				end
-				-- Snap vertical edges
-				if math.abs(target.y - (oy + oh)) < snap_threshold then
-					target.y = math.floor(oy + oh + 0.5)
-				elseif math.abs((target.y + th) - oy) < snap_threshold then
-					target.y = math.floor(oy - th + 0.5)
-				elseif math.abs(target.y - oy) < snap_threshold then
-					target.y = oy
-				end
-			end
-		end
-		LayoutMap.normalize_origin(monitors)
+	if session ~= nil then
+		target.x = math.floor(session.origin_x + dx_px * session.inv_scale + 0.5)
+		target.y = math.floor(session.origin_y + dy_px * session.inv_scale + 0.5)
+	else
+		local proj = LayoutMap.compute_projection(monitors, canvas_w, canvas_h)
+		local inv_scale = if proj.scale > 0 then (1 / proj.scale) else 1
+		target.x = math.floor((target.x or 0) + dx_px * inv_scale + 0.5)
+		target.y = math.floor((target.y or 0) + dy_px * inv_scale + 0.5)
+	end
+
+	if finalize then
+		snap_target_edges(monitors, target_idx)
 	end
 	return true
 end
@@ -316,7 +393,7 @@ function LayoutMap.render(
 				y1 = 1,
 				x2 = gx,
 				y2 = canvas_h - 1,
-				stroke = "surface.grid",
+				stroke = "border.muted",
 				stroke_width = 1,
 			})
 		)
@@ -331,7 +408,7 @@ function LayoutMap.render(
 				y1 = gy,
 				x2 = canvas_w - 1,
 				y2 = gy,
-				stroke = "surface.grid",
+				stroke = "border.muted",
 				stroke_width = 1,
 			})
 		)
@@ -342,7 +419,7 @@ function LayoutMap.render(
 	for _, r in ipairs(proj.rects) do
 		local mon = monitors[r.index]
 		local is_selected = (r.index == selected_idx)
-		local fill = if is_selected then "accent" else "surface.card"
+		local fill = if is_selected then "accent" else "surface"
 		local stroke = if is_selected then "bar.fg" else "popup.border"
 		local stroke_w = if is_selected then 2 else 1
 
@@ -369,7 +446,7 @@ function LayoutMap.render(
 				x = r.x + r.w / 2,
 				y = r.y + r.h / 2 - 4,
 				text = label,
-				color = if is_selected then "accent.fg" else "bar.fg",
+				color = if is_selected then "text.inverse" else "bar.fg",
 				font_size = 10,
 				align = "center",
 			})
@@ -382,7 +459,7 @@ function LayoutMap.render(
 				x = r.x + r.w / 2,
 				y = r.y + r.h / 2 + 8,
 				text = sub,
-				color = if is_selected then "accent.fg" else "bar.fg",
+				color = if is_selected then "text.inverse" else "bar.fg",
 				font_size = 9,
 				align = "center",
 			})

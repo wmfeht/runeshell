@@ -20,6 +20,10 @@ export type MonitorState = {
 	pending_queue: { { key: string, program: string, args: { string } } },
 	canvas_width: number,
 	canvas_height: number,
+	drag_session: LayoutMap.DragSession?,
+	slider_timers: { [string]: string },
+	slider_pending: { [string]: { program: string, args: { string }, sig: string } },
+	last_written_slider: { [string]: string },
 }
 
 local Panel = {}

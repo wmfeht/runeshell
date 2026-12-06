@@ -261,6 +261,14 @@ local function apply_upower_snapshot(state: PowerState, snap: any)
 	end
 	if type(b.state) == "string" then
 		state.battery.state = string.lower(b.state)
+		if
+			state.battery.state == "fully-charged"
+			or state.battery.state == "discharging"
+			or state.battery.state == "pending-discharge"
+			or state.battery.state == "empty"
+		then
+			state.top_up_once = false
+		end
 	end
 	if type(b.time_to_empty) == "number" then
 		state.battery.time_to_empty = b.time_to_empty
@@ -435,8 +443,21 @@ function M.on_action(state: PowerState, action_id: string, payload: any)
 		end
 		pcall(shell.upower.set_charge_limit, next_enabled, state.charge_limit_percent)
 	elseif action_id == "top_up_once" then
-		state.top_up_once = true
-		pcall(shell.upower.top_up_once)
+		local desired = true
+		if type(payload) == "boolean" then
+			desired = payload
+		elseif type(payload) == "table" and type(payload.checked) == "boolean" then
+			desired = payload.checked
+		end
+		if desired then
+			state.top_up_once = true
+			pcall(shell.upower.top_up_once)
+		else
+			state.top_up_once = false
+			if state.charge_limit_enabled then
+				pcall(shell.upower.set_charge_limit, true, state.charge_limit_percent)
+			end
+		end
 	elseif action_id == "set_power_profile" then
 		local prof = if type(payload) == "table" then (payload.value or payload.selected or payload.profile) else payload
 		if type(prof) == "string" and prof ~= "" then
@@ -448,7 +469,7 @@ function M.on_action(state: PowerState, action_id: string, payload: any)
 		else
 			state.hovered_bucket_idx = nil
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then (payload.key or "") else tostring(payload or "")
 		local list = if #state.profiles > 0 then state.profiles else PROFILE_ORDER
 		if key == "h" or key == "Left" then
@@ -521,8 +542,15 @@ function M.on_ipc(state: PowerState, action: string, args: { any }): any
 			showPercentage = state.show_percentage,
 		}
 	elseif action == "toggle" then
+		if not state.battery.is_present then
+			return { is_present = false, open = false }
+		end
 		state.panel_open = not state.panel_open
 		shell.ui.toggle_panel("omarchy.power")
+		if state.panel_open then
+			refresh_power(state)
+			load_usage_json(state)
+		end
 		return { open = state.panel_open }
 	elseif action == "profile" and args and type(args[1]) == "string" then
 		set_profile(state, args[1])

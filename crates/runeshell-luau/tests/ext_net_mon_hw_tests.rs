@@ -26,6 +26,7 @@ struct MockState {
     ui_commands: Vec<(String, UiCommand)>,
     ipc_registered: Vec<(String, String)>,
     timers: Vec<(String, TimerSpec)>,
+    timers_cancelled: Vec<(String, String)>,
     service_calls: Vec<(String, ServiceDomain, String, serde_json::Value)>,
     process_runs: Vec<ProcessRunRequest>,
     process_spawns: Vec<ProcessSpawnRequest>,
@@ -273,7 +274,13 @@ impl HostBridge for MockHost {
         Ok(id)
     }
 
-    fn timer_cancel(&self, _ext_id: &str, _timer_id: &str) -> HostResult<bool> {
+    fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|e| HostError::OperationFailed(e.to_string()))?;
+        s.timers_cancelled
+            .push((ext_id.to_owned(), timer_id.to_owned()));
         Ok(true)
     }
 
@@ -1330,4 +1337,465 @@ fn mv7plus_autohide_zero_polling_then_connected_dsp_controls_and_mute() {
         mgr.render_bar("omarchy.mv7plus", &mon_ctx).is_none(),
         "MV7+ must auto-hide again after USB disconnect"
     );
+}
+
+// ============================================================================
+// Live-Integration Regression Tests (Review Fixes 1..7)
+// ============================================================================
+
+#[test]
+fn panel_surface_key_action_works_across_all_four_extensions() {
+    let host = MockHost::new();
+    host.with_state(|s| {
+        s.upower_state["battery"]["is_present"] = json!(true);
+        s.upower_state["battery"]["percentage"] = json!(75.0);
+        s.upower_state["battery"]["state"] = json!("discharging");
+        s.pipewire_nodes = json!([
+            {
+                "id": 42,
+                "name": "alsa_input.usb-Shure_Inc_Shure_MV7_-00.mono-fallback",
+                "description": "Shure MV7+",
+                "media_class": "Audio/Source",
+                "state": "idle",
+                "is_mv7plus": true
+            }
+        ]);
+    });
+    let mut mgr = load_all_extensions(host.clone());
+
+    // 1. omarchy.network handles action_id == "key" (Escape closes panel, 'r' scans)
+    mgr.on_action("omarchy.network", "key", json!({ "key": "r" }))
+        .expect("network key r");
+    mgr.on_action("omarchy.network", "key", json!({ "key": "Escape" }))
+        .expect("network key Escape");
+    host.with_state(|s| {
+        assert!(
+            s.service_calls
+                .iter()
+                .any(|(_, dom, m, _)| *dom == ServiceDomain::Network && m == "scan")
+        );
+        assert!(s.ui_commands.iter().any(|(id, cmd)| {
+            id == "omarchy.network" && matches!(cmd, UiCommand::ClosePanel { .. })
+        }));
+    });
+
+    // 2. omarchy.monitor handles action_id == "key" ('r' toggles rotation menu, Escape closes it)
+    let panel_ctx = PanelCtx::default();
+    mgr.on_action("omarchy.monitor", "key", json!({ "key": "r" }))
+        .expect("monitor key r");
+    let p_open = mgr
+        .render_panel("omarchy.monitor", &panel_ctx)
+        .expect("monitor panel");
+    assert!(find_by_key(&p_open, "rotation_menu").is_some());
+    mgr.on_action("omarchy.monitor", "key", json!({ "key": "Escape" }))
+        .expect("monitor key Escape closes rotation menu");
+    let p_closed = mgr
+        .render_panel("omarchy.monitor", &panel_ctx)
+        .expect("monitor panel");
+    assert!(find_by_key(&p_closed, "rotation_menu").is_none());
+
+    // 3. omarchy.power handles action_id == "key" ('3' switches to performance, Escape closes panel)
+    mgr.on_action("omarchy.power", "key", json!({ "key": "3" }))
+        .expect("power key 3");
+    mgr.on_action("omarchy.power", "key", json!({ "key": "Escape" }))
+        .expect("power key Escape");
+    host.with_state(|s| {
+        assert_eq!(s.power_profile_active, "performance");
+        assert!(s.ui_commands.iter().any(|(id, cmd)| {
+            id == "omarchy.power" && matches!(cmd, UiCommand::ClosePanel { .. })
+        }));
+    });
+
+    // 4. omarchy.mv7plus handles action_id == "key" ('m' toggles mute, Escape closes panel)
+    mgr.on_action("omarchy.mv7plus", "key", json!({ "key": "m" }))
+        .expect("mv7 key m");
+    mgr.on_action("omarchy.mv7plus", "key", json!({ "key": "Escape" }))
+        .expect("mv7 key Escape");
+    let st = mgr
+        .on_ipc("omarchy.mv7plus", "status", vec![])
+        .expect("mv7 status");
+    assert_eq!(st["dsp"]["muted"], true);
+    host.with_state(|s| {
+        assert!(s.ui_commands.iter().any(|(id, cmd)| {
+            id == "omarchy.mv7plus" && matches!(cmd, UiCommand::ClosePanel { .. })
+        }));
+    });
+}
+
+#[test]
+fn monitor_multistep_drag_cancel_rightclick_hit_test_and_no_hyprland_spam() {
+    let host = MockHost::new();
+    host.with_state(|s| {
+        s.hyprland_monitors = json!([
+            { "id": 0, "name": "eDP-1", "width": 1920, "height": 1080, "scale": 1.0, "active_workspace_id": 1, "focused": true },
+            { "id": 1, "name": "DP-2", "width": 1920, "height": 1080, "scale": 1.0, "active_workspace_id": 2, "focused": false }
+        ]);
+        s.monitor_state_stdout = json!({
+            "text_size": 12,
+            "mirror": false,
+            "monitors": [
+                { "id": 0, "name": "eDP-1", "description": "Built-in", "internal": true, "focused": true, "width": 1920, "height": 1080, "refresh": 60, "scale": 1.0, "x": 0, "y": 0, "transform": 0, "brightness": 80 },
+                { "id": 1, "name": "DP-2", "description": "External", "internal": false, "focused": false, "width": 1920, "height": 1080, "refresh": 60, "scale": 1.0, "x": 1920, "y": 0, "transform": 0, "brightness": 80 }
+            ]
+        })
+        .to_string();
+    });
+    let mut mgr = load_all_extensions(host.clone());
+
+    // Verify hyprland.changed and hyprland.focusedmon do NOT shell out to omarchy-monitor-state
+    let state_calls_before = host.with_state(|s| {
+        s.process_runs
+            .iter()
+            .filter(|r| r.program == "omarchy-monitor-state")
+            .count()
+    });
+    mgr.on_event("hyprland.changed", json!({}));
+    host.with_state(|s| {
+        s.hyprland_monitors[0]["focused"] = json!(false);
+        s.hyprland_monitors[1]["focused"] = json!(true);
+    });
+    mgr.on_event("hyprland.focusedmon", json!({ "monitor": "DP-2" }));
+    let state_calls_after = host.with_state(|s| {
+        s.process_runs
+            .iter()
+            .filter(|r| r.program == "omarchy-monitor-state")
+            .count()
+    });
+    assert_eq!(
+        state_calls_before, state_calls_after,
+        "hyprland.changed and hyprland.focusedmon must NOT run omarchy-monitor-state"
+    );
+    let focused_status = mgr
+        .on_ipc("omarchy.monitor", "status", vec![])
+        .expect("monitor status");
+    assert_eq!(focused_status["monitors"][0]["focused"], false);
+    assert_eq!(focused_status["monitors"][1]["focused"], true);
+
+    // Canvas is 352x148, two 1920x1080 monitors side-by-side -> DP-2 is in the right half (~x=250, y=74)
+    // Right-click on DP-2 in toggle_rotate_menu must hit-test and select monitor index 2
+    mgr.on_action(
+        "omarchy.monitor",
+        "toggle_rotate_menu",
+        json!({ "x": 250, "y": 74 }),
+    )
+    .expect("right click DP-2");
+    let st_rot = mgr
+        .on_ipc("omarchy.monitor", "status", vec![])
+        .expect("status after right click");
+    assert_eq!(
+        st_rot["selected_index"], 2,
+        "right-click on DP-2 must hit-test and select monitor 2"
+    );
+
+    // Multi-step cumulative drag on eDP-1 (left half ~x=90, y=74) followed by cancelled = true -> restores (0, 0)
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "down", "start_x": 90, "start_y": 74, "x": 90, "y": 74, "dx": 0, "dy": 0, "cancelled": false }),
+    )
+    .expect("drag down");
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "move", "dx": 20, "dy": 30, "cancelled": false }),
+    )
+    .expect("drag move 1");
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "move", "dx": 40, "dy": 60, "cancelled": false }),
+    )
+    .expect("drag move 2");
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "up", "dx": 40, "dy": 60, "cancelled": true }),
+    )
+    .expect("drag cancel");
+    let st_cancelled = mgr
+        .on_ipc("omarchy.monitor", "status", vec![])
+        .expect("status after cancel");
+    assert_eq!(st_cancelled["selected_index"], 1);
+    assert_eq!(st_cancelled["monitors"][0]["x"], 0);
+    assert_eq!(st_cancelled["monitors"][0]["y"], 0);
+    host.with_state(|s| {
+        assert!(
+            !s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-hyprland-monitor-layout"),
+            "cancelled drag must not run omarchy-hyprland-monitor-layout"
+        );
+    });
+
+    // Multi-step cumulative drag: down -> move(dx=10) -> move(dx=20) -> up(dx=20, dy=40)
+    // Cumulative dx=20 must NOT double-add dx=10 + dx=20 + dx=20!
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "down", "start_x": 250, "start_y": 74, "dx": 0, "dy": 0, "cancelled": false }),
+    )
+    .expect("drag down DP-2");
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "move", "dx": 0, "dy": 30, "cancelled": false }),
+    )
+    .expect("drag move DP-2 step 1");
+    let mid_y = mgr
+        .on_ipc("omarchy.monitor", "status", vec![])
+        .expect("mid status")["monitors"][1]["y"]
+        .as_i64()
+        .expect("mid y");
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "move", "dx": 0, "dy": 30, "cancelled": false }),
+    )
+    .expect("drag move DP-2 repeat same cumulative dy");
+    let mid_y_repeat = mgr
+        .on_ipc("omarchy.monitor", "status", vec![])
+        .expect("mid repeat status")["monitors"][1]["y"]
+        .as_i64()
+        .expect("mid y repeat");
+    assert_eq!(
+        mid_y, mid_y_repeat,
+        "repeated move with identical cumulative dy must produce identical coordinate (no compounding)"
+    );
+    mgr.on_action(
+        "omarchy.monitor",
+        "layout_drag",
+        json!({ "phase": "up", "dx": 0, "dy": 40, "cancelled": false }),
+    )
+    .expect("drag up DP-2");
+    host.with_state(|s| {
+        assert!(
+            s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-hyprland-monitor-layout"),
+            "phase == 'up' must finalize and run omarchy-hyprland-monitor-layout"
+        );
+    });
+}
+
+#[test]
+fn slider_debounce_and_commit_deduplication_for_monitor_and_mv7plus() {
+    let host = MockHost::new();
+    host.with_state(|s| {
+        s.pipewire_nodes = json!([
+            {
+                "id": 42,
+                "name": "alsa_input.usb-Shure_Inc_Shure_MV7_-00.mono-fallback",
+                "description": "Shure MV7+",
+                "media_class": "Audio/Source",
+                "state": "idle",
+                "is_mv7plus": true
+            }
+        ]);
+    });
+    let mut mgr = load_all_extensions(host.clone());
+
+    // 1. Monitor brightness slider: rapid *_change events do not spawn subprocess immediately
+    mgr.on_action(
+        "omarchy.monitor",
+        "brightness_change",
+        json!({ "value": 55 }),
+    )
+    .expect("brightness change 1");
+    mgr.on_action(
+        "omarchy.monitor",
+        "brightness_change",
+        json!({ "value": 60 }),
+    )
+    .expect("brightness change 2");
+    host.with_state(|s| {
+        assert!(
+            !s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-brightness-display"),
+            "brightness_change must debounce rather than run subprocess synchronously"
+        );
+        assert!(
+            s.timers_cancelled
+                .iter()
+                .any(|(ext, _)| ext == "omarchy.monitor"),
+            "second brightness_change must cancel previous debounce timer"
+        );
+    });
+    // Debounce timer expires -> writes 60% once
+    mgr.on_event("monitor.slider_flush:brightness:eDP-1", json!(null));
+    // Releasing slider fires brightness_commit with the same 60% -> deduplicated (still 1 call)
+    mgr.on_action(
+        "omarchy.monitor",
+        "brightness_commit",
+        json!({ "value": 60 }),
+    )
+    .expect("brightness commit same value");
+    host.with_state(|s| {
+        let writes: Vec<&ProcessRunRequest> = s
+            .process_runs
+            .iter()
+            .filter(|r| r.program == "omarchy-brightness-display")
+            .collect();
+        assert_eq!(
+            writes.len(),
+            1,
+            "commit with already-written value must be deduplicated, got: {writes:?}"
+        );
+        assert_eq!(writes[0].args, vec!["eDP-1".to_owned(), "60".to_owned()]);
+    });
+
+    // 2. MV7+ gain slider: rapid gain_change debounced -> gain_commit flushes once, second commit deduped
+    mgr.on_action("omarchy.mv7plus", "gain_change", json!({ "value": 24.0 }))
+        .expect("mv7 gain change 1");
+    mgr.on_action("omarchy.mv7plus", "gain_change", json!({ "value": 26.5 }))
+        .expect("mv7 gain change 2");
+    host.with_state(|s| {
+        assert!(
+            !s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-audio-mv7plus"
+                    && r.args.iter().any(|a| a == "gain")),
+            "gain_change must debounce subprocess write"
+        );
+    });
+    mgr.on_action("omarchy.mv7plus", "gain_commit", json!({ "value": 26.5 }))
+        .expect("mv7 gain commit");
+    mgr.on_action("omarchy.mv7plus", "gain_commit", json!({ "value": 26.5 }))
+        .expect("mv7 duplicate gain commit");
+    host.with_state(|s| {
+        let gain_writes: Vec<&ProcessRunRequest> = s
+            .process_runs
+            .iter()
+            .filter(|r| r.program == "omarchy-audio-mv7plus" && r.args.iter().any(|a| a == "gain"))
+            .collect();
+        assert_eq!(
+            gain_writes.len(),
+            1,
+            "gain_commit must execute once and dedupe repeat commits, got: {gain_writes:?}"
+        );
+    });
+}
+
+#[test]
+fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience() {
+    let host = MockHost::new();
+    let mut mgr = load_all_extensions(host.clone());
+    let mut mon_ctx = MonitorCtx::default();
+
+    // 1. Network IPC toggle starts stats timer; backdrop dismiss (render_bar panel_open=false) cancels it
+    mgr.on_ipc("omarchy.network", "toggle", vec![])
+        .expect("network ipc toggle open");
+    host.with_state(|s| {
+        assert!(s.timers.iter().any(|(ext, spec)| {
+            ext == "omarchy.network"
+                && matches!(spec, TimerSpec::EveryMs { topic, .. } if topic == "network.stats_tick")
+        }));
+    });
+    mon_ctx.panel_open = false;
+    mgr.render_bar("omarchy.network", &mon_ctx);
+    host.with_state(|s| {
+        assert!(
+            s.timers_cancelled
+                .iter()
+                .any(|(ext, _)| ext == "omarchy.network"),
+            "backdrop dismiss (panel_open = false) must cancel network stats timer"
+        );
+    });
+
+    // Disconnect clears stale ping / loss / stats so panel does not display old rates
+    mgr.on_event(
+        "network.changed",
+        json!({
+            "connectivity": "none",
+            "active_kind": "disconnected",
+            "devices": []
+        }),
+    );
+    let disc_panel = mgr
+        .render_panel("omarchy.network", &PanelCtx::default())
+        .expect("disconnected network panel");
+    let disc_texts = collect_all_texts(&disc_panel);
+    assert!(
+        !disc_texts.iter().any(|t| t.contains("MB/s")),
+        "stale RX/TX rates must be cleared on disconnect, got: {disc_texts:?}"
+    );
+
+    // 2. Power: IPC toggle guarded when desktop (!is_present)
+    let desktop_toggle = mgr
+        .on_ipc("omarchy.power", "toggle", vec![])
+        .expect("power ipc toggle on desktop");
+    assert_eq!(desktop_toggle["is_present"], false);
+    assert_eq!(desktop_toggle["open"], false);
+
+    // Laptop with charge limit enabled: top_up_once false re-arms charge limit; fully-charged auto-resets
+    mgr.on_event(
+        "upower.changed",
+        json!({
+            "battery": { "is_present": true, "percentage": 80.0, "state": "charging" },
+            "charge_limit_enabled": true,
+            "charge_limit_percent": 80
+        }),
+    );
+    mgr.on_action("omarchy.power", "top_up_once", json!({ "checked": true }))
+        .expect("enable top_up_once");
+    mgr.on_action("omarchy.power", "top_up_once", json!({ "checked": false }))
+        .expect("disable top_up_once re-arms limit");
+    host.with_state(|s| {
+        assert!(
+            s.service_calls
+                .iter()
+                .any(|(_, dom, m, p)| *dom == ServiceDomain::UPower
+                    && m == "set_charge_limit"
+                    && p == &json!([true, 80]))
+        );
+    });
+    mgr.on_action("omarchy.power", "top_up_once", json!({ "checked": true }))
+        .expect("re-enable top_up_once");
+    mgr.on_event(
+        "upower.changed",
+        json!({ "battery": { "is_present": true, "percentage": 100.0, "state": "fully-charged" } }),
+    );
+    let power_panel = mgr
+        .render_panel("omarchy.power", &PanelCtx::default())
+        .expect("power panel after full");
+    match find_by_key(&power_panel, "top_up_once_toggle").expect("top_up_once toggle") {
+        ViewNode::Toggle { checked, .. } => {
+            assert!(!*checked, "top_up_once must auto-reset on fully-charged")
+        }
+        other => panic!("expected Toggle, got {other:?}"),
+    }
+
+    // 3. Malformed JSON & nil payloads never crash any extension into Error state
+    host.with_state(|s| {
+        s.monitor_state_stdout = "{not valid json!!!".to_owned();
+        s.mv7_status_stdout = "[broken".to_owned();
+        s.files.insert(
+            "/home/tester/.local/state/omarchy/battery/usage.json".to_owned(),
+            b"{{{invalid".to_vec(),
+        );
+        s.pipewire_nodes = json!([{ "id": 7, "name": "mv7+", "description": "MV7+" }]);
+    });
+    mgr.on_event("hyprland.configreloaded", json!(null));
+    mgr.on_event("pipewire.changed", json!(null));
+    mgr.on_action("omarchy.network", "panel_key", json!(null))
+        .expect("network nil payload");
+    mgr.on_action("omarchy.monitor", "layout_drag", json!(null))
+        .expect("monitor nil payload");
+    mgr.on_action("omarchy.power", "set_power_profile", json!(null))
+        .expect("power nil payload");
+    mgr.on_action("omarchy.mv7plus", "gain_commit", json!(null))
+        .expect("mv7 nil payload");
+
+    for id in [
+        "omarchy.network",
+        "omarchy.monitor",
+        "omarchy.power",
+        "omarchy.mv7plus",
+    ] {
+        assert_eq!(
+            mgr.extension_status(id),
+            Some(&ExtensionStatus::Active),
+            "extension '{id}' must stay Active after malformed JSON and nil payloads"
+        );
+    }
 }

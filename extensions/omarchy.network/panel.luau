@@ -299,7 +299,7 @@ local function build_ap_row(state: NetworkState, ap: AccessPoint, flat_idx: numb
 		align = "center",
 		gap = 8,
 		padding = { v = 6, h = 8 },
-		bg = if focused then "surface.selected" else nil,
+		bg = if focused then "hover" else nil,
 		border_color = if focused then "accent" else nil,
 		border_width = if focused then 1 else nil,
 		radius = 4,
@@ -451,7 +451,9 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				align = "center",
 				justify = "space-between",
 				padding = { v = 8, h = 10 },
-				bg = "urgent",
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
 				radius = 4,
 			}, {
 				ui.text("Captive portal detected — sign in required", {

@@ -178,7 +178,7 @@ function Panel.build_usage_chart(state: PowerState, width: number, height: numbe
 				y1 = y,
 				x2 = pad_left + plot_w,
 				y2 = y,
-				stroke = "surface.grid",
+				stroke = "border.muted",
 				stroke_width = 1,
 			})
 		)

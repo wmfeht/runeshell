@@ -312,9 +312,7 @@ local function selected_monitor(state: MonitorState): MonitorInfo?
 	return state.monitors[state.selected_index] or state.monitors[1]
 end
 
-local function apply_brightness(state: MonitorState, mon: MonitorInfo, next_val: number)
-	local clamped = math.clamp(math.floor(next_val + 0.5), 1, 100)
-	mon.brightness = clamped
+local function set_brightness_holdoff(state: MonitorState)
 	-- Holdoff prevents immediate brightness re-read after write (avoids bounce-to-zero)
 	state.brightness_holdoff = true
 	if state.brightness_timer_id ~= nil then
@@ -324,7 +322,75 @@ local function apply_brightness(state: MonitorState, mon: MonitorInfo, next_val:
 	if ok and type(tid) == "string" then
 		state.brightness_timer_id = tid
 	end
-	enqueue_command(state, "brightness:" .. mon.name, "omarchy-brightness-display", { mon.name, tostring(clamped) })
+end
+
+local function flush_slider_write(state: MonitorState, key: string)
+	local tid = state.slider_timers[key]
+	if tid ~= nil then
+		pcall(shell.timer.cancel, tid)
+		state.slider_timers[key] = nil
+	end
+	local pending = state.slider_pending[key]
+	state.slider_pending[key] = nil
+	if pending == nil then
+		return
+	end
+	if state.last_written_slider[key] == pending.sig then
+		return
+	end
+	state.last_written_slider[key] = pending.sig
+	enqueue_command(state, key, pending.program, pending.args)
+end
+
+local function schedule_slider_write(
+	state: MonitorState,
+	key: string,
+	program: string,
+	args: { string },
+	sig: string,
+	immediate: boolean
+)
+	state.slider_pending[key] = { program = program, args = args, sig = sig }
+	if immediate then
+		flush_slider_write(state, key)
+		return
+	end
+	local prev_tid = state.slider_timers[key]
+	if prev_tid ~= nil then
+		pcall(shell.timer.cancel, prev_tid)
+		state.slider_timers[key] = nil
+	end
+	local ok, tid = pcall(shell.timer.after_ms, 80, "monitor.slider_flush:" .. key)
+	if ok and type(tid) == "string" then
+		state.slider_timers[key] = tid
+	end
+end
+
+local function apply_brightness(state: MonitorState, mon: MonitorInfo, next_val: number, immediate: boolean)
+	local clamped = math.clamp(math.floor(next_val + 0.5), 1, 100)
+	mon.brightness = clamped
+	set_brightness_holdoff(state)
+	local key = "brightness:" .. mon.name
+	local sig = mon.name .. ":" .. tostring(clamped)
+	schedule_slider_write(state, key, "omarchy-brightness-display", { mon.name, tostring(clamped) }, sig, immediate)
+end
+
+local function sync_focused_from_hyprland(state: MonitorState)
+	local ok_hl, hl_monitors = pcall(shell.hyprland.monitors)
+	if not ok_hl or type(hl_monitors) ~= "table" then
+		return
+	end
+	local focused_by_name: { [string]: boolean } = {}
+	for _, raw in ipairs(hl_monitors) do
+		if type(raw) == "table" and type(raw.name) == "string" then
+			focused_by_name[raw.name] = raw.focused == true
+		end
+	end
+	for _, mon in ipairs(state.monitors) do
+		if focused_by_name[mon.name] ~= nil then
+			mon.focused = focused_by_name[mon.name]
+		end
+	end
 end
 
 local function apply_layout(state: MonitorState)
@@ -349,13 +415,16 @@ function M.init(ctx: any): MonitorState
 		pending_queue = {},
 		canvas_width = 352,
 		canvas_height = 148,
+		drag_session = nil,
+		slider_timers = {},
+		slider_pending = {},
+		last_written_slider = {},
 	}
 
 	shell.hyprland.on_event("monitoradded")
 	shell.hyprland.on_event("monitorremoved")
 	shell.hyprland.on_event("focusedmon")
 	shell.hyprland.on_event("configreloaded")
-	shell.hyprland.on_change()
 	shell.ipc.register("omarchy.monitor")
 
 	refresh_monitor_state(state, false)
@@ -417,7 +486,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			end
 		end
 		if dir ~= 0 then
-			apply_brightness(state, foc, (foc.brightness or 100) + dir * step)
+			apply_brightness(state, foc, (foc.brightness or 100) + dir * step, true)
 		end
 	elseif action_id == "select_monitor" then
 		if type(payload) == "table" and type(payload.index) == "number" then
@@ -428,7 +497,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		local mon = selected_monitor(state)
 		local val = if type(payload) == "table" then tonumber(payload.value) else tonumber(payload)
 		if mon ~= nil and val ~= nil then
-			apply_brightness(state, mon, val)
+			apply_brightness(state, mon, val, action_id == "brightness_commit")
 		end
 	elseif action_id == "text_size_change" or action_id == "text_size_commit" then
 		local idx = if type(payload) == "table" then tonumber(payload.value) else tonumber(payload)
@@ -436,7 +505,14 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			local stop_idx = math.clamp(math.floor(idx + 0.5), 1, #Panel.TEXT_SIZE_STOPS)
 			local px = Panel.TEXT_SIZE_STOPS[stop_idx]
 			state.text_size_px = px
-			enqueue_command(state, "text_size", "omarchy-display-text-size", { tostring(px) })
+			schedule_slider_write(
+				state,
+				"text_size",
+				"omarchy-display-text-size",
+				{ tostring(px) },
+				tostring(px),
+				action_id == "text_size_commit"
+			)
 		end
 	elseif action_id == "set_scale" then
 		local mon = selected_monitor(state)
@@ -477,16 +553,60 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		end
 	elseif action_id == "layout_drag" then
 		if type(payload) == "table" then
-			local dx = tonumber(payload.dx) or tonumber(payload.delta_x) or 0
-			local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
-			local finalize = (payload.phase == "end" or payload.finished == true or payload.commit == true)
-			if LayoutMap.apply_drag(state.monitors, state.selected_index, state.canvas_width, state.canvas_height, dx, dy, finalize) then
-				if finalize then
-					apply_layout(state)
+			local phase = tostring(payload.phase or "")
+			if payload.cancelled == true then
+				LayoutMap.cancel_drag(state.monitors, state.drag_session)
+				state.drag_session = nil
+			elseif phase == "down" then
+				local sx = tonumber(payload.start_x) or tonumber(payload.x)
+				local sy = tonumber(payload.start_y) or tonumber(payload.y)
+				local session, hit_idx = LayoutMap.begin_drag(
+					state.monitors,
+					state.selected_index,
+					state.canvas_width,
+					state.canvas_height,
+					sx,
+					sy
+				)
+				state.drag_session = session
+				state.selected_index = hit_idx
+			else
+				local dx = tonumber(payload.dx) or tonumber(payload.delta_x) or 0
+				local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
+				local finalize = (
+					phase == "up"
+					or phase == "end"
+					or payload.finished == true
+					or payload.commit == true
+				)
+				if
+					LayoutMap.apply_drag_session(
+						state.monitors,
+						state.drag_session,
+						state.selected_index,
+						state.canvas_width,
+						state.canvas_height,
+						dx,
+						dy,
+						finalize
+					)
+				then
+					if finalize then
+						state.drag_session = nil
+						apply_layout(state)
+					end
+				elseif finalize then
+					state.drag_session = nil
 				end
 			end
 		end
 	elseif action_id == "toggle_rotate_menu" then
+		if type(payload) == "table" and type(payload.x) == "number" and type(payload.y) == "number" then
+			local hit = LayoutMap.hit_test(state.monitors, state.canvas_width, state.canvas_height, payload.x, payload.y)
+			if hit ~= nil then
+				state.selected_index = hit
+			end
+		end
 		state.rotate_menu_open = not state.rotate_menu_open
 	elseif action_id == "set_rotation" then
 		local mon = selected_monitor(state)
@@ -496,7 +616,7 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			state.rotate_menu_open = false
 			enqueue_command(state, "rotate:" .. mon.name, "omarchy-hyprland-monitor-rotate", { mon.name, tostring(t) })
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then (payload.key or "") else tostring(payload or "")
 		local ctrl = if type(payload) == "table" then (payload.ctrl == true) else false
 		if ctrl and (key == "h" or key == "j" or key == "k" or key == "l") then
@@ -517,12 +637,12 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		elseif key == "h" or key == "Left" then
 			local mon = selected_monitor(state)
 			if mon ~= nil then
-				apply_brightness(state, mon, (mon.brightness or 100) - (tonumber(state.config.brightness_step) or 5))
+				apply_brightness(state, mon, (mon.brightness or 100) - (tonumber(state.config.brightness_step) or 5), true)
 			end
 		elseif key == "l" or key == "Right" then
 			local mon = selected_monitor(state)
 			if mon ~= nil then
-				apply_brightness(state, mon, (mon.brightness or 100) + (tonumber(state.config.brightness_step) or 5))
+				apply_brightness(state, mon, (mon.brightness or 100) + (tonumber(state.config.brightness_step) or 5), true)
 			end
 		elseif key == "Escape" then
 			if state.rotate_menu_open then
@@ -539,7 +659,16 @@ function M.on_event(state: MonitorState, topic: string, _payload: any)
 	if topic == "monitor.brightness_settle" then
 		state.brightness_holdoff = false
 		state.brightness_timer_id = nil
-	elseif string.sub(topic, 1, 8) == "hyprland" then
+	elseif string.sub(topic, 1, 21) == "monitor.slider_flush:" then
+		local key = string.sub(topic, 22)
+		flush_slider_write(state, key)
+	elseif topic == "hyprland.focusedmon" then
+		sync_focused_from_hyprland(state)
+	elseif
+		topic == "hyprland.monitoradded"
+		or topic == "hyprland.monitorremoved"
+		or topic == "hyprland.configreloaded"
+	then
 		refresh_monitor_state(state, state.brightness_holdoff)
 	end
 end
@@ -563,7 +692,7 @@ function M.on_ipc(state: MonitorState, action: string, args: { any }): any
 	elseif action == "brightness" and args and tonumber(args[1]) ~= nil then
 		local mon = selected_monitor(state)
 		if mon ~= nil then
-			apply_brightness(state, mon, tonumber(args[1]) or 100)
+			apply_brightness(state, mon, tonumber(args[1]) or 100, true)
 			return { monitor = mon.name, brightness = mon.brightness }
 		end
 	elseif action == "rotate" and args and tonumber(args[1]) ~= nil then
@@ -577,7 +706,14 @@ function M.on_ipc(state: MonitorState, action: string, args: { any }): any
 	elseif action == "text_size" and args and tonumber(args[1]) ~= nil then
 		local idx = Panel.text_size_to_stop_index(tonumber(args[1]) or 12)
 		state.text_size_px = Panel.TEXT_SIZE_STOPS[idx]
-		enqueue_command(state, "text_size", "omarchy-display-text-size", { tostring(state.text_size_px) })
+		schedule_slider_write(
+			state,
+			"text_size",
+			"omarchy-display-text-size",
+			{ tostring(state.text_size_px) },
+			tostring(state.text_size_px),
+			true
+		)
 		return { text_size_px = state.text_size_px }
 	end
 	return { error = "unknown action: " .. tostring(action) }
@@ -592,6 +728,11 @@ function M.destroy(state: MonitorState)
 		pcall(shell.timer.cancel, state.brightness_timer_id)
 		state.brightness_timer_id = nil
 	end
+	for key, tid in pairs(state.slider_timers) do
+		pcall(shell.timer.cancel, tid)
+		state.slider_timers[key] = nil
+	end
+	state.slider_pending = {}
 end
 
 return M

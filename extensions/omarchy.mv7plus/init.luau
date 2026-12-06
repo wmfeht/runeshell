@@ -328,6 +328,58 @@ local function enqueue_mv7(state: Mv7State, key: string, args: { string })
 	drain_queue(state)
 end
 
+local function cancel_all_slider_timers(state: Mv7State)
+	for key, tid in pairs(state.slider_timers) do
+		pcall(shell.timer.cancel, tid)
+		state.slider_timers[key] = nil
+	end
+	state.slider_pending = {}
+end
+
+local function flush_slider_write(state: Mv7State, key: string)
+	local tid = state.slider_timers[key]
+	if tid ~= nil then
+		pcall(shell.timer.cancel, tid)
+		state.slider_timers[key] = nil
+	end
+	local pending = state.slider_pending[key]
+	state.slider_pending[key] = nil
+	if pending == nil or not state.connected then
+		return
+	end
+	if state.last_written_slider[key] == pending.sig then
+		return
+	end
+	state.last_written_slider[key] = pending.sig
+	enqueue_mv7(state, key, pending.args)
+end
+
+local function schedule_slider_write(
+	state: Mv7State,
+	key: string,
+	args: { string },
+	sig: string,
+	immediate: boolean
+)
+	if not state.connected then
+		return
+	end
+	state.slider_pending[key] = { args = args, sig = sig }
+	if immediate then
+		flush_slider_write(state, key)
+		return
+	end
+	local prev_tid = state.slider_timers[key]
+	if prev_tid ~= nil then
+		pcall(shell.timer.cancel, prev_tid)
+		state.slider_timers[key] = nil
+	end
+	local ok, tid = pcall(shell.timer.after_ms, 80, "mv7.slider_flush:" .. key)
+	if ok and type(tid) == "string" then
+		state.slider_timers[key] = tid
+	end
+end
+
 local function detect_pipewire_presence(state: Mv7State, nodes_opt: any)
 	local nodes = nodes_opt
 	if type(nodes) ~= "table" then
@@ -367,6 +419,8 @@ local function detect_pipewire_presence(state: Mv7State, nodes_opt: any)
 		state.connected = false
 		state.node_id = nil
 		state.pending_queue = {}
+		cancel_all_slider_timers(state)
+		state.last_written_slider = {}
 		if state.panel_open then
 			state.panel_open = false
 			pcall(shell.ui.close_panel, "omarchy.mv7plus")
@@ -467,6 +521,9 @@ function M.init(ctx: any): Mv7State
 		focused_control_idx = 1,
 		queue_busy = false,
 		pending_queue = {},
+		slider_timers = {},
+		slider_pending = {},
+		last_written_slider = {},
 	}
 
 	shell.pipewire.on_change()
@@ -534,14 +591,26 @@ function M.on_action(state: Mv7State, action_id: string, payload: any)
 		if val ~= nil then
 			local snapped = math.clamp(math.floor(val * 2 + 0.5) / 2, 0, 36)
 			state.dsp.gain = snapped
-			enqueue_mv7(state, "gain", { "gain", tostring(snapped) })
+			schedule_slider_write(
+				state,
+				"gain",
+				{ "gain", tostring(snapped) },
+				tostring(snapped),
+				action_id == "gain_commit"
+			)
 		end
 	elseif action_id == "tone_change" or action_id == "tone_commit" then
 		local val = if type(payload) == "table" then tonumber(payload.value) else tonumber(payload)
 		if val ~= nil then
 			local clamped = math.clamp(math.floor(val + 0.5), -100, 100)
 			state.dsp.tone = clamped
-			enqueue_mv7(state, "tone", { "tone", tostring(clamped) })
+			schedule_slider_write(
+				state,
+				"tone",
+				{ "tone", tostring(clamped) },
+				tostring(clamped),
+				action_id == "tone_commit"
+			)
 		end
 	elseif action_id == "set_hpf" then
 		local hpf = if type(payload) == "table" then (payload.value or payload.selected) else payload
@@ -594,7 +663,13 @@ function M.on_action(state: Mv7State, action_id: string, payload: any)
 		if val ~= nil then
 			local clamped = math.clamp(math.floor(val + 0.5), 0, 100)
 			state.dsp.reverb_intensity = clamped
-			enqueue_mv7(state, "reverb_intensity", { "reverb-intensity", tostring(clamped) })
+			schedule_slider_write(
+				state,
+				"reverb_intensity",
+				{ "reverb-intensity", tostring(clamped) },
+				tostring(clamped),
+				action_id == "reverb_intensity_commit"
+			)
 		end
 	elseif action_id == "toggle_reverb_monitor" then
 		local checked = if type(payload) == "boolean"
@@ -608,18 +683,32 @@ function M.on_action(state: Mv7State, action_id: string, payload: any)
 		if val ~= nil then
 			local clamped = math.clamp(math.floor(val + 0.5), 0, 100)
 			state.dsp.monitor_mic_level = clamped
-			enqueue_mv7(state, "monitor_mic", { "monitor-mic", tostring(clamped) })
+			schedule_slider_write(
+				state,
+				"monitor_mic",
+				{ "monitor-mic", tostring(clamped) },
+				tostring(clamped),
+				action_id == "monitor_mic_commit"
+			)
 		end
 	elseif action_id == "monitor_playback_change" or action_id == "monitor_playback_commit" then
 		local val = if type(payload) == "table" then tonumber(payload.value) else tonumber(payload)
 		if val ~= nil then
 			local clamped = math.clamp(math.floor(val + 0.5), 0, 100)
 			state.dsp.monitor_playback_level = clamped
-			enqueue_mv7(state, "monitor_playback", { "monitor-playback", tostring(clamped) })
+			schedule_slider_write(
+				state,
+				"monitor_playback",
+				{ "monitor-playback", tostring(clamped) },
+				tostring(clamped),
+				action_id == "monitor_playback_commit"
+			)
 		end
 	elseif action_id == "apply_preset" then
 		local preset = if type(payload) == "table" then payload.preset else payload
 		if preset == "neutral" then
+			cancel_all_slider_timers(state)
+			state.last_written_slider = {}
 			state.dsp.mode = "manual"
 			state.dsp.gain = 18.0
 			state.dsp.tone = 0
@@ -631,6 +720,8 @@ function M.on_action(state: Mv7State, action_id: string, payload: any)
 			state.dsp.reverb_enabled = false
 			enqueue_mv7(state, "preset", { "preset", "neutral" })
 		elseif preset == "factory" then
+			cancel_all_slider_timers(state)
+			state.last_written_slider = {}
 			state.dsp.mode = "auto"
 			state.dsp.gain = 18.0
 			state.dsp.tone = 0
@@ -642,7 +733,7 @@ function M.on_action(state: Mv7State, action_id: string, payload: any)
 			state.dsp.reverb_enabled = false
 			enqueue_mv7(state, "preset", { "preset", "factory" })
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then (payload.key or "") else tostring(payload or "")
 		if key == "j" or key == "Down" then
 			state.focused_control_idx = math.min(#Panel.FOCUS_CONTROLS, state.focused_control_idx + 1)
@@ -668,6 +759,9 @@ end
 function M.on_event(state: Mv7State, topic: string, payload: any)
 	if topic == "pipewire.changed" then
 		detect_pipewire_presence(state, payload)
+	elseif string.sub(topic, 1, 17) == "mv7.slider_flush:" then
+		local key = string.sub(topic, 18)
+		flush_slider_write(state, key)
 	end
 end
 
@@ -715,6 +809,8 @@ function M.on_config_changed(state: Mv7State, new_config: { [string]: any })
 	state.config = new_config or {}
 end
 
-function M.destroy(_state: Mv7State) end
+function M.destroy(state: Mv7State)
+	cancel_all_slider_timers(state)
+end
 
 return M
