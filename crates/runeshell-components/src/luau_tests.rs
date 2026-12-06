@@ -64,6 +64,13 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         config,
         style,
         geometry: HyprlandGeometry::default(),
+        tray: Default::default(),
+        media: Default::default(),
+        network: Default::default(),
+        power: Default::default(),
+        pipewire: Default::default(),
+        idle: Default::default(),
+        fcitx5: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     };
