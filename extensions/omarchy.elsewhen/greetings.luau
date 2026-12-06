@@ -439,6 +439,12 @@ local function parse_string(src: string, pos: number): (string, number)
 			elseif esc == 47 then
 				table.insert(chunks, "/")
 				i += 2
+			elseif esc == 98 then
+				table.insert(chunks, "\b")
+				i += 2
+			elseif esc == 102 then
+				table.insert(chunks, "\f")
+				i += 2
 			elseif esc == 110 then
 				table.insert(chunks, "\n")
 				i += 2
@@ -449,11 +455,38 @@ local function parse_string(src: string, pos: number): (string, number)
 				table.insert(chunks, "\t")
 				i += 2
 			elseif esc == 117 then
-				local cp = tonumber(string.sub(src, i + 2, i + 5), 16)
-				if cp then
-					table.insert(chunks, utf8.char(cp))
+				local hex = string.sub(src, i + 2, i + 5)
+				if #hex ~= 4 or not string.match(hex, "^%x%x%x%x$") then
+					error("invalid JSON unicode escape")
 				end
-				i += 6
+				local cp = tonumber(hex, 16) :: number
+				if cp >= 0xD800 and cp <= 0xDBFF then
+					local next_bs = string.byte(src, i + 6)
+					local next_u = string.byte(src, i + 7)
+					local low_hex = string.sub(src, i + 8, i + 11)
+					if next_bs == 92 and next_u == 117 and #low_hex == 4 and string.match(low_hex, "^%x%x%x%x$") then
+						local low = tonumber(low_hex, 16) :: number
+						if low >= 0xDC00 and low <= 0xDFFF then
+							local scalar = 0x10000 + (cp - 0xD800) * 0x400 + (low - 0xDC00)
+							table.insert(chunks, utf8.char(scalar))
+							i += 12
+						else
+							table.insert(chunks, "\u{FFFD}")
+							i += 6
+						end
+					else
+						table.insert(chunks, "\u{FFFD}")
+						i += 6
+					end
+				elseif cp >= 0xDC00 and cp <= 0xDFFF then
+					table.insert(chunks, "\u{FFFD}")
+					i += 6
+				else
+					table.insert(chunks, utf8.char(cp))
+					i += 6
+				end
+			elseif esc == nil then
+				error("unterminated JSON escape")
 			else
 				i += 2
 			end

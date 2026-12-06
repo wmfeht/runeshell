@@ -183,8 +183,8 @@ local function tz_daylight_times(
 	local solar_noon_local_h = 12.0 + (offset_secs / 3600.0) - (lon / 15.0)
 	local rise_f = ((solar_noon_local_h - ha_hours) % 24) / 24.0
 	local set_f = ((solar_noon_local_h + ha_hours) % 24) / 24.0
-	local dawn_f = math.clamp(rise_f - 0.025, 0, 1)
-	local dusk_f = math.clamp(set_f + 0.025, 0, 1)
+	local dawn_f = (rise_f - 0.025) % 1
+	local dusk_f = (set_f + 0.025) % 1
 	return "normal", rise_f, set_f, dawn_f, dusk_f
 end
 
@@ -1125,19 +1125,17 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		if type(payload) == "table" and tonumber(payload.x) and tonumber(payload.y) then
 			local w = tonumber(payload.width) or 312
 			local h = tonumber(payload.height) or 270
-			local markers: { globe.GlobeCityMarker } = {
-				{
-					name = state.home_city,
-					zone = state.local_zone,
-					lat = state.home_lat,
-					lon = state.home_lon,
-					kind = "home",
-					rank = 1,
-					selected = false,
-				},
-			}
+			local markers: { globe.GlobeCityMarker } = {}
+			local seen_names: { [string]: boolean } = {}
+			local function same_coords(lat1: number, lon1: number, lat2: number, lon2: number): boolean
+				return math.abs(lat1 - lat2) < 0.05 and math.abs(lon1 - lon2) < 0.05
+			end
+
+			-- Prefer tracked cities first so clicking a tracked city (even if it matches home)
+			-- always resolves its tracked `index` and updates `focused_index`.
 			for idx, c in ipairs(state.cities) do
 				if c.lat and c.lon then
+					seen_names[string.lower(c.name)] = true
 					table.insert(markers, {
 						name = c.name,
 						zone = c.zone,
@@ -1150,8 +1148,32 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 					})
 				end
 			end
+
+			local home_shadowed = seen_names[string.lower(state.home_city)] == true
+			if not home_shadowed then
+				for _, m in ipairs(markers) do
+					if same_coords(m.lat, m.lon, state.home_lat, state.home_lon) then
+						home_shadowed = true
+						break
+					end
+				end
+			end
+			if not home_shadowed then
+				seen_names[string.lower(state.home_city)] = true
+				table.insert(markers, {
+					name = state.home_city,
+					zone = state.local_zone,
+					lat = state.home_lat,
+					lon = state.home_lon,
+					kind = "home",
+					rank = 1,
+					selected = false,
+				})
+			end
+
 			for _, c in ipairs(state.session_cities) do
-				if c.lat and c.lon then
+				if c.lat and c.lon and not seen_names[string.lower(c.name)] then
+					seen_names[string.lower(c.name)] = true
 					table.insert(markers, {
 						name = c.name,
 						zone = c.zone,
@@ -1164,15 +1186,18 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				end
 			end
 			for _, cat in ipairs(state.catalog_cities) do
-				table.insert(markers, {
-					name = cat.name,
-					zone = cat.zone,
-					lat = cat.lat,
-					lon = cat.lon,
-					kind = "catalog",
-					rank = cat.rank,
-					selected = false,
-				})
+				if not seen_names[string.lower(cat.name)] then
+					seen_names[string.lower(cat.name)] = true
+					table.insert(markers, {
+						name = cat.name,
+						zone = cat.zone,
+						lat = cat.lat,
+						lon = cat.lon,
+						kind = "catalog",
+						rank = cat.rank,
+						selected = false,
+					})
+				end
 			end
 			local hit = globe.hit_test_marker(markers, state.globe_spin, state.globe_view_lat, w, h, tonumber(payload.x) or 0, tonumber(payload.y) or 0, 20)
 			if hit then
@@ -1237,7 +1262,7 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		if sel then
 			add_city_entry(state, sel.zone, sel.name, sel.lat, sel.lon, sel.region)
 		end
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "string"
 			then payload
 			elseif type(payload) == "table" and type(payload.key) == "string" then payload.key
@@ -1261,7 +1286,20 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				state.panel_open = false
 				pcall(shell.ui.close_panel, "omarchy.elsewhen")
 			end
-		elseif key == "j" or key == "Down" then
+			return
+		end
+
+		-- Never run navigation or destructive shortcuts (like Backspace/Delete) while an inline editor/picker is active.
+		if
+			state.editing_people_index ~= nil
+			or state.search_open
+			or state.here_picker_open
+			or state.jump_search_open
+		then
+			return
+		end
+
+		if key == "j" or key == "Down" then
 			if #state.cities > 0 then
 				state.focused_index = (state.focused_index % #state.cities) + 1
 				if state.globe_mode then

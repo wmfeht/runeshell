@@ -280,11 +280,37 @@ local function parse_string(src: string, pos: number): (string, number)
 				i += 2
 			elseif esc == 117 then
 				local hex = string.sub(src, i + 2, i + 5)
-				local cp = tonumber(hex, 16)
-				if cp then
-					table.insert(chunks, utf8.char(cp))
+				if #hex ~= 4 or not string.match(hex, "^%x%x%x%x$") then
+					error("invalid JSON unicode escape at position " .. tostring(i))
 				end
-				i += 6
+				local cp = tonumber(hex, 16) :: number
+				if cp >= 0xD800 and cp <= 0xDBFF then
+					local next_bs = string.byte(src, i + 6)
+					local next_u = string.byte(src, i + 7)
+					local low_hex = string.sub(src, i + 8, i + 11)
+					if next_bs == 92 and next_u == 117 and #low_hex == 4 and string.match(low_hex, "^%x%x%x%x$") then
+						local low = tonumber(low_hex, 16) :: number
+						if low >= 0xDC00 and low <= 0xDFFF then
+							local scalar = 0x10000 + (cp - 0xD800) * 0x400 + (low - 0xDC00)
+							table.insert(chunks, utf8.char(scalar))
+							i += 12
+						else
+							table.insert(chunks, "\u{FFFD}")
+							i += 6
+						end
+					else
+						table.insert(chunks, "\u{FFFD}")
+						i += 6
+					end
+				elseif cp >= 0xDC00 and cp <= 0xDFFF then
+					table.insert(chunks, "\u{FFFD}")
+					i += 6
+				else
+					table.insert(chunks, utf8.char(cp))
+					i += 6
+				end
+			elseif esc == nil then
+				error("unterminated JSON escape")
 			else
 				i += 2
 			end

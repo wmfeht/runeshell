@@ -146,11 +146,12 @@ local function parse_open_meteo(body: string, loc: LocationData?, today_iso: str
 		local mins = if type(daily.temperature_2m_min) == "table" then daily.temperature_2m_min :: { any } else {}
 		local codes = if type(daily.weather_code) == "table" then daily.weather_code :: { any } else {}
 
-		-- Anchor today to first daily date if today_iso is earlier/later or unset
+		-- Anchor today unconditionally to the provider's first daily date when valid YYYY-MM-DD,
+		-- so Western-Hemisphere evenings after UTC midnight never skip tomorrow.
 		local ref_today = today_iso
-		if type(times[1]) == "string" and #times[1] >= 10 then
-			local first_date = string.sub(times[1], 1, 10)
-			if #ref_today == 0 or first_date > ref_today then
+		if type(times[1]) == "string" then
+			local first_date = string.match(times[1], "^(%d%d%d%d%-%d%d%-%d%d)")
+			if first_date then
 				ref_today = first_date
 			end
 		end
@@ -244,8 +245,8 @@ local function parse_wttr(body: string, loc: LocationData?, today_iso: string): 
 		local days = data.weather :: { any }
 		local ref_today = today_iso
 		if type(days[1]) == "table" and type(days[1].date) == "string" then
-			local first_date = string.sub(days[1].date, 1, 10)
-			if #ref_today == 0 or first_date > ref_today then
+			local first_date = string.match(days[1].date, "^(%d%d%d%d%-%d%d%-%d%d)")
+			if first_date then
 				ref_today = first_date
 			end
 		end
@@ -641,7 +642,7 @@ function Weather.on_action(state: WeatherState, action_id: string, payload: any)
 		end
 	elseif action_id == "reset_auto_location" then
 		persist_location(state, nil)
-	elseif action_id == "panel_key" then
+	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "string"
 			then payload
 			elseif type(payload) == "table" and type(payload.key) == "string" then payload.key
@@ -691,7 +692,7 @@ function Weather.on_event(state: WeatherState, topic: string, payload: any)
 			then payload
 			elseif type(payload) == "table" then (payload.connectivity or payload.state)
 			else nil
-		if conn == "Full" then
+		if type(conn) == "string" and string.lower(conn) == "full" then
 			state.retry_count = 0
 			fetch_weather(state)
 		end

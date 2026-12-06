@@ -377,6 +377,92 @@ local function moon_lit_polygon(
 	return pts
 end
 
+-- Rotates a closed great-circle polyline (pts[1] == pts[#pts]) to start/end at an invisible vertex
+-- so `visible_segments` emits at most one unbroken limb-to-limb visible arc.
+local function rotate_ring_to_invisible(
+	pts: { { number } },
+	spin: number,
+	view_lat: number,
+	r: number
+): ({ { number } }, boolean)
+	local unique_n = #pts - 1
+	if unique_n < 3 then
+		return pts, false
+	end
+	local start_idx: number? = nil
+	for i = 1, unique_n do
+		local p = Globe.project(pts[i][1], pts[i][2], spin, view_lat, r)
+		if not p.visible then
+			start_idx = i
+			break
+		end
+	end
+	if start_idx == nil then
+		return pts, false
+	end
+	local rotated: { { number } } = table.create(unique_n + 1)
+	for offset = 0, unique_n do
+		local idx = ((start_idx - 1 + offset) % unique_n) + 1
+		rotated[offset + 1] = pts[idx]
+	end
+	return rotated, true
+end
+
+-- Emits one rect when end_f > start_f, or two midnight-wrapping rects [start_f, 1] + [0, end_f]
+-- when end_f < start_f (e.g. high-latitude summer sunset past 00:00).
+local function emit_wrapped_span(
+	ops: { any },
+	w: number,
+	track_y: number,
+	track_h: number,
+	start_f: number,
+	end_f: number,
+	fill: string
+)
+	local s = math.clamp(start_f, 0, 1)
+	local e = math.clamp(end_f, 0, 1)
+	if e > s then
+		table.insert(
+			ops,
+			ui.draw.rect({
+				x = w * s,
+				y = track_y,
+				width = math.max(1, w * (e - s)),
+				height = track_h,
+				radius = track_h * 0.5,
+				fill = fill,
+			})
+		)
+	elseif e < s then
+		if s < 1 then
+			table.insert(
+				ops,
+				ui.draw.rect({
+					x = w * s,
+					y = track_y,
+					width = math.max(1, w * (1 - s)),
+					height = track_h,
+					radius = track_h * 0.5,
+					fill = fill,
+				})
+			)
+		end
+		if e > 0 then
+			table.insert(
+				ops,
+				ui.draw.rect({
+					x = 0,
+					y = track_y,
+					width = math.max(1, w * e),
+					height = track_h,
+					radius = track_h * 0.5,
+					fill = fill,
+				})
+			)
+		end
+	end
+end
+
 -- Renders the clickable header MiniGlobe (`ui.canvas`) inside "World [MiniGlobe] Clock".
 function Globe.render_mini_globe(
 	spin: number,
@@ -416,8 +502,10 @@ function Globe.render_mini_globe(
 	end
 
 	-- Mini terminator line
-	local term_pts = Globe.terminator(subsolar, 36)
-	for _, seg in ipairs(Globe.visible_segments(term_pts, spin, view_lat, r)) do
+	local mini_term_raw = Globe.terminator(subsolar, 36)
+	local mini_term_rot, mini_has_invis = rotate_ring_to_invisible(mini_term_raw, spin, view_lat, r)
+	local mini_term_segs = if mini_has_invis then Globe.visible_segments(mini_term_rot, spin, view_lat, r) else {}
+	for _, seg in ipairs(mini_term_segs) do
 		local pts: { { x: number, y: number } } = {}
 		for _, p in ipairs(seg) do
 			table.insert(pts, { x = cx + p.x, y = cy + p.y })
@@ -471,36 +559,14 @@ function Globe.render_daylight_strip(strip: DaylightStripInput, width: number, h
 			})
 		)
 	elseif strip.kind == "normal" then
-		-- Civil twilight shoulder
-		if strip.dawn_frac and strip.dusk_frac and strip.dusk_frac > strip.dawn_frac then
-			table.insert(
-				ops,
-				ui.draw.rect({
-					x = w * math.clamp(strip.dawn_frac, 0, 1),
-					y = track_y,
-					width = math.max(1, w * (math.clamp(strip.dusk_frac, 0, 1) - math.clamp(strip.dawn_frac, 0, 1))),
-					height = track_h,
-					radius = track_h * 0.5,
-					fill = "#7aa2f733",
-				})
-			)
+		-- Civil twilight shoulder (supports midnight wrap at high latitudes)
+		if strip.dawn_frac and strip.dusk_frac then
+			emit_wrapped_span(ops, w, track_y, track_h, strip.dawn_frac, strip.dusk_frac, "#7aa2f733")
 		end
-		-- Official daylight span
+		-- Official daylight span (supports midnight wrap at high latitudes)
 		local rise_f = math.clamp(strip.sunrise_frac or 0.25, 0, 1)
 		local set_f = math.clamp(strip.sunset_frac or 0.75, 0, 1)
-		if set_f > rise_f then
-			table.insert(
-				ops,
-				ui.draw.rect({
-					x = w * rise_f,
-					y = track_y,
-					width = math.max(1, w * (set_f - rise_f)),
-					height = track_h,
-					radius = track_h * 0.5,
-					fill = "#e5c73666",
-				})
-			)
-		end
+		emit_wrapped_span(ops, w, track_y, track_h, rise_f, set_f, "#e5c73666")
 		-- Hover sunrise/sunset ticks
 		if strip.hovered then
 			local rx = w * rise_f
@@ -636,50 +702,78 @@ function Globe.render_globe(
 	end
 
 	-- 4. Solar day/night terminator + translucent night-side shading polygon
-	local term_pts = Globe.terminator(subsolar, 72)
-	local term_segs = Globe.visible_segments(term_pts, spin, view_lat, r)
-	-- Antisolar center tells us which side of the disc is night
-	local anti_lat = -subsolar.lat
-	local anti_lon = ((subsolar.lon + 360) % 360) - 180
-	local anti_proj = Globe.project(anti_lat, anti_lon, spin, view_lat, r)
+	local center_elev = Globe.solar_elevation(view_lat, spin, subsolar)
+	if center_elev <= -89.0 then
+		table.insert(
+			ops,
+			ui.draw.circle({
+				cx = cx,
+				cy = cy,
+				radius = r,
+				fill = "#080c1878",
+			})
+		)
+	elseif center_elev < 89.0 then
+		local term_raw = Globe.terminator(subsolar, 72)
+		local term_rot, has_invisible = rotate_ring_to_invisible(term_raw, spin, view_lat, r)
+		local term_segs = if has_invisible then Globe.visible_segments(term_rot, spin, view_lat, r) else {}
+		-- Antisolar center tells us which side of the disc is night
+		local anti_lat = -subsolar.lat
+		local anti_lon = ((subsolar.lon + 360) % 360) - 180
+		local anti_proj = Globe.project(anti_lat, anti_lon, spin, view_lat, r)
 
-	for _, seg in ipairs(term_segs) do
-		local line_pts: { { x: number, y: number } } = {}
-		for _, p in ipairs(seg) do
-			table.insert(line_pts, { x = cx + p.x, y = cy + p.y })
-		end
-		if #line_pts >= 2 then
-			-- Build night hemisphere shading polygon by closing along the antisolar limb arc
-			local first_p = seg[1]
-			local last_p = seg[#seg]
-			local a_end = math.atan2(last_p.y, last_p.x)
-			local a_start = math.atan2(first_p.y, first_p.x)
-			local ccw = ((a_start - a_end) % TWO_PI + TWO_PI) % TWO_PI
-			local mid_ccw = a_end + ccw * 0.5
-			local mid_cw = a_end - (TWO_PI - ccw) * 0.5
-			-- Choose whichever limb arc midpoint is closer to the antisolar point
-			local d_ccw = (r * math.cos(mid_ccw) - anti_proj.x) ^ 2 + (r * math.sin(mid_ccw) - anti_proj.y) ^ 2
-			local d_cw = (r * math.cos(mid_cw) - anti_proj.x) ^ 2 + (r * math.sin(mid_cw) - anti_proj.y) ^ 2
-			local sweep = if d_ccw <= d_cw then ccw else -(TWO_PI - ccw)
-
-			local night_poly: { { x: number, y: number } } = table.clone(line_pts)
-			local arc_steps = math.max(6, math.floor(math.abs(sweep) / 0.18 + 0.5))
-			for s_idx = 1, arc_steps - 1 do
-				local ang = a_end + sweep * (s_idx / arc_steps)
-				table.insert(night_poly, { x = cx + r * math.cos(ang), y = cy + r * math.sin(ang) })
+		if #term_segs == 0 then
+			if not Globe.is_daylight(view_lat, spin, subsolar) then
+				table.insert(
+					ops,
+					ui.draw.circle({
+						cx = cx,
+						cy = cy,
+						radius = r,
+						fill = "#080c1878",
+					})
+				)
 			end
-			if #night_poly >= 3 then
-				table.insert(ops, ui.draw.polygon({ points = night_poly, fill = "#080c1878" }))
-			end
+		else
+			for _, seg in ipairs(term_segs) do
+				local line_pts: { { x: number, y: number } } = {}
+				for _, p in ipairs(seg) do
+					table.insert(line_pts, { x = cx + p.x, y = cy + p.y })
+				end
+				if #line_pts >= 2 then
+					-- Build night hemisphere shading polygon by closing along the antisolar limb arc
+					local first_p = seg[1]
+					local last_p = seg[#seg]
+					local a_end = math.atan2(last_p.y, last_p.x)
+					local a_start = math.atan2(first_p.y, first_p.x)
+					local ccw = ((a_start - a_end) % TWO_PI + TWO_PI) % TWO_PI
+					local mid_ccw = a_end + ccw * 0.5
+					local mid_cw = a_end - (TWO_PI - ccw) * 0.5
+					-- Choose whichever limb arc midpoint is closer to the antisolar point
+					local d_ccw = (r * math.cos(mid_ccw) - anti_proj.x) ^ 2 + (r * math.sin(mid_ccw) - anti_proj.y) ^ 2
+					local d_cw = (r * math.cos(mid_cw) - anti_proj.x) ^ 2 + (r * math.sin(mid_cw) - anti_proj.y) ^ 2
+					local sweep = if d_ccw <= d_cw then ccw else -(TWO_PI - ccw)
 
-			table.insert(
-				ops,
-				ui.draw.polyline({
-					points = line_pts,
-					stroke = "#e5c736aa",
-					stroke_width = 1.4,
-				})
-			)
+					local night_poly: { { x: number, y: number } } = table.clone(line_pts)
+					local arc_steps = math.max(6, math.floor(math.abs(sweep) / 0.18 + 0.5))
+					for s_idx = 1, arc_steps - 1 do
+						local ang = a_end + sweep * (s_idx / arc_steps)
+						table.insert(night_poly, { x = cx + r * math.cos(ang), y = cy + r * math.sin(ang) })
+					end
+					if #night_poly >= 3 then
+						table.insert(ops, ui.draw.polygon({ points = night_poly, fill = "#080c1878" }))
+					end
+
+					table.insert(
+						ops,
+						ui.draw.polyline({
+							points = line_pts,
+							stroke = "#e5c736aa",
+							stroke_width = 1.4,
+						})
+					)
+				end
+			end
 		end
 	end
 

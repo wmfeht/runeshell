@@ -27,6 +27,8 @@ struct MockState {
     process_spawns: Vec<ProcessSpawnRequest>,
     tz_queries: Vec<(String, Value)>,
     local_zone: String,
+    subsolar_override: Option<(f64, f64)>,
+    daylight_override: Option<(i64, i64, i64, i64)>,
 }
 
 struct MockExtHost {
@@ -119,6 +121,18 @@ impl MockExtHost {
             .lock()
             .map(|s| s.tz_queries.clone())
             .unwrap_or_default()
+    }
+
+    fn set_subsolar(&self, lat: f64, lon: f64) {
+        if let Ok(mut s) = self.state.lock() {
+            s.subsolar_override = Some((lat, lon));
+        }
+    }
+
+    fn set_daylight_offsets(&self, dawn_secs: i64, rise_secs: i64, set_secs: i64, dusk_secs: i64) {
+        if let Ok(mut s) = self.state.lock() {
+            s.daylight_override = Some((dawn_secs, rise_secs, set_secs, dusk_secs));
+        }
     }
 
     fn config_for(&self, ext_id: &str) -> Value {
@@ -291,13 +305,17 @@ impl HostBridge for MockExtHost {
     }
 
     fn tz_query(&self, _ext_id: &str, action: &str, params: Value) -> HostResult<Value> {
-        let local_zone = {
+        let (local_zone, subsolar_override, daylight_override) = {
             let mut s = self
                 .state
                 .lock()
                 .map_err(|e| HostError::OperationFailed(e.to_string()))?;
             s.tz_queries.push((action.to_owned(), params.clone()));
-            s.local_zone.clone()
+            (
+                s.local_zone.clone(),
+                s.subsolar_override,
+                s.daylight_override,
+            )
         };
 
         match action {
@@ -338,7 +356,10 @@ impl HostBridge for MockExtHost {
                     "abbreviation": abbr
                 }))
             }
-            "subsolar_point" => Ok(json!({ "lat": 15.0, "lon": -30.0 })),
+            "subsolar_point" => {
+                let (lat, lon) = subsolar_override.unwrap_or((15.0, -30.0));
+                Ok(json!({ "lat": lat, "lon": lon }))
+            }
             "solar_position" => {
                 let lon = params.get("lon").and_then(Value::as_f64).unwrap_or(0.0);
                 let alt = if (-100.0..=60.0).contains(&lon) {
@@ -360,13 +381,15 @@ impl HostBridge for MockExtHost {
                     .and_then(Value::as_i64)
                     .unwrap_or(1_700_000_000);
                 let day_start = unix.div_euclid(86_400) * 86_400;
+                let (dawn_off, rise_off, set_off, dusk_off) =
+                    daylight_override.unwrap_or((19_800, 21_600, 64_800, 66_600));
                 Ok(json!({
                     "kind": "normal",
                     "solar_noon_unix": day_start + 43_200,
-                    "sunrise_unix": day_start + 21_600,
-                    "sunset_unix": day_start + 64_800,
-                    "civil_dawn_unix": day_start + 19_800,
-                    "civil_dusk_unix": day_start + 66_600,
+                    "sunrise_unix": day_start + rise_off,
+                    "sunset_unix": day_start + set_off,
+                    "civil_dawn_unix": day_start + dawn_off,
+                    "civil_dusk_unix": day_start + dusk_off,
                     "daylight_secs": 43_200
                 }))
             }
@@ -1039,7 +1062,25 @@ fn elsewhen_renders_bar_5_cities_daylight_strips_weather_greetings_and_avatars()
         "expected cached 96px GitHub avatar download"
     );
 
-    // Hover Tokyo row (index 5) so its Japanese greeting morphs to romanization
+    // Hover Tokyo row (index 5) so its Japanese greeting morphs from Japanese script to Latin romanization
+    let unhovered_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("unhovered panel");
+    let mut unhovered_texts = Vec::new();
+    collect_texts(&unhovered_panel, &mut unhovered_texts);
+    let jp_native = [
+        "おはようございます",
+        "こんにちは",
+        "こんばんは",
+        "おやすみなさい",
+    ];
+    assert!(
+        unhovered_texts
+            .iter()
+            .any(|t| jp_native.contains(&t.as_str())),
+        "expected native Japanese greeting before hover: {unhovered_texts:?}"
+    );
+
     mgr.on_action("omarchy.elsewhen", "hover_city", json!(5))
         .expect("hover_city");
 
@@ -1057,6 +1098,11 @@ fn elsewhen_renders_bar_5_cities_daylight_strips_weather_greetings_and_avatars()
 
     let mut texts = Vec::new();
     collect_texts(&panel, &mut texts);
+    let jp_roman = ["Ohayou gozaimasu", "Konnichiwa", "Konbanwa", "Oyasuminasai"];
+    assert!(
+        texts.iter().any(|t| jp_roman.contains(&t.as_str())),
+        "expected romanized Japanese greeting after hover: {texts:?}"
+    );
     for city in ["Chicago", "Sao Paulo", "London", "Dubai", "Tokyo"] {
         assert!(
             texts.iter().any(|t| t == city),
@@ -1418,5 +1464,336 @@ fn elsewhen_city_add_remove_reorder_here_timezone_and_ipc() {
         host.ui_commands()
             .iter()
             .any(|(id, cmd)| id == "omarchy.elsewhen" && matches!(cmd, UiCommand::OpenPanel { .. }))
+    );
+}
+
+// ============================================================================
+// 4. Review Regression Tests (Items 1-7 & LuauPanelSurface `key` compatibility)
+// ============================================================================
+
+#[test]
+fn regression_weather_western_hemisphere_forecast_lowercase_connectivity_key_and_json_surrogates() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    // Weather location JSON uses UTF-16 surrogate pair for 🌍 (\uD83C\uDF0D) and lone surrogate (\uD800 -> U+FFFD)
+    host.set_file(
+        "/home/tester/.local/state/omarchy/settings/weather.json",
+        r#"{"name":"Chicago \uD83C\uDF0D\uD800","latitude":41.85,"longitude":-87.65,"country":"US"}"#,
+    );
+    // Start offline to test lowercase "full" connectivity recovery
+    host.set_http_route("api.open-meteo.com/v1/forecast", 503, "offline");
+    host.set_http_route("wttr.in", 503, "offline");
+
+    let mut mgr = ExtensionManager::new(host.clone());
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.weather"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load weather");
+    assert!(
+        mgr.render_bar("omarchy.weather", &MonitorCtx::default())
+            .is_none()
+    );
+
+    // Provider returns dates strictly earlier than UTC today_iso (simulating Western-Hemisphere evening after UTC midnight)
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        json!({
+            "current": {
+                "temperature_2m": 15.0,
+                "apparent_temperature": 14.0,
+                "relative_humidity_2m": 50,
+                "wind_speed_10m": 10.0,
+                "weather_code": 0,
+                "is_day": 1
+            },
+            "daily": {
+                "time": ["2000-01-01", "2000-01-02", "2000-01-03", "2000-01-04"],
+                "weather_code": [0, 1, 2, 3],
+                "temperature_2m_max": [20.0, 21.0, 22.0, 23.0],
+                "temperature_2m_min": [10.0, 11.0, 12.0, 13.0]
+            }
+        })
+        .to_string(),
+    );
+
+    // Lowercase "full" (ConnectivityState::Full serialization) must trigger recovery
+    mgr.on_event("network.connectivity", json!({"connectivity": "full"}));
+    assert!(
+        mgr.render_bar("omarchy.weather", &MonitorCtx::default())
+            .is_some(),
+        "lowercase 'full' connectivity must recover weather"
+    );
+
+    let panel = mgr
+        .render_panel("omarchy.weather", &PanelCtx::default())
+        .expect("panel rendered");
+    let mut texts = Vec::new();
+    collect_texts(&panel, &mut texts);
+
+    // Verify all 3 future days (2000-01-02, 03, 04 -> Sun, Mon, Tue) are present (no off-by-one skip)
+    let forecast_ranges: Vec<&String> = texts.iter().filter(|t| t.contains("° / ")).collect();
+    assert_eq!(
+        forecast_ranges.len(),
+        3,
+        "Western-Hemisphere evening forecast must preserve all 3 future days: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("CHICAGO 🌍\u{fffd}")),
+        "expected decoded surrogate pair 🌍 and U+FFFD replacement in {texts:?}"
+    );
+
+    // Verify invalid \uXXXX hex does not crash or corrupt parsing (falls back cleanly to wttr.in)
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        r#"{"current":{"temperature_2m":10},"bad":"\u12G4"}"#,
+    );
+    host.set_http_route(
+        "wttr.in",
+        200,
+        json!({
+            "current_condition": [{
+                "temp_C": "12",
+                "temp_F": "54",
+                "FeelsLikeC": "11",
+                "FeelsLikeF": "52",
+                "windspeedKmph": "8",
+                "windspeedMiles": "5",
+                "humidity": "70",
+                "weatherCode": "116"
+            }],
+            "weather": [
+                {"date": "2000-01-01", "maxtempC": "15", "mintempC": "8", "hourly": [{"time": "1200", "weatherCode": "113"}]},
+                {"date": "2000-01-02", "maxtempC": "16", "mintempC": "9", "hourly": [{"time": "1200", "weatherCode": "116"}]},
+                {"date": "2000-01-03", "maxtempC": "17", "mintempC": "10", "hourly": [{"time": "1200", "weatherCode": "119"}]},
+                {"date": "2000-01-04", "maxtempC": "18", "mintempC": "11", "hourly": [{"time": "1200", "weatherCode": "308"}]}
+            ]
+        })
+        .to_string(),
+    );
+    mgr.on_action("omarchy.weather", "refresh", Value::Null)
+        .expect("refresh falls back on malformed JSON");
+    let wttr_panel = mgr
+        .render_panel("omarchy.weather", &PanelCtx::default())
+        .expect("wttr panel rendered");
+    let mut wttr_texts = Vec::new();
+    collect_texts(&wttr_panel, &mut wttr_texts);
+    let wttr_ranges: Vec<&String> = wttr_texts.iter().filter(|t| t.contains("° / ")).collect();
+    assert_eq!(
+        wttr_ranges.len(),
+        3,
+        "wttr.in Western-Hemisphere evening must also keep all 3 future days"
+    );
+
+    // LuauPanelSurface `key` action compatibility: Enter opens location editor, Escape closes it
+    mgr.on_action("omarchy.weather", "key", json!({"key": "Enter"}))
+        .expect("key Enter opens editor");
+    let editing_panel = mgr
+        .render_panel("omarchy.weather", &PanelCtx::default())
+        .expect("editing panel");
+    let mut edit_texts = Vec::new();
+    collect_texts(&editing_panel, &mut edit_texts);
+    assert!(edit_texts.iter().any(|t| t == "✕"));
+    mgr.on_action("omarchy.weather", "key", json!({"key": "Escape"}))
+        .expect("key Escape exits editor");
+}
+
+#[test]
+fn regression_elsewhen_inline_editor_guards_wrapped_daylight_globe_shading_click_and_json() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        sample_elsewhen_batch_weather_json(),
+    );
+    // GitHub profile JSON testing \uXXXX surrogate pair (🚀), lone surrogate, \b, and \f in greetings.luau decoder
+    host.set_http_route(
+        "api.github.com/users/astro",
+        200,
+        r#"{"login":"astro","name":"Ada \uD83D\uDE80\uD800\b\f","avatar_url":"https://avatars.githubusercontent.com/u/99"}"#,
+    );
+    // High-latitude summer midnight-wrapping daylight & twilight in Chicago local time (UTC-5, midnight = 05:00 UTC):
+    // dawn = 02:30 local (07:30 UTC = 27_000s), sunrise = 03:00 local (08:00 UTC = 28_800s),
+    // sunset = 00:30 local (05:30 UTC = 19_800s < sunrise), dusk = 01:00 local (06:00 UTC = 21_600s < dawn)
+    host.set_daylight_offsets(27_000, 28_800, 19_800, 21_600);
+
+    let mut mgr = ExtensionManager::new(host.clone());
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.elsewhen"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load elsewhen");
+
+    // 1. Verify midnight-wrapping DaylightStrip emits 2 twilight rects + 2 daylight rects per city
+    let list_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("list panel");
+    let mut canvases = Vec::new();
+    collect_canvases(&list_panel, &mut canvases);
+    let (_, _, _, first_strip_ops) = canvases
+        .iter()
+        .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-strip-1"))
+        .expect("first daylight strip");
+    let daylight_rects = first_strip_ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Rect { fill: Some(f), .. } if f == "#e5c73666"))
+        .count();
+    let twilight_rects = first_strip_ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Rect { fill: Some(f), .. } if f == "#7aa2f733"))
+        .count();
+    assert_eq!(
+        daylight_rects, 2,
+        "midnight-wrapping daylight must render two rect spans"
+    );
+    assert_eq!(
+        twilight_rects, 2,
+        "midnight-wrapping twilight must render two rect spans"
+    );
+
+    // 2. Verify JSON surrogate pair + lone surrogate + \b/\f in greetings.luau via GitHub profile fetch
+    mgr.on_ipc(
+        "omarchy.elsewhen",
+        "who",
+        vec![json!("Chicago"), json!("@astro")],
+    )
+    .expect("ipc who @astro");
+    let avatar_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("panel with @astro");
+    let mut avatar_texts = Vec::new();
+    collect_texts(&avatar_panel, &mut avatar_texts);
+    assert!(
+        avatar_texts
+            .iter()
+            .any(|t| t == "Ada 🚀\u{fffd}\u{0008}\u{000c}"),
+        "expected decoded surrogate pair + \\b/\\f in {avatar_texts:?}"
+    );
+
+    // 3. Verify destructive shortcuts (Backspace/Delete/t/l/Space) do NOT run while inline editors/pickers are open
+    for open_action in [
+        ("edit_people", json!(1)),
+        ("open_add_search", Value::Null),
+        ("open_here_picker", Value::Null),
+    ] {
+        mgr.on_action("omarchy.elsewhen", open_action.0, open_action.1)
+            .expect("open inline editor");
+        for (act, k) in [
+            ("panel_key", "Backspace"),
+            ("key", "Delete"),
+            ("key", "t"),
+            ("panel_key", "l"),
+            ("key", "Space"),
+        ] {
+            mgr.on_action("omarchy.elsewhen", act, json!({"key": k}))
+                .expect("guarded key");
+        }
+        let times = mgr
+            .on_ipc("omarchy.elsewhen", "times", vec![])
+            .expect("times unchanged");
+        assert_eq!(
+            times.as_array().map(Vec::len),
+            Some(5),
+            "editor {} must prevent Delete/Backspace from removing cities",
+            open_action.0
+        );
+        assert_ne!(
+            host.config_for("omarchy.elsewhen").get("hour24"),
+            Some(&json!(false)),
+            "editor {} must prevent 't' from toggling hour24",
+            open_action.0
+        );
+        mgr.on_action("omarchy.elsewhen", "key", json!({"key": "Escape"}))
+            .expect("Escape closes editor");
+    }
+
+    // After closing inline editors, `key` action (LuauPanelSurface) works normally
+    mgr.on_action("omarchy.elsewhen", "key", json!({"key": "t"}))
+        .expect("key 't' toggles hour24");
+    assert_eq!(
+        host.config_for("omarchy.elsewhen").get("hour24"),
+        Some(&json!(false))
+    );
+
+    // 4. Globe night-side terminator polygon: exactly ONE unbroken terminator + night shading polygon
+    // Choose a subsolar point where terminator[1] is on the visible hemisphere
+    host.set_subsolar(15.0, -30.0);
+    mgr.on_ipc("omarchy.elsewhen", "globe", vec![])
+        .expect("enter globe mode");
+    let globe_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("globe panel");
+    let mut globe_canvases = Vec::new();
+    collect_canvases(&globe_panel, &mut globe_canvases);
+    let (_, _, _, globe_ops) = globe_canvases
+        .iter()
+        .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-globe-canvas"))
+        .expect("globe canvas");
+    let night_polys = globe_ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Polygon { fill: Some(f), .. } if f == "#080c1878"))
+        .count();
+    let term_lines = globe_ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Polyline { stroke, .. } if stroke == "#e5c736aa"))
+        .count();
+    assert_eq!(
+        night_polys, 1,
+        "rotated terminator must emit exactly 1 unbroken night shading polygon"
+    );
+    assert_eq!(
+        term_lines, 1,
+        "rotated terminator must emit exactly 1 unbroken terminator polyline"
+    );
+
+    // 5. Full-night hemisphere shading: subsolar point directly opposite Chicago (41.85, -87.65) -> (-41.85, 92.35)
+    host.set_subsolar(-41.85, 92.35);
+    mgr.on_action("omarchy.elsewhen", "refresh", Value::Null)
+        .expect("refresh subsolar");
+    let dark_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("full-night globe panel");
+    let mut dark_canvases = Vec::new();
+    collect_canvases(&dark_panel, &mut dark_canvases);
+    let (_, _, _, dark_ops) = dark_canvases
+        .iter()
+        .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-globe-canvas"))
+        .expect("full-night globe canvas");
+    let full_night_circles = dark_ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Circle { fill: Some(f), .. } if f == "#080c1878"))
+        .count();
+    assert_eq!(
+        full_night_circles, 1,
+        "full-night visible hemisphere must render a full-disc night shading circle"
+    );
+
+    // 6. globe_click marker deduplication: move focus to Dubai (index 4), fly home to Chicago,
+    // click center of globe (156, 135) where both home and tracked Chicago sit -> must update focused_index to 1!
+    mgr.on_action("omarchy.elsewhen", "focus_city", json!(4))
+        .expect("focus Dubai");
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("fly home to Chicago");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_click",
+        json!({"x": 156.0, "y": 135.0, "width": 312.0, "height": 270.0}),
+    )
+    .expect("globe_click Chicago");
+    // Pressing 'j' from focused_index == 1 advances focus to index 2 (Sao Paulo); if home had shadowed Chicago,
+    // focused_index would still be 4 and 'j' would advance to index 5 (Tokyo) instead!
+    mgr.on_action("omarchy.elsewhen", "panel_key", json!({"key": "j"}))
+        .expect("press j after clicking Chicago");
+    let after_j_panel = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("globe panel after j");
+    let mut after_j_texts = Vec::new();
+    collect_texts(&after_j_panel, &mut after_j_texts);
+    assert!(
+        after_j_texts.iter().any(|t| t == "Sao Paulo"),
+        "clicking Chicago must update focused_index to 1 so 'j' selects Sao Paulo (index 2): {after_j_texts:?}"
     );
 }
