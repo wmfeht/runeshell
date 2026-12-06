@@ -1,0 +1,17 @@
+id = "omarchy.power"
+name = "Power & Battery"
+version = "1.0.0"
+description = "Battery status, 24h usage chart, charge limit controls, and power profile switcher (auto-hidden on desktops)"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["upower", "power_profiles", "fs", "timer", "ui", "ipc", "process"]
+
+[defaults]
+showPercentage = false
+
+[[settings_schema]]
+key = "showPercentage"
+label = "Show battery percentage"
+description = "Display inline battery percentage next to the bar icon"
+section = "Bar"
+type = "bool"

@@ -1,0 +1,21 @@
+id = "omarchy.monitor"
+name = "Monitor"
+version = "1.0.0"
+description = "Display brightness, session text size, exact fractional scaling, resolution, refresh rate, rotation, and drag-to-arrange monitor layout map"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["hyprland", "process", "ui", "timer", "ipc"]
+
+[defaults]
+brightness_step = 5
+
+[[settings_schema]]
+key = "brightness_step"
+label = "Scroll brightness step"
+description = "Percentage step applied when scrolling the mouse wheel over the monitor bar icon"
+section = "Brightness"
+type = "int"
+min = 1
+max = 25
+step = 1
+unit = "%"
