@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, ImageFit,
-    ManifestSource, ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, ProcessSpawnRequest,
-    UiCommand, ViewNode,
+    Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostError,
+    HostResult, ImageFit, ManifestSource, ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement,
+    ProcessSpawnRequest, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -129,16 +130,52 @@ fn collect_images(node: &ViewNode, out: &mut Vec<ImageInfo>) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RowStyleInfo {
+    bg: Option<String>,
+    hover_bg: Option<String>,
+}
+
+fn collect_rows_with_prefix(node: &ViewNode, prefix: &str, out: &mut Vec<RowStyleInfo>) {
+    match node {
+        ViewNode::Row { props, children } => {
+            if let Some(key) = props.events.key.as_deref()
+                && key.starts_with(prefix)
+            {
+                out.push(RowStyleInfo {
+                    bg: props.style.bg.clone(),
+                    hover_bg: props.style.hover_bg.clone(),
+                });
+            }
+            for child in children {
+                collect_rows_with_prefix(child, prefix, out);
+            }
+        }
+        ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Box { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. } => {
+            for child in children {
+                collect_rows_with_prefix(child, prefix, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Default)]
 struct MockHostState {
-    polkit_active: Option<Value>,
+    polkit_queue: VecDeque<Value>,
     polkit_calls: Vec<(String, Value)>,
     polkit_submit_response: Option<Value>,
-    polkit_unlock_response: Option<Value>,
+    polkit_unlock_error: Option<String>,
     clipboard_entries: Vec<Value>,
     clipboard_calls: Vec<(String, Value)>,
+    fail_clipboard_copy: bool,
     ui_commands: Vec<(String, UiCommand)>,
     spawned: Vec<(String, ProcessSpawnRequest)>,
+    ordered_events: Vec<String>,
     registered_ipc: Vec<(String, String)>,
     next_pid: u32,
 }
@@ -164,19 +201,32 @@ impl PolkitClipboardMockHost {
     }
 
     fn set_polkit_active(&self, active: Option<Value>) {
-        self.lock().polkit_active = active;
+        let mut s = self.lock();
+        s.polkit_queue.clear();
+        if let Some(prompt) = active {
+            s.polkit_queue.push_back(prompt);
+        }
+    }
+
+    fn set_polkit_queue(&self, prompts: Vec<Value>) {
+        let mut s = self.lock();
+        s.polkit_queue = prompts.into();
     }
 
     fn set_polkit_submit_response(&self, resp: Value) {
         self.lock().polkit_submit_response = Some(resp);
     }
 
-    fn set_polkit_unlock_response(&self, resp: Value) {
-        self.lock().polkit_unlock_response = Some(resp);
+    fn set_polkit_unlock_error(&self, err: Option<&str>) {
+        self.lock().polkit_unlock_error = err.map(str::to_owned);
     }
 
     fn set_clipboard_entries(&self, entries: Vec<Value>) {
         self.lock().clipboard_entries = entries;
+    }
+
+    fn set_fail_clipboard_copy(&self, fail: bool) {
+        self.lock().fail_clipboard_copy = fail;
     }
 
     fn polkit_calls(&self) -> Vec<(String, Value)> {
@@ -195,18 +245,27 @@ impl PolkitClipboardMockHost {
         self.lock().spawned.clone()
     }
 
+    fn ordered_events(&self) -> Vec<String> {
+        self.lock().ordered_events.clone()
+    }
+
     fn clear_records(&self) {
         let mut s = self.lock();
         s.polkit_calls.clear();
         s.clipboard_calls.clear();
         s.ui_commands.clear();
         s.spawned.clear();
+        s.ordered_events.clear();
     }
 }
 
 impl HostBridge for PolkitClipboardMockHost {
     fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
-        self.lock().ui_commands.push((ext_id.to_owned(), command));
+        let mut s = self.lock();
+        if matches!(command, UiCommand::CloseModal { .. }) {
+            s.ordered_events.push("ui:close_modal".to_owned());
+        }
+        s.ui_commands.push((ext_id.to_owned(), command));
         Ok(json!({ "ok": true }))
     }
 
@@ -221,6 +280,8 @@ impl HostBridge for PolkitClipboardMockHost {
         let mut s = self.lock();
         let pid = s.next_pid;
         s.next_pid += 1;
+        s.ordered_events
+            .push(format!("process:{}", request.program));
         s.spawned.push((ext_id.to_owned(), request));
         Ok(pid)
     }
@@ -229,36 +290,84 @@ impl HostBridge for PolkitClipboardMockHost {
         let mut s = self.lock();
         s.polkit_calls.push((method.to_owned(), params.clone()));
         match method {
-            "active" => Ok(s.polkit_active.clone().unwrap_or(Value::Null)),
+            "active" => Ok(s.polkit_queue.front().cloned().unwrap_or(Value::Null)),
             "select_identity" => {
                 if let Some(arr) = params.as_array()
                     && let Some(user) = arr.get(1).and_then(Value::as_str)
-                    && let Some(active) = s.polkit_active.as_mut()
+                    && let Some(active) = s.polkit_queue.front_mut()
                 {
                     active["selected_identity"] = Value::String(user.to_owned());
                 }
                 Ok(Value::Bool(true))
             }
             "submit" => {
+                let cookie = params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let resp = s
                     .polkit_submit_response
                     .clone()
                     .unwrap_or_else(|| json!({ "ok": true, "outcome": "succeeded" }));
                 if resp["ok"] == Value::Bool(true) {
-                    s.polkit_active = None;
+                    if let Some(c) = cookie {
+                        s.polkit_queue
+                            .retain(|p| p.get("cookie").and_then(Value::as_str) != Some(&c));
+                    } else {
+                        s.polkit_queue.pop_front();
+                    }
                 }
                 Ok(resp)
             }
             "cancel" => {
-                s.polkit_active = None;
+                let cookie = params
+                    .as_str()
+                    .or_else(|| params.get("cookie").and_then(Value::as_str))
+                    .map(str::to_owned);
+                if let Some(c) = cookie {
+                    s.polkit_queue
+                        .retain(|p| p.get("cookie").and_then(Value::as_str) != Some(&c));
+                } else {
+                    s.polkit_queue.pop_front();
+                }
                 Ok(Value::Bool(true))
             }
             "unlock_drive" => {
-                let resp = s
-                    .polkit_unlock_response
-                    .clone()
-                    .unwrap_or_else(|| json!({ "ok": true, "outcome": "succeeded" }));
-                Ok(resp)
+                if let Some(err) = s.polkit_unlock_error.clone() {
+                    return Err(HostError::InvalidArgument(err));
+                }
+                let arr = params.as_array().ok_or_else(|| {
+                    HostError::InvalidArgument("unlock_drive expects [device, label]".to_owned())
+                })?;
+                let device = arr
+                    .first()
+                    .and_then(Value::as_str)
+                    .filter(|d| d.starts_with("/dev/"))
+                    .ok_or_else(|| {
+                        HostError::InvalidArgument("invalid block device path".to_owned())
+                    })?;
+                let label = arr.get(1).and_then(Value::as_str).unwrap_or(device);
+                let cookie = format!("drive-unlock:{device}");
+                if !s
+                    .polkit_queue
+                    .iter()
+                    .any(|p| p.get("cookie").and_then(Value::as_str) == Some(&cookie))
+                {
+                    s.polkit_queue.push_back(json!({
+                        "cookie": cookie,
+                        "kind": { "kind": "drive-unlock", "device": device, "label": label },
+                        "action_id": "org.omarchy.drive-unlock",
+                        "message": format!("Unlock {label}"),
+                        "icon_name": "drive-harddisk-encrypted",
+                        "identities": [],
+                        "selected_identity": "",
+                        "status": { "state": "awaiting-input" },
+                        "prompt_text": "Passphrase",
+                        "echo_on": false
+                    }));
+                }
+                Ok(Value::String(cookie))
             }
             _ => Ok(Value::Null),
         }
@@ -269,7 +378,13 @@ impl HostBridge for PolkitClipboardMockHost {
         s.clipboard_calls.push((method.to_owned(), params.clone()));
         match method {
             "list" => Ok(Value::Array(s.clipboard_entries.clone())),
-            "copy" => Ok(Value::Bool(true)),
+            "copy" => {
+                s.ordered_events.push("clipboard:copy".to_owned());
+                if s.fail_clipboard_copy {
+                    return Err(HostError::OperationFailed("wl-copy failed".to_owned()));
+                }
+                Ok(Value::Bool(true))
+            }
             "delete" => {
                 let id = params
                     .as_str()
@@ -548,15 +663,24 @@ fn polkit_cancel_on_escape_and_on_close_and_idle_event_no_redraw() {
 
     let mut mgr = load_extension(host.clone(), "runeshell.polkit");
 
-    // Idle `polkit.changed` while closed returns false (zero redundant redraws)
-    let idle_notified = mgr.on_event(
-        "polkit.changed",
-        json!({ "registered": true, "active": null, "queue": [] }),
-    );
+    // Idle `polkit.changed` while closed returns false AND performs zero host `active` calls
+    host.clear_records();
+    let idle_notified = mgr.on_event("polkit.changed", json!({}));
     assert!(idle_notified.is_empty());
+    assert!(
+        host.polkit_calls().is_empty(),
+        "closed polkit modal must not query shell.polkit.active() on idle events, got: {:?}",
+        host.polkit_calls()
+    );
 
     let ctx = default_modal_ctx();
     mgr.on_modal_open("runeshell.polkit", json!({}), &ctx);
+    // Embedded control bytes in text must be rejected (full-string scan, UTF-8 safe)
+    assert!(!mgr.on_modal_key("runeshell.polkit", text_key_ev("a\nb")));
+    assert!(!mgr.on_modal_key("runeshell.polkit", text_key_ev("x\0y")));
+    assert!(!mgr.on_modal_key("runeshell.polkit", text_key_ev("hi\r")));
+    assert_eq!(ipc_state(&mut mgr, "runeshell.polkit")["password_len"], 0);
+
     type_string(&mut mgr, "runeshell.polkit", "secret");
     host.clear_records();
 
@@ -589,7 +713,7 @@ fn polkit_cancel_on_escape_and_on_close_and_idle_event_no_redraw() {
 }
 
 #[test]
-fn polkit_drive_unlock_mode_submits_device_passphrase_error_and_success() {
+fn polkit_drive_unlock_two_step_unlock_and_submit_error_and_success() {
     let host = PolkitClipboardMockHost::new();
     let mut mgr = load_extension(host.clone(), "runeshell.polkit");
     let ctx = default_modal_ctx();
@@ -616,49 +740,106 @@ fn polkit_drive_unlock_mode_submits_device_passphrase_error_and_success() {
     assert!(texts.iter().any(|t| t == "Unlock"));
     assert!(texts.iter().all(|t| !t.contains("bad-pass")));
 
-    // Wrong passphrase -> unlock_drive(device, passphrase) returns error, clears password, stays open
-    host.set_polkit_unlock_response(json!({
+    // Wrong passphrase -> step 1: unlock_drive(device, label) queues prompt and returns cookie
+    // (NEVER receives passphrase!), step 2: submit(cookie, "", passphrase) returns error, wipes secret
+    host.set_polkit_submit_response(json!({
         "ok": false,
+        "outcome": "failed",
         "error": "Incorrect passphrase"
     }));
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.polkit", key_ev("Enter")));
 
     let calls = host.polkit_calls();
-    assert!(
-        calls
-            .iter()
-            .any(|(m, p)| m == "unlock_drive" && p == &json!(["/dev/nvme0n1p3", "bad-pass"])),
-        "expected unlock_drive(device, passphrase), got: {calls:?}"
+    assert_eq!(
+        calls[0],
+        (
+            "unlock_drive".to_owned(),
+            json!(["/dev/nvme0n1p3", "Backup Vault"])
+        ),
+        "unlock_drive must receive (device, label), NEVER passphrase"
+    );
+    assert_eq!(
+        calls[1],
+        (
+            "submit".to_owned(),
+            json!(["drive-unlock:/dev/nvme0n1p3", "", "bad-pass"])
+        ),
+        "credentials must be submitted via polkit.submit(cookie, '', passphrase)"
     );
     let st = ipc_state(&mut mgr, "runeshell.polkit");
     assert_eq!(st["opened"], true);
+    assert_eq!(st["cookie"], "drive-unlock:/dev/nvme0n1p3");
     assert_eq!(st["password_len"], 0);
     assert_eq!(st["error_text"], "Incorrect passphrase");
     assert!(host.ui_commands().is_empty());
 
-    // Correct passphrase -> succeeds and closes modal
-    host.set_polkit_unlock_response(json!({ "ok": true, "outcome": "succeeded" }));
+    // Correct passphrase retries directly against stored cookie via submit(), succeeds and closes
+    host.set_polkit_submit_response(json!({ "ok": true, "outcome": "succeeded" }));
     type_string(&mut mgr, "runeshell.polkit", "correct-passphrase");
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.polkit", key_ev("Enter")));
 
-    assert!(host.polkit_calls().iter().any(|(m, p)| {
-        m == "unlock_drive" && p == &json!(["/dev/nvme0n1p3", "correct-passphrase"])
+    let retry_calls = host.polkit_calls();
+    assert!(
+        retry_calls.iter().all(|(m, _)| m != "unlock_drive"),
+        "should reuse stored cookie on retry"
+    );
+    assert!(retry_calls.iter().any(|(m, p)| {
+        m == "submit" && p == &json!(["drive-unlock:/dev/nvme0n1p3", "", "correct-passphrase"])
     }));
     assert_eq!(ipc_state(&mut mgr, "runeshell.polkit")["password_len"], 0);
     assert!(host.ui_commands().iter().any(|(id, cmd)| {
         id == "runeshell.polkit"
             && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "apply")
     }));
+
+    // IPC `unlockDrive` calls unlock_drive(device, label) first and passes returned cookie to open_modal
+    host.clear_records();
+    let ipc_ok = mgr
+        .on_ipc(
+            "polkit",
+            "unlockDrive",
+            vec![json!("/dev/sdb1"), json!("USB Vault")],
+        )
+        .expect("ipc unlockDrive");
+    assert_eq!(ipc_ok, json!("ok"));
+    assert!(
+        host.polkit_calls()
+            .iter()
+            .any(|(m, p)| m == "unlock_drive" && p == &json!(["/dev/sdb1", "USB Vault"]))
+    );
+    assert!(host.ui_commands().iter().any(|(id, cmd)| {
+        id == "runeshell.polkit"
+            && matches!(
+                cmd,
+                UiCommand::OpenModal { modal_id, args, .. }
+                if modal_id == "runeshell.polkit"
+                    && args["mode"] == "drive_unlock"
+                    && args["cookie"] == "drive-unlock:/dev/sdb1"
+            )
+    }));
+
+    // IPC `unlockDrive` surfaces unlock_drive rejection cleanly without opening modal
+    host.clear_records();
+    host.set_polkit_unlock_error(Some("invalid block device path"));
+    let ipc_err = mgr
+        .on_ipc("polkit", "unlockDrive", vec![json!("../bad"), json!("Bad")])
+        .expect("ipc unlockDrive err");
+    assert!(
+        ipc_err
+            .as_str()
+            .is_some_and(|s| s.starts_with("error:") && s.contains("invalid block device path")),
+        "expected error reply, got: {ipc_err:?}"
+    );
+    assert!(host.ui_commands().is_empty());
 }
 
 #[test]
-fn polkit_drive_unlock_with_queued_cookie_uses_submit_and_cancel() {
+fn polkit_advances_to_next_queued_prompt_on_drive_success_and_cancel() {
     let host = PolkitClipboardMockHost::new();
-    let cookie = "drive-unlock:/dev/sda2";
-    host.set_polkit_active(Some(json!({
-        "cookie": cookie,
+    let drive_prompt = json!({
+        "cookie": "drive-unlock:/dev/sda2",
         "kind": { "kind": "drive-unlock", "device": "/dev/sda2", "label": "Archive HDD" },
         "action_id": "org.omarchy.drive-unlock",
         "message": "Unlock Archive HDD",
@@ -668,7 +849,10 @@ fn polkit_drive_unlock_with_queued_cookie_uses_submit_and_cancel() {
         "status": { "state": "awaiting-input" },
         "prompt_text": "Passphrase",
         "echo_on": false
-    })));
+    });
+    let polkit_1 = sample_polkit_prompt("cookie-queued-1");
+    let polkit_2 = sample_polkit_prompt("cookie-queued-2");
+    host.set_polkit_queue(vec![drive_prompt, polkit_1, polkit_2]);
 
     let mut mgr = load_extension(host.clone(), "runeshell.polkit");
     let ctx = default_modal_ctx();
@@ -676,22 +860,54 @@ fn polkit_drive_unlock_with_queued_cookie_uses_submit_and_cancel() {
         "runeshell.polkit",
         json!({
             "mode": "drive_unlock",
-            "cookie": cookie,
+            "cookie": "drive-unlock:/dev/sda2",
             "device": "/dev/sda2",
             "label": "Archive HDD"
         }),
         &ctx,
     );
 
+    // Succeeding on drive_unlock advances to cookie-queued-1 WITHOUT closing modal
     type_string(&mut mgr, "runeshell.polkit", "luks-key");
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.polkit", key_ev("Enter")));
     assert!(
         host.polkit_calls()
             .iter()
-            .any(|(m, p)| m == "submit" && p == &json!([cookie, "", "luks-key"]))
+            .any(|(m, p)| m == "submit" && p == &json!(["drive-unlock:/dev/sda2", "", "luks-key"]))
     );
-    assert_eq!(ipc_state(&mut mgr, "runeshell.polkit")["password_len"], 0);
+    let st_next = ipc_state(&mut mgr, "runeshell.polkit");
+    assert_eq!(st_next["opened"], true);
+    assert_eq!(st_next["mode"], "polkit");
+    assert_eq!(st_next["cookie"], "cookie-queued-1");
+    assert!(
+        host.ui_commands().is_empty(),
+        "must advance to queued prompt instead of closing modal"
+    );
+
+    // Cancelling cookie-queued-1 via Escape advances to cookie-queued-2 WITHOUT closing modal
+    host.clear_records();
+    assert!(mgr.on_modal_key("runeshell.polkit", key_ev("Escape")));
+    assert!(
+        host.polkit_calls()
+            .iter()
+            .any(|(m, p)| m == "cancel" && p == &json!("cookie-queued-1"))
+    );
+    let st_third = ipc_state(&mut mgr, "runeshell.polkit");
+    assert_eq!(st_third["opened"], true);
+    assert_eq!(st_third["cookie"], "cookie-queued-2");
+    assert!(
+        host.ui_commands().is_empty(),
+        "cancelling with another prompt queued must stay open"
+    );
+
+    // Cancelling the final prompt closes modal cleanly
+    host.clear_records();
+    assert!(mgr.on_modal_key("runeshell.polkit", key_ev("Escape")));
+    assert!(host.ui_commands().iter().any(|(id, cmd)| {
+        id == "runeshell.polkit"
+            && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "escape")
+    }));
 }
 
 // ============================================================================
@@ -867,7 +1083,22 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
     assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "caf");
     assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["filtered"], 1);
 
-    // Enter selects entry-3 -> copy_entry("entry-3") + hyprctl o.universal_paste + close
+    // Embedded control bytes in clipboard query text must be rejected
+    assert!(!mgr.on_modal_key("runeshell.clipboard", text_key_ev("bad\nquery")));
+    assert!(!mgr.on_modal_key("runeshell.clipboard", text_key_ev("null\0byte")));
+    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "caf");
+
+    // Verify selected-row contrast uses `accent.bg` and unselected rows use `hover`
+    let rendered = mgr
+        .render_modal("runeshell.clipboard", &ctx)
+        .expect("clipboard row styles");
+    let mut row_styles = Vec::new();
+    collect_rows_with_prefix(&rendered, "clipboard-row:", &mut row_styles);
+    assert_eq!(row_styles.len(), 1);
+    assert_eq!(row_styles[0].bg.as_deref(), Some("accent.bg"));
+    assert_eq!(row_styles[0].hover_bg.as_deref(), Some("accent.bg"));
+
+    // Enter selects entry-3 -> copy_entry("entry-3") -> close_modal -> hyprctl o.universal_paste
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.clipboard", key_ev("Enter")));
 
@@ -875,6 +1106,11 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
         host.clipboard_calls()
             .iter()
             .any(|(m, p)| m == "copy" && p == &json!("entry-3"))
+    );
+    assert_eq!(
+        host.ordered_events(),
+        vec!["clipboard:copy", "ui:close_modal", "process:hyprctl"],
+        "modal must close BEFORE dispatching o.universal_paste so focus returns to target app"
     );
     let spawned = host.spawned();
     assert_eq!(spawned.len(), 1);
@@ -885,6 +1121,30 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
         id == "runeshell.clipboard"
             && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "apply")
     }));
+
+    // Verify unselected row uses `hover` hover_bg and copy failure suppresses auto-paste
+    host.clear_records();
+    mgr.on_modal_open("runeshell.clipboard", json!({}), &ctx);
+    let full_tree = mgr
+        .render_modal("runeshell.clipboard", &ctx)
+        .expect("clipboard full rows");
+    let mut all_rows = Vec::new();
+    collect_rows_with_prefix(&full_tree, "clipboard-row:", &mut all_rows);
+    assert_eq!(all_rows.len(), 3);
+    assert_eq!(all_rows[0].bg.as_deref(), Some("accent.bg"));
+    assert_eq!(all_rows[0].hover_bg.as_deref(), Some("accent.bg"));
+    assert_eq!(all_rows[1].bg.as_deref(), Some("surface.raised"));
+    assert_eq!(all_rows[1].hover_bg.as_deref(), Some("hover"));
+
+    host.set_fail_clipboard_copy(true);
+    assert!(mgr.on_modal_key("runeshell.clipboard", key_ev("Enter")));
+    assert_eq!(
+        host.ordered_events(),
+        vec!["clipboard:copy", "ui:close_modal"],
+        "failed copy_entry must NOT spawn hyprctl o.universal_paste"
+    );
+    assert!(host.spawned().is_empty());
+    host.set_fail_clipboard_copy(false);
 
     // Reopen with auto_paste = false -> Enter copies WITHOUT spawning hyprctl
     host.clear_records();

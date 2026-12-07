@@ -74,12 +74,15 @@ local function pop_utf8_char(s: string): string
 end
 
 local function is_printable_text(text: string): boolean
-	if #text == 0 then
+	local n = #text
+	if n == 0 then
 		return false
 	end
-	local b = string.byte(text, 1)
-	if b == nil or b < 0x20 or b == 0x7F then
-		return false
+	for i = 1, n do
+		local b = string.byte(text, i)
+		if b == nil or b < 0x20 or b == 0x7F then
+			return false
+		end
 	end
 	return true
 end
@@ -311,10 +314,16 @@ local function cancel_and_close(state: PolkitState, reason: string)
 	state.cookie = ""
 	state.authenticating = false
 	state.error_text = ""
-	state.opened = false
 	if was_pending and cookie ~= "" then
 		pcall(shell.polkit.cancel, cookie)
+		local next_prompt = fetch_active_prompt()
+		if next_prompt ~= nil and next_prompt.cookie ~= cookie then
+			apply_active_prompt(state, next_prompt)
+			state.opened = true
+			return
+		end
 	end
+	state.opened = false
 	pcall(shell.ui.close_modal, MODAL_ID, reason)
 end
 
@@ -385,30 +394,55 @@ local function submit_active(state: PolkitState)
 	state.error_text = ""
 
 	if state.mode == "drive_unlock" then
-		local ok: boolean
-		local res: any
-		if state.cookie ~= "" then
-			ok, res = pcall(shell.polkit.submit, state.cookie, "", secret)
-		else
-			ok, res = pcall(shell.polkit.unlock_drive, state.drive_device, secret)
+		if state.cookie == "" then
+			if state.drive_device == "" then
+				secret = ""
+				state.authenticating = false
+				state.error_text = "Block device path is required"
+				return
+			end
+			local label = if state.drive_label ~= "" then state.drive_label else state.drive_device
+			local ok_u, cookie_res = pcall(shell.polkit.unlock_drive, state.drive_device, label)
+			if not ok_u or type(cookie_res) ~= "string" or trim(cookie_res) == "" then
+				secret = ""
+				state.authenticating = false
+				wipe_password(state)
+				state.error_text = extract_submit_error(ok_u, cookie_res, "Failed to initiate drive unlock.")
+				return
+			end
+			state.cookie = trim(cookie_res)
+			state.pending = true
 		end
+
+		local submitted_cookie = state.cookie
+		local ok, res = pcall(shell.polkit.submit, submitted_cookie, "", secret)
 		secret = ""
 
 		if ok and is_submit_success(res) then
 			state.authenticating = false
-			state.pending = false
-			state.cookie = ""
-			state.opened = false
 			wipe_password(state)
-			pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			local next_prompt = fetch_active_prompt()
+			if next_prompt ~= nil and next_prompt.cookie ~= submitted_cookie then
+				apply_active_prompt(state, next_prompt)
+			else
+				state.pending = false
+				state.cookie = ""
+				state.opened = false
+				pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			end
 			return
 		elseif ok and is_submit_cancelled(res) then
 			state.authenticating = false
-			state.pending = false
-			state.cookie = ""
-			state.opened = false
 			wipe_password(state)
-			pcall(shell.ui.close_modal, MODAL_ID, "escape")
+			local next_prompt = fetch_active_prompt()
+			if next_prompt ~= nil and next_prompt.cookie ~= submitted_cookie then
+				apply_active_prompt(state, next_prompt)
+			else
+				state.pending = false
+				state.cookie = ""
+				state.opened = false
+				pcall(shell.ui.close_modal, MODAL_ID, "escape")
+			end
 			return
 		elseif ok and is_submit_pending(res) then
 			return
@@ -447,11 +481,16 @@ local function submit_active(state: PolkitState)
 		end
 	elseif ok and is_submit_cancelled(res) then
 		state.authenticating = false
-		state.pending = false
-		state.cookie = ""
-		state.opened = false
 		wipe_password(state)
-		pcall(shell.ui.close_modal, MODAL_ID, "escape")
+		local next_prompt = fetch_active_prompt()
+		if next_prompt ~= nil and next_prompt.cookie ~= submitted_cookie then
+			apply_active_prompt(state, next_prompt)
+		else
+			state.pending = false
+			state.cookie = ""
+			state.opened = false
+			pcall(shell.ui.close_modal, MODAL_ID, "escape")
+		end
 	elseif ok and is_submit_pending(res) then
 		-- Wait for `polkit.changed` event to settle authentication status
 		return
@@ -585,14 +624,14 @@ function M.on_event(state: PolkitState, topic: string, payload: any): boolean
 		return false
 	end
 
+	if not state.opened then
+		-- Zero idle work or host IPC queries while modal is closed
+		return false
+	end
+
 	local has_payload, active = extract_active_from_payload(payload)
 	if not has_payload then
 		active = fetch_active_prompt()
-	end
-
-	if not state.opened then
-		-- Do not trigger redundant redraws when modal is closed
-		return false
 	end
 
 	if active ~= nil then
@@ -716,17 +755,22 @@ function M.on_ipc(state: PolkitState, action: string, args: any): any
 			error_text = state.error_text,
 		}
 	elseif action == "unlockDrive" or action == "unlock_drive" then
-		local device = if type(args) == "table" and type(args[1]) == "string" then args[1] else ""
-		local label = if type(args) == "table" and type(args[2]) == "string" and args[2] ~= ""
-			then args[2]
+		local device = if type(args) == "table" and type(args[1]) == "string" then trim(args[1]) else ""
+		local label = if type(args) == "table" and type(args[2]) == "string" and trim(args[2]) ~= ""
+			then trim(args[2])
 			else device
 		if device == "" then
 			return "error: device is required"
+		end
+		local ok_u, cookie_res = pcall(shell.polkit.unlock_drive, device, label)
+		if not ok_u or type(cookie_res) ~= "string" or trim(cookie_res) == "" then
+			return "error: " .. extract_submit_error(ok_u, cookie_res, "unlock_drive failed")
 		end
 		pcall(shell.ui.open_modal, MODAL_ID, {
 			mode = "drive_unlock",
 			device = device,
 			label = label,
+			cookie = trim(cookie_res),
 		})
 		return "ok"
 	elseif action == "open" then

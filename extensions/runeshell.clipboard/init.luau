@@ -101,12 +101,15 @@ local function pop_utf8_char(s: string): string
 end
 
 local function is_printable_text(text: string): boolean
-	if #text == 0 then
+	local n = #text
+	if n == 0 then
 		return false
 	end
-	local b = string.byte(text, 1)
-	if b == nil or b < 0x20 or b == 0x7F then
-		return false
+	for i = 1, n do
+		local b = string.byte(text, i)
+		if b == nil or b < 0x20 or b == 0x7F then
+			return false
+		end
 	end
 	return true
 end
@@ -463,15 +466,16 @@ local function activate_entry(state: ClipboardState, index: number, allow_auto_p
 		return
 	end
 
-	pcall(shell.clipboard.copy_entry, entry.id)
-
-	if allow_auto_paste and state.active_auto_paste then
-		pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
-	end
+	local ok_copy, copy_res = pcall(shell.clipboard.copy_entry, entry.id)
+	local copy_succeeded = ok_copy and copy_res ~= false
 
 	state.clear_confirm = false
 	state.opened = false
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
+
+	if copy_succeeded and allow_auto_paste and state.active_auto_paste then
+		pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+	end
 end
 
 local function delete_entry_by_id(state: ClipboardState, id: string)
@@ -940,10 +944,10 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 					gap = 10,
 					padding = { v = 8, h = 10 },
 					radius = item_radius,
-					bg = if is_sel then "accent" else "surface.raised",
+					bg = if is_sel then "accent.bg" else "surface.raised",
 					border_color = if is_sel then "accent" else "border",
 					border_width = if is_sel then 1.5 else 0,
-					hover_bg = "surface.raised",
+					hover_bg = if is_sel then "accent.bg" else "hover",
 					on_press = ui.action("select_entry", { index = idx }),
 				}, row_children)
 			)
