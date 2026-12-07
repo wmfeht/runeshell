@@ -321,7 +321,13 @@ impl HyprlandClient {
 
         let raw_workspaces: Vec<RawWorkspace> = workspaces_raw
             .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
+            .and_then(|raw| match serde_json::from_str(raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to parse Hyprland j/workspaces payload");
+                    None
+                }
+            })
             .unwrap_or_default();
 
         let fullscreen_ws_ids: BTreeSet<i32> = raw_workspaces
@@ -354,7 +360,13 @@ impl HyprlandClient {
 
         let raw_monitors: Vec<RawMonitor> = monitors_raw
             .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
+            .and_then(|raw| match serde_json::from_str(raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to parse Hyprland j/monitors payload");
+                    None
+                }
+            })
             .unwrap_or_default();
 
         let mut fullscreen_monitors = BTreeMap::new();
@@ -482,9 +494,26 @@ impl HyprlandClient {
 
     /// Executes an arbitrary Hyprland dispatcher (`dispatch <cmd>`).
     ///
+    /// Legacy dispatcher strings (`workspace <id>`, `focuswindow <target>`, `focusmonitor <name>`,
+    /// `exec <cmd>`, `togglespecialworkspace [name]`) are automatically translated to Hyprland Lua
+    /// (`hl.dsp.*`) syntax for Omarchy Quattro / Hyprland 0.57+, falling back to legacy syntax if
+    /// the compositor reports `"Invalid dispatcher"`. Already-Lua expressions (containing `(`) are
+    /// forwarded verbatim.
+    ///
     /// # Errors
     /// Returns [`ServiceError`] if Hyprland cannot be reached or rejects the dispatch.
     pub fn dispatch(&self, cmd: &str) -> Result<(), ServiceError> {
+        if let Some(lua_expr) = translate_legacy_to_lua_dispatch(cmd) {
+            let reply = self.query(&format!("dispatch {lua_expr}"))?;
+            if check_ok_reply(&reply).is_ok() {
+                return Ok(());
+            }
+            if reply.trim().eq_ignore_ascii_case("invalid dispatcher") {
+                let legacy_reply = self.query(&format!("dispatch {cmd}"))?;
+                return check_ok_reply(&legacy_reply);
+            }
+            return check_ok_reply(&reply);
+        }
         let reply = self.query(&format!("dispatch {cmd}"))?;
         check_ok_reply(&reply)
     }
@@ -680,6 +709,56 @@ fn query_socket(path: &Path, command: &str) -> Result<String, ServiceError> {
     Ok(out)
 }
 
+fn lua_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn translate_legacy_to_lua_dispatch(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('(') {
+        return None;
+    }
+    let (verb, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(v, r)| (v, r.trim()));
+    match verb {
+        "workspace" if !rest.is_empty() => Some(format!(
+            "hl.dsp.focus({{ workspace = {} }})",
+            lua_quote(rest)
+        )),
+        "focuswindow" if !rest.is_empty() => {
+            Some(format!("hl.dsp.focus({{ window = {} }})", lua_quote(rest)))
+        }
+        "focusmonitor" if !rest.is_empty() => {
+            Some(format!("hl.dsp.focus({{ monitor = {} }})", lua_quote(rest)))
+        }
+        "exec" if !rest.is_empty() => Some(format!("hl.dsp.exec_cmd({})", lua_quote(rest))),
+        "togglespecialworkspace" => {
+            if rest.is_empty() {
+                Some("hl.dsp.workspace.toggle_special()".to_owned())
+            } else {
+                Some(format!(
+                    "hl.dsp.workspace.toggle_special({})",
+                    lua_quote(rest)
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn check_ok_reply(reply: &str) -> Result<(), ServiceError> {
     let trimmed = reply.trim();
     if trimmed == "ok" || trimmed.is_empty() {
@@ -737,7 +816,9 @@ pub fn is_relevant_event(line: &str) -> bool {
 
 #[derive(Deserialize)]
 struct RawWorkspace {
+    #[serde(default)]
     id: i32,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     windows: u32,
@@ -749,6 +830,7 @@ struct RawWorkspace {
 
 #[derive(Deserialize)]
 struct RawActiveWorkspace {
+    #[serde(default)]
     id: i32,
     #[serde(default)]
     name: String,
@@ -756,6 +838,7 @@ struct RawActiveWorkspace {
 
 #[derive(Deserialize)]
 struct RawWindowWorkspace {
+    #[serde(default)]
     id: i32,
     #[serde(default)]
     name: String,
@@ -774,13 +857,17 @@ struct RawActiveWindow {
 
 #[derive(Deserialize)]
 struct RawMonitor {
+    #[serde(default)]
     id: i32,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     width: u32,
+    #[serde(default)]
     height: u32,
     #[serde(default = "default_scale")]
     scale: f32,
-    #[serde(rename = "activeWorkspace")]
+    #[serde(default, rename = "activeWorkspace")]
     active_workspace: Option<RawActiveWorkspace>,
     #[serde(default, rename = "specialWorkspace")]
     special_workspace: Option<RawActiveWorkspace>,

@@ -36,10 +36,13 @@ fn parses_hyprland_json_payloads_and_computes_logical_size() {
     assert_eq!(win.workspace_id, 2);
 
     let monitors = parse_monitors_json(
-        r#"[{"id":0,"name":"WL-1","width":2880,"height":1800,"scale":2.0,"activeWorkspace":{"id":2},"focused":true}]"#,
+        r#"[
+            {"id":0,"name":"WL-1","width":2880,"height":1800,"scale":2.0,"activeWorkspace":{"id":2},"specialWorkspace":{"address":"","type":"","name":""},"focused":true}
+        ]"#,
     )
     .expect("monitors");
     assert_eq!(monitors.len(), 1);
+    assert_eq!(monitors[0].active_workspace_id, 2);
     assert_eq!(monitors[0].logical_size(), (1440.0, 900.0));
 }
 
@@ -173,15 +176,15 @@ fn queries_mock_hyprland_command_socket_including_extended_methods() {
                 }
                 "j/monitors" => {
                     r#"[
-                        {"id":0,"name":"DP-1","width":2560,"height":1440,"scale":1.0,"activeWorkspace":{"id":1},"specialWorkspace":{"id":-98,"name":"special:qconsole"},"focused":true},
-                        {"id":1,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"activeWorkspace":{"id":2},"specialWorkspace":{"id":0,"name":""},"focused":false}
+                        {"id":0,"name":"DP-1","width":2560,"height":1440,"scale":1.0,"activeWorkspace":{"address":"1","id":1,"type":"normal","name":"1"},"specialWorkspace":{"id":-98,"name":"special:qconsole"},"focused":true},
+                        {"id":1,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"activeWorkspace":{"address":"2","id":2,"type":"normal","name":"2"},"specialWorkspace":{"address":"","type":"","name":""},"focused":false}
                     ]"#
                 }
-                "dispatch workspace 3" => "ok",
+                r#"dispatch hl.dsp.focus({ workspace = "3" })"# => "ok",
                 "j/clients" => {
                     r#"[{"address":"0x1","mapped":true,"hidden":false,"at":[0,0],"size":[100,100],"workspace":{"id":1,"name":"1"},"floating":false,"monitor":0,"class":"kitty","title":"shell","pid":10,"pinned":false,"fullscreen":2}]"#
                 }
-                "dispatch focuswindow address:0x1" => "ok",
+                r#"dispatch hl.dsp.focus({ window = "address:0x1" })"# => "ok",
                 "j/devices" => {
                     r#"{"keyboards":[{"address":"0xkb","name":"main-kbd","layout":"us,fr","active_keymap":"English (US)","main":true}],"mice":[]}"#
                 }
@@ -196,7 +199,7 @@ fn queries_mock_hyprland_command_socket_including_extended_methods() {
                 "j/getoption general:border_size" => r#"{"option":"general:border_size","int":2}"#,
                 "switchxkblayout main-kbd next" => "ok",
                 "eval return 42" => "42",
-                "dispatch togglespecialworkspace qconsole" => "ok",
+                r#"dispatch hl.dsp.workspace.toggle_special("qconsole")"# => "ok",
                 other => panic!("unexpected mock query: {other}"),
             };
             stream.write_all(reply.as_bytes()).expect("write reply");
@@ -307,4 +310,37 @@ fn coalesces_burst_events_from_socket2_into_single_batch() {
     task.abort();
     emitter.join().expect("emitter thread");
     rt.shutdown_background();
+}
+
+#[test]
+fn dispatch_falls_back_to_legacy_syntax_on_invalid_dispatcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join(".socket.sock");
+    let event_sock = dir.path().join(".socket2.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock hyprland socket");
+
+    let server = thread::spawn(move || {
+        for expected in [
+            r#"dispatch hl.dsp.focus({ workspace = "4" })"#,
+            "dispatch workspace 4",
+        ] {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut cmd = [0u8; 256];
+            let n = stream.read(&mut cmd).expect("read cmd");
+            let text = std::str::from_utf8(&cmd[..n]).expect("utf8");
+            assert_eq!(text, expected);
+            let reply = if text.starts_with("dispatch hl.dsp.") {
+                "Invalid dispatcher"
+            } else {
+                "ok"
+            };
+            stream.write_all(reply.as_bytes()).expect("write reply");
+        }
+    });
+
+    let client = HyprlandClient::from_paths("test-legacy", sock, event_sock);
+    client
+        .dispatch_workspace(4)
+        .expect("fallback dispatch workspace");
+    server.join().expect("server thread");
 }

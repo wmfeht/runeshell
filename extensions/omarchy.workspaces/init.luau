@@ -62,7 +62,7 @@ local function parse_monitor_blocks(raw: string): { [string]: number }
 	for line in string.gmatch(raw, "[^\r\n]+") do
 		local cleaned = trim(line)
 		if cleaned ~= "" and string.sub(cleaned, 1, 1) ~= "#" then
-			local block_str, connector = string.match(cleaned, "^([^\t]+)\t(.+)$")
+			local block_str, connector = string.match(cleaned, "^([^\t]+)\t([^\t]+)")
 			if block_str ~= nil and connector ~= nil then
 				local block_num = tonumber(trim(block_str))
 				local conn = trim(connector)
@@ -336,10 +336,10 @@ function M.on_action(state: State, action_id: string, payload: any)
 		local ws_id = if type(payload) == "table" and type(payload.id) == "number" then payload.id else nil
 		if ws_id ~= nil then
 			pcall(shell.hyprland.dispatch, "workspace", tostring(ws_id))
+			refresh_hyprland(state)
 			if type(payload) == "table" and type(payload.monitor) == "string" then
 				state.active_by_monitor[payload.monitor] = ws_id
 			end
-			refresh_hyprland(state)
 		end
 	elseif action_id == "toggle_layout" then
 		local ws_id = if type(payload) == "table" and type(payload.id) == "number" then payload.id else nil
@@ -383,8 +383,8 @@ function M.on_action(state: State, action_id: string, payload: any)
 		local target = displayed[target_idx]
 		if target ~= nil and target.id ~= active_id then
 			pcall(shell.hyprland.dispatch, "workspace", tostring(target.id))
-			state.active_by_monitor[monitor_name] = target.id
 			refresh_hyprland(state)
+			state.active_by_monitor[monitor_name] = target.id
 		end
 	end
 end
