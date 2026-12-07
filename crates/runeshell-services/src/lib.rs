@@ -1,5 +1,6 @@
 //! Reactive system and compositor services backing `runeshell` surfaces.
 
+pub mod background;
 pub mod clock;
 pub mod config;
 pub mod fcitx5;
@@ -28,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use background::{BackgroundPaths, BackgroundService, BackgroundState, is_video_path};
 pub use clock::ClockSnapshot;
 pub use config::{
     BarBackground, BarConfig, BarLayout, BarPosition, BarZone, HyprlandGeometry, IdleConfig,
