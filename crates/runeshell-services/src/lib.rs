@@ -1,6 +1,8 @@
 //! Reactive system and compositor services backing `runeshell` surfaces.
 
 pub mod background;
+pub mod bluetooth;
+pub mod clipboard_history;
 pub mod clock;
 pub mod config;
 pub mod fcitx5;
@@ -14,6 +16,7 @@ pub mod media;
 pub mod network;
 pub mod pam;
 pub mod pipewire;
+pub mod polkit;
 pub mod power;
 pub mod theme;
 pub mod theme_catalog;
