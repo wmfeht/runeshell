@@ -1,0 +1,30 @@
+id = "runeshell.bluetooth"
+name = "Bluetooth"
+version = "1.0.0"
+description = "BlueZ Bluetooth status bar widget and popup panel with device pairing, battery readouts, and discovery controls"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["bluetooth", "ui", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 350
+max_height = 520
+
+[defaults]
+autoScanOnOpen = true
+showBadge = true
+
+[[settings_schema]]
+key = "autoScanOnOpen"
+label = "Auto-scan when panel opens"
+description = "Automatically start Bluetooth discovery when opening the panel and stop it on close"
+section = "Discovery"
+type = "bool"
+
+[[settings_schema]]
+key = "showBadge"
+label = "Show bar badge"
+description = "Display connected device battery percentage or connection count next to the bar icon"
+section = "Bar"
+type = "bool"
