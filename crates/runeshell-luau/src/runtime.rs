@@ -8,8 +8,8 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value, VmState};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, merge_config,
-    register_shell_module_with_budget, required_capability_for_topic, to_lua_value,
+    ExtensionBindings, IPC_HANDLERS_KEY, TOPIC_HANDLERS_KEY, check_topic_capability, merge_config,
+    register_shell_module_with_budget, to_lua_value,
 };
 use crate::error::LuauError;
 use crate::host_bridge::HostBridge;
@@ -1158,15 +1158,11 @@ impl ExtensionManager {
         let budget = self.interrupt_budget;
         let mut notified = Vec::new();
 
-        let required_cap = required_capability_for_topic(topic);
-
         for (ext_id, ext) in &mut self.extensions {
             if !matches!(ext.status, ExtensionStatus::Active) {
                 continue;
             }
-            if let Some(cap) = required_cap
-                && !ext.manifest.has_capability(cap)
-            {
+            if check_topic_capability(topic, |cap| ext.manifest.has_capability(cap)).is_err() {
                 continue;
             }
             let subscribed_patterns: Vec<String> = ext

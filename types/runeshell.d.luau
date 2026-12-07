@@ -817,9 +817,26 @@ export type ShellUiModule = {
 	command: (name: string, payload: JsonValue?) -> JsonValue,
 }
 
+export type ClipboardEntry = {
+	id: string,
+	type: "text" | "image",
+	text: string?,
+	path: string?,
+	mime: string?,
+	capturedAt: string?,
+	inode: string?,
+	gen: number?,
+}
+
 export type ShellClipboardModule = {
-	copy: (text: string) -> JsonValue,
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	list: () -> { ClipboardEntry },
+	copy: (textOrSpec: string | { id: string }) -> JsonValue,
+	copy_entry: (id: string) -> JsonValue,
 	read: () -> JsonValue,
+	delete: (id: string) -> boolean,
+	clear: () -> boolean,
+	on_change: (cb: TopicCallback?) -> (),
 }
 
 export type ShellIpcModule = {
@@ -992,18 +1009,63 @@ export type ShellPowerProfilesModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
+export type AudioDevice = {
+	id: number,
+	name: string,
+	description: string,
+	volume: number,
+	volume_pct: number,
+	muted: boolean,
+	is_default: boolean,
+	active_port: string?,
+	profile: string?,
+	state: string,
+}
+
+export type AudioStream = {
+	id: number,
+	name: string,
+	description: string,
+	app_name: string?,
+	direction: "playback" | "record",
+	volume: number,
+	volume_pct: number,
+	muted: boolean,
+	state: string,
+}
+
 export type ShellPipeWireModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
+	state: () -> JsonValue,
+	snapshot: () -> JsonValue,
+	audio_status: () -> JsonValue,
 	nodes: () -> JsonValue,
+	sinks: () -> { AudioDevice },
+	sources: () -> { AudioDevice },
+	streams: () -> { AudioStream },
 	peak_level: (node_id: number?) -> JsonValue,
+	set_default_sink: (id: number) -> JsonValue,
+	set_default_source: (id: number) -> JsonValue,
+	set_volume: (node_id: number, volume: number) -> JsonValue,
+	set_muted: (node_id: number, muted: boolean) -> JsonValue,
+	toggle_mute: (node_id: number) -> JsonValue,
+	set_stream_volume: (id: number, volume: number) -> JsonValue,
+	set_stream_muted: (id: number, muted: boolean) -> JsonValue,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
 export type ShellIdleModule = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> JsonValue,
 	is_inhibited: () -> boolean,
 	set_inhibited: (inhibited: boolean) -> JsonValue,
+	set_stay_awake: (inhibited: boolean) -> JsonValue,
 	toggle: () -> JsonValue,
+	toggle_stay_awake: () -> JsonValue,
+	monitor_status: () -> JsonValue,
+	set_enabled: (enabled: boolean) -> JsonValue,
+	toggle_enabled: () -> JsonValue,
+	set_config: (config: JsonObject) -> JsonValue,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1011,6 +1073,105 @@ export type ShellFcitx5Module = {
 	call: (method: string, params: JsonValue?) -> JsonValue,
 	state: () -> JsonValue,
 	cycle: () -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type BluetoothAdapter = {
+	path: string,
+	alias: string,
+	powered: boolean,
+	discovering: boolean,
+	discoverable: boolean,
+}
+
+export type BluetoothDevice = {
+	path: string,
+	address: string,
+	name: string,
+	alias: string,
+	icon: string?,
+	paired: boolean,
+	trusted: boolean,
+	connected: boolean,
+	blocked: boolean,
+	rssi: number?,
+	battery_pct: number?,
+}
+
+export type BluetoothStatus = {
+	available: boolean,
+	adapters: { BluetoothAdapter },
+	devices: { BluetoothDevice },
+}
+
+export type ShellBluetoothModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> BluetoothStatus,
+	set_powered: (powered: boolean) -> boolean,
+	set_discovery: (discovering: boolean) -> boolean,
+	connect: (address: string) -> boolean,
+	disconnect: (address: string) -> boolean,
+	pair: (address: string) -> boolean,
+	remove: (address: string) -> boolean,
+	set_trusted: (address: string, trusted: boolean) -> boolean,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type PolkitIdentity = {
+	kind: string,
+	uid: number?,
+	username: string,
+}
+
+export type PolkitPrompt = {
+	cookie: string,
+	kind: JsonValue,
+	action_id: string,
+	message: string,
+	icon_name: string,
+	identities: { PolkitIdentity },
+	selected_identity: string,
+	status: JsonValue,
+	prompt_text: string?,
+	echo_on: boolean,
+}
+
+export type ShellPolkitModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	active: () -> PolkitPrompt?,
+	state: () -> JsonValue,
+	status: () -> JsonValue,
+	queue: () -> { PolkitPrompt },
+	select_identity: (cookie: string, username: string) -> boolean,
+	submit: (cookieOrPayload: string | JsonObject, usernameOrPassword: string?, password: string?) -> JsonValue,
+	cancel: (cookie: string?) -> boolean,
+	unlock_drive: (device: string, label: string?) -> string,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type BackgroundStatus = {
+	current_path: string?,
+	suspended: boolean,
+	transition_active: boolean,
+	generation: number,
+}
+
+export type ShellBackgroundModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	status: () -> BackgroundStatus,
+	set: (path: string) -> BackgroundStatus,
+	set_instant: (path: string) -> BackgroundStatus,
+	refresh: () -> BackgroundStatus,
+	set_suspended: (suspended: boolean) -> BackgroundStatus,
+	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type ShellLockModule = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	lock: () -> string,
+	status: () -> JsonValue,
+	is_locked: () -> boolean,
+	wake: () -> string,
 	on_change: (cb: TopicCallback?) -> (),
 }
 
@@ -1039,6 +1200,10 @@ export type ShellModule = {
 	pipewire: ShellPipeWireModule,
 	idle: ShellIdleModule,
 	fcitx5: ShellFcitx5Module,
+	bluetooth: ShellBluetoothModule,
+	polkit: ShellPolkitModule,
+	background: ShellBackgroundModule,
+	lock: ShellLockModule,
 }
 
 declare ui: UiModule

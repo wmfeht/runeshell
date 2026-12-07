@@ -91,6 +91,14 @@ pub enum Capability {
     SocketUnix,
     #[serde(rename = "clipboard", alias = "Clipboard")]
     Clipboard,
+    #[serde(rename = "bluetooth", alias = "Bluetooth")]
+    Bluetooth,
+    #[serde(rename = "polkit", alias = "Polkit")]
+    Polkit,
+    #[serde(rename = "background", alias = "Background")]
+    Background,
+    #[serde(rename = "lock", alias = "Lock")]
+    Lock,
     #[serde(rename = "tz", alias = "Tz")]
     Tz,
     #[serde(rename = "ipc", alias = "Ipc")]
@@ -125,6 +133,10 @@ impl Capability {
             Self::SocketTcp => "socket.tcp",
             Self::SocketUnix => "socket.unix",
             Self::Clipboard => "clipboard",
+            Self::Bluetooth => "bluetooth",
+            Self::Polkit => "polkit",
+            Self::Background => "background",
+            Self::Lock => "lock",
             Self::Tz => "tz",
             Self::Ipc => "ipc",
             Self::Timer => "timer",

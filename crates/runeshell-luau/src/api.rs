@@ -132,11 +132,44 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<Capability> {
         Some(Capability::Idle)
     } else if matches_ns("fcitx5") {
         Some(Capability::Fcitx5)
+    } else if matches_ns("bluetooth") {
+        Some(Capability::Bluetooth)
+    } else if matches_ns("clipboard") {
+        Some(Capability::Clipboard)
+    } else if matches_ns("polkit") {
+        Some(Capability::Polkit)
+    } else if matches_ns("background") {
+        Some(Capability::Background)
+    } else if matches_ns("lock") {
+        Some(Capability::Lock)
+    } else if matches_ns("osd") {
+        Some(Capability::Ui)
     } else if matches_ns("fs") {
         Some(Capability::Fs)
     } else {
         None
     }
+}
+
+/// Checks whether an extension with capability predicate `has_cap` is permitted to subscribe to or
+/// receive events for `topic`.
+///
+/// Preserves compatibility for `background.*` topics (e.g. `omarchy.background-picker`, which
+/// declares `theme`) by accepting either `Capability::Background` or `Capability::Theme`.
+pub(crate) fn check_topic_capability(
+    topic: &str,
+    has_cap: impl Fn(Capability) -> bool,
+) -> Result<(), Capability> {
+    let Some(primary) = required_capability_for_topic(topic) else {
+        return Ok(());
+    };
+    if has_cap(primary) {
+        return Ok(());
+    }
+    if primary == Capability::Background && has_cap(Capability::Theme) {
+        return Ok(());
+    }
+    Err(primary)
 }
 
 fn to_lua_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
@@ -210,7 +243,9 @@ pub(crate) fn register_shell_module_with_budget(
         shell.set(
             "on",
             lua.create_function(move |lua, (topic, cb): (String, Option<Function>)| {
-                if let Some(cap) = required_capability_for_topic(&topic) {
+                if let Err(cap) =
+                    check_topic_capability(&topic, |cap| c.capabilities.contains(&cap))
+                {
                     c.require_cap(cap, &format!("shell.on({topic})"))?;
                 }
                 c.subscribe(lua, topic, cb)
@@ -243,6 +278,10 @@ pub(crate) fn register_shell_module_with_budget(
     shell.set("pipewire", build_pipewire_table(lua, &ctx)?)?;
     shell.set("idle", build_idle_table(lua, &ctx)?)?;
     shell.set("fcitx5", build_fcitx5_table(lua, &ctx)?)?;
+    shell.set("bluetooth", build_bluetooth_table(lua, &ctx)?)?;
+    shell.set("polkit", build_polkit_table(lua, &ctx)?)?;
+    shell.set("background", build_background_table(lua, &ctx)?)?;
+    shell.set("lock", build_lock_table(lua, &ctx)?)?;
 
     Ok(shell)
 }
@@ -604,20 +643,49 @@ fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
 }
 
 fn build_clipboard_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
+    let t = build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Clipboard,
+        &["list", "delete", "clear"],
+        "clipboard.changed",
+    )?;
+    {
+        let c = ctx.clone();
+        t.set(
+            "copy_entry",
+            lua.create_function(move |lua, args: MultiValue| {
+                let params = multi_args_to_json(lua, args)?;
+                invoke_service(lua, &c, ServiceDomain::Clipboard, "copy", params)
+            })?,
+        )?;
+    }
     {
         let c = ctx.clone();
         t.set(
             "copy",
-            lua.create_function(move |lua, text: String| {
+            lua.create_function(move |lua, arg: Value| {
                 c.require_cap(Capability::Clipboard, "shell.clipboard.copy")?;
-                let res = c
-                    .with_host_io(|| {
-                        c.host
-                            .ui_command(&c.ext_id, UiCommand::ClipboardCopy { text })
-                    })
-                    .map_err(host_err)?;
-                to_lua_json(lua, &res)
+                match arg {
+                    Value::String(s) => {
+                        let text = s.to_str()?.to_owned();
+                        let res = c
+                            .with_host_io(|| {
+                                c.host
+                                    .ui_command(&c.ext_id, UiCommand::ClipboardCopy { text })
+                            })
+                            .map_err(host_err)?;
+                        to_lua_json(lua, &res)
+                    }
+                    Value::Table(_) => {
+                        let params = from_lua_json(lua, arg)?;
+                        invoke_service(lua, &c, ServiceDomain::Clipboard, "copy", params)
+                    }
+                    other => Err(mlua::Error::RuntimeError(format!(
+                        "shell.clipboard.copy expects string or table, got {}",
+                        other.type_name()
+                    ))),
+                }
             })?,
         )?;
     }
@@ -1417,6 +1485,11 @@ fn invoke_service(
             ServiceDomain::Idle => ctx.host.idle_call(&ctx.ext_id, method, params),
             ServiceDomain::Fcitx5 => ctx.host.fcitx5_call(&ctx.ext_id, method, params),
             ServiceDomain::Theme => ctx.host.theme_call(&ctx.ext_id, method, params),
+            ServiceDomain::Bluetooth => ctx.host.bluetooth_call(&ctx.ext_id, method, params),
+            ServiceDomain::Clipboard => ctx.host.clipboard_call(&ctx.ext_id, method, params),
+            ServiceDomain::Polkit => ctx.host.polkit_call(&ctx.ext_id, method, params),
+            ServiceDomain::Background => ctx.host.background_call(&ctx.ext_id, method, params),
+            ServiceDomain::Lock => ctx.host.lock_call(&ctx.ext_id, method, params),
         })
         .map_err(host_err)?;
     to_lua_json(lua, &res)
@@ -1655,7 +1728,23 @@ fn build_pipewire_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         lua,
         ctx,
         ServiceDomain::PipeWire,
-        &["nodes", "peak_level"],
+        &[
+            "nodes",
+            "peak_level",
+            "state",
+            "snapshot",
+            "audio_status",
+            "sinks",
+            "sources",
+            "streams",
+            "set_default_sink",
+            "set_default_source",
+            "set_volume",
+            "set_muted",
+            "toggle_mute",
+            "set_stream_volume",
+            "set_stream_muted",
+        ],
         "pipewire.changed",
     )
 }
@@ -1665,7 +1754,18 @@ fn build_idle_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         lua,
         ctx,
         ServiceDomain::Idle,
-        &["is_inhibited", "set_inhibited", "toggle"],
+        &[
+            "status",
+            "is_inhibited",
+            "set_inhibited",
+            "set_stay_awake",
+            "toggle",
+            "toggle_stay_awake",
+            "monitor_status",
+            "set_enabled",
+            "toggle_enabled",
+            "set_config",
+        ],
         "idle.changed",
     )
 }
@@ -1677,5 +1777,63 @@ fn build_fcitx5_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         ServiceDomain::Fcitx5,
         &["state", "cycle"],
         "fcitx5.changed",
+    )
+}
+
+fn build_bluetooth_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Bluetooth,
+        &[
+            "status",
+            "set_powered",
+            "set_discovery",
+            "connect",
+            "disconnect",
+            "pair",
+            "remove",
+            "set_trusted",
+        ],
+        "bluetooth.changed",
+    )
+}
+
+fn build_polkit_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Polkit,
+        &[
+            "active",
+            "state",
+            "status",
+            "queue",
+            "select_identity",
+            "submit",
+            "cancel",
+            "unlock_drive",
+        ],
+        "polkit.changed",
+    )
+}
+
+fn build_background_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Background,
+        &["status", "set", "set_instant", "refresh", "set_suspended"],
+        "background.changed",
+    )
+}
+
+fn build_lock_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    build_service_base(
+        lua,
+        ctx,
+        ServiceDomain::Lock,
+        &["lock", "status", "is_locked", "wake"],
+        "lock.changed",
     )
 }

@@ -197,6 +197,11 @@ pub enum ServiceDomain {
     Idle,
     Fcitx5,
     Theme,
+    Bluetooth,
+    Clipboard,
+    Polkit,
+    Background,
+    Lock,
 }
 
 impl ServiceDomain {
@@ -216,6 +221,11 @@ impl ServiceDomain {
             Self::Idle => Capability::Idle,
             Self::Fcitx5 => Capability::Fcitx5,
             Self::Theme => Capability::Theme,
+            Self::Bluetooth => Capability::Bluetooth,
+            Self::Clipboard => Capability::Clipboard,
+            Self::Polkit => Capability::Polkit,
+            Self::Background => Capability::Background,
+            Self::Lock => Capability::Lock,
         }
     }
 
@@ -541,6 +551,51 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Theme, method, params)
+    }
+
+    fn bluetooth_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Bluetooth, method, params)
+    }
+
+    fn clipboard_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Clipboard, method, params)
+    }
+
+    fn polkit_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Polkit, method, params)
+    }
+
+    fn background_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Background, method, params)
+    }
+
+    fn lock_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Lock, method, params)
     }
 }
 

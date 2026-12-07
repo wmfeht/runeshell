@@ -667,3 +667,158 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
 
     hub.stop();
 }
+
+#[test]
+fn offline_service_hub_wires_wave1_domains_and_slices() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("current");
+    fs::write(
+        &shell_json,
+        r#"{
+          "idle": { "screensaver": 120, "lock": 240 }
+        }"#,
+    )
+    .expect("write shell.json");
+    fs::write(&shell_toml, "").expect("write shell.toml");
+    fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+
+    // `shell.json` idle config propagates into `IdleMonitor` offline cleanly.
+    let mon = hub
+        .query_domain("idle", "monitor_status", serde_json::Value::Null)
+        .expect("idle.monitor_status");
+    assert_eq!(mon.get("screensaver"), Some(&json!(120)));
+    assert_eq!(mon.get("lock"), Some(&json!(240)));
+    assert_eq!(mon.get("enabled"), Some(&json!(true)));
+
+    let disabled = hub
+        .query_domain("idle", "set_enabled", json!(false))
+        .expect("idle.set_enabled");
+    assert_eq!(disabled.get("enabled"), Some(&json!(false)));
+    let toggled = hub
+        .query_domain("idle", "toggle_enabled", serde_json::Value::Null)
+        .expect("idle.toggle_enabled");
+    assert_eq!(toggled.get("enabled"), Some(&json!(true)));
+    let reconfigured = hub
+        .query_domain(
+            "idle",
+            "set_config",
+            json!({ "screensaver": 90, "lock": 180 }),
+        )
+        .expect("idle.set_config");
+    assert_eq!(reconfigured.get("screensaver"), Some(&json!(90)));
+    assert_eq!(reconfigured.get("lock"), Some(&json!(180)));
+
+    // Stay-awake aliases work cleanly.
+    let awake = hub
+        .query_domain("idle", "set_stay_awake", json!(true))
+        .expect("idle.set_stay_awake");
+    assert_eq!(awake.get("stay_awake"), Some(&json!(true)));
+    let toggled_awake = hub
+        .query_domain("idle", "toggle_stay_awake", serde_json::Value::Null)
+        .expect("idle.toggle_stay_awake");
+    assert_eq!(toggled_awake.get("stay_awake"), Some(&json!(false)));
+
+    // Background domain mutations bump `ServiceSlice::Background`.
+    let bg_rev_before = hub.snapshot().slices.get(ServiceSlice::Background);
+    let wall = dir.path().join("wall.png");
+    fs::write(&wall, b"fake").expect("write wall");
+    let set_res = hub
+        .query_domain("background", "set", json!(wall.to_string_lossy()))
+        .expect("background.set");
+    assert_eq!(set_res.get("transition_active"), Some(&json!(true)));
+    assert!(hub.snapshot().slices.get(ServiceSlice::Background) > bg_rev_before);
+    let susp = hub
+        .query_domain("background", "set_suspended", json!(true))
+        .expect("background.set_suspended");
+    assert_eq!(susp.get("suspended"), Some(&json!(true)));
+
+    // Clipboard domain mutations persist & bump `ServiceSlice::Clipboard`.
+    let clip_rev_before = hub.snapshot().slices.get(ServiceSlice::Clipboard);
+    let entry = hub
+        .clipboard()
+        .record_text("hello wave2", &["text/plain"])
+        .expect("record_text")
+        .expect("entry recorded");
+    assert!(hub.snapshot().slices.get(ServiceSlice::Clipboard) > clip_rev_before);
+    let list = hub
+        .query_domain("clipboard", "list", serde_json::Value::Null)
+        .expect("clipboard.list");
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
+    let deleted = hub
+        .query_domain("clipboard", "delete", json!(entry.id))
+        .expect("clipboard.delete");
+    assert_eq!(deleted, json!(true));
+    assert_eq!(
+        hub.query_domain("clipboard", "list", serde_json::Value::Null)
+            .expect("list empty")
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    let cleared = hub
+        .query_domain("clipboard", "clear", serde_json::Value::Null)
+        .expect("clipboard.clear");
+    assert_eq!(cleared, json!(true));
+
+    // Polkit domain mutations bump `ServiceSlice::Polkit`.
+    let pk_rev_before = hub.snapshot().slices.get(ServiceSlice::Polkit);
+    let cookie = hub
+        .query_domain("polkit", "unlock_drive", json!(["/dev/nvme0n1p2", "Vault"]))
+        .expect("polkit.unlock_drive");
+    let cookie_str = cookie.as_str().expect("cookie string").to_owned();
+    assert!(hub.snapshot().slices.get(ServiceSlice::Polkit) > pk_rev_before);
+    let active = hub
+        .query_domain("polkit", "active", serde_json::Value::Null)
+        .expect("polkit.active");
+    assert_eq!(active.get("cookie"), Some(&json!(cookie_str)));
+    let cancelled = hub
+        .query_domain("polkit", "cancel", json!(cookie_str))
+        .expect("polkit.cancel");
+    assert_eq!(cancelled, json!(true));
+    assert_eq!(
+        hub.query_domain("polkit", "active", serde_json::Value::Null)
+            .expect("polkit.active empty"),
+        serde_json::Value::Null
+    );
+
+    // Bluetooth domain status query works offline cleanly.
+    let bt = hub
+        .query_domain("bluetooth", "status", serde_json::Value::Null)
+        .expect("bluetooth.status");
+    assert_eq!(bt.get("available"), Some(&json!(false)));
+
+    // Extended PipeWire read queries work offline cleanly.
+    let pw = hub
+        .query_domain("pipewire", "audio_status", serde_json::Value::Null)
+        .expect("pipewire.audio_status");
+    assert_eq!(pw.get("sinks"), Some(&json!([])));
+    assert_eq!(
+        hub.query_domain("pipewire", "sinks", serde_json::Value::Null)
+            .expect("pipewire.sinks"),
+        json!([])
+    );
+    assert_eq!(
+        hub.query_domain("pipewire", "sources", serde_json::Value::Null)
+            .expect("pipewire.sources"),
+        json!([])
+    );
+    assert_eq!(
+        hub.query_domain("pipewire", "streams", serde_json::Value::Null)
+            .expect("pipewire.streams"),
+        json!([])
+    );
+
+    hub.stop();
+}

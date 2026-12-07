@@ -49,7 +49,8 @@ pub use luau_host::{
 pub use omarchy_compat::{
     BackgroundThemeTransitionRequest, ImageSelectorOpenRequest, ImageSelectorPreloadRequest,
     LEGACY_EXTENSION_ALIASES, OmarchyCompatBackend, OmarchyCompatRouter, START_MENU_APPS_PAYLOAD,
-    dispatch_omarchy_compat, resolve_canonical_extension_id,
+    dispatch_omarchy_compat, find_bar_layout_entry, is_plugin_disabled_aliased,
+    legacy_extension_alias, resolve_canonical_extension_id,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarHitTarget, BarSection,

@@ -15,13 +15,17 @@ use rune::{
     OverlayPlacement, OverlaySpec, Tx, el,
 };
 use runeshell_ipc::{
-    Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
+    OmarchyCompatError, OmarchyCompatReply, OmarchyCompatServer, Request, Response, bind_listener,
+    default_omarchy_compat_socket_path, default_socket_path, read_request, sd_notify_ready,
     sd_notify_stopping, write_response,
 };
-use runeshell_luau::{ExtensionManager, LuauError, ModalCtx, ModalKeyPolicy};
+use runeshell_luau::{
+    ExtensionKind, ExtensionManager, LuauError, ManifestSource, ModalCtx, ModalKeyPolicy,
+};
 use runeshell_services::{
-    BarPosition, BarZone, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub,
-    ServiceSlice, ShellSnapshot, SliceRevisions,
+    BackgroundState, BarBackground, BarPosition, BarZone, HokumSection, HyprlandClientInfo,
+    IdleMonitorCallbacks, LiveOmarchyDisk, PolkitPromptKind, ServiceHub, ServiceSlice,
+    ShellSnapshot, ShellTheme, SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
@@ -35,6 +39,7 @@ use startmenu_omarchy::OpenWindow;
 use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 
 use crate::APP_ID;
+use crate::background_layer::BackgroundLayerManager;
 use crate::cutout::DisplayCutouts;
 use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
 use crate::luau_host::{
@@ -42,12 +47,17 @@ use crate::luau_host::{
     LUAU_PANEL_SURFACE_ID, RealHostBridge, spawn_extension_hot_reload,
     wire_service_events_to_bridge, wire_service_events_to_extensions,
 };
+use crate::omarchy_compat::{
+    BackgroundThemeTransitionRequest, OmarchyCompatBackend, OmarchyCompatRouter,
+    find_bar_layout_entry, legacy_extension_alias, resolve_canonical_extension_id,
+};
 use crate::overlay_host::{
     BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
     LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TOOLTIP_BORDER_WIDTH, TooltipManager,
     TooltipRequest, bar_surface_origin, bar_zone_to_section, display_target_for_output,
     fallback_anchor_for_section, translate_bar_rect_to_monitor_with_bleed,
 };
+use crate::session_lock::NativeSessionLocker;
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
     ActiveModal, ActiveModalState, BarEdge, ShellAction, ShellComponent, ShellDispatcher,
@@ -266,6 +276,12 @@ pub struct ShellController {
     luau_bridge: Option<Arc<RealHostBridge>>,
     hot_reload: Mutex<Option<ExtensionHotReloadGuard>>,
     service_events: Mutex<Option<ExtensionEventGuard>>,
+    background_layer: Mutex<Option<BackgroundLayerManager>>,
+    last_synced_bg: Mutex<Option<(Option<PathBuf>, bool, u64)>>,
+    session_locker: NativeSessionLocker,
+    omarchy_compat_server: Mutex<Option<OmarchyCompatServer>>,
+    osd_open: AtomicBool,
+    nightlight_enabled: AtomicBool,
 }
 
 impl ShellController {
@@ -1869,12 +1885,7 @@ impl ShellController {
         let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
             self.effective_bar_geometry(&snap, resolved.name.as_deref());
 
-        let layout_zone = snap
-            .config
-            .bar
-            .layout
-            .find_entry(owner_id)
-            .map(|(zone, _)| zone);
+        let layout_zone = find_bar_layout_entry(&snap.config.bar.layout, owner_id).map(|(z, _)| z);
         let captured_anchor = self
             .bar_anchors
             .get(resolved.name.as_deref(), resolved.global_id, owner_id)
@@ -2029,11 +2040,7 @@ impl ShellController {
         let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
             self.effective_bar_geometry(&snap, resolved.name.as_deref());
         let floating_margins = floating.then_some((fx, fy));
-        let section = snap
-            .config
-            .bar
-            .layout
-            .find_entry(owner_id)
+        let section = find_bar_layout_entry(&snap.config.bar.layout, owner_id)
             .map(|(z, _)| bar_zone_to_section(z))
             .unwrap_or(BarSection::Center);
         let anchor_rect = self
@@ -2525,11 +2532,7 @@ impl ShellController {
                     self.resolve_target_monitor(&snap, None, monitor_global_id, Some(&owner_id));
                 let (bar_edge, _, bar_clearance, _, _, _, gaps_out) =
                     self.effective_bar_geometry(&snap, resolved.name.as_deref());
-                let section = snap
-                    .config
-                    .bar
-                    .layout
-                    .find_entry(&owner_id)
+                let section = find_bar_layout_entry(&snap.config.bar.layout, &owner_id)
                     .map(|(z, _)| bar_zone_to_section(z));
                 let mut popups = self
                     .popups
@@ -2652,11 +2655,7 @@ impl ShellController {
                             resolved.size,
                         )
                     } else {
-                        let section = snap
-                            .config
-                            .bar
-                            .layout
-                            .find_entry(lookup_owner)
+                        let section = find_bar_layout_entry(&snap.config.bar.layout, lookup_owner)
                             .map(|(z, _)| bar_zone_to_section(z))
                             .unwrap_or(BarSection::Center);
                         self.bar_anchors
@@ -2792,6 +2791,7 @@ impl ShellController {
                 if let Some(mgr) = mgr {
                     mgr.shutdown();
                 }
+                self.shutdown_session_services();
                 self.hub.quit_isolated_launcher();
                 self.hub.stop();
                 let mounted: Vec<MountedSurfaceKind> = self
@@ -3236,6 +3236,1140 @@ impl ShellController {
 
         Response::err(format!("unknown target `{target}`"))
     }
+
+    /// Returns a handle to the native Wayland `ext-session-lock-v1` locker.
+    #[must_use]
+    pub fn session_locker(&self) -> &NativeSessionLocker {
+        &self.session_locker
+    }
+
+    /// Pushes updated [`BackgroundState`] into Layer 0 [`BackgroundLayerManager`] (when active)
+    /// and [`NativeSessionLocker`], deduplicating identical `(path, suspended, generation)` updates.
+    pub fn sync_background_layer(&self, state: &BackgroundState) {
+        let still_path = state.active_still_path().map(Path::to_path_buf);
+        let key = (still_path.clone(), state.suspended, state.generation);
+        {
+            let mut last = self
+                .last_synced_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.as_ref() == Some(&key) {
+                return;
+            }
+            *last = Some(key);
+        }
+        self.session_locker.set_wallpaper_path(still_path.clone());
+        let guard = self
+            .background_layer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(layer) = guard.as_ref() {
+            layer.set_suspended(state.suspended);
+            layer.set_image(still_path, !state.transition_active);
+        }
+    }
+
+    /// Pushes theme & reduced-motion changes into [`NativeSessionLocker`] and Layer 0
+    /// [`BackgroundLayerManager`].
+    pub fn sync_theme_to_session_services(&self, snapshot: &ShellSnapshot) {
+        self.session_locker.set_theme(&snapshot.theme);
+        let fallback_rgb = theme_bg_rgb(&snapshot.theme);
+        let reduce_motion = !snapshot.geometry.animations_enabled;
+        let guard = self
+            .background_layer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(layer) = guard.as_ref() {
+            layer.set_fallback_color(fallback_rgb);
+            layer.set_reduce_motion(reduce_motion);
+        }
+    }
+
+    /// Shuts down session-owned runtime handles (`OmarchyCompatServer`, `BackgroundLayerManager`,
+    /// `NativeSessionLocker`). Safe and idempotent to call multiple times.
+    pub fn shutdown_session_services(&self) {
+        let compat = self
+            .omarchy_compat_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(compat);
+
+        let bg = self
+            .background_layer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(layer) = bg {
+            layer.shutdown();
+        }
+        self.session_locker.shutdown();
+    }
+
+    /// Subscribes to [`NativeSessionLocker`] lock/unlock transitions so `IdleMonitor`'s locked
+    /// flag stays accurate and extensions receive `"lock.changed"` events on every transition.
+    pub fn attach_lock_state_sync(self: &Arc<Self>) {
+        let ctrl_weak = Arc::downgrade(self);
+        self.session_locker.on_lock_change(move |locked| {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return;
+            };
+            let _ = ctrl.hub.set_idle_monitor_locked(locked);
+            ctrl.emit_extension_event_sync_or_queue(
+                "lock.changed",
+                serde_json::json!({ "locked": locked }),
+            );
+        });
+    }
+
+    /// Subscribes to `ServiceHub::polkit` so incoming system authentication or drive-unlock
+    /// prompts automatically open the `runeshell.polkit` modal and close it once the queue clears.
+    pub fn attach_polkit_auto_modal(self: &Arc<Self>) {
+        let ctrl_weak = Arc::downgrade(self);
+        self.hub.polkit().subscribe(move |snap| {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return;
+            };
+            // Check extension mutex lock state BEFORE calling `resolve_effective_extension_id`,
+            // which acquires `extensions` and would deadlock if triggered from inside a Luau turn.
+            let is_locked = ctrl
+                .extensions
+                .as_ref()
+                .is_some_and(|ext| ext.try_lock().is_err());
+
+            if let Some(active) = &snap.active {
+                let args = match &active.kind {
+                    PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
+                        "mode": "drive_unlock",
+                        "cookie": active.cookie,
+                        "device": device,
+                        "label": label,
+                        "message": active.message,
+                    }),
+                    PolkitPromptKind::Polkit => serde_json::json!({
+                        "mode": "polkit",
+                        "cookie": active.cookie,
+                        "action_id": active.action_id,
+                        "message": active.message,
+                    }),
+                };
+                if is_locked {
+                    let already_open = ctrl.active_modal().is_some_and(|m| {
+                        m.ext_id == "runeshell.polkit" || m.ext_id == "omarchy.polkit"
+                    });
+                    if already_open {
+                        return;
+                    }
+                    let hub = ctrl.hub.clone();
+                    hub.spawn_blocking(move || {
+                        if ctrl.hub.polkit().snapshot().active.is_none() {
+                            return;
+                        }
+                        let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+                        let still_open = ctrl.active_modal().is_some_and(|m| {
+                            m.ext_id == target_id
+                                || m.ext_id == "runeshell.polkit"
+                                || m.ext_id == "omarchy.polkit"
+                        });
+                        if !still_open {
+                            let _ = ctrl.open_modal(&target_id, args, None);
+                        }
+                    });
+                } else {
+                    let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+                    let already_open = ctrl.active_modal().is_some_and(|m| {
+                        m.ext_id == target_id
+                            || m.ext_id == "runeshell.polkit"
+                            || m.ext_id == "omarchy.polkit"
+                    });
+                    if !already_open {
+                        let _ = ctrl.open_modal(&target_id, args, None);
+                    }
+                }
+            } else if is_locked {
+                let active_polkit_id = ctrl.active_modal().and_then(|m| {
+                    (m.ext_id == "runeshell.polkit" || m.ext_id == "omarchy.polkit")
+                        .then_some(m.ext_id)
+                });
+                if let Some(modal_id) = active_polkit_id {
+                    let hub = ctrl.hub.clone();
+                    hub.spawn_blocking(move || {
+                        if ctrl.hub.polkit().snapshot().active.is_some() {
+                            return;
+                        }
+                        let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
+                    });
+                }
+            } else {
+                let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+                let active_polkit_id = ctrl.active_modal().and_then(|m| {
+                    (m.ext_id == target_id
+                        || m.ext_id == "runeshell.polkit"
+                        || m.ext_id == "omarchy.polkit")
+                        .then_some(m.ext_id)
+                });
+                if let Some(modal_id) = active_polkit_id {
+                    let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
+                }
+            }
+        });
+    }
+
+    /// Resolves a legacy or canonical extension ID against loaded extensions, honoring user
+    /// overrides of legacy `omarchy.*` IDs before preferring canonical `runeshell.*` extensions.
+    #[must_use]
+    pub fn resolve_effective_extension_id(&self, raw_id: &str) -> String {
+        let canonical = resolve_canonical_extension_id(raw_id);
+        let legacy = legacy_extension_alias(canonical.as_ref());
+
+        if let Some(ext_mgr) = &self.extensions {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(leg) = legacy
+                && mgr.extension_source(leg) == Some(ManifestSource::User)
+            {
+                return leg.to_owned();
+            }
+            if mgr.extension_manifest(canonical.as_ref()).is_some()
+                || mgr.resolve_modal_id(canonical.as_ref()).is_some()
+            {
+                return canonical.into_owned();
+            }
+            if let Some(leg) = legacy
+                && (mgr.extension_manifest(leg).is_some() || mgr.resolve_modal_id(leg).is_some())
+            {
+                return leg.to_owned();
+            }
+            if let Some(modal_id) = mgr.resolve_modal_id(raw_id) {
+                return modal_id;
+            }
+        }
+        canonical.into_owned()
+    }
+
+    fn emit_extension_event_sync_or_queue(&self, topic: &'static str, payload: serde_json::Value) {
+        if let Some(ext_mgr) = &self.extensions
+            && let Ok(mut mgr) = ext_mgr.try_lock()
+        {
+            let notified = mgr.on_event(topic, payload);
+            drop(mgr);
+            if !notified.is_empty() {
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+            }
+            return;
+        }
+        self.emit_extension_event(topic, payload);
+    }
+
+    fn call_extension_ipc_best_effort(
+        &self,
+        target: &str,
+        action: &str,
+        args: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value, LuauError> {
+        let Some(ext_mgr) = &self.extensions else {
+            return Err(LuauError::IpcTargetNotFound(target.to_owned()));
+        };
+        let resolved = self.resolve_effective_extension_id(target);
+        let mut mgr = ext_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = match mgr.on_ipc(&resolved, action, args.clone()) {
+            Err(LuauError::IpcTargetNotFound(_)) if resolved != target => {
+                mgr.on_ipc(target, action, args)
+            }
+            other => other,
+        };
+        drop(mgr);
+        if res.is_ok() {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+        res
+    }
+
+    fn dispatch_compat_extension_surface(
+        self: &Arc<Self>,
+        id: &str,
+        payload_json: &str,
+        mode: CompatSurfaceAction,
+    ) -> OmarchyCompatReply {
+        let payload = parse_compat_payload_json(payload_json);
+
+        // Route `omarchy.menu` / `runeshell.menu-dialog`: dialog payloads go to
+        // `runeshell.menu-dialog` modal, while menu routes go to the embedded Start Menu.
+        // Hiding `omarchy.menu` closes BOTH the embedded launcher and any active menu-dialog modal.
+        if id == "omarchy.menu" || id == "runeshell.menu-dialog" {
+            let dialog_id = self.resolve_effective_extension_id("runeshell.menu-dialog");
+            if mode == CompatSurfaceAction::Hide {
+                if id == "omarchy.menu" {
+                    let _ = self.hide_embedded_launcher_only();
+                }
+                let _ = self.close_active_modal(Some(&dialog_id), "ipc");
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+                return OmarchyCompatReply::ok_empty();
+            }
+
+            let is_dialog = id == "runeshell.menu-dialog" || is_menu_dialog_payload(&payload);
+            if is_dialog {
+                return match mode {
+                    CompatSurfaceAction::Summon => match self.open_modal(&dialog_id, payload, None)
+                    {
+                        Ok(_) => OmarchyCompatReply::ok("ok"),
+                        Err(_) => OmarchyCompatReply::ok_empty(),
+                    },
+                    CompatSurfaceAction::Toggle => {
+                        match self.toggle_modal(&dialog_id, payload, None) {
+                            Ok(_) => OmarchyCompatReply::ok_empty(),
+                            Err(_) => OmarchyCompatReply::ok_empty(),
+                        }
+                    }
+                    CompatSurfaceAction::Hide => unreachable!(),
+                };
+            }
+
+            let route = payload
+                .get("menu")
+                .or_else(|| payload.get("route"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("root");
+
+            return match mode {
+                CompatSurfaceAction::Summon => {
+                    if !self.show_launcher_route(route) {
+                        let _ = self.hub.toggle_launcher(route);
+                    }
+                    OmarchyCompatReply::ok("ok")
+                }
+                CompatSurfaceAction::Toggle => {
+                    if self.toggle_launcher_route(route).is_none() {
+                        let _ = self.hub.toggle_launcher(route);
+                    }
+                    OmarchyCompatReply::ok_empty()
+                }
+                CompatSurfaceAction::Hide => unreachable!(),
+            };
+        }
+
+        if id == "omarchy.bar" {
+            match mode {
+                CompatSurfaceAction::Summon => self.set_bar_hidden(false, true),
+                CompatSurfaceAction::Toggle => {
+                    let _ = self.toggle_bar_hidden();
+                }
+                CompatSurfaceAction::Hide => self.set_bar_hidden(true, true),
+            }
+            return match mode {
+                CompatSurfaceAction::Summon => OmarchyCompatReply::ok("ok"),
+                CompatSurfaceAction::Toggle | CompatSurfaceAction::Hide => {
+                    OmarchyCompatReply::ok_empty()
+                }
+            };
+        }
+
+        if id == "omarchy.settings" || id == "settings" {
+            let page = payload.get("page").and_then(serde_json::Value::as_str);
+            match mode {
+                CompatSurfaceAction::Summon | CompatSurfaceAction::Toggle => {
+                    self.open_unified_settings(page);
+                }
+                CompatSurfaceAction::Hide => {
+                    self.close_settings_window_if_open();
+                }
+            }
+            return match mode {
+                CompatSurfaceAction::Summon => OmarchyCompatReply::ok("ok"),
+                CompatSurfaceAction::Toggle | CompatSurfaceAction::Hide => {
+                    OmarchyCompatReply::ok_empty()
+                }
+            };
+        }
+
+        let target_id = self.resolve_effective_extension_id(id);
+        let (is_modal, is_panel) = if let Some(ext_mgr) = &self.extensions {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let modal = mgr.resolve_modal_id(&target_id).is_some();
+            let panel = mgr
+                .extension_manifest(&target_id)
+                .is_some_and(|m| m.has_kind(ExtensionKind::Panel));
+            (modal, panel)
+        } else {
+            (false, false)
+        };
+
+        if is_modal {
+            return match mode {
+                CompatSurfaceAction::Summon => {
+                    let _ = self.open_modal(&target_id, payload, None);
+                    OmarchyCompatReply::ok("ok")
+                }
+                CompatSurfaceAction::Toggle => {
+                    let _ = self.toggle_modal(&target_id, payload, None);
+                    OmarchyCompatReply::ok_empty()
+                }
+                CompatSurfaceAction::Hide => {
+                    let _ = self.close_active_modal(Some(&target_id), "ipc");
+                    OmarchyCompatReply::ok_empty()
+                }
+            };
+        }
+
+        if is_panel {
+            return match mode {
+                CompatSurfaceAction::Summon => {
+                    self.open_luau_popout(&target_id, None, false, None);
+                    OmarchyCompatReply::ok("ok")
+                }
+                CompatSurfaceAction::Toggle => {
+                    let _ = self.toggle_luau_popout(&target_id, None, false, None);
+                    OmarchyCompatReply::ok_empty()
+                }
+                CompatSurfaceAction::Hide => {
+                    self.close_luau_popout(Some(&target_id));
+                    OmarchyCompatReply::ok_empty()
+                }
+            };
+        }
+
+        let ipc_action = match mode {
+            CompatSurfaceAction::Summon => "summon",
+            CompatSurfaceAction::Toggle => "toggle",
+            CompatSurfaceAction::Hide => "hide",
+        };
+        let _ = self.call_extension_ipc_best_effort(&target_id, ipc_action, vec![payload]);
+        match mode {
+            CompatSurfaceAction::Summon => OmarchyCompatReply::ok("ok"),
+            CompatSurfaceAction::Toggle | CompatSurfaceAction::Hide => {
+                OmarchyCompatReply::ok_empty()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompatSurfaceAction {
+    Summon,
+    Toggle,
+    Hide,
+}
+
+fn parse_compat_payload_json(payload_json: &str) -> serde_json::Value {
+    let trimmed = payload_json.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::json!({ "raw": trimmed }))
+}
+
+fn is_menu_dialog_payload(payload: &serde_json::Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if let Some(mode) = obj.get("mode").and_then(serde_json::Value::as_str)
+        && matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "select" | "confirm" | "input" | "dialog" | "menu-dialog" | "choice" | "keybindings"
+        )
+    {
+        return true;
+    }
+    !obj.contains_key("menu")
+        && !obj.contains_key("route")
+        && (obj.contains_key("items") || obj.contains_key("prompt"))
+}
+
+fn format_compat_json_reply(val: serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    }
+}
+
+fn theme_bg_rgb(theme: &ShellTheme) -> [u8; 3] {
+    let c = theme.look.kit.c.bg_base;
+    let to_u8 = |v: f32| -> u8 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else {
+            0
+        }
+    };
+    [to_u8(c.r), to_u8(c.g), to_u8(c.b)]
+}
+
+impl OmarchyCompatBackend for Arc<ShellController> {
+    // -----------------------------------------------------------------------
+    // `shell` target
+    // -----------------------------------------------------------------------
+
+    fn shell_ping(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn shell_desktop_ready(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("true")
+    }
+
+    fn shell_reload_config(&self) -> OmarchyCompatReply {
+        self.hub.reload_config();
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn shell_rescan_plugins(&self) -> OmarchyCompatReply {
+        if let Some(ext_mgr) = &self.extensions {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = mgr.discover_and_load();
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn shell_reload_plugins(&self) -> OmarchyCompatReply {
+        if let Some(ext_mgr) = &self.extensions {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = mgr.reload_all();
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn shell_apply_theme(&self, _colors_b64: &str, _shell_b64: &str) -> OmarchyCompatReply {
+        self.hub.reload_theme();
+        let snap = self.hub.snapshot();
+        self.sync_theme_to_session_services(&snap);
+        self.sync_all_surfaces(&snap);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn shell_cycle_input(&self, _direction: &str) -> OmarchyCompatReply {
+        match self
+            .hub
+            .query_domain("fcitx5", "cycle", serde_json::Value::Null)
+        {
+            Ok(_) => OmarchyCompatReply::ok("ok"),
+            Err(_) => OmarchyCompatReply::ok("not running"),
+        }
+    }
+
+    fn shell_summon(&self, id: &str, payload_json: &str) -> OmarchyCompatReply {
+        self.dispatch_compat_extension_surface(id, payload_json, CompatSurfaceAction::Summon)
+    }
+
+    fn shell_toggle(&self, id: &str, payload_json: &str) -> OmarchyCompatReply {
+        self.dispatch_compat_extension_surface(id, payload_json, CompatSurfaceAction::Toggle)
+    }
+
+    fn shell_hide(&self, id: &str) -> OmarchyCompatReply {
+        self.dispatch_compat_extension_surface(id, "{}", CompatSurfaceAction::Hide)
+    }
+
+    fn shell_call(&self, id: &str, method: &str, arg: &str) -> OmarchyCompatReply {
+        let args = if arg.is_empty() {
+            Vec::new()
+        } else {
+            vec![arg.to_owned()]
+        };
+        let canonical = resolve_canonical_extension_id(id);
+        match self.call_extension_ipc(canonical.as_ref(), method, &args) {
+            OmarchyCompatReply::Ok(out) => OmarchyCompatReply::ok(out),
+            OmarchyCompatReply::Skip => OmarchyCompatReply::ok("unknown"),
+        }
+    }
+
+    fn shell_toggle_panel_at(&self, section: &str, index: &str) -> OmarchyCompatReply {
+        let Ok(idx) = index.trim().parse::<usize>() else {
+            return OmarchyCompatReply::ok("unknown");
+        };
+        let zone = match section.trim() {
+            "left" => BarZone::Left,
+            "centerBegin" | "center-begin" | "center_begin" => BarZone::CenterBegin,
+            "center" => BarZone::Center,
+            "centerEnd" | "center-end" | "center_end" => BarZone::CenterEnd,
+            "right" => BarZone::Right,
+            "tray" => BarZone::Tray,
+            _ => return OmarchyCompatReply::ok("unknown"),
+        };
+        let snap = self.hub.snapshot();
+        let Some(entry) = snap.config.bar.layout.zone(zone).get(idx) else {
+            return OmarchyCompatReply::ok("unknown");
+        };
+        let target_id = self.resolve_effective_extension_id(&entry.id);
+        let _ =
+            self.dispatch_compat_extension_surface(&target_id, "{}", CompatSurfaceAction::Toggle);
+        OmarchyCompatReply::ok(target_id)
+    }
+
+    fn shell_switch_background(&self, path: &str, _intro_path: &str) -> OmarchyCompatReply {
+        let _ = self.background_set(path);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn shell_selected_background(&self) -> OmarchyCompatReply {
+        let path = self
+            .hub
+            .background()
+            .selected_background()
+            .or_else(|| self.hub.theme_catalog().current_background())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        OmarchyCompatReply::ok(path)
+    }
+
+    fn shell_list_plugins(&self) -> OmarchyCompatReply {
+        let cfg = self.hub.snapshot().config;
+        let items: Vec<serde_json::Value> = if let Some(ext_mgr) = &self.extensions {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.list_extensions()
+                .into_iter()
+                .map(|summary| {
+                    serde_json::json!({
+                        "id": summary.id,
+                        "name": summary.manifest.name,
+                        "version": summary.manifest.version,
+                        "enabled": !cfg.is_plugin_disabled(&summary.id),
+                        "kinds": summary.manifest.kinds,
+                        "source": summary.source,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        OmarchyCompatReply::ok(serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    fn shell_set_plugin_enabled(&self, id: &str, enabled: bool) -> OmarchyCompatReply {
+        let target_id = self.resolve_effective_extension_id(id);
+        if let Err(err) = self.hub.update_shell_config(|cfg| {
+            let before = cfg.disabled_plugins.clone();
+            cfg.set_plugin_disabled(&target_id, !enabled);
+            if id != target_id {
+                cfg.set_plugin_disabled(id, !enabled);
+            }
+            if enabled {
+                let canonical = resolve_canonical_extension_id(&target_id);
+                cfg.set_plugin_disabled(canonical.as_ref(), false);
+                if let Some(legacy) = legacy_extension_alias(canonical.as_ref()) {
+                    cfg.set_plugin_disabled(legacy, false);
+                }
+            }
+            cfg.disabled_plugins != before
+        }) {
+            tracing::warn!(plugin = %target_id, error = %err, "failed to persist plugin enabled state");
+            return OmarchyCompatReply::ok("failed");
+        }
+        if let Some(ext_mgr) = &self.extensions {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = mgr.set_enabled(&target_id, enabled);
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn shell_toggle_bar_transparency(&self) -> OmarchyCompatReply {
+        let next_bg = match self.hub.snapshot().config.bar.background {
+            BarBackground::Glassy => BarBackground::Opaque,
+            BarBackground::Opaque | BarBackground::None => BarBackground::Glassy,
+        };
+        if let Err(err) = self.hub.update_shell_config(|cfg| {
+            if cfg.bar.background == next_bg {
+                false
+            } else {
+                cfg.bar.background = next_bg;
+                true
+            }
+        }) {
+            tracing::warn!(error = %err, "failed to persist bar transparency");
+            return OmarchyCompatReply::ok("failed");
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        let next = match next_bg {
+            BarBackground::Opaque => "opaque",
+            BarBackground::Glassy | BarBackground::None => "glassy",
+        };
+        OmarchyCompatReply::ok(next)
+    }
+
+    fn shell_list_shell_config(&self) -> OmarchyCompatReply {
+        let json = self
+            .hub
+            .snapshot()
+            .config
+            .to_json_string_pretty()
+            .unwrap_or_else(|_| "{}".to_owned());
+        OmarchyCompatReply::ok(json)
+    }
+
+    fn shell_debug_bar_geometry(&self) -> OmarchyCompatReply {
+        let outputs: Vec<OutputInfo> = self.outputs().into_values().collect();
+        OmarchyCompatReply::ok(serde_json::to_string(&outputs).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    // -----------------------------------------------------------------------
+    // `lock` target
+    // -----------------------------------------------------------------------
+
+    fn lock_lock(&self) -> OmarchyCompatReply {
+        let reply = self.session_locker.lock();
+        if matches!(
+            reply,
+            crate::session_lock::LockRequestReply::Started
+                | crate::session_lock::LockRequestReply::AlreadyLocked
+        ) {
+            let _ = self.hub.set_idle_monitor_locked(true);
+        }
+        OmarchyCompatReply::ok(reply.as_ipc_str())
+    }
+
+    fn lock_status(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(self.session_locker.status_json())
+    }
+
+    fn lock_is_locked(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(self.session_locker.is_locked_reply())
+    }
+
+    fn lock_wake(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(self.session_locker.wake())
+    }
+
+    // -----------------------------------------------------------------------
+    // `idle` target
+    // -----------------------------------------------------------------------
+
+    fn idle_status(&self) -> OmarchyCompatReply {
+        let json = self
+            .hub
+            .idle_monitor_status()
+            .to_json()
+            .unwrap_or_else(|_| r#"{"enabled":true,"stayAwake":false}"#.to_owned());
+        OmarchyCompatReply::ok(json)
+    }
+
+    fn idle_enable(&self) -> OmarchyCompatReply {
+        let st = self.hub.set_idle_monitor_enabled(true);
+        OmarchyCompatReply::ok(if st.enabled { "enabled" } else { "disabled" })
+    }
+
+    fn idle_disable(&self) -> OmarchyCompatReply {
+        let _ = self.hub.set_idle_monitor_enabled(false);
+        OmarchyCompatReply::ok("disabled")
+    }
+
+    fn idle_toggle(&self) -> OmarchyCompatReply {
+        let st = self.hub.toggle_idle_monitor_enabled();
+        OmarchyCompatReply::ok(if st.enabled { "enabled" } else { "disabled" })
+    }
+
+    fn idle_debug(&self) -> OmarchyCompatReply {
+        self.idle_status()
+    }
+
+    // -----------------------------------------------------------------------
+    // `background` target
+    // -----------------------------------------------------------------------
+
+    fn background_set(&self, path: &str) -> OmarchyCompatReply {
+        let state = self.hub.background().set(path);
+        self.sync_background_layer(&state);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn background_set_instant(&self, path: &str) -> OmarchyCompatReply {
+        let state = self.hub.background().set_instant(path);
+        self.sync_background_layer(&state);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn background_refresh(&self) -> OmarchyCompatReply {
+        let state = self.hub.background().refresh();
+        self.sync_background_layer(&state);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn background_set_suspended(&self, suspended: bool) -> OmarchyCompatReply {
+        let state = self.hub.background().set_suspended(suspended);
+        self.sync_background_layer(&state);
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn background_transition(&self, _from_path: &str, path: &str) -> OmarchyCompatReply {
+        self.background_set(path)
+    }
+
+    fn background_theme_transition(
+        &self,
+        request: &BackgroundThemeTransitionRequest<'_>,
+    ) -> OmarchyCompatReply {
+        self.hub.reload_theme();
+        let snap = self.hub.snapshot();
+        self.sync_theme_to_session_services(&snap);
+        let target = if !request.final_path.trim().is_empty() {
+            request.final_path
+        } else {
+            request.path
+        };
+        if !target.trim().is_empty() {
+            let _ = self.background_set(target);
+        }
+        OmarchyCompatReply::ok_empty()
+    }
+
+    // -----------------------------------------------------------------------
+    // `media` target
+    // -----------------------------------------------------------------------
+
+    fn media_play_pause(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "play_pause", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_next(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "next", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_previous(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "previous", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_play(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "play", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_pause(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "pause", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_status(&self) -> OmarchyCompatReply {
+        let json =
+            serde_json::to_string(&self.hub.media().snapshot()).unwrap_or_else(|_| "{}".to_owned());
+        OmarchyCompatReply::ok(json)
+    }
+
+    fn media_source_switch(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "source_next", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_source_switch_previous(&self) -> OmarchyCompatReply {
+        let _ = self
+            .hub
+            .query_domain("mpris", "source_previous", serde_json::Value::Null);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn media_source_next(&self) -> OmarchyCompatReply {
+        self.media_source_switch()
+    }
+
+    fn media_source_previous(&self) -> OmarchyCompatReply {
+        self.media_source_switch_previous()
+    }
+
+    fn media_ping(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("ok")
+    }
+
+    // -----------------------------------------------------------------------
+    // `notifications` target
+    // -----------------------------------------------------------------------
+
+    fn notifications_ping(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_is_dnd(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(if self.hub.snapshot().hokum.dnd {
+            "on"
+        } else {
+            "off"
+        })
+    }
+
+    fn notifications_toggle_dnd(&self) -> OmarchyCompatReply {
+        let dnd = self
+            .hub
+            .toggle_dnd()
+            .unwrap_or_else(|_| self.hub.snapshot().hokum.dnd);
+        OmarchyCompatReply::ok(if dnd { "on" } else { "off" })
+    }
+
+    fn notifications_set_dnd(&self, enabled: bool) -> OmarchyCompatReply {
+        let dnd = self
+            .hub
+            .query_domain("hokum", "set_dnd", serde_json::Value::Bool(enabled))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(enabled);
+        OmarchyCompatReply::ok(if dnd { "on" } else { "off" })
+    }
+
+    fn notifications_dismiss(&self, _summary: &str) -> OmarchyCompatReply {
+        let _ = self.hub.dismiss_notification(false);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_dismiss_one(&self) -> OmarchyCompatReply {
+        let _ = self.hub.dismiss_notification(false);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_dismiss_all(&self) -> OmarchyCompatReply {
+        let _ = self.hub.dismiss_notification(true);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_act(&self) -> OmarchyCompatReply {
+        let _ = self.hub.invoke_notification();
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_invoke_last(&self) -> OmarchyCompatReply {
+        let _ = self.hub.invoke_notification();
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_show_history(&self) -> OmarchyCompatReply {
+        let _ = self.hub.open_hokum(HokumSection::Notifications);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_probe(&self) -> OmarchyCompatReply {
+        let dnd = self.hub.snapshot().hokum.dnd;
+        OmarchyCompatReply::ok(serde_json::json!({ "toasts": 0, "doNotDisturb": dnd }).to_string())
+    }
+
+    // -----------------------------------------------------------------------
+    // `nightlight` target
+    // -----------------------------------------------------------------------
+
+    fn nightlight_refresh(&self) -> OmarchyCompatReply {
+        let enabled = self.nightlight_enabled.load(Ordering::Acquire);
+        self.emit_extension_event_sync_or_queue(
+            "nightlight.changed",
+            serde_json::json!({
+                "enabled": enabled,
+                "temperature": if enabled { 4000 } else { 6500 },
+            }),
+        );
+        let _ = self.call_extension_ipc_best_effort("omarchy.indicators", "refresh", Vec::new());
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn nightlight_toggle(&self) -> OmarchyCompatReply {
+        let next = !self.nightlight_enabled.load(Ordering::Acquire);
+        if next {
+            self.nightlight_enable()
+        } else {
+            self.nightlight_disable()
+        }
+    }
+
+    fn nightlight_enable(&self) -> OmarchyCompatReply {
+        self.nightlight_enabled.store(true, Ordering::Release);
+        if !self.hub.is_offline() {
+            self.hub.spawn_blocking(|| {
+                if let Ok(mut child) = std::process::Command::new("hyprsunset")
+                    .args(["-t", "4000"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            });
+        }
+        let _ = self.nightlight_refresh();
+        OmarchyCompatReply::ok("enabled")
+    }
+
+    fn nightlight_disable(&self) -> OmarchyCompatReply {
+        self.nightlight_enabled.store(false, Ordering::Release);
+        if !self.hub.is_offline() {
+            self.hub.spawn_blocking(|| {
+                let _ = std::process::Command::new("pkill")
+                    .args(["-x", "hyprsunset"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        }
+        let _ = self.nightlight_refresh();
+        OmarchyCompatReply::ok("disabled")
+    }
+
+    fn nightlight_status(&self) -> OmarchyCompatReply {
+        let enabled = self.nightlight_enabled.load(Ordering::Acquire);
+        OmarchyCompatReply::ok(
+            serde_json::json!({
+                "enabled": enabled,
+                "temperature": if enabled { 4000 } else { 6500 },
+            })
+            .to_string(),
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // `battery` target
+    // -----------------------------------------------------------------------
+
+    fn battery_refresh_power_profile(&self) -> OmarchyCompatReply {
+        let power = self.hub.power().snapshot();
+        if let Ok(val) = serde_json::to_value(&power.power_profiles) {
+            self.emit_extension_event_sync_or_queue("power_profiles.changed", val);
+        }
+        let _ = self.call_extension_ipc_best_effort("omarchy.power", "refresh", Vec::new());
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn battery_refresh_charge_limit(&self) -> OmarchyCompatReply {
+        let power = self.hub.power().snapshot();
+        if let Ok(val) = serde_json::to_value(&power) {
+            self.emit_extension_event_sync_or_queue("upower.changed", val);
+        }
+        let _ = self.call_extension_ipc_best_effort("omarchy.power", "refresh", Vec::new());
+        OmarchyCompatReply::ok_empty()
+    }
+
+    fn battery_screen(&self, _screen_on: bool) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok_empty()
+    }
+
+    // -----------------------------------------------------------------------
+    // `osd` target
+    // -----------------------------------------------------------------------
+
+    fn osd_show(&self, payload_json: &str) -> OmarchyCompatReply {
+        let payload = parse_compat_payload_json(payload_json);
+        self.osd_open.store(true, Ordering::Release);
+        self.emit_extension_event_sync_or_queue("osd.show", payload.clone());
+        let osd_id = self.resolve_effective_extension_id("runeshell.osd");
+        let _ = self.call_extension_ipc_best_effort(&osd_id, "show", vec![payload]);
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn osd_close(&self) -> OmarchyCompatReply {
+        self.osd_open.store(false, Ordering::Release);
+        self.emit_extension_event_sync_or_queue("osd.close", serde_json::json!({}));
+        let osd_id = self.resolve_effective_extension_id("runeshell.osd");
+        let _ = self.call_extension_ipc_best_effort(&osd_id, "close", Vec::new());
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn osd_state(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(if self.osd_open.load(Ordering::Acquire) {
+            "open"
+        } else {
+            "closed"
+        })
+    }
+
+    fn osd_ping(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("ok")
+    }
+
+    // -----------------------------------------------------------------------
+    // Extension / plugin target forwarding
+    // -----------------------------------------------------------------------
+
+    fn call_extension_ipc(
+        &self,
+        target: &str,
+        method: &str,
+        args: &[String],
+    ) -> OmarchyCompatReply {
+        let resolved = self.resolve_effective_extension_id(target);
+
+        // Special route: `omarchy.polkit unlockDrive <device> [label]`
+        if (resolved == "runeshell.polkit" || resolved == "omarchy.polkit")
+            && (method == "unlockDrive" || method == "unlock_drive")
+        {
+            let Some(device) = args.first().map(String::as_str).filter(|s| !s.is_empty()) else {
+                return OmarchyCompatReply::Skip;
+            };
+            let label = args
+                .get(1)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(device);
+            return match self.hub.polkit().unlock_drive(device, label) {
+                Ok(cookie) => {
+                    let modal_args = serde_json::json!({
+                        "mode": "drive_unlock",
+                        "device": device,
+                        "label": label,
+                        "cookie": cookie,
+                    });
+                    let _ = self.open_modal(&resolved, modal_args, None);
+                    OmarchyCompatReply::ok("ok")
+                }
+                Err(err) => OmarchyCompatReply::ok(format!("error: {err}")),
+            };
+        }
+
+        if resolved == "omarchy.bar" {
+            return match self.dispatch_target("omarchy.bar", method, args) {
+                Response::Ok { message, data } => {
+                    if let Some(d) = data {
+                        OmarchyCompatReply::ok(format_compat_json_reply(d))
+                    } else {
+                        OmarchyCompatReply::ok(message.unwrap_or_default())
+                    }
+                }
+                Response::Err { .. } => OmarchyCompatReply::Skip,
+            };
+        }
+
+        let json_args: Vec<serde_json::Value> = args
+            .iter()
+            .map(|a| serde_json::Value::String(a.clone()))
+            .collect();
+        match self.call_extension_ipc_best_effort(&resolved, method, json_args) {
+            Ok(val) => OmarchyCompatReply::ok(format_compat_json_reply(val)),
+            Err(LuauError::IpcTargetNotFound(_)) => OmarchyCompatReply::Skip,
+            Err(err) => OmarchyCompatReply::ok(format!("error: {err}")),
+        }
+    }
 }
 
 fn align_tooltip_anchor_to_bar(
@@ -3507,7 +4641,16 @@ impl ShellHost {
             luau_bridge: self.luau_bridge.clone(),
             hot_reload: Mutex::new(None),
             service_events: Mutex::new(None),
+            background_layer: Mutex::new(None),
+            last_synced_bg: Mutex::new(None),
+            session_locker: NativeSessionLocker::new(),
+            omarchy_compat_server: Mutex::new(None),
+            osd_open: AtomicBool::new(false),
+            nightlight_enabled: AtomicBool::new(false),
         });
+        controller.attach_lock_state_sync();
+        controller.sync_theme_to_session_services(&initial_snap);
+        controller.sync_background_layer(&initial_snap.background);
 
         if let Some(bridge) = &self.luau_bridge {
             bridge.attach_controller(Arc::downgrade(&controller));
@@ -3810,7 +4953,105 @@ impl ShellHost {
                     ctrl.sync_launcher_from_snapshot(snapshot);
                 });
         }
+        // Keep NativeSessionLocker and Layer 0 BackgroundLayerManager synced with theme/wallpaper
+        // on separate slice subscriptions so Theme/Geometry updates never re-decode wallpaper.
+        {
+            let ctrl = Arc::clone(&controller);
+            self.hub.subscribe_slices(
+                &[ServiceSlice::Theme, ServiceSlice::Geometry],
+                move |snapshot| {
+                    ctrl.sync_theme_to_session_services(snapshot);
+                },
+            );
+        }
+        {
+            let ctrl = Arc::clone(&controller);
+            self.hub
+                .subscribe_slices(&[ServiceSlice::Background], move |snapshot| {
+                    ctrl.sync_background_layer(&snapshot.background);
+                });
+        }
         self.hub.start();
+
+        // Coexistence / cutover gate: attempt to bind the `/usr/bin/omarchy-shell` compatibility
+        // Unix socket. While Quickshell is still running it holds this socket and bind returns
+        // `AlreadyInUse` — in that case defer Layer 0 background, compat socket, idle monitor,
+        // clipboard watchers, and polkit agent cleanly until cutover.
+        if !self.hub.is_offline() {
+            let compat_sock = env::var_os("RUNESHELL_OMARCHY_COMPAT_SOCK")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(default_omarchy_compat_socket_path);
+            if let Some(compat_path) = compat_sock {
+                let router = OmarchyCompatRouter::new(Arc::clone(&controller));
+                match OmarchyCompatServer::bind(&compat_path, router.into_handler()) {
+                    Ok(server) => {
+                        tracing::info!(
+                            compat_socket = %compat_path.display(),
+                            "acquired omarchy-shell compatibility socket; starting session-owned services"
+                        );
+                        *controller
+                            .omarchy_compat_server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
+
+                        if env::var("RUNESHELL_ENABLE_LAYER0_BG").ok().as_deref() != Some("0") {
+                            let bg_snap = self.hub.snapshot();
+                            let initial_path = bg_snap
+                                .background
+                                .active_still_path()
+                                .map(Path::to_path_buf);
+                            let layer = BackgroundLayerManager::start_with_fallback(theme_bg_rgb(
+                                &bg_snap.theme,
+                            ));
+                            layer.set_reduce_motion(!bg_snap.geometry.animations_enabled);
+                            layer.set_suspended(bg_snap.background.suspended);
+                            layer.set_image(initial_path.clone(), true);
+                            *controller
+                                .last_synced_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                                initial_path,
+                                bg_snap.background.suspended,
+                                bg_snap.background.generation,
+                            ));
+                            *controller
+                                .background_layer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(layer);
+                        }
+
+                        controller.attach_polkit_auto_modal();
+
+                        let ctrl_lock = Arc::downgrade(&controller);
+                        let hub_idle = self.hub.clone();
+                        let idle_callbacks = IdleMonitorCallbacks::default()
+                            .with_lock(move || {
+                                if let Some(ctrl) = ctrl_lock.upgrade() {
+                                    let _ = ctrl.session_locker.lock();
+                                }
+                            })
+                            .with_status_change(move |_| {
+                                hub_idle.notify_idle_changed();
+                            });
+                        self.hub.start_session_services(idle_callbacks);
+                    }
+                    Err(OmarchyCompatError::AlreadyInUse { path }) => {
+                        tracing::info!(
+                            compat_socket = %path.display(),
+                            "Quickshell owns omarchy-shell socket; deferring Layer 0 background, compat socket, idle monitor, clipboard watchers, and polkit agent until cutover"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            compat_socket = %compat_path.display(),
+                            error = %err,
+                            "failed to bind omarchy-shell compatibility socket; deferring session-owned services"
+                        );
+                    }
+                }
+            }
+        }
 
         spawn_ipc_server(listener, Arc::clone(&controller));
 
@@ -3868,6 +5109,7 @@ impl ShellHost {
         if let Some(mgr) = mgr {
             mgr.shutdown();
         }
+        controller.shutdown_session_services();
         self.hub.stop();
         sd_notify_stopping();
         let _ = fs::remove_file(&socket_path);
@@ -4057,7 +5299,25 @@ impl ShellController {
             luau_bridge: None,
             hot_reload: Mutex::new(None),
             service_events: Mutex::new(None),
+            background_layer: Mutex::new(Some(BackgroundLayerManager::noop())),
+            last_synced_bg: Mutex::new(None),
+            session_locker: NativeSessionLocker::with_authenticator(
+                Arc::new(runeshell_services::MockPamAuthenticator::accepting(
+                    "test-password",
+                )),
+                crate::session_lock::LockRuntimeConfig {
+                    palette: crate::session_lock::LockThemePalette::from_shell_theme(
+                        &initial_snap.theme,
+                    ),
+                    wallpaper_path: None,
+                    username: "testuser".to_owned(),
+                },
+            ),
+            omarchy_compat_server: Mutex::new(None),
+            osd_open: AtomicBool::new(false),
+            nightlight_enabled: AtomicBool::new(false),
         });
+        controller.attach_lock_state_sync();
 
         let dispatcher = {
             let ctrl = Arc::clone(&controller);

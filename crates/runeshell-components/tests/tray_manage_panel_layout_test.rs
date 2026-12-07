@@ -111,6 +111,10 @@ fn make_surface_ctx(border_width: u32) -> SurfaceContext {
         pipewire: Default::default(),
         idle: Default::default(),
         fcitx5: Default::default(),
+        bluetooth: Default::default(),
+        clipboard: Default::default(),
+        polkit: Default::default(),
+        background: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     };

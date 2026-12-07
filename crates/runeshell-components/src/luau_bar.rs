@@ -14,8 +14,8 @@ use rune::{Cx, El, ImageCache, KeyPolicy, OverlayInput, OverlayLevel, col, row};
 use runeshell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, DisplayCutouts, LogicalRect,
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets,
-    translate_bar_rect_to_monitor_with_bleed,
+    SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets, is_plugin_disabled_aliased,
+    resolve_canonical_extension_id, translate_bar_rect_to_monitor_with_bleed,
 };
 use runeshell_luau::{ExtensionManager, MonitorCtx, NodeProps, ViewNode};
 use runeshell_services::{
@@ -300,13 +300,17 @@ impl LuauStatusBar {
             let entries: &[WidgetEntry] = config.bar.layout.zone(zone);
             let mut out = Vec::new();
             for entry in entries {
-                if config.is_plugin_disabled(&entry.id) {
+                if is_plugin_disabled_aliased(config, &entry.id) {
+                    continue;
+                }
+                let effective_id = resolve_bar_extension_id(&mgr, &entry.id);
+                if effective_id != entry.id && is_plugin_disabled_aliased(config, &effective_id) {
                     continue;
                 }
                 let mon_ctx =
-                    self.build_monitor_ctx(ctx, &entry.id, edge, metrics, effective_thickness);
-                if let Some(node) = mgr.render_bar(&entry.id, &mon_ctx) {
-                    out.push((entry.id.clone(), node));
+                    self.build_monitor_ctx(ctx, &effective_id, edge, metrics, effective_thickness);
+                if let Some(node) = mgr.render_bar(&effective_id, &mon_ctx) {
+                    out.push((effective_id, node));
                 }
             }
             out
@@ -962,6 +966,20 @@ fn view_node_props(node: &ViewNode) -> &NodeProps {
     }
 }
 
+/// Resolves a bar layout entry ID to a loaded extension ID, transparently aliasing legacy
+/// `omarchy.*` entries (e.g. `omarchy.agents`, `omarchy.audio`, `omarchy.bluetooth`) to their
+/// canonical `runeshell.*` extensions when the legacy ID is not loaded and the canonical ID is.
+fn resolve_bar_extension_id(mgr: &ExtensionManager, raw_id: &str) -> String {
+    if mgr.extension_manifest(raw_id).is_some() {
+        return raw_id.to_owned();
+    }
+    let canonical = resolve_canonical_extension_id(raw_id);
+    if canonical.as_ref() != raw_id && mgr.extension_manifest(canonical.as_ref()).is_some() {
+        return canonical.into_owned();
+    }
+    raw_id.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
@@ -1237,5 +1255,142 @@ mod tests {
                 .map(|r| r.text.as_str()),
             Some("Workspace 1 (dwindle)")
         );
+    }
+
+    #[test]
+    fn luau_status_bar_aliases_legacy_omarchy_layout_ids_to_runeshell_extensions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_dir = tmp.path().join("runeshell.audio");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "runeshell.audio"
+name = "Audio"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["ui"]
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _ctx) return ui.text("audio-ok") end
+return M
+"#,
+        )
+        .expect("init.luau");
+
+        let mut mgr = ExtensionManager::with_dirs(
+            Arc::new(runeshell_luau::NoopHostBridge),
+            Some(tmp.path().to_path_buf()),
+            None,
+        );
+        assert!(mgr.discover_and_load().is_empty());
+
+        let extensions = Arc::new(Mutex::new(mgr));
+        let bar = LuauStatusBar::new(extensions, Arc::new(NoopActionSink));
+
+        let shell_json = tmp.path().join("shell.json");
+        let shell_toml = tmp.path().join("shell.toml");
+        let theme_dir = tmp.path().join("theme");
+        std::fs::write(
+            &shell_json,
+            r#"{
+              "bar": {
+                "layout": {
+                  "right": [
+                    { "id": "omarchy.audio" }
+                  ]
+                }
+              }
+            }"#,
+        )
+        .expect("write shell.json");
+        std::fs::write(&shell_toml, "").expect("write shell.toml");
+        std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+        let hub = ServiceHub::with_explicit_paths(
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            false,
+            shell_json,
+            shell_toml,
+            theme_dir,
+        );
+        let ctx = SurfaceContext {
+            surface_id: LUAU_STATUS_BAR_ID,
+            snapshot: hub.snapshot(),
+            prefs: ShellPrefs::default(),
+            visible_surfaces: BTreeSet::new(),
+            preview_mode: true,
+            socket_label: "test.sock".to_owned(),
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_global_id: Some(1),
+            monitor_size: (1920.0, 1080.0),
+            floating_margins: (10.0, 8.0),
+            bar_hidden: false,
+            under_fullscreen: false,
+            active_popout_owner: None,
+            elapsed_secs: 0.0,
+        };
+
+        let zones = bar.collect_zone_nodes(&ctx);
+        assert_eq!(zones.right.len(), 1);
+        assert_eq!(zones.right[0].0, "runeshell.audio");
+
+        // Alias-aware `disabledPlugins`: disabling `runeshell.audio` suppresses a layout entry
+        // placed as `omarchy.audio`, and disabling `omarchy.audio` suppresses a layout entry
+        // placed as `runeshell.audio`.
+        let mut ctx_disabled_canonical = ctx.clone();
+        ctx_disabled_canonical
+            .snapshot
+            .config
+            .set_plugin_disabled("runeshell.audio", true);
+        assert!(
+            bar.collect_zone_nodes(&ctx_disabled_canonical)
+                .right
+                .is_empty()
+        );
+
+        let mut ctx_disabled_legacy = ctx.clone();
+        ctx_disabled_legacy.snapshot.config.bar.layout.right =
+            vec![WidgetEntry::new("runeshell.audio")];
+        ctx_disabled_legacy
+            .snapshot
+            .config
+            .set_plugin_disabled("omarchy.audio", true);
+        assert!(
+            bar.collect_zone_nodes(&ctx_disabled_legacy)
+                .right
+                .is_empty()
+        );
+
+        // Alias-aware `LuauPanelSurface::resolve_active_target`: when `omarchy.audio` is placed in
+        // `bar.layout.right` and active_popout_owner is `runeshell.audio`, fallback rect aligns to
+        // the right side of the 1920px monitor (x > 1000) rather than center!
+        let panel = crate::LuauPanelSurface::new(
+            Arc::new(Mutex::new(ExtensionManager::new(Arc::new(
+                runeshell_luau::NoopHostBridge,
+            )))),
+            Arc::new(NoopActionSink),
+            Arc::new(Mutex::new(runeshell_core::PopupCoordinator::new())),
+        );
+        let mut panel_ctx = ctx.clone();
+        panel_ctx.active_popout_owner = Some("runeshell.audio".to_owned());
+        let (_owner, rect, _max_h, _active) = panel
+            .resolve_active_target(&panel_ctx)
+            .expect("resolved aliased panel target");
+        assert!(
+            rect.x > 1000.0,
+            "aliased panel target must align to right section, got x={}",
+            rect.x
+        );
+
+        hub.stop();
     }
 }

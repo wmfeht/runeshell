@@ -757,6 +757,11 @@ impl PolkitAgent {
         Ok(())
     }
 
+    /// Immediately cancels all active and queued authentication prompts without performing D-Bus I/O.
+    pub fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+
     /// Unregisters the Polkit authentication agent cleanly from `org.freedesktop.PolicyKit1.Authority`.
     pub async fn unregister(&self) {
         self.inner.cancel_all();
