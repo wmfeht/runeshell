@@ -76,6 +76,30 @@ export type TransitionSpec = {
 	enter_in_instant: boolean?,
 }
 
+export type LoopOpacitySpec = {
+	period: number,
+	low: number?,
+	high: number?,
+	fps: number?,
+}
+
+export type LoopRotateSpec = {
+	period: number,
+	fps: number?,
+}
+
+export type EffectSequencePreset = "shake" | "jitter" | "pop-up" | "none"
+
+export type EffectSequenceSpec =
+	EffectSequencePreset
+	| {
+		preset: EffectSequencePreset,
+		amplitude: number?,
+		-- Monotonic counter that replays one-shot sequences in-place on the same keyed node
+		-- without changing any ancestor key.
+		trigger: number?,
+	}
+
 export type BoxShadowSpec = {
 	x: number?,
 	y: number?,
@@ -143,6 +167,11 @@ export type NodeStyleBase = {
 	matched_id: string?,
 	matched_in_place: boolean?,
 	enter_delay: number?,
+	-- Note: `loop_opacity`, `loop_rotate`, and `effect_sequence` share a single native Rune
+	-- animation slot per node and are mutually exclusive on the same element.
+	loop_opacity: LoopOpacitySpec?,
+	loop_rotate: LoopRotateSpec?,
+	effect_sequence: EffectSequenceSpec?,
 	clip_fade: ClipFade?,
 	backdrop_blur: number?,
 	gradient: LinearGradientSpec?,
@@ -811,7 +840,6 @@ export type ShellUiModule = {
 	close_modal: (modal_id: string?, reason: string?) -> JsonValue,
 	set_overlay: (visible: boolean, monitor: string?) -> JsonValue,
 	set_input_mode: (mode: OverlayInputMode) -> JsonValue,
-	request_redraw: () -> JsonValue,
 	show_tooltip: (text: string) -> JsonValue,
 	hide_tooltip: () -> JsonValue,
 	open_settings: (page: string?) -> JsonValue,
@@ -845,6 +873,10 @@ export type ShellIpcModule = {
 	call: (target: string, action: string, args: { JsonValue }?) -> JsonValue,
 }
 
+-- Policy bounds: after_ms >= 50 ms, every_ms >= 1000 ms, wall_clock >= 1000 ms,
+-- and all durations <= 7 days (604,800,000 ms); out-of-range values are clamped with
+-- a host warning. Up to 8 simultaneous active timers per extension; all timers owned
+-- by an extension are automatically cancelled on disable, reload, or destroy.
 export type ShellTimerModule = {
 	after_ms: (delay_ms: number, topic: string, cb: TopicCallback?) -> string,
 	every_ms: (interval_ms: number, topic: string, cb: TopicCallback?) -> string,

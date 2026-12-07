@@ -54,7 +54,7 @@ M.MAX_DEVICES = 256
 
 M.POLL_INTERVAL_MS = 2000
 M.POLL_WRITE_HOLDOFF_S = 1.0
-M.COLOR_FLUSH_MS = 40
+M.COLOR_FLUSH_MS = 50
 
 local COLOR_MODE_NAMES: { [number]: string } = {
 	[0] = "none",

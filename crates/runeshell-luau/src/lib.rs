@@ -15,7 +15,8 @@ pub mod watcher;
 pub use api::ExtensionBindings;
 pub use error::{HostError, HostResult, LuauError};
 pub use host_bridge::{
-    HostBridge, HttpRequest, HttpResponse, NoopHostBridge, OverlayInputMode, ProcessRunOutput,
+    HostBridge, HttpRequest, HttpResponse, MAX_TIMER_MS, MAX_TIMERS_PER_EXT, MIN_AFTER_MS,
+    MIN_EVERY_MS, MIN_WALL_CLOCK_MS, NoopHostBridge, OverlayInputMode, ProcessRunOutput,
     ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 pub use manifest::{
@@ -28,8 +29,9 @@ pub use runtime::{
 };
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
-    CanvasPoint, ChoiceOption, EdgeInsets, FontWeight, IconSource, ImageAnchor, ImageFit, Justify,
-    LinearGradientSpec, LinearGradientStop, NodeProps, NodeStyle, ScrollAxis, SliderTick,
-    SpringSpec, SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode, register_ui_module,
+    CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec, FontWeight,
+    IconSource, ImageAnchor, ImageFit, Justify, LinearGradientSpec, LinearGradientStop,
+    LoopOpacitySpec, LoopRotateSpec, NodeProps, NodeStyle, ScrollAxis, SliderTick, SpringSpec,
+    SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode, register_ui_module,
 };
 pub use watcher::{ExtensionWatcher, ReloadEvent};

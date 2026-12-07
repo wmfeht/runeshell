@@ -1578,21 +1578,46 @@ fn key_visualizer_stack_filtering_modifier_only_and_stale_release() {
     let overlay = mgr
         .render_overlay(&id, &OverlayCtx::default())
         .expect("overlay should render");
-    let row1 = find_node_by_key(&overlay, "kv-row:1").expect("row 1 (oldest)");
-    let row2 = find_node_by_key(&overlay, "kv-row:2").expect("row 2 (newest)");
-    assert!(
-        find_node_by_key(&overlay, "kv-row:3").is_none(),
+    let ViewNode::Col {
+        children: card_rows,
+        ..
+    } = find_node_by_key(&overlay, "kv-card").expect("kv-card")
+    else {
+        panic!("expected Col for kv-card");
+    };
+    assert_eq!(
+        card_rows.len(),
+        2,
         "modifier-only Alt and partial chords must not occupy history rows"
     );
 
-    // Check opacity fade: older row pos=1 -> 1 - 0.22 = 0.78; newest row pos=0 -> 1.0
-    match (row1, row2) {
+    // Check monotonic stable entry IDs & opacity fade: older row pos=1 -> 0.78; newest pos=0 -> 1.0
+    let (row1_key, row2_key) = match (&card_rows[0], &card_rows[1]) {
         (ViewNode::Row { props: p1, .. }, ViewNode::Row { props: p2, .. }) => {
             assert!((p1.style.opacity.unwrap_or(0.0) - 0.78).abs() < 0.01);
             assert!((p2.style.opacity.unwrap_or(0.0) - 1.0).abs() < 0.01);
+            (
+                p1.events.key.clone().expect("row 1 key"),
+                p2.events.key.clone().expect("row 2 key"),
+            )
         }
         other => panic!("expected rows, got {other:?}"),
-    }
+    };
+    assert!(row1_key.starts_with("kv-row:") && row2_key.starts_with("kv-row:"));
+    assert_ne!(
+        row1_key, row2_key,
+        "distinct rows must have unique stable keys"
+    );
+
+    // Stale timer_id on kv.history_tick must be ignored!
+    mgr.on_event(
+        "kv.history_tick",
+        json!({ "timer_id": "stale-timer-id", "now_ms": 99_999, "now_sec": t + 99 }),
+    );
+    assert!(
+        mgr.render_overlay(&id, &OverlayCtx::default()).is_some(),
+        "stale kv.history_tick timer_id must be ignored"
+    );
 
     // 4. Stale-chord release (>1500ms) followed by linger expiration clears overlay
     mgr.on_event(
@@ -1609,7 +1634,8 @@ fn key_visualizer_stack_filtering_modifier_only_and_stale_release() {
         "stale chord should release and vanish after lingerMs"
     );
 
-    // 4b. Top-half adaptive downward stacking: newest at kv-row:1 (opacity 1.0), older at kv-row:2 (0.78)
+    // 4b. Top-half adaptive downward stacking: newest first (opacity 1.0), older second (0.78),
+    //     and entry keys stay pinned to their monotonic entry ID across insertions!
     mgr.on_action(&id, "set_position", json!({ "value": "top-center" }))
         .expect("top-center");
     let t_top = t + 6;
@@ -1617,20 +1643,38 @@ fn key_visualizer_stack_filtering_modifier_only_and_stale_release() {
     mgr.on_event("kv.state", json!({ "now_ms": 6000, "now_sec": t_top }));
     host.set_file(state_path, &format!(r#"{{"keys":[],"t":{t_top}}}"#));
     mgr.on_event("kv.state", json!({ "now_ms": 6050, "now_sec": t_top }));
+    let ov_a = mgr
+        .render_overlay(&id, &OverlayCtx::default())
+        .expect("top overlay with a");
+    let key_a = match find_node_by_key(&ov_a, "kv-card").expect("kv-card") {
+        ViewNode::Col { children, .. } => match &children[0] {
+            ViewNode::Row { props, .. } => props.events.key.clone().expect("row a key"),
+            other => panic!("expected Row, got {other:?}"),
+        },
+        other => panic!("expected Col, got {other:?}"),
+    };
     host.set_file(state_path, &format!(r#"{{"keys":["b"],"t":{t_top}}}"#));
     mgr.on_event("kv.state", json!({ "now_ms": 6100, "now_sec": t_top }));
     let top_ov = mgr
         .render_overlay(&id, &OverlayCtx::default())
         .expect("top overlay");
-    match (
-        find_node_by_key(&top_ov, "kv-row:1"),
-        find_node_by_key(&top_ov, "kv-row:2"),
-    ) {
-        (Some(ViewNode::Row { props: p1, .. }), Some(ViewNode::Row { props: p2, .. })) => {
-            assert!((p1.style.opacity.unwrap_or(0.0) - 1.0).abs() < 0.01);
-            assert!((p2.style.opacity.unwrap_or(0.0) - 0.78).abs() < 0.01);
+    match find_node_by_key(&top_ov, "kv-card").expect("kv-card") {
+        ViewNode::Col { children, .. } => {
+            assert_eq!(children.len(), 2);
+            match (&children[0], &children[1]) {
+                (ViewNode::Row { props: p1, .. }, ViewNode::Row { props: p2, .. }) => {
+                    assert!((p1.style.opacity.unwrap_or(0.0) - 1.0).abs() < 0.01);
+                    assert!((p2.style.opacity.unwrap_or(0.0) - 0.78).abs() < 0.01);
+                    assert_eq!(
+                        p2.events.key.as_deref(),
+                        Some(key_a.as_str()),
+                        "older entry 'a' must keep its exact stable kv-row:<id> key when 'b' is inserted"
+                    );
+                }
+                other => panic!("expected top-stacked rows, got {other:?}"),
+            }
         }
-        other => panic!("expected top-stacked rows, got {other:?}"),
+        other => panic!("expected Col for kv-card, got {other:?}"),
     }
     // Clear before bindings test
     mgr.on_event(
@@ -1715,6 +1759,47 @@ fn key_visualizer_combo_mode_scoring_and_multiplier_progression() {
     collect_texts(&overlay, &mut texts);
     assert!(texts.iter().any(|s| s == "COMBO 1 · 35"), "got {texts:?}");
     assert!(texts.iter().any(|s| s == "+25"), "got {texts:?}");
+    // Tier 0-2 uses in-place trigger-keyed declarative shake sequence on constant `kv-group`
+    // (zero ancestor key swaps!) and fixed-height `kv-score-pop-slot` for `kv-score-pop`.
+    let ViewNode::Col {
+        props: group_props, ..
+    } = find_node_by_key(&overlay, "kv-group").expect("constant kv-group container")
+    else {
+        panic!("expected Col for kv-group");
+    };
+    let shake_seq = group_props
+        .style
+        .effect_sequence
+        .expect("shake sequence on kv-group");
+    assert_eq!(
+        shake_seq.preset,
+        runeshell_luau::EffectSequencePreset::Shake
+    );
+    assert_eq!(shake_seq.trigger, Some(1));
+    assert!(
+        find_node_by_key(&overlay, "kv-shake-1").is_none(),
+        "kv-group must stay at a constant tree depth with no kv-shake-* wrapper"
+    );
+    let ViewNode::Box {
+        props: pop_slot_props,
+        ..
+    } = find_node_by_key(&overlay, "kv-score-pop-slot").expect("fixed-height pop slot")
+    else {
+        panic!("expected Box for kv-score-pop-slot");
+    };
+    assert_eq!(pop_slot_props.style.height, Some(18.0));
+    let ViewNode::Text {
+        props: pop_props, ..
+    } = find_node_by_key(&overlay, "kv-score-pop").expect("stable kv-score-pop node")
+    else {
+        panic!("expected Text for kv-score-pop");
+    };
+    let pop_seq = pop_props
+        .style
+        .effect_sequence
+        .expect("pop-up sequence on kv-score-pop");
+    assert_eq!(pop_seq.preset, runeshell_luau::EffectSequencePreset::PopUp);
+    assert_eq!(pop_seq.trigger, Some(2));
 
     // 4. 2-mod 3-key COMBO ["Super", "Shift", "K"] -> (20 + 15 + 10) * 1 = +45 -> COMBO 2 · 80
     send_chord(&mut mgr, &["Super", "Shift", "K"], &mut now_ms);
@@ -1750,18 +1835,59 @@ fn key_visualizer_combo_mode_scoring_and_multiplier_progression() {
             texts.iter().any(|s| s.starts_with(expected_prefix)),
             "at streak {target}, expected banner starting with '{expected_prefix}', got {texts:?}"
         );
+        if target >= 10 {
+            let ViewNode::Box {
+                props: banner_props,
+                ..
+            } = find_node_by_key(&ov, "kv-combo-banner").expect("combo banner")
+            else {
+                panic!("expected Box for kv-combo-banner");
+            };
+            assert_eq!(
+                banner_props.style.motion,
+                Some(runeshell_luau::SpringSpec::Preset("glide".to_owned())),
+                "combo banner must use native OKLab glide spring"
+            );
+            assert!(
+                banner_props.style.loop_opacity.is_some(),
+                "Tier 2+ combo banner must use native loop_opacity glow pulse"
+            );
+        }
+        if target >= 20 {
+            let ViewNode::Col {
+                props: group_props, ..
+            } = find_node_by_key(&ov, "kv-group").expect("kv-group")
+            else {
+                panic!("expected Col for kv-group");
+            };
+            assert_eq!(
+                group_props.style.effect_sequence.map(|s| s.preset),
+                Some(runeshell_luau::EffectSequencePreset::Jitter),
+                "Tier 3 combo group must use native repeating jitter sequence"
+            );
+        }
     }
 
-    // Verify 10+ hue cycling timer and 20+ jitter timer were scheduled
+    // Verify ZERO every_ms animation timers and ZERO sub-50ms after_ms timers across the entire burst!
     let timers = host.timers();
-    assert!(timers.iter().any(|(_, t)| matches!(
-        t,
-        TimerSpec::EveryMs { topic, .. } if topic == "kv.hue_tick"
-    )));
-    assert!(timers.iter().any(|(_, t)| matches!(
-        t,
-        TimerSpec::EveryMs { topic, .. } if topic == "kv.jitter_tick"
-    )));
+    assert!(
+        !timers
+            .iter()
+            .any(|(_, t)| matches!(t, TimerSpec::EveryMs { .. })),
+        "felixzsh.key-visualizer must not schedule any every_ms timers, got {timers:?}"
+    );
+    assert!(
+        !timers
+            .iter()
+            .any(|(_, t)| matches!(t, TimerSpec::AfterMs { delay_ms, .. } if *delay_ms < 50)),
+        "felixzsh.key-visualizer must not schedule any after_ms < 50ms timers, got {timers:?}"
+    );
+    assert!(
+        timers.iter().any(
+            |(_, t)| matches!(t, TimerSpec::AfterMs { topic, .. } if topic == "kv.history_tick")
+        ),
+        "exact-deadline history expiry must use one-shot after_ms"
+    );
 
     // 6. Combo streak window expiry resets count/multiplier while preserving score
     mgr.on_event("kv.combo_window", json!({}));
@@ -2301,8 +2427,15 @@ fn key_visualizer_malformed_json_partial_chord_anchor_and_rune_drag() {
         texts.iter().any(|s| s == "COMBO 1 · 25"),
         "partial release Super+Space -> Super must score COMBO 1 (+25), got {texts:?}"
     );
-    assert!(
-        find_node_by_key(&ov1, "kv-row:2").is_none(),
+    let ViewNode::Col {
+        children: ov1_rows, ..
+    } = find_node_by_key(&ov1, "kv-card").expect("kv-card")
+    else {
+        panic!("expected Col for kv-card");
+    };
+    assert_eq!(
+        ov1_rows.len(),
+        1,
         "trailing modifier-only Super must be dropped on release"
     );
 
@@ -2323,10 +2456,13 @@ fn key_visualizer_malformed_json_partial_chord_anchor_and_rune_drag() {
         texts.iter().any(|s| s == "COMBO 1 · 35"),
         "Shift -> a should drop Shift and score HIT +10, got {texts:?}"
     );
-    assert!(
-        find_node_by_key(&ov2, "kv-row:3").is_none(),
-        "Shift must not occupy a history row"
-    );
+    let ViewNode::Col {
+        children: ov2_rows, ..
+    } = find_node_by_key(&ov2, "kv-card").expect("kv-card")
+    else {
+        panic!("expected Col for kv-card");
+    };
+    assert_eq!(ov2_rows.len(), 2, "Shift must not occupy a history row");
 
     // 3. Bottom-center D-pad nudge UP (offsetY = -4) stays bottom-anchored (never teleports to top!)
     mgr.on_action(&id, "set_position", json!({ "value": "bottom-center" }))

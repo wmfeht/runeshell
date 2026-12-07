@@ -132,6 +132,7 @@ function M.render(sub: SubState, opacity: number): any
 				diameter = pulse_diameter,
 				fill = "urgent",
 				opacity = pulse_opacity,
+				motion = "snap",
 			}),
 		}),
 		btn,

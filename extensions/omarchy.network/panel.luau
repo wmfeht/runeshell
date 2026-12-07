@@ -55,6 +55,7 @@ export type NetworkState = {
 	show_password: boolean,
 	status_message: string?,
 	stats_timer_id: string?,
+	copied_timer_id: string?,
 }
 
 local Panel = {}

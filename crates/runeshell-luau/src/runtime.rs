@@ -541,6 +541,7 @@ impl ExtensionManager {
         self.bump_state_revision();
 
         if let Some(err) = load_err {
+            let _ = self.host.timer_cancel_all(&ext_id);
             Err(err)
         } else {
             Ok(ext_id)
@@ -588,6 +589,7 @@ impl ExtensionManager {
         self.bump_state_revision();
 
         if let Some(err) = reload_err {
+            let _ = self.host.timer_cancel_all(ext_id);
             Err(err)
         } else {
             Ok(())
@@ -607,22 +609,56 @@ impl ExtensionManager {
     }
 
     /// Enables or disables an extension by ID.
+    ///
+    /// Disabling tears down the extension via `destroy_extension` (invoking `M.destroy` and
+    /// cancelling all timers owned by `ext_id`). Re-enabling cleanly re-instantiates the
+    /// extension so `M.init` re-registers recurring timers, IPC handlers, and subscriptions.
     pub fn set_enabled(&mut self, ext_id: &str, enabled: bool) -> Result<(), LuauError> {
-        let ext = self
-            .extensions
-            .get_mut(ext_id)
-            .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+        let current_disabled = {
+            let ext = self
+                .extensions
+                .get(ext_id)
+                .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+            matches!(ext.status, ExtensionStatus::Disabled)
+        };
+
         if enabled {
-            if matches!(ext.status, ExtensionStatus::Disabled) {
-                ext.status = ExtensionStatus::Active;
-                ext.dirty = true;
+            if current_disabled {
+                let (manifest, source, dir, prev_reloads) = {
+                    let ext = self
+                        .extensions
+                        .get(ext_id)
+                        .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
+                    (
+                        ext.manifest.clone(),
+                        ext.source,
+                        ext.dir.clone(),
+                        ext.diagnostics.reloads,
+                    )
+                };
+                let (mut instance, init_err) = self.instantiate_extension(manifest, source, dir);
+                instance.diagnostics.reloads = prev_reloads;
+                self.extensions.insert(ext_id.to_owned(), instance);
+                self.bump_state_revision();
+                if let Some(err) = init_err {
+                    let _ = self.host.timer_cancel_all(ext_id);
+                    return Err(err);
+                }
             }
         } else {
-            ext.status = ExtensionStatus::Disabled;
-            ext.bar_cache.clear();
-            ext.last_panel_open.clear();
+            if !current_disabled {
+                self.destroy_extension(ext_id);
+            } else {
+                let _ = self.host.timer_cancel_all(ext_id);
+            }
+            if let Some(ext) = self.extensions.get_mut(ext_id) {
+                ext.status = ExtensionStatus::Disabled;
+                ext.lua = None;
+                ext.bar_cache.clear();
+                ext.last_panel_open.clear();
+            }
+            self.bump_state_revision();
         }
-        self.bump_state_revision();
         Ok(())
     }
 
@@ -1514,6 +1550,7 @@ impl ExtensionManager {
                 tracing::warn!(extension = %ext_id, "error during destroy(): {err}");
             }
         }
+        let _ = self.host.timer_cancel_all(ext_id);
     }
 
     fn resolve_extension_location(

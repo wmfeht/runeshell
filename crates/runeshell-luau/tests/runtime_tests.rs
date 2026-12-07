@@ -2236,13 +2236,13 @@ return M
         Err(LuauError::IpcTargetNotFound(_))
     ));
 
-    // Re-enabling proves the disabled call never incremented state.calls
+    // Re-enabling cleanly re-instantiates the extension so init() re-registers IPC & timers
     mgr.set_enabled("test.ipc_disable", true)
         .expect("re-enable extension");
     assert_eq!(
         mgr.on_ipc("demo.ipc", "ping", vec![])
             .expect("re-enabled ipc"),
-        json!({ "action": "ping", "calls": 2 })
+        json!({ "action": "ping", "calls": 1 })
     );
 }
 
@@ -2774,4 +2774,186 @@ return M
             "action={action}: expected capability error mentioning '{expected_cap}', got: {msg}"
         );
     }
+}
+
+#[test]
+fn timer_api_clamps_sub_floor_durations_reaps_on_lifecycle_and_removes_request_redraw() {
+    use runeshell_luau::{MAX_TIMER_MS, MIN_AFTER_MS, MIN_EVERY_MS, MIN_WALL_CLOCK_MS};
+
+    struct TimerTrackingBridge {
+        scheduled: Mutex<Vec<(String, TimerSpec)>>,
+        cancel_all_calls: Mutex<Vec<String>>,
+    }
+
+    impl TimerTrackingBridge {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                scheduled: Mutex::new(Vec::new()),
+                cancel_all_calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl HostBridge for TimerTrackingBridge {
+        fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+            let mut list = self.scheduled.lock().expect("lock");
+            let id = format!("t-{}", list.len() + 1);
+            list.push((ext_id.to_owned(), spec));
+            Ok(id)
+        }
+
+        fn timer_cancel(&self, _ext_id: &str, _timer_id: &str) -> HostResult<bool> {
+            Ok(true)
+        }
+
+        fn timer_cancel_all(&self, ext_id: &str) -> HostResult<usize> {
+            self.cancel_all_calls
+                .lock()
+                .expect("lock")
+                .push(ext_id.to_owned());
+            Ok(1)
+        }
+    }
+
+    let tmp = TempDir::new().expect("tmpdir");
+    write_ext(
+        tmp.path(),
+        "timer_clamp",
+        r#"
+id = "test.timer_clamp"
+name = "Timer Clamp"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["timer", "ui"]
+"#,
+        r#"
+local M = {}
+
+function M.init()
+    shell.timer.every_ms(16, "t.every")
+    shell.timer.wall_clock(100, "t.wall")
+    shell.timer.after_ms(10, "t.after")
+    shell.timer.after_ms(math.huge, "t.inf")
+    shell.timer.every_ms(1e30, "t.huge")
+    shell.timer.after_ms(-50, "t.neg")
+    shell.timer.wall_clock(0/0, "t.nan")
+    return {
+        has_request_redraw = shell.ui.request_redraw ~= nil,
+    }
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(if state.has_request_redraw then "present" else "removed")
+end
+
+return M
+"#,
+    );
+
+    let host = TimerTrackingBridge::new();
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+
+    // 1. shell.ui.request_redraw is completely removed.
+    match mgr.render_bar("test.timer_clamp", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "removed"),
+        other => panic!("expected Text('removed'), got {other:?}"),
+    }
+
+    // 2. All out-of-range timer durations (sub-floor, negative, NaN, Inf, huge) clamped cleanly.
+    {
+        let scheduled = host.scheduled.lock().expect("lock");
+        assert_eq!(scheduled.len(), 7);
+        assert_eq!(
+            scheduled[0],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::EveryMs {
+                    interval_ms: MIN_EVERY_MS,
+                    topic: "t.every".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[1],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::WallClock {
+                    step_ms: MIN_WALL_CLOCK_MS,
+                    topic: "t.wall".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[2],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::AfterMs {
+                    delay_ms: MIN_AFTER_MS,
+                    topic: "t.after".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[3],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::AfterMs {
+                    delay_ms: MAX_TIMER_MS,
+                    topic: "t.inf".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[4],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::EveryMs {
+                    interval_ms: MAX_TIMER_MS,
+                    topic: "t.huge".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[5],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::AfterMs {
+                    delay_ms: MIN_AFTER_MS,
+                    topic: "t.neg".to_owned(),
+                }
+            )
+        );
+        assert_eq!(
+            scheduled[6],
+            (
+                "test.timer_clamp".to_owned(),
+                TimerSpec::WallClock {
+                    step_ms: MIN_WALL_CLOCK_MS,
+                    topic: "t.nan".to_owned(),
+                }
+            )
+        );
+    }
+
+    // 3. set_enabled(false) reaps timers; set_enabled(true) re-instantiates M.init() so timers
+    //    restart cleanly; reload_extension reaps and restarts again.
+    let count_before_disable = host.scheduled.lock().expect("lock").len();
+    mgr.set_enabled("test.timer_clamp", false).expect("disable");
+    mgr.set_enabled("test.timer_clamp", true).expect("enable");
+    let count_after_reenable = host.scheduled.lock().expect("lock").len();
+    assert_eq!(
+        count_after_reenable,
+        count_before_disable * 2,
+        "set_enabled(true) must re-instantiate M.init() and restart recurring timers"
+    );
+
+    mgr.reload_extension("test.timer_clamp").expect("reload");
+
+    let calls = host.cancel_all_calls.lock().expect("lock");
+    assert_eq!(
+        calls.as_slice(),
+        &["test.timer_clamp", "test.timer_clamp"],
+        "disable and reload must both invoke timer_cancel_all"
+    );
 }

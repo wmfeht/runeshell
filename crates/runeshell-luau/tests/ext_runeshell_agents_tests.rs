@@ -1879,7 +1879,7 @@ fn on_event_returns_false_on_noops_and_multimonitor_panel_open_is_stable() {
     assert!(mgr.on_event("agents.countdown_tick", json!({})).is_empty());
     assert!(mgr.on_event("agents.hero_rotate", json!({})).is_empty());
 
-    // Actual utilization change returns notified (true) without redundant shell.ui.request_redraw
+    // Actual utilization change returns notified (true) without emitting any UI commands
     host.write_usage_file(
         "claude.json",
         &json!({
@@ -1897,11 +1897,8 @@ fn on_event_returns_false_on_noops_and_multimonitor_panel_open_is_stable() {
         vec![EXT_ID.to_owned()]
     );
     assert!(
-        !host
-            .ui_commands()
-            .iter()
-            .any(|c| matches!(c, UiCommand::RequestRedraw)),
-        "on_event should rely on return value rather than redundant RequestRedraw"
+        host.ui_commands().is_empty(),
+        "on_event should rely on return value rather than issuing UI commands"
     );
 
     // Multi-monitor panel_open stability: DP-1 open, DP-2 closed -> no timer thrashing

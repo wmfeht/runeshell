@@ -26,6 +26,7 @@ export type State = {
 	paused: boolean,
 	opened: boolean,
 	entries: { KeyEntry },
+	next_entry_id: number,
 	last_state_t: number,
 	last_active_ms: number,
 	combo: ComboState,
@@ -42,10 +43,6 @@ export type State = {
 	pause_path: string,
 	history_timer: string?,
 	combo_window_timer: string?,
-	pop_timer: string?,
-	shake_timer: string?,
-	jitter_timer: string?,
-	hue_timer: string?,
 	nudge_release_timer: string?,
 }
 
@@ -55,10 +52,6 @@ local TOPIC_CONFIG_FILE = "kv.config"
 local TOPIC_PAUSE_FILE = "kv.paused"
 local TOPIC_HISTORY_TICK = "kv.history_tick"
 local TOPIC_COMBO_WINDOW = "kv.combo_window"
-local TOPIC_POP_CLEAR = "kv.pop_clear"
-local TOPIC_SHAKE_STEP = "kv.shake_step"
-local TOPIC_JITTER_TICK = "kv.jitter_tick"
-local TOPIC_HUE_TICK = "kv.hue_tick"
 local TOPIC_NUDGE_RELEASE = "kv.nudge_release"
 
 local NUDGE_STEP = 4
@@ -144,11 +137,15 @@ local function cancelTimer(id: string?): nil
 	return nil
 end
 
+local function isStaleTimer(expectedId: string?, payload: any): boolean
+	if type(payload) == "table" and type(payload.timer_id) == "string" then
+		return payload.timer_id ~= expectedId
+	end
+	return false
+end
+
 local function stopComboEffectTimers(state: State)
 	state.combo_window_timer = cancelTimer(state.combo_window_timer)
-	state.shake_timer = cancelTimer(state.shake_timer)
-	state.jitter_timer = cancelTimer(state.jitter_timer)
-	state.hue_timer = cancelTimer(state.hue_timer)
 end
 
 local function syncComboTimers(state: State, outcome: combo.PressOutcome?)
@@ -162,42 +159,19 @@ local function syncComboTimers(state: State, outcome: combo.PressOutcome?)
 			state.combo_window_timer = id
 		end
 	end
-	if outcome.need_pop_timer then
-		state.pop_timer = cancelTimer(state.pop_timer)
-		local ok, id = pcall(shell.timer.after_ms, combo.POP_DURATION_MS, TOPIC_POP_CLEAR)
-		if ok and type(id) == "string" then
-			state.pop_timer = id
-		end
-	end
-	if outcome.need_shake then
-		state.shake_timer = cancelTimer(state.shake_timer)
-		local ok, id = pcall(shell.timer.after_ms, combo.SHAKE_STEP_MS, TOPIC_SHAKE_STEP)
-		if ok and type(id) == "string" then
-			state.shake_timer = id
-		end
-	end
-	if outcome.need_jitter and state.jitter_timer == nil then
-		local ok, id = pcall(shell.timer.every_ms, combo.JITTER_INTERVAL_MS, TOPIC_JITTER_TICK)
-		if ok and type(id) == "string" then
-			state.jitter_timer = id
-		end
-	end
-	if outcome.need_hue_cycle and state.hue_timer == nil then
-		local ok, id = pcall(shell.timer.every_ms, combo.HUE_INTERVAL_MS, TOPIC_HUE_TICK)
-		if ok and type(id) == "string" then
-			state.hue_timer = id
-		end
-	end
 end
 
-local function ensureHistoryTimer(state: State)
-	if state.opened and state.history_timer == nil then
-		local ok, id = pcall(shell.timer.every_ms, hud.HISTORY_TICK_MS, TOPIC_HISTORY_TICK)
+local function scheduleHistoryExpiry(state: State, nowMs: number)
+	state.history_timer = cancelTimer(state.history_timer)
+	if not state.opened or state.paused then
+		return
+	end
+	local delayMs = hud.nextExpiryMs(state, nowMs)
+	if delayMs ~= nil then
+		local ok, id = pcall(shell.timer.after_ms, delayMs, TOPIC_HISTORY_TICK)
 		if ok and type(id) == "string" then
 			state.history_timer = id
 		end
-	elseif not state.opened and state.history_timer ~= nil then
-		state.history_timer = cancelTimer(state.history_timer)
 	end
 end
 
@@ -225,11 +199,11 @@ local function updateSuperDrag(state: State)
 	end
 end
 
-local function syncOverlayVisibility(state: State, wasOpened: boolean)
+local function syncOverlayVisibility(state: State, wasOpened: boolean, nowMs: number?)
 	if state.opened ~= wasOpened then
 		pcall(shell.ui.set_overlay, state.opened)
 	end
-	ensureHistoryTimer(state)
+	scheduleHistoryExpiry(state, nowMs or (os.clock() * 1000))
 	updateInputMode(state)
 	updateSuperDrag(state)
 end
@@ -269,6 +243,8 @@ local function setPaused(state: State, paused: boolean)
 		local wasOpened = state.opened
 		state.entries = {}
 		state.opened = false
+		stopComboEffectTimers(state)
+		combo.resetAll(state.combo)
 		syncOverlayVisibility(state, wasOpened)
 	end
 end
@@ -288,6 +264,8 @@ local function readPauseFile(state: State)
 		local wasOpened = state.opened
 		state.entries = {}
 		state.opened = false
+		stopComboEffectTimers(state)
+		combo.resetAll(state.combo)
 		syncOverlayVisibility(state, wasOpened)
 	end
 end
@@ -326,6 +304,10 @@ local function readConfigFile(state: State)
 			combo.expireWindow(state.combo)
 			stopComboEffectTimers(state)
 		end
+		hud.trimEntries(state.entries, state.config.historyCount)
+		if state.opened then
+			scheduleHistoryExpiry(state, os.clock() * 1000)
+		end
 	end
 end
 
@@ -349,9 +331,10 @@ local function readStateFile(state: State, nowMs: number?, nowSec: number?)
 		end
 	end
 	local wasOpened = state.opened
-	local outcome = hud.applyKeys(state, keys, tSec, nowMs or (os.clock() * 1000), nowSec or os.time())
+	local effectiveNowMs = nowMs or (os.clock() * 1000)
+	local outcome = hud.applyKeys(state, keys, tSec, effectiveNowMs, nowSec or os.time())
 	syncComboTimers(state, outcome)
-	syncOverlayVisibility(state, wasOpened)
+	syncOverlayVisibility(state, wasOpened, effectiveNowMs)
 end
 
 local function writeSyntheticArrow(state: State, arrow: string)
@@ -367,7 +350,7 @@ local function writeSyntheticArrow(state: State, arrow: string)
 	local wasOpened = state.opened
 	local outcome = hud.applyKeys(state, { arrow }, nowSec, nowMs, nowSec)
 	syncComboTimers(state, outcome)
-	syncOverlayVisibility(state, wasOpened)
+	syncOverlayVisibility(state, wasOpened, nowMs)
 
 	state.nudge_release_timer = cancelTimer(state.nudge_release_timer)
 	local ok, id = pcall(shell.timer.after_ms, 120, TOPIC_NUDGE_RELEASE)
@@ -461,6 +444,7 @@ function M.init(ctx: InitCtx): State
 		paused = false,
 		opened = false,
 		entries = {},
+		next_entry_id = 0,
 		last_state_t = 0,
 		last_active_ms = 0,
 		combo = combo.new(),
@@ -477,10 +461,6 @@ function M.init(ctx: InitCtx): State
 		pause_path = pausePath,
 		history_timer = nil,
 		combo_window_timer = nil,
-		pop_timer = nil,
-		shake_timer = nil,
-		jitter_timer = nil,
-		hue_timer = nil,
 		nudge_release_timer = nil,
 	}
 
@@ -569,6 +549,9 @@ function M.on_action(state: State, actionId: string, payload: JsonValue)
 		local secs = extractNumber(payload, "value")
 		if secs ~= nil then
 			state.config.lingerMs = clamp(round(secs) * 1000, 0, 10000)
+			if state.opened then
+				scheduleHistoryExpiry(state, os.clock() * 1000)
+			end
 			persistConfigFile(state)
 		end
 	elseif actionId == "set_history_count" then
@@ -576,6 +559,9 @@ function M.on_action(state: State, actionId: string, payload: JsonValue)
 		if count ~= nil then
 			state.config.historyCount = clamp(round(count), 1, 5)
 			hud.trimEntries(state.entries, state.config.historyCount)
+			if state.opened then
+				scheduleHistoryExpiry(state, os.clock() * 1000)
+			end
 			persistConfigFile(state)
 		end
 	elseif actionId == "card_hover" then
@@ -651,41 +637,36 @@ function M.on_event(state: State, topic: string, payload: JsonValue)
 	elseif topic == TOPIC_CONFIG_FILE then
 		readConfigFile(state)
 	elseif topic == TOPIC_HISTORY_TICK then
+		if isStaleTimer(state.history_timer, payload) then
+			return
+		end
+		state.history_timer = nil
 		local wasOpened = state.opened
-		local cleared = hud.pruneHistory(state, nowMs or (os.clock() * 1000), nowSec or os.time())
+		local effectiveNowMs = nowMs or (os.clock() * 1000)
+		local cleared = hud.pruneHistory(state, effectiveNowMs, nowSec or os.time())
 		if cleared then
 			stopComboEffectTimers(state)
 		end
-		syncOverlayVisibility(state, wasOpened)
+		syncOverlayVisibility(state, wasOpened, effectiveNowMs)
 	elseif topic == TOPIC_COMBO_WINDOW then
+		if isStaleTimer(state.combo_window_timer, payload) then
+			return
+		end
 		state.combo_window_timer = nil
 		combo.expireWindow(state.combo)
-		state.jitter_timer = cancelTimer(state.jitter_timer)
-		state.hue_timer = cancelTimer(state.hue_timer)
-	elseif topic == TOPIC_POP_CLEAR then
-		state.pop_timer = nil
-		combo.clearPop(state.combo)
-	elseif topic == TOPIC_SHAKE_STEP then
-		state.shake_timer = nil
-		if combo.stepShake(state.combo) then
-			local ok, id = pcall(shell.timer.after_ms, combo.SHAKE_STEP_MS, TOPIC_SHAKE_STEP)
-			if ok and type(id) == "string" then
-				state.shake_timer = id
-			end
-		end
-	elseif topic == TOPIC_JITTER_TICK then
-		combo.tickJitter(state.combo)
-	elseif topic == TOPIC_HUE_TICK then
-		combo.tickHue(state.combo)
 	elseif topic == TOPIC_NUDGE_RELEASE then
+		if isStaleTimer(state.nudge_release_timer, payload) then
+			return
+		end
 		state.nudge_release_timer = nil
 		if state.state_path ~= "" and state.state_path ~= "/tmp/omarchy-key-visualizer.json" then
 			local t = nowSec or os.time()
+			local effectiveNowMs = nowMs or (os.clock() * 1000)
 			pcall(shell.fs.write_atomic, state.state_path, hud.encodeKeyState({}, t))
 			local wasOpened = state.opened
-			local outcome = hud.applyKeys(state, {}, t, nowMs or (os.clock() * 1000), t)
+			local outcome = hud.applyKeys(state, {}, t, effectiveNowMs, t)
 			syncComboTimers(state, outcome)
-			syncOverlayVisibility(state, wasOpened)
+			syncOverlayVisibility(state, wasOpened, effectiveNowMs)
 		end
 	end
 end
@@ -722,11 +703,14 @@ function M.on_config_changed(state: State, newConfig: JsonValue)
 		combo.expireWindow(state.combo)
 		stopComboEffectTimers(state)
 	end
+	hud.trimEntries(state.entries, state.config.historyCount)
+	if state.opened then
+		scheduleHistoryExpiry(state, os.clock() * 1000)
+	end
 end
 
 function M.destroy(state: State)
 	state.history_timer = cancelTimer(state.history_timer)
-	state.pop_timer = cancelTimer(state.pop_timer)
 	state.nudge_release_timer = cancelTimer(state.nudge_release_timer)
 	stopComboEffectTimers(state)
 	if state.drag_armed then

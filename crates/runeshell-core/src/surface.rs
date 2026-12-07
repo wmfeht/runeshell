@@ -1,7 +1,6 @@
 //! Declarative shell surface specs, reactive view context, and the [`ShellComponent`] trait.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use rune::{
@@ -915,8 +914,6 @@ pub struct SurfaceContext {
     pub under_fullscreen: bool,
     /// ID of the bar widget currently owning an open popup or panel (renders 2px accent indicator).
     pub active_popout_owner: Option<String>,
-    /// Monotonic animation phase clock in seconds (updated only while `needs_animation` is `true`).
-    pub elapsed_secs: f32,
 }
 
 impl SurfaceContext {
@@ -980,13 +977,10 @@ pub struct SurfaceHost {
     pub component: Box<dyn ShellComponent>,
     pub ctx: SurfaceContext,
     pub dispatcher: ShellDispatcher,
-    pub(crate) animation_waker: Option<rune::Waker>,
-    pub(crate) animation_armed: AtomicBool,
 }
 
 impl SurfaceHost {
-    /// Creates a new [`SurfaceHost`] wrapping `component`, `ctx`, and `dispatcher` (without an
-    /// active layer-shell animation waker, suitable for headless tests).
+    /// Creates a new [`SurfaceHost`] wrapping `component`, `ctx`, and `dispatcher`.
     #[must_use]
     pub fn new(
         component: Box<dyn ShellComponent>,
@@ -997,8 +991,6 @@ impl SurfaceHost {
             component,
             ctx,
             dispatcher,
-            animation_waker: None,
-            animation_armed: AtomicBool::new(false),
         }
     }
 
@@ -1034,12 +1026,6 @@ pub trait ShellComponent: Send + 'static {
 
     /// Renders this component's Rune element tree from the latest reactive [`SurfaceContext`].
     fn view(&self, ctx: &SurfaceContext, cx: &mut Cx<SurfaceHost>) -> El;
-
-    /// Returns `true` when this component currently has an active frame-paced animation (such as a
-    /// scrolling marquee or pulsing progress indicator) requiring smooth ~60fps polling ticks.
-    fn needs_animation(&self, _ctx: &SurfaceContext) -> bool {
-        false
-    }
 
     /// Returns `true` if this component consumes 1-second [`runeshell_services::ServiceSlice::Clock`]
     /// ticks directly (legacy Rust [`StatusBar`]). Luau bar extensions schedule their own wall-clock

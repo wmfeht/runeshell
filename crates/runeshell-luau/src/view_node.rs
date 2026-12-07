@@ -239,6 +239,57 @@ pub struct TransitionSpec {
     pub enter_in_instant: bool,
 }
 
+fn default_loop_opacity_low() -> f32 {
+    0.5
+}
+
+fn default_loop_opacity_high() -> f32 {
+    1.0
+}
+
+/// Declarative periodic opacity loop lowered to Rune `El::cycle` / `El::looping(LoopSpec::opacity)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoopOpacitySpec {
+    pub period: f32,
+    #[serde(default = "default_loop_opacity_low")]
+    pub low: f32,
+    #[serde(default = "default_loop_opacity_high")]
+    pub high: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+}
+
+/// Declarative periodic rotation loop lowered to Rune `El::looping(LoopSpec::rotation)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoopRotateSpec {
+    pub period: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+}
+
+/// Built-in keyframe sequence preset lowered to Rune `El::sequence`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectSequencePreset {
+    #[default]
+    None,
+    Shake,
+    Jitter,
+    PopUp,
+}
+
+/// Declarative keyframe sequence lowered to Rune `El::sequence(Sequence::new(...))`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EffectSequenceSpec {
+    pub preset: EffectSequencePreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amplitude: Option<f32>,
+    /// Optional monotonic trigger counter used to replay one-shot sequences in-place on the
+    /// same keyed node without changing any ancestor key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<u32>,
+}
+
 /// Declarative box shadow specification lowered to Rune `El::box_shadow`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoxShadowSpec {
@@ -398,6 +449,12 @@ pub struct NodeStyle {
     pub matched_in_place: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter_delay: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_opacity: Option<LoopOpacitySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_rotate: Option<LoopRotateSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_sequence: Option<EffectSequenceSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_fade: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1481,7 +1538,7 @@ fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeP
         align,
         justify: lower_opt_justify(s, "justify", path)?,
         clip: get_opt_bool(s, "clip", path)?.unwrap_or(false),
-        opacity: get_opt_f32(s, "opacity", path)?,
+        opacity: get_opt_finite_f32(s, "opacity", path)?,
         bg: get_opt_string(s, "bg", path)?,
         border_color: get_opt_string(s, "border_color", path)?,
         border_width: get_opt_f32(s, "border_width", path)?,
@@ -1507,6 +1564,9 @@ fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeP
         matched_id: get_opt_string(s, "matched_id", path)?,
         matched_in_place: get_opt_bool(s, "matched_in_place", path)?.unwrap_or(false),
         enter_delay: get_opt_non_neg_f32(s, "enter_delay", path)?,
+        loop_opacity: lower_opt_loop_opacity(s, "loop_opacity", path)?,
+        loop_rotate: lower_opt_loop_rotate(s, "loop_rotate", path)?,
+        effect_sequence: lower_opt_effect_sequence(s, "effect_sequence", path)?,
         clip_fade: lower_opt_clip_fade(s, "clip_fade", path)?,
         backdrop_blur: get_opt_non_neg_f32(s, "backdrop_blur", path)?,
         gradient: lower_opt_gradient(s, "gradient", path)?,
@@ -1798,6 +1858,144 @@ fn lower_opt_transition(
         other => Err(err(
             &field_path,
             format!("expected transition table, got {}", other.type_name()),
+        )),
+    }
+}
+
+fn lower_opt_loop_opacity(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<LoopOpacitySpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let period = get_opt_finite_f32(&t, "period", &field_path)?
+                .ok_or_else(|| err(&format!("{field_path}.period"), "missing required number"))?
+                .clamp(0.1, 3600.0);
+            let low = get_opt_finite_f32(&t, "low", &field_path)?
+                .unwrap_or_else(default_loop_opacity_low)
+                .clamp(0.0, 1.0);
+            let high = get_opt_finite_f32(&t, "high", &field_path)?
+                .unwrap_or_else(default_loop_opacity_high)
+                .clamp(0.0, 1.0);
+            let fps = get_opt_finite_f32(&t, "fps", &field_path)?.map(|f| f.clamp(1.0, 60.0));
+            Ok(Some(LoopOpacitySpec {
+                period,
+                low,
+                high,
+                fps,
+            }))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected {{ period, low?, high?, fps? }} table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_loop_rotate(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<LoopRotateSpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let period = get_opt_finite_f32(&t, "period", &field_path)?
+                .ok_or_else(|| err(&format!("{field_path}.period"), "missing required number"))?
+                .clamp(0.1, 3600.0);
+            let fps = get_opt_finite_f32(&t, "fps", &field_path)?.map(|f| f.clamp(1.0, 60.0));
+            Ok(Some(LoopRotateSpec { period, fps }))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected {{ period, fps? }} table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn parse_effect_sequence_preset(raw: &str, path: &str) -> Result<EffectSequencePreset, LuauError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(EffectSequencePreset::None),
+        "shake" => Ok(EffectSequencePreset::Shake),
+        "jitter" => Ok(EffectSequencePreset::Jitter),
+        "pop-up" | "pop_up" | "popup" => Ok(EffectSequencePreset::PopUp),
+        other => Err(err(
+            path,
+            format!(
+                "invalid effect_sequence preset '{other}', expected one of: shake, jitter, pop-up, none"
+            ),
+        )),
+    }
+}
+
+fn lower_opt_effect_sequence(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<EffectSequenceSpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let raw = s.to_str().map_err(|e| err(&field_path, e.to_string()))?;
+            let preset = parse_effect_sequence_preset(&raw, &field_path)?;
+            Ok(Some(EffectSequenceSpec {
+                preset,
+                amplitude: None,
+                trigger: None,
+            }))
+        }
+        Value::Table(t) => {
+            let raw = get_opt_string(&t, "preset", &field_path)?.ok_or_else(|| {
+                err(
+                    &format!("{field_path}.preset"),
+                    "missing required preset string",
+                )
+            })?;
+            let preset = parse_effect_sequence_preset(&raw, &format!("{field_path}.preset"))?;
+            let amplitude =
+                get_opt_finite_f32(&t, "amplitude", &field_path)?.map(|a| a.clamp(0.0, 32.0));
+            let trigger = match get_raw(&t, "trigger", &field_path)? {
+                Value::Nil => None,
+                Value::Integer(n) => Some(n.max(0) as u32),
+                Value::Number(n) if n.is_finite() => {
+                    Some(n.clamp(0.0, f64::from(u32::MAX)).floor() as u32)
+                }
+                Value::Number(_) => {
+                    return Err(err(
+                        &format!("{field_path}.trigger"),
+                        "expected finite number",
+                    ));
+                }
+                other => {
+                    return Err(err(
+                        &format!("{field_path}.trigger"),
+                        format!("expected number, got {}", other.type_name()),
+                    ));
+                }
+            };
+            Ok(Some(EffectSequenceSpec {
+                preset,
+                amplitude,
+                trigger,
+            }))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected effect_sequence preset string or {{ preset, amplitude? }} table, got {}",
+                other.type_name()
+            ),
         )),
     }
 }

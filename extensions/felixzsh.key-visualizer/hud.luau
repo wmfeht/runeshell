@@ -5,6 +5,7 @@
 local combo = require("combo")
 
 export type KeyEntry = {
+	id: number,
 	keys: { string },
 	released_at_ms: number,
 }
@@ -17,7 +18,7 @@ export type DisplayRow = {
 local M = {}
 
 M.MAX_STATE_AGE_MS = 1500
-M.HISTORY_TICK_MS = 250
+M.MIN_EXPIRY_MS = 50
 
 --------------------------------------------------------------------------------
 -- Minimal Pure-Luau JSON Codec (UTF-8 safe for arrow/keycap symbols)
@@ -405,6 +406,11 @@ function M.applyKeys(
 
 	local entries: { KeyEntry } = state.entries
 	local outcome: combo.PressOutcome? = nil
+	local function allocId(): number
+		local nextId = (state.next_entry_id or 0) + 1
+		state.next_entry_id = nextId
+		return nextId
+	end
 
 	if #nextKeys == 0 then
 		-- All keys released -> complete top held chord
@@ -415,6 +421,7 @@ function M.applyKeys(
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -423,6 +430,7 @@ function M.applyKeys(
 		end
 	elseif #entries > 0 and M.sameKeys(entries[1].keys, nextKeys) then
 		entries[1] = {
+			id = entries[1].id,
 			keys = entries[1].keys,
 			released_at_ms = 0,
 		}
@@ -430,6 +438,7 @@ function M.applyKeys(
 	elseif #entries > 0 and entries[1].released_at_ms == 0 and M.isSupersetOf(entries[1].keys, nextKeys) then
 		-- Growing chord: replace in place so partial combos do not pollute history
 		entries[1] = {
+			id = entries[1].id,
 			keys = nextKeys,
 			released_at_ms = 0,
 		}
@@ -441,6 +450,7 @@ function M.applyKeys(
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -448,6 +458,7 @@ function M.applyKeys(
 			end
 		end
 		table.insert(entries, 1, {
+			id = allocId(),
 			keys = nextKeys,
 			released_at_ms = 0,
 		})
@@ -459,7 +470,7 @@ function M.applyKeys(
 	return outcome
 end
 
--- Periodic tick (250ms): releases stale held chords (>1500ms) and prunes expired linger rows.
+-- Exact-deadline expiry check: releases stale held chords (>1500ms) and prunes expired linger rows.
 -- Returns true if the overlay should now be hidden.
 function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 	local entries: { KeyEntry } = state.entries
@@ -472,6 +483,7 @@ function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -494,6 +506,38 @@ function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 		combo.resetAll(state.combo)
 	end
 	return not state.opened
+end
+
+-- Computes exact remaining milliseconds until the next stale-chord or linger expiry,
+-- clamped to >= MIN_EXPIRY_MS, or nil when no timed expiry is pending.
+function M.nextExpiryMs(state: any, nowMs: number): number?
+	local entries: { KeyEntry } = state.entries
+	if #entries == 0 then
+		return nil
+	end
+	local earliest: number? = nil
+	local lingerMs = state.config.lingerMs
+
+	if entries[1].released_at_ms == 0 then
+		local age = if state.last_active_ms > 0 then math.max(0, nowMs - state.last_active_ms) else 0
+		earliest = math.max(0, M.MAX_STATE_AGE_MS - age)
+	end
+
+	if lingerMs > 0 then
+		for _, e in ipairs(entries) do
+			if e.released_at_ms > 0 then
+				local rem = math.max(0, lingerMs - math.max(0, nowMs - e.released_at_ms))
+				if earliest == nil or rem < earliest then
+					earliest = rem
+				end
+			end
+		end
+	end
+
+	if earliest == nil then
+		return nil
+	end
+	return math.max(M.MIN_EXPIRY_MS, math.ceil(earliest))
 end
 
 --------------------------------------------------------------------------------
@@ -540,12 +584,13 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 
 	local rowNodes: { ViewNode } = {}
 	for rowIdx, item in ipairs(rows) do
+		local entryId = item.entry.id or rowIdx
 		local chipNodes: { ViewNode } = {}
 		for chipIdx, keyLabel in ipairs(item.entry.keys) do
 			table.insert(
 				chipNodes,
 				ui.box({
-					key = "kv-chip:" .. tostring(rowIdx) .. ":" .. tostring(chipIdx),
+					key = "kv-chip:" .. tostring(entryId) .. ":" .. tostring(chipIdx),
 					padding = { v = 4, h = 9 },
 					radius = 4,
 					bg = "#ffffff1a",
@@ -563,10 +608,11 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 		table.insert(
 			rowNodes,
 			ui.row({
-				key = "kv-row:" .. tostring(rowIdx),
+				key = "kv-row:" .. tostring(entryId),
 				gap = 8,
 				align = "center",
 				opacity = M.entryOpacity(item.pos),
+				transition = { opacity = 0.0, offset_y = 6 },
 			}, chipNodes)
 		)
 	end
@@ -590,28 +636,50 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	if showBanner then
 		local bannerColor = combo.bannerColor(state.combo)
 		local bannerItems: { ViewNode } = {}
-		if state.combo.pop_visible and state.combo.pop_text ~= "" then
+		local popSlotChildren: { ViewNode } = {}
+		if state.combo.pop_visible and state.combo.pop_text ~= "" and state.combo.pop_gen > 0 then
 			table.insert(
-				bannerItems,
+				popSlotChildren,
 				ui.text(state.combo.pop_text, {
 					key = "kv-score-pop",
 					color = state.combo.pop_color,
 					font_weight = "bold",
+					effect_sequence = {
+						preset = "pop-up",
+						trigger = state.combo.pop_gen,
+					},
 				})
 			)
 		end
+		-- Fixed-height slot prevents `kv-combo-banner` from jumping vertically when pop text
+		-- toggles or fades out.
 		table.insert(
 			bannerItems,
 			ui.box({
-				key = "kv-combo-banner",
-				bg = "popup.bg",
-				border_color = bannerColor,
-				border_width = 2,
-				padding = { v = 6, h = 14 },
-			}, {
+				key = "kv-score-pop-slot",
+				height = 18,
+				align = horizontalAlign(state.config.position),
+				justify = "center",
+			}, popSlotChildren)
+		)
+		local bannerProps: { [string]: any } = {
+			key = "kv-combo-banner",
+			bg = "popup.bg",
+			border_color = bannerColor,
+			border_width = 2,
+			padding = { v = 6, h = 14 },
+			motion = "glide",
+		}
+		if state.combo.count >= 10 then
+			bannerProps.loop_opacity = { period = 1.4, low = 0.78, high = 1.0, fps = 30 }
+		end
+		table.insert(
+			bannerItems,
+			ui.box(bannerProps, {
 				ui.text(combo.bannerText(state.combo), {
 					color = bannerColor,
 					font_weight = "bold",
+					motion = "glide",
 				}),
 			})
 		)
@@ -661,23 +729,30 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 
 	local marginPx = state.config.margin
 	local minTop = math.min(math.floor(screenH / 2), M.minTopClearance(fontScale))
-	local padTop = if topHalf then math.max(minTop, anchorY + state.combo.shake_y) else 0
-	local padBottom = if not topHalf then math.max(0, (screenH - anchorY) - state.combo.shake_y) else 0
-	local padLeft = math.max(0, marginPx + state.config.offsetX + state.combo.shake_x)
-	local padRight = math.max(0, marginPx - state.config.offsetX - state.combo.shake_x)
+	local padTop = if topHalf then math.max(minTop, anchorY) else 0
+	local padBottom = if not topHalf then math.max(0, screenH - anchorY) else 0
+	local padLeft = math.max(0, marginPx + state.config.offsetX)
+	local padRight = math.max(0, marginPx - state.config.offsetX)
 
 	local rootChildren: { ViewNode } = {}
 	if not topHalf then
 		table.insert(rootChildren, ui.spacer())
 	end
-	table.insert(
-		rootChildren,
-		ui.col({
-			key = "kv-group",
-			gap = 8,
-			align = horizontalAlign(state.config.position),
-		}, groupChildren)
-	)
+	local groupProps: { [string]: any } = {
+		key = "kv-group",
+		gap = 8,
+		align = horizontalAlign(state.config.position),
+	}
+	if state.combo.count >= 20 then
+		groupProps.effect_sequence = "jitter"
+	elseif state.combo.shake_gen > 0 and state.combo.shake_amp > 0 then
+		groupProps.effect_sequence = {
+			preset = "shake",
+			amplitude = state.combo.shake_amp,
+			trigger = state.combo.shake_gen,
+		}
+	end
+	table.insert(rootChildren, ui.col(groupProps, groupChildren))
 
 	return ui.col({
 		key = "kv-overlay-root",

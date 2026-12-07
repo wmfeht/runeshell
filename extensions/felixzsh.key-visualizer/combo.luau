@@ -2,7 +2,7 @@
 -- Arcade Combo Mode state machine for Key Visualizer:
 -- HIT (+10) vs COMBO ((20 + 15*(mods-1) + 5*(keys-1)) * mult),
 -- multipliers x1..x8 at streaks 0/5/10/15/20/30/40/50, 2000ms streak window,
--- floating "+N" pop text, discrete shake / 20+ jitter, and 10+ HSV hue cycling.
+-- and declarative Rune sequence/motion cues (pop-up, shake, 20+ jitter, 10+ glow/OKLab hue).
 
 export type ComboState = {
 	count: number,
@@ -10,26 +10,18 @@ export type ComboState = {
 	multiplier: number,
 	hue: number,
 	banner_scale: number,
-	shake_x: number,
-	shake_y: number,
-	shake_step: number,
+	shake_gen: number,
 	shake_amp: number,
+	pop_gen: number,
 	pop_text: string,
 	pop_color: string,
 	pop_visible: boolean,
-	pop_offset_y: number,
-	pop_opacity: number,
-	jitter_phase: number,
 }
 
 export type PressOutcome = {
 	kind: "none" | "hit" | "combo",
 	points: number,
 	need_window_timer: boolean,
-	need_pop_timer: boolean,
-	need_shake: boolean,
-	need_jitter: boolean,
-	need_hue_cycle: boolean,
 }
 
 local M = {}
@@ -39,10 +31,6 @@ M.HIT_POINTS = 10
 M.COMBO_BASE_POINTS = 20
 M.COMBO_PER_MOD = 15
 M.COMBO_PER_KEY = 5
-M.JITTER_INTERVAL_MS = 80
-M.HUE_INTERVAL_MS = 60
-M.SHAKE_STEP_MS = 30
-M.POP_DURATION_MS = 500
 
 M.MOD_LABELS = {
 	Super = true,
@@ -102,16 +90,12 @@ function M.new(): ComboState
 		multiplier = 1,
 		hue = 0.12,
 		banner_scale = 1.0,
-		shake_x = 0,
-		shake_y = 0,
-		shake_step = 0,
+		shake_gen = 0,
 		shake_amp = 0,
+		pop_gen = 0,
 		pop_text = "",
 		pop_color = "popup.fg",
 		pop_visible = false,
-		pop_offset_y = 0,
-		pop_opacity = 0,
-		jitter_phase = 0,
 	}
 end
 
@@ -181,10 +165,6 @@ function M.press(cstate: ComboState, enabled: boolean, keys: { string }): PressO
 		kind = "none",
 		points = 0,
 		need_window_timer = false,
-		need_pop_timer = false,
-		need_shake = false,
-		need_jitter = cstate.count >= 20,
-		need_hue_cycle = cstate.count >= 10,
 	}
 	if not enabled or #keys == 0 then
 		return none
@@ -194,19 +174,14 @@ function M.press(cstate: ComboState, enabled: boolean, keys: { string }): PressO
 		-- HIT: plain character adds flat +10 without touching combo streak or window
 		cstate.score += M.HIT_POINTS
 		cstate.banner_scale = 1.08
+		cstate.pop_gen += 1
 		cstate.pop_text = "+" .. tostring(M.HIT_POINTS)
 		cstate.pop_color = "popup.fg"
 		cstate.pop_visible = true
-		cstate.pop_offset_y = 0
-		cstate.pop_opacity = 1.0
 		return {
 			kind = "hit",
 			points = M.HIT_POINTS,
 			need_window_timer = false,
-			need_pop_timer = true,
-			need_shake = false,
-			need_jitter = cstate.count >= 20,
-			need_hue_cycle = cstate.count >= 10,
 		}
 	end
 
@@ -223,97 +198,37 @@ function M.press(cstate: ComboState, enabled: boolean, keys: { string }): PressO
 	cstate.score += pts
 
 	local tier = M.tierOf(cstate.count)
-	cstate.hue = (0.12 + mods * 0.06 + cstate.count * 0.008) % 1
+	if tier >= 2 then
+		cstate.hue = (cstate.hue + 0.055) % 1
+	else
+		cstate.hue = (0.12 + mods * 0.06 + cstate.count * 0.015) % 1
+	end
 	cstate.banner_scale = math.min(1.6, 1.2 + mods * 0.06 + cstate.count * 0.004)
+	cstate.pop_gen += 1
 	cstate.pop_text = "+" .. tostring(pts)
 	cstate.pop_color = M.hsvToHex(cstate.hue, 0.85, 1.0)
 	cstate.pop_visible = true
-	cstate.pop_offset_y = 0
-	cstate.pop_opacity = 1.0
 
-	local needShake = false
 	if tier < 3 then
-		local amp = math.min(5, 1 + mods * 0.8 + tier * 1.2)
-		cstate.shake_amp = amp
-		cstate.shake_step = 1
-		cstate.shake_x = amp
-		cstate.shake_y = 0
-		needShake = true
+		cstate.shake_amp = math.min(5, 1 + mods * 0.8 + tier * 1.2)
+		cstate.shake_gen += 1
+	else
+		cstate.shake_amp = 0
 	end
 
 	return {
 		kind = "combo",
 		points = pts,
 		need_window_timer = true,
-		need_pop_timer = true,
-		need_shake = needShake,
-		need_jitter = cstate.count >= 20,
-		need_hue_cycle = cstate.count >= 10,
 	}
-end
-
-function M.stepShake(cstate: ComboState): boolean
-	if cstate.shake_step <= 0 then
-		return false
-	end
-	local amp = cstate.shake_amp
-	cstate.shake_step += 1
-	if cstate.shake_step == 2 then
-		cstate.shake_x = 0
-		cstate.shake_y = -amp
-		return true
-	elseif cstate.shake_step == 3 then
-		cstate.shake_x = -amp
-		cstate.shake_y = 0
-		return true
-	elseif cstate.shake_step == 4 then
-		cstate.shake_x = 0
-		cstate.shake_y = amp
-		return true
-	else
-		cstate.shake_step = 0
-		cstate.shake_x = 0
-		cstate.shake_y = 0
-		return false
-	end
-end
-
-function M.tickJitter(cstate: ComboState)
-	if cstate.count < 20 then
-		return
-	end
-	cstate.jitter_phase = (cstate.jitter_phase + 1) % 4
-	local offsets = {
-		{ 1.5, -1.0 },
-		{ -1.2, 1.4 },
-		{ -1.5, -0.8 },
-		{ 1.0, 1.5 },
-	}
-	local pair = offsets[cstate.jitter_phase + 1]
-	cstate.shake_x = pair[1]
-	cstate.shake_y = pair[2]
-end
-
-function M.tickHue(cstate: ComboState)
-	if cstate.count < 10 then
-		return
-	end
-	cstate.hue = (cstate.hue + 0.012) % 1
-end
-
-function M.clearPop(cstate: ComboState)
-	cstate.pop_visible = false
-	cstate.pop_opacity = 0
-	cstate.pop_offset_y = -24
-	cstate.banner_scale = 1.0
 end
 
 function M.expireWindow(cstate: ComboState)
 	cstate.count = 0
 	cstate.multiplier = 1
-	cstate.shake_x = 0
-	cstate.shake_y = 0
-	cstate.shake_step = 0
+	cstate.banner_scale = 1.0
+	cstate.shake_amp = 0
+	cstate.pop_visible = false
 end
 
 function M.resetAll(cstate: ComboState)
@@ -322,14 +237,9 @@ function M.resetAll(cstate: ComboState)
 	cstate.multiplier = 1
 	cstate.hue = 0.12
 	cstate.banner_scale = 1.0
-	cstate.shake_x = 0
-	cstate.shake_y = 0
-	cstate.shake_step = 0
 	cstate.shake_amp = 0
 	cstate.pop_text = ""
 	cstate.pop_visible = false
-	cstate.pop_opacity = 0
-	cstate.pop_offset_y = 0
 end
 
 function M.bannerText(cstate: ComboState): string
