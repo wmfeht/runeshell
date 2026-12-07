@@ -178,7 +178,7 @@ local function build_people_row(state: ElsewhenState, row: ComputedCityRow, row_
 		local save_w = 52
 		local cancel_w = 28
 		local gap = 4
-		local field_w = math.max(80, row_width - save_w - cancel_w - gap * 2)
+		local field_w = math.max(40, row_width - save_w - cancel_w - gap * 2)
 		return ui.row({
 			key = "elsewhen-people-editor-" .. tostring(row.index),
 			width = row_width,
@@ -325,7 +325,7 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, card_
 		}),
 	}
 
-	local people_node = build_people_row(state, row, math.max(120, inner_w - 108))
+	local people_node = build_people_row(state, row, math.max(50, inner_w - 110))
 	if people_node then
 		table.insert(left_col_children, people_node)
 	end

@@ -2187,4 +2187,63 @@ fn regression_elsewhen_globe_and_list_layout_fit_strictly_within_panel_width() {
         }
         other => panic!("expected elsewhen-remove-1, got {other:?}"),
     }
+
+    // 6. Inline people editor + 8px row gap + 102px action buttons fit strictly within inner_w (290px)
+    mgr.on_action("omarchy.elsewhen", "edit_people", json!(1))
+        .expect("open inline people editor on row 1");
+    let people_panel = mgr
+        .render_panel(
+            "omarchy.elsewhen",
+            &PanelCtx {
+                width: 312.0,
+                max_height: 680.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("list panel with people editor open");
+    let inner_w = 312.0_f32 - 22.0; // card padding (2 * 10) + border (2 * 1) = 290px
+    let action_col_w = 4.0 * 24.0 + 3.0 * 2.0; // 4 compact 24px action buttons + 3x2px gaps = 102px
+    let row_gap = 8.0_f32;
+    let editor = find_node_by_key(&people_panel, "elsewhen-people-editor-1")
+        .expect("elsewhen-people-editor-1 present");
+    match editor {
+        ViewNode::Row { props, children } => {
+            let editor_w = props
+                .style
+                .width
+                .expect("people editor row must have explicit bounded width");
+            let gap = props.style.gap.unwrap_or(0.0);
+            assert!(
+                editor_w + row_gap + action_col_w <= inner_w + 0.01,
+                "people editor ({editor_w}) + gap ({row_gap}) + actions ({action_col_w}) overflows inner_w ({inner_w})"
+            );
+            assert_eq!(children.len(), 3, "expected field + Save + Cancel");
+            let mut sum_w = 0.0_f32;
+            for (idx, child) in children.iter().enumerate() {
+                if idx > 0 {
+                    sum_w += gap;
+                }
+                let cw = match child {
+                    ViewNode::TextField { props: fp, .. } => {
+                        assert_eq!(fp.events.key.as_deref(), Some("elsewhen-people-field"));
+                        fp.style.width.expect("people field width")
+                    }
+                    ViewNode::Button { props: bp, .. } => {
+                        bp.style.width.expect("people editor button width")
+                    }
+                    other => panic!("unexpected child in people editor: {other:?}"),
+                };
+                sum_w += cw;
+            }
+            assert!(
+                sum_w <= editor_w + 0.01,
+                "people editor children sum ({sum_w}) must fit within editor_w ({editor_w})"
+            );
+            assert!(
+                sum_w + row_gap + action_col_w <= inner_w + 0.01,
+                "people editor children ({sum_w}) + gap ({row_gap}) + actions ({action_col_w}) overflows inner_w ({inner_w})"
+            );
+        }
+        other => panic!("expected Row for elsewhen-people-editor-1, got {other:?}"),
+    }
 }
