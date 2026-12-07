@@ -4097,6 +4097,19 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
                         fg, c.text_accent,
                         "[{theme_name}] {ctrl_key} ({phase}) should preserve accent foreground ink"
                     );
+                } else {
+                    assert!(
+                        fg == c.text_accent || fg == c.text_strong,
+                        "[{theme_name}] {ctrl_key} ({phase}) should select theme-palette ink (text_accent or text_strong), got {fg:?} (raw BLACK={:?})",
+                        rune::Color::BLACK
+                    );
+                    if c.text_strong != rune::Color::BLACK && c.text_accent != rune::Color::BLACK {
+                        assert_ne!(
+                            fg,
+                            rune::Color::BLACK,
+                            "[{theme_name}] {ctrl_key} ({phase}) must not bypass theme text_strong for raw Color::BLACK"
+                        );
+                    }
                 }
                 assert_ne!(
                     fg, c.text_inverse,
@@ -4191,6 +4204,19 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
                     knob_ratio >= 3.0,
                     "[{theme_name}] checked toggle ({phase}) knob-vs-track contrast too low ({knob_ratio:.2}): knob={knob_rgb:?}, track={track_bg:?}"
                 );
+                if !*expect_accent_ink {
+                    let theme_knob_choices = [
+                        c.bg_accent,
+                        c.text_strong,
+                        look.transparency.opaque(c.surface_raised),
+                        c.text_inverse,
+                    ];
+                    assert!(
+                        theme_knob_choices.contains(&knob_el.fill),
+                        "[{theme_name}] checked toggle ({phase}) must select a theme-palette knob color instead of raw black/white, got {:?}",
+                        knob_el.fill
+                    );
+                }
 
                 let lbl_fg = color_to_srgb(lbl_el.text_color.expect("toggle label color"));
                 let lbl_ratio = contrast_ratio_srgb([lbl_fg[0], lbl_fg[1], lbl_fg[2]], row_bg);

@@ -100,16 +100,33 @@ pub(crate) fn readable_accent_ink(
         return c.text_accent;
     }
 
-    let mut best = c.text_strong;
-    let mut best_ratio = min_contrast(best);
-    for candidate in [c.text_inverse, Color::BLACK, Color::WHITE] {
-        let ratio = min_contrast(candidate);
-        if ratio > best_ratio {
-            best = candidate;
-            best_ratio = ratio;
+    // Tier 1: pick the highest-contrast theme-palette ink that meets >= 3.0:1 before
+    // considering raw black/white extrema.
+    let best_of = |candidates: &[Color]| -> (Color, f32) {
+        let mut best = candidates[0];
+        let mut best_ratio = min_contrast(best);
+        for &candidate in &candidates[1..] {
+            let ratio = min_contrast(candidate);
+            if ratio > best_ratio {
+                best = candidate;
+                best_ratio = ratio;
+            }
         }
+        (best, best_ratio)
+    };
+
+    let (theme_ink, theme_ratio) = best_of(&[c.text_strong, c.text_inverse]);
+    if theme_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return theme_ink;
     }
-    best
+
+    // Tier 2: raw black/white fallback only if no theme-palette ink reaches 3.0:1.
+    let (extreme_ink, extreme_ratio) = best_of(&[Color::BLACK, Color::WHITE]);
+    if extreme_ratio > theme_ratio {
+        extreme_ink
+    } else {
+        theme_ink
+    }
 }
 
 /// Resolves a checked toggle's `(track_fill, track_border, knob_fill)` so the knob remains at
@@ -134,43 +151,60 @@ fn readable_checked_toggle_colors(look: &Look) -> (Color, Color, Color) {
             .map(|row_bg| linear_contrast_ratio(knob, composite_srgb_over(track_fill, row_bg)))
             .fold(f32::INFINITY, f32::min)
     };
+    let best_over_track = |track_fill: Color, candidates: &[Color]| -> (Color, f32) {
+        let mut best = candidates[0];
+        let mut best_ratio = min_over_track(track_fill, best);
+        for &candidate in &candidates[1..] {
+            let ratio = min_over_track(track_fill, candidate);
+            if ratio > best_ratio {
+                best = candidate;
+                best_ratio = ratio;
+            }
+        }
+        (best, best_ratio)
+    };
 
     // Prefer Strata's translucent accent track + accent thumb whenever it holds >= 3.0:1.
     if min_over_track(translucent_fill, c.bg_accent) >= MIN_INTERACTIVE_CONTRAST {
         return (translucent_fill, translucent_border, c.bg_accent);
     }
 
-    // Next keep Strata's translucent track with the highest-contrast theme ink knob (works cleanly
-    // on light themes such as omarchy-light, catppuccin-latte, and everforest-light-hard).
-    let mut best_translucent = c.text_strong;
-    let mut best_translucent_ratio = min_over_track(translucent_fill, best_translucent);
-    for candidate in [
-        c.text_inverse,
-        look.transparency.opaque(c.surface_raised),
-        Color::BLACK,
-        Color::WHITE,
-    ] {
-        let ratio = min_over_track(translucent_fill, candidate);
-        if ratio > best_translucent_ratio {
-            best_translucent = candidate;
-            best_translucent_ratio = ratio;
-        }
-    }
-    if best_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
-        return (translucent_fill, translucent_border, best_translucent);
+    // Tier 1: keep Strata's translucent track with the highest-contrast theme-palette knob
+    // (works cleanly on light themes such as omarchy-light, catppuccin-latte, everforest-light).
+    let (theme_translucent, theme_translucent_ratio) = best_over_track(
+        translucent_fill,
+        &[
+            c.text_strong,
+            look.transparency.opaque(c.surface_raised),
+            c.text_inverse,
+        ],
+    );
+    if theme_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, theme_translucent);
     }
 
-    // Fallback: solid accent track with highest-contrast knob.
-    let mut best_solid = c.text_inverse;
-    let mut best_solid_ratio = min_over_track(c.bg_accent, best_solid);
-    for candidate in [c.text_strong, Color::WHITE, Color::BLACK] {
-        let ratio = min_over_track(c.bg_accent, candidate);
-        if ratio > best_solid_ratio {
-            best_solid = candidate;
-            best_solid_ratio = ratio;
-        }
+    // Tier 2: solid accent track with highest-contrast theme-palette knob.
+    let (theme_solid, theme_solid_ratio) = best_over_track(
+        c.bg_accent,
+        &[
+            c.text_inverse,
+            c.text_strong,
+            look.transparency.opaque(c.surface_raised),
+        ],
+    );
+    if theme_solid_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (c.bg_accent, c.bg_accent, theme_solid);
     }
-    (c.bg_accent, c.bg_accent, best_solid)
+
+    // Tier 3: raw black/white fallback only if no theme-palette knob reaches 3.0:1.
+    let (extreme_translucent, extreme_translucent_ratio) =
+        best_over_track(translucent_fill, &[Color::BLACK, Color::WHITE]);
+    if extreme_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, extreme_translucent);
+    }
+
+    let (extreme_solid, _) = best_over_track(c.bg_accent, &[Color::WHITE, Color::BLACK]);
+    (c.bg_accent, c.bg_accent, extreme_solid)
 }
 
 /// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
