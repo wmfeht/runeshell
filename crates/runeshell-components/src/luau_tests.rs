@@ -91,6 +91,7 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         monitor_name: Some("DP-1".to_owned()),
         monitor_global_id: Some(7),
         monitor_size: (1920.0, 1080.0),
+        floating_margins: (10.0, 8.0),
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,

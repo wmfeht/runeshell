@@ -17,7 +17,7 @@ use super::controls::{
 };
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right docked floating margin border background opaque glassy transparent none visibility hide bar-off fullscreen passthrough notch display cutout layout zones center begin end tray drawer widgets reorder add remove";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right docked floating margin bar border background opaque glassy transparent none visibility hide bar-off fullscreen passthrough notch display cutout layout zones center begin end tray drawer widgets reorder add remove";
 
 /// Returns `true` if `needle` (already lowercased) matches any bar setting or placed widget ID.
 #[must_use]

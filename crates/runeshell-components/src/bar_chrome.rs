@@ -343,6 +343,11 @@ pub struct FiveZoneBarOptions<'a> {
     /// Transparent inward bleed (in logical pixels) reserved inside the Wayland bar surface so
     /// glow and drop-shadow effects render unclipped while clicks pass through the bleed zone.
     pub shadow_bleed: f32,
+    /// Transparent outer-edge bleed (in logical pixels) for floating bars (`0.0` when docked).
+    pub shadow_bleed_outer: f32,
+    /// Transparent symmetric main-axis side bleed (in logical pixels) for floating bars (`0.0`
+    /// when docked).
+    pub shadow_bleed_side: f32,
     /// Whether to draw the bar's border (inner edge only when docked, all 4 sides when floating).
     pub show_border: bool,
 }
@@ -361,6 +366,8 @@ impl Default for FiveZoneBarOptions<'_> {
             item_gap: 2.0,
             effects: None,
             shadow_bleed: 0.0,
+            shadow_bleed_outer: 0.0,
+            shadow_bleed_side: 0.0,
             show_border: false,
         }
     }
@@ -596,34 +603,54 @@ pub fn compose_five_zone_bar(
         );
     }
 
-    let bleed = if options.shadow_bleed.is_finite() {
+    let inward = if options.shadow_bleed.is_finite() {
         options.shadow_bleed.max(0.0)
     } else {
         0.0
     };
+    let outer = if options.floating && options.shadow_bleed_outer.is_finite() {
+        options.shadow_bleed_outer.max(0.0)
+    } else {
+        0.0
+    };
+    let side = if options.floating && options.shadow_bleed_side.is_finite() {
+        options.shadow_bleed_side.max(0.0)
+    } else {
+        0.0
+    };
 
-    if bleed > 0.0 {
+    if inward > 0.0 || outer > 0.0 || side > 0.0 {
         bar = bar.hit();
         if options.edge.is_horizontal() {
-            let outer = col()
+            let total_h = thickness + outer + inward;
+            let (pad_top, pad_bottom) = match options.edge {
+                BarEdge::Top => (outer, inward),
+                BarEdge::Bottom => (inward, outer),
+                BarEdge::Left | BarEdge::Right => unreachable!(),
+            };
+            col()
                 .key(format!("{}-bleed-wrap", options.key))
                 .w_full()
-                .h(thickness + bleed);
-            match options.edge {
-                BarEdge::Top => outer.child(bar).child(spacer()),
-                BarEdge::Bottom => outer.child(spacer()).child(bar),
-                BarEdge::Left | BarEdge::Right => unreachable!(),
-            }
+                .h(total_h)
+                .px(side)
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .child(bar)
         } else {
-            let outer = row()
+            let total_w = thickness + outer + inward;
+            let (pad_left, pad_right) = match options.edge {
+                BarEdge::Left => (outer, inward),
+                BarEdge::Right => (inward, outer),
+                BarEdge::Top | BarEdge::Bottom => unreachable!(),
+            };
+            row()
                 .key(format!("{}-bleed-wrap", options.key))
                 .h_full()
-                .w(thickness + bleed);
-            match options.edge {
-                BarEdge::Left => outer.child(bar).child(spacer()),
-                BarEdge::Right => outer.child(spacer()).child(bar),
-                BarEdge::Top | BarEdge::Bottom => unreachable!(),
-            }
+                .w(total_w)
+                .py(side)
+                .pl(pad_left)
+                .pr(pad_right)
+                .child(bar)
         }
     } else {
         bar

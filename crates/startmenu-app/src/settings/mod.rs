@@ -2655,11 +2655,12 @@ mod tests {
             rune::Env::new(false, 1.0),
         );
 
-        // Global search finds Appearance for "bar glow"/"bar shadow" and Bar for "border".
+        // Global search finds Appearance for "bar glow"/"bar shadow" and Bar for "border"/"bar border".
         for (query, page) in [
             ("bar glow", SettingsPage::Appearance),
             ("bar shadow", SettingsPage::Appearance),
             ("border", SettingsPage::Bar),
+            ("bar border", SettingsPage::Bar),
         ] {
             rt.state.search_query = TextEdit::new(query);
             assert!(
