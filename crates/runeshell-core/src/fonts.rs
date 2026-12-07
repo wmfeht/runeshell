@@ -11,11 +11,13 @@
 //!    `JetBrainsMono Nerd Font`), because fontconfig prepends the user's `monospace` font ahead of
 //!    the requested family in `FcFontSort`.
 //!
-//! By discovering the user's preferred Nerd Font (starting with fontconfig's active `monospace`
-//! Nerd Font, then installed system Nerd Fonts), registering its raw font bytes directly into Rune's
-//! process-wide face registry via [`rune::text::add_font`], and appending its canonical family name
-//! to RuneShell's `(sans, mono)` stacks, every Nerd Font glyph renders crisply from frame 0 in both
-//! dedicated icon elements and mixed UI text — without hardcoding a single Nerd Font family name.
+//! By discovering the user's preferred Nerd Font (preferring a proportional `Propo` sibling of
+//! fontconfig's active `monospace` Nerd Font, or `Symbols Nerd Font` / best installed `Propo`
+//! face so icon advance widths match their visual ink and center cleanly), registering its raw
+//! font bytes directly into Rune's process-wide face registry via [`rune::text::add_font`], and
+//! appending its canonical family name to RuneShell's `(sans, mono)` stacks, every Nerd Font glyph
+//! renders crisply and centered from frame 0 in both dedicated icon elements and mixed UI text —
+//! without hardcoding a single Nerd Font family name.
 
 use std::collections::HashSet;
 use std::env;
@@ -56,8 +58,8 @@ pub struct FontCandidate {
 /// Process-wide resolved shell font configuration registered into Rune.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellFonts {
-    /// Canonical family name registered for Nerd Font glyphs (e.g. `"FiraCode Nerd Font"` or
-    /// `"JetBrainsMono Nerd Font"`).
+    /// Canonical family name registered for Nerd Font glyphs (e.g. `"FiraCode Nerd Font Propo"` or
+    /// `"JetBrainsMono Nerd Font Propo"`).
     pub nerd_family: &'static str,
     /// Path on disk loaded for [`Self::nerd_family`], when a system Nerd Font was discovered.
     pub nerd_font_path: Option<PathBuf>,
@@ -134,11 +136,7 @@ pub fn is_nerd_font_candidate(family: &str, path: &Path) -> bool {
         return true;
     }
 
-    let stem_lower = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let stem_lower = file_stem_lower(path);
     stem_lower.contains("nerd")
         || stem_lower.contains("nerdfont")
         || stem_lower.contains("nerd-font")
@@ -173,9 +171,10 @@ pub fn parse_fc_output(output: &str) -> Vec<FontCandidate> {
     out
 }
 
-/// Selects the best Nerd Font candidate, preferring `preferred_mono` (the user's active fontconfig
-/// `monospace` font) whenever it is a Nerd Font, and otherwise picking the highest-ranked installed
-/// Regular Nerd Font from `candidates`.
+/// Selects the best Nerd Font candidate, preferring a proportional `Propo` variant (starting with
+/// `preferred_mono` itself if already proportional, then a matching Regular `Propo` sibling of
+/// `preferred_mono`, then any other Regular proportional Nerd Font such as `Symbols Nerd Font`,
+/// before falling back to `preferred_mono` or the highest-ranked installed Nerd Font).
 #[must_use]
 pub fn select_best_nerd_font(
     preferred_mono: Option<&FontCandidate>,
@@ -196,13 +195,6 @@ pub fn rank_nerd_font_candidates(
     let mut ordered: Vec<FontCandidate> = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
-    if let Some(mono) = preferred_mono
-        && is_nerd_font_candidate(&mono.family, &mono.path)
-    {
-        seen_paths.insert(mono.path.clone());
-        ordered.push(mono.clone());
-    }
-
     let mut ranked: Vec<(NerdRankKey, &FontCandidate)> = candidates
         .iter()
         .filter(|c| is_nerd_font_candidate(&c.family, &c.path))
@@ -210,10 +202,48 @@ pub fn rank_nerd_font_candidates(
         .collect();
     ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    for (_, candidate) in ranked {
+    let push_unique = |ordered: &mut Vec<FontCandidate>,
+                       seen_paths: &mut HashSet<PathBuf>,
+                       candidate: &FontCandidate| {
         if seen_paths.insert(candidate.path.clone()) {
             ordered.push(candidate.clone());
         }
+    };
+
+    if let Some(mono) = preferred_mono
+        && is_nerd_font_candidate(&mono.family, &mono.path)
+    {
+        if is_proportional_nerd_candidate(mono) {
+            push_unique(&mut ordered, &mut seen_paths, mono);
+        } else {
+            // 1. Prefer a matching Regular `Propo` (or proportional) sibling of the user's
+            //    monospace Nerd Font so icons share the same family while centering accurately.
+            if let Some(mono_base) = nerd_base_family(mono) {
+                for (key, candidate) in &ranked {
+                    if key.variant_penalty == 0
+                        && key.style_penalty == 0
+                        && nerd_base_family(candidate).as_deref() == Some(mono_base.as_str())
+                    {
+                        push_unique(&mut ordered, &mut seen_paths, candidate);
+                    }
+                }
+            }
+
+            // 2. Next prefer any other installed Regular proportional Nerd Font (`Propo` or
+            //    non-Mono `Symbols Nerd Font`) over a 1-cell overhanging terminal Nerd Font.
+            for (key, candidate) in &ranked {
+                if key.variant_penalty == 0 && key.style_penalty == 0 {
+                    push_unique(&mut ordered, &mut seen_paths, candidate);
+                }
+            }
+
+            // 3. Fall back to the user's configured monospace Nerd Font before other non-Propo faces.
+            push_unique(&mut ordered, &mut seen_paths, mono);
+        }
+    }
+
+    for (_, candidate) in ranked {
+        push_unique(&mut ordered, &mut seen_paths, candidate);
     }
 
     ordered
@@ -221,11 +251,18 @@ pub fn rank_nerd_font_candidates(
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct NerdRankKey {
-    family_tier: u8,
-    variant_penalty: u8,
     style_penalty: u8,
+    variant_penalty: u8,
+    family_tier: u8,
     family_lower: String,
     path: PathBuf,
+}
+
+fn file_stem_lower(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
 }
 
 fn primary_family_lower(family: &str) -> String {
@@ -237,14 +274,76 @@ fn primary_family_lower(family: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_mono_nerd_variant(family: &str, stem_lower: &str) -> bool {
+    let any_family_mono = family.split(',').any(|part| {
+        let lower = part.trim().to_ascii_lowercase();
+        lower.ends_with(" mono") || lower.contains("nerd font mono") || lower.ends_with(" nfm")
+    });
+    any_family_mono
+        || stem_lower.contains("nerdfontmono")
+        || stem_lower.contains("nerd-font-mono")
+        || stem_lower.contains("nerd_font_mono")
+}
+
+fn is_propo_nerd_variant(family: &str, stem_lower: &str) -> bool {
+    family.split(',').any(|part| {
+        let lower = part.trim().to_ascii_lowercase();
+        lower.contains("propo") || lower.ends_with(" nfp")
+    }) || stem_lower.contains("propo")
+}
+
+fn is_symbols_nerd_family(family_lower: &str, stem_lower: &str) -> bool {
+    family_lower.starts_with("symbols nerd") || stem_lower.starts_with("symbolsnerd")
+}
+
+/// Returns `true` when `candidate` encodes Nerd Font icons with proportional advance widths
+/// matching their visual ink (`* Nerd Font Propo` / `* NFP`, or non-Mono `Symbols Nerd Font`).
+fn is_proportional_nerd_candidate(candidate: &FontCandidate) -> bool {
+    let family_lower = primary_family_lower(&candidate.family);
+    let stem_lower = file_stem_lower(&candidate.path);
+    is_propo_nerd_variant(&candidate.family, &stem_lower)
+        || (is_symbols_nerd_family(&family_lower, &stem_lower)
+            && !is_mono_nerd_variant(&candidate.family, &stem_lower))
+}
+
+fn extract_nerd_base_from_str(lower: &str) -> Option<String> {
+    let prefix = if let Some((before, _)) = lower.split_once("nerd font") {
+        before
+    } else if let Some((before, _)) = lower.split_once("nerdfont") {
+        before
+    } else if let Some((before, _)) = lower.split_once("nerd-font") {
+        before
+    } else if let Some((before, _)) = lower.split_once("nerd_font") {
+        before
+    } else if let Some((before, _)) = lower.split_once(" nerd") {
+        before
+    } else if let Some(before) = lower
+        .strip_suffix(" nfp")
+        .or_else(|| lower.strip_suffix(" nfm"))
+        .or_else(|| lower.strip_suffix(" nf"))
+    {
+        before
+    } else if let Some((before, _)) = lower.split_once("nerd") {
+        before
+    } else {
+        return None;
+    };
+
+    let normalized: String = prefix.chars().filter(char::is_ascii_alphanumeric).collect();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Extracts a normalized alphanumeric base family key (e.g. `"firacode"`, `"jetbrainsmono"`)
+/// so a non-Propo Nerd Font can be matched to its proportional `Propo` sibling.
+fn nerd_base_family(candidate: &FontCandidate) -> Option<String> {
+    let family_lower = primary_family_lower(&candidate.family);
+    extract_nerd_base_from_str(&family_lower)
+        .or_else(|| extract_nerd_base_from_str(&file_stem_lower(&candidate.path)))
+}
+
 fn nerd_rank_key(candidate: &FontCandidate) -> NerdRankKey {
     let family_lower = primary_family_lower(&candidate.family);
-    let stem_lower = candidate
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let stem_lower = file_stem_lower(&candidate.path);
 
     let family_tier = if family_lower.starts_with("jetbrainsmono nerd")
         || family_lower.starts_with("jetbrainsmono nf")
@@ -260,31 +359,33 @@ fn nerd_rank_key(candidate: &FontCandidate) -> NerdRankKey {
         || stem_lower.starts_with("caskaydiacovenerd")
     {
         1
-    } else if family_lower.starts_with("symbols nerd") || stem_lower.starts_with("symbolsnerd") {
+    } else if is_symbols_nerd_family(&family_lower, &stem_lower) {
         2
     } else {
         3
     };
 
-    // Standard Nerd Font icons (neither `Propo` nor `Mono` suffix) match Omarchy bar/panel metrics.
-    let variant_penalty = if family_lower.contains("propo") || stem_lower.contains("propo") {
-        1
-    } else if family_lower.ends_with(" mono")
-        || family_lower.contains("nerd font mono")
-        || family_lower.ends_with(" nfm")
-        || stem_lower.contains("nerdfontmono")
+    // Prefer proportional Nerd Font variants (`Propo` / `NFP`, and non-Mono `Symbols Nerd Font`)
+    // whose icon advance widths match their visual ink so centered icons sit dead-center.
+    // Standard terminal Nerd Fonts encode 2-cell icons with 1-cell advance widths (overhanging
+    // rightward), and `Mono` compresses icons into a single cell.
+    let variant_penalty = if is_propo_nerd_variant(&candidate.family, &stem_lower)
+        || (is_symbols_nerd_family(&family_lower, &stem_lower)
+            && !is_mono_nerd_variant(&candidate.family, &stem_lower))
     {
+        0
+    } else if is_mono_nerd_variant(&candidate.family, &stem_lower) {
         2
     } else {
-        0
+        1
     };
 
     let style_penalty = style_rank_penalty(&candidate.style, &stem_lower);
 
     NerdRankKey {
-        family_tier,
-        variant_penalty,
         style_penalty,
+        variant_penalty,
+        family_tier,
         family_lower,
         path: candidate.path.clone(),
     }
@@ -570,10 +671,14 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
 
     preload_omarchy_icon_font();
 
-    // Fast path: check fontconfig's active monospace Regular Roman face first.
+    // Fast path: if fontconfig's active monospace Regular Roman face is already a proportional
+    // Nerd Font (`Propo` / `NFP` or non-Mono `Symbols Nerd Font`), register it immediately.
+    // Otherwise enumerate installed fonts so we can upgrade to a matching Regular `Propo` sibling
+    // (or `Symbols Nerd Font`) whose icon advance widths match their visual ink.
     let preferred_mono = query_fc_match("monospace:weight=regular:slant=roman");
     if let Some(mono) = preferred_mono.as_ref()
         && is_nerd_font_candidate(&mono.family, &mono.path)
+        && is_proportional_nerd_candidate(mono)
         && let Some(canonical_family) = register_nerd_font_file(&mono.path)
     {
         tracing::info!(
@@ -585,7 +690,8 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
         return build_registered_shell_fonts(canonical_family, mono.path.clone());
     }
 
-    // Fallback: enumerate installed fonts via fc-list, or walk standard font directories.
+    // Enumerate installed fonts via fc-list, or walk standard font directories, then rank with
+    // `preferred_mono` so a matching Regular `Propo` sibling takes precedence.
     let mut candidates = query_fc_list();
     if candidates.is_empty() {
         candidates = scan_nerd_font_dirs(&default_font_dirs());
@@ -596,7 +702,7 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
             tracing::info!(
                 family = %canonical_family,
                 path = %candidate.path.display(),
-                source = "system-fallback",
+                source = "system-discovery",
                 "registered system Nerd Font into Rune"
             );
             return build_registered_shell_fonts(canonical_family, candidate.path);
@@ -728,13 +834,195 @@ malformed-line-without-tabs
     }
 
     #[test]
+    fn prefers_propo_sibling_of_user_monospace_nerd_font() {
+        let fira_std = cand(
+            "FiraCode Nerd Font",
+            "Regular",
+            "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
+        );
+        let fira_propo_reg = cand(
+            "FiraCode Nerd Font Propo",
+            "Regular",
+            "/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Regular.ttf",
+        );
+        let fira_propo_bold = cand(
+            "FiraCode Nerd Font Propo",
+            "Bold",
+            "/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Bold.ttf",
+        );
+        let fira_propo_ret = cand(
+            "FiraCode Nerd Font Propo,FiraCode Nerd Font Propo Ret",
+            "Retina,Regular",
+            "/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Retina.ttf",
+        );
+        let jb_propo_reg = cand(
+            "JetBrainsMono Nerd Font Propo,JetBrainsMono NFP",
+            "Regular",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFontPropo-Regular.ttf",
+        );
+        let symbols_reg = cand(
+            "Symbols Nerd Font",
+            "Regular",
+            "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+        );
+
+        // Upgrades `FiraCode Nerd Font` to its matching Regular `Propo` sibling even when
+        // higher-tier `JetBrainsMono Nerd Font Propo` and `Symbols Nerd Font` are also installed.
+        let candidates = vec![
+            fira_std.clone(),
+            fira_propo_bold,
+            fira_propo_ret,
+            fira_propo_reg.clone(),
+            jb_propo_reg.clone(),
+            symbols_reg.clone(),
+        ];
+        let chosen = select_best_nerd_font(Some(&fira_std), &candidates).expect("propo sibling");
+        assert_eq!(chosen.family, "FiraCode Nerd Font Propo");
+        assert_eq!(chosen.path, fira_propo_reg.path);
+
+        // Same upgrade works when the configured monospace font is a `Mono` Nerd Font variant.
+        let fira_mono = cand(
+            "FiraCode Nerd Font Mono",
+            "Regular",
+            "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Regular.ttf",
+        );
+        let chosen_from_mono =
+            select_best_nerd_font(Some(&fira_mono), &candidates).expect("propo from mono");
+        assert_eq!(chosen_from_mono.path, fira_propo_reg.path);
+
+        // Upgrades `JetBrainsMono Nerd Font` to `JetBrainsMono Nerd Font Propo` when installed.
+        let jb_std = cand(
+            "JetBrainsMono Nerd Font,JetBrainsMono NF",
+            "Regular",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+        );
+        let chosen_jb = select_best_nerd_font(Some(&jb_std), &candidates).expect("jb propo");
+        assert_eq!(chosen_jb.path, jb_propo_reg.path);
+
+        // When no `Propo` sibling exists for `JetBrainsMono Nerd Font`, falls back to `Symbols Nerd
+        // Font` (proportional) over the 1-cell overhanging terminal face.
+        let with_symbols_only = vec![jb_std.clone(), symbols_reg.clone()];
+        let chosen_symbols =
+            select_best_nerd_font(Some(&jb_std), &with_symbols_only).expect("symbols fallback");
+        assert_eq!(chosen_symbols.path, symbols_reg.path);
+
+        // If only a non-Regular (e.g. Italic) `Propo` exists, keep Regular `preferred_mono`.
+        let italic_propo_only = vec![
+            fira_std.clone(),
+            cand(
+                "FiraCode Nerd Font Propo",
+                "Italic",
+                "/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Italic.ttf",
+            ),
+        ];
+        let chosen_fallback =
+            select_best_nerd_font(Some(&fira_std), &italic_propo_only).expect("fallback to mono");
+        assert_eq!(chosen_fallback.path, fira_std.path);
+
+        // Filesystem-scanned filename stems (empty style) also match as Regular `Propo` siblings.
+        let scanned_propo = cand(
+            "FiraCodeNerdFontPropo-Regular",
+            "",
+            "/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Regular.ttf",
+        );
+        let chosen_scanned =
+            select_best_nerd_font(Some(&fira_std), std::slice::from_ref(&scanned_propo))
+                .expect("scanned");
+        assert_eq!(chosen_scanned.path, scanned_propo.path);
+    }
+
+    #[test]
+    fn preserves_already_proportional_preferred_mono_ahead_of_other_propo() {
+        let jb_propo = cand(
+            "JetBrainsMono Nerd Font Propo,JetBrainsMono NFP",
+            "Regular",
+            "/fonts/JetBrainsMonoNerdFontPropo-Regular.ttf",
+        );
+        let fira_propo = cand(
+            "FiraCode Nerd Font Propo",
+            "Regular",
+            "/fonts/FiraCodeNerdFontPropo-Regular.ttf",
+        );
+        let meslo_nfp = cand("MesloLGS NFP", "Regular", "/fonts/MesloLGSNFP-Regular.ttf");
+        let symbols_reg = cand(
+            "Symbols Nerd Font",
+            "Regular",
+            "/fonts/SymbolsNerdFont-Regular.ttf",
+        );
+        let candidates = vec![jb_propo, fira_propo.clone(), meslo_nfp.clone(), symbols_reg];
+
+        let chosen_fira =
+            select_best_nerd_font(Some(&fira_propo), &candidates).expect("fira propo preserved");
+        assert_eq!(chosen_fira.path, fira_propo.path);
+
+        let chosen_nfp =
+            select_best_nerd_font(Some(&meslo_nfp), &candidates).expect("nfp preserved");
+        assert_eq!(chosen_nfp.path, meslo_nfp.path);
+    }
+
+    #[test]
+    fn regular_standard_nerd_font_outranks_non_regular_propo_without_preferred_mono() {
+        let non_nerd_mono = cand(
+            "Liberation Mono",
+            "Regular",
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        );
+        let fira_std_reg = cand(
+            "FiraCode Nerd Font",
+            "Regular",
+            "/fonts/FiraCodeNerdFont-Regular.ttf",
+        );
+        let fira_mono_reg = cand(
+            "FiraCode Nerd Font Mono",
+            "Regular",
+            "/fonts/FiraCodeNerdFontMono-Regular.ttf",
+        );
+        let jb_propo_bold = cand(
+            "JetBrainsMono Nerd Font Propo",
+            "Bold",
+            "/fonts/JetBrainsMonoNerdFontPropo-Bold.ttf",
+        );
+        let jb_propo_italic = cand(
+            "JetBrainsMono Nerd Font Propo",
+            "Italic",
+            "/fonts/JetBrainsMonoNerdFontPropo-Italic.ttf",
+        );
+
+        let std_vs_non_regular_propo = vec![
+            jb_propo_bold.clone(),
+            jb_propo_italic.clone(),
+            fira_std_reg.clone(),
+        ];
+        assert_eq!(
+            select_best_nerd_font(None, &std_vs_non_regular_propo)
+                .expect("regular std over bold/italic propo")
+                .path,
+            fira_std_reg.path
+        );
+        assert_eq!(
+            select_best_nerd_font(Some(&non_nerd_mono), &std_vs_non_regular_propo)
+                .expect("regular std over bold/italic propo with non-nerd mono")
+                .path,
+            fira_std_reg.path
+        );
+
+        let mono_vs_non_regular_propo = vec![jb_propo_bold, jb_propo_italic, fira_mono_reg.clone()];
+        assert_eq!(
+            select_best_nerd_font(None, &mono_vs_non_regular_propo)
+                .expect("regular mono over bold/italic propo")
+                .path,
+            fira_mono_reg.path
+        );
+    }
+
+    #[test]
     fn falls_back_deterministically_when_monospace_is_not_a_nerd_font() {
         let non_nerd_mono = cand(
             "Liberation Mono",
             "Regular",
             "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
         );
-        let candidates = vec![
+        let non_propo_candidates = vec![
             cand(
                 "OpenMono Nerd",
                 "Regular",
@@ -751,6 +1039,11 @@ malformed-line-without-tabs
                 "/fonts/FiraCodeNerdFontMono-Regular.ttf",
             ),
             cand(
+                "Symbols Nerd Font Mono",
+                "Regular",
+                "/fonts/SymbolsNerdFontMono-Regular.ttf",
+            ),
+            cand(
                 "FiraCode Nerd Font",
                 "Bold",
                 "/fonts/FiraCodeNerdFont-Bold.ttf",
@@ -760,23 +1053,19 @@ malformed-line-without-tabs
                 "Regular",
                 "/fonts/FiraCodeNerdFont-Regular.ttf",
             ),
-            cand(
-                "Symbols Nerd Font",
-                "Regular",
-                "/fonts/SymbolsNerdFont-Regular.ttf",
-            ),
         ];
 
-        // Prefers standard Regular FiraCode Nerd Font over Retina, Bold, Mono, Symbols, OpenMono.
-        let chosen =
-            select_best_nerd_font(Some(&non_nerd_mono), &candidates).expect("fallback nerd font");
+        // Without any proportional Nerd Font, prefers standard Regular FiraCode Nerd Font over
+        // Retina, Bold, Mono (including Symbols Nerd Font Mono), and OpenMono.
+        let chosen = select_best_nerd_font(Some(&non_nerd_mono), &non_propo_candidates)
+            .expect("fallback nerd font");
         assert_eq!(
             chosen.path,
             PathBuf::from("/fonts/FiraCodeNerdFont-Regular.ttf")
         );
 
-        // When JetBrainsMono Nerd Font Regular is also present, it takes top fallback tier.
-        let mut with_jb = candidates;
+        // Among standard non-Propo faces, JetBrainsMono Nerd Font Regular takes top family tier.
+        let mut with_jb = non_propo_candidates;
         with_jb.push(cand(
             "JetBrainsMono Nerd Font,JetBrainsMono NF",
             "Italic",
@@ -791,6 +1080,47 @@ malformed-line-without-tabs
         assert_eq!(
             chosen_jb.path,
             PathBuf::from("/fonts/JetBrainsMonoNerdFont-Regular.ttf")
+        );
+
+        // Adding proportional `Symbols Nerd Font` Regular beats non-Propo terminal Nerd Fonts.
+        let mut with_symbols = with_jb;
+        with_symbols.push(cand(
+            "Symbols Nerd Font",
+            "Regular",
+            "/fonts/SymbolsNerdFont-Regular.ttf",
+        ));
+        let chosen_symbols =
+            select_best_nerd_font(Some(&non_nerd_mono), &with_symbols).expect("symbols nerd font");
+        assert_eq!(
+            chosen_symbols.path,
+            PathBuf::from("/fonts/SymbolsNerdFont-Regular.ttf")
+        );
+
+        // Adding `FiraCode Nerd Font Propo` Regular beats `Symbols Nerd Font` Regular.
+        let mut with_fira_propo = with_symbols;
+        with_fira_propo.push(cand(
+            "FiraCode Nerd Font Propo",
+            "Regular",
+            "/fonts/FiraCodeNerdFontPropo-Regular.ttf",
+        ));
+        let chosen_fira_propo = select_best_nerd_font(Some(&non_nerd_mono), &with_fira_propo)
+            .expect("fira propo nerd font");
+        assert_eq!(
+            chosen_fira_propo.path,
+            PathBuf::from("/fonts/FiraCodeNerdFontPropo-Regular.ttf")
+        );
+
+        // Adding `JetBrainsMono Nerd Font Propo` Regular takes top proportional tier.
+        let mut with_jb_propo = with_fira_propo;
+        with_jb_propo.push(cand(
+            "JetBrainsMono Nerd Font Propo,JetBrainsMono NFP",
+            "Regular",
+            "/fonts/JetBrainsMonoNerdFontPropo-Regular.ttf",
+        ));
+        let chosen_jb_propo = select_best_nerd_font(None, &with_jb_propo).expect("jb propo");
+        assert_eq!(
+            chosen_jb_propo.path,
+            PathBuf::from("/fonts/JetBrainsMonoNerdFontPropo-Regular.ttf")
         );
     }
 
@@ -1087,6 +1417,98 @@ malformed-line-without-tabs
                 "\u{f041} PILOT POINT 󱓻",
                 rune::Family::Sans,
                 "FiraCode Nerd Font fallback in Sans",
+            );
+        }
+    }
+
+    #[test]
+    fn propo_nerd_font_shapes_ethernet_icon_with_proportional_advance_width() {
+        let fira_propo_path = Path::new("/usr/share/fonts/TTF/FiraCodeNerdFontPropo-Regular.ttf");
+        let fira_std_path = Path::new("/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf");
+
+        // Selection always prefers `FiraCode Nerd Font Propo` when both standard and Propo exist.
+        let std_cand = cand(
+            "FiraCode Nerd Font",
+            "Regular",
+            fira_std_path.to_str().unwrap_or_default(),
+        );
+        let propo_cand = cand(
+            "FiraCode Nerd Font Propo",
+            "Regular",
+            fira_propo_path.to_str().unwrap_or_default(),
+        );
+        let selected = select_best_nerd_font(Some(&std_cand), &[std_cand.clone(), propo_cand])
+            .expect("selected nerd font");
+        assert_eq!(selected.family, "FiraCode Nerd Font Propo");
+        assert_eq!(selected.path, fira_propo_path);
+
+        if !fira_propo_path.is_file() {
+            return;
+        }
+
+        // Process-wide shell font discovery should select a proportional Nerd Font when Propo is
+        // installed on the host.
+        let fonts = shell_fonts();
+        let nerd_lower = primary_family_lower(fonts.nerd_family);
+        assert!(
+            is_propo_nerd_variant(fonts.nerd_family, "")
+                || (is_symbols_nerd_family(&nerd_lower, "")
+                    && !is_mono_nerd_variant(fonts.nerd_family, "")),
+            "expected shell_fonts() to select a proportional Nerd Font when FiraCode Propo is installed, got {:?}",
+            fonts.nerd_family
+        );
+
+        let propo_family =
+            register_nerd_font_file(fira_propo_path).expect("register FiraCode Nerd Font Propo");
+        assert_eq!(propo_family, "FiraCode Nerd Font Propo");
+
+        let font_size = 20.0_f32;
+        let ethernet_glyph = "\u{f0200}";
+
+        let shape_width = |family_name: &str| -> f32 {
+            let (sans, mono) =
+                build_shell_family_lists(None, strata_kit::fonts::FAMILY, Some(family_name));
+            let mut ts = rune::text::TextSystem::new(strata_kit::fonts::FONTS, (&sans, &mono));
+            let family_static: &'static str = Box::leak(family_name.to_owned().into_boxed_str());
+            let style =
+                rune::TextStyle::new(font_size, 400.0).family(rune::Family::Named(family_static));
+            let layout = ts.layout_rich(ethernet_glyph, &[], style, 1.0, None);
+            let mut glyph_ids = Vec::new();
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let rune::text::parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                        for glyph in gr.positioned_glyphs() {
+                            glyph_ids.push(glyph.id);
+                        }
+                    }
+                }
+            }
+            assert!(
+                !glyph_ids.is_empty() && glyph_ids.iter().all(|&id| id != 0),
+                "{family_name}: expected non-tofu glyph for ethernet icon, got {glyph_ids:?}"
+            );
+            layout.width()
+        };
+
+        let propo_width = shape_width(&propo_family);
+        assert!(
+            propo_width >= 0.80 * font_size,
+            "expected proportional advance width >= {:.2} for {ethernet_glyph:?} in {propo_family}, got {propo_width:.2}",
+            0.80 * font_size
+        );
+
+        if fira_std_path.is_file()
+            && let Some(std_family) = register_nerd_font_file(fira_std_path)
+        {
+            let std_width = shape_width(&std_family);
+            assert!(
+                propo_width > std_width * 1.25,
+                "expected Propo advance ({propo_width:.2}) to significantly exceed cramped 1-cell terminal Nerd Font advance ({std_width:.2})"
+            );
+            assert!(
+                std_width < 0.70 * font_size,
+                "expected standard terminal Nerd Font advance ({std_width:.2}) to be cramped 1-cell (< {:.2})",
+                0.70 * font_size
             );
         }
     }
