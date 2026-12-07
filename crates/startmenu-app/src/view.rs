@@ -1,12 +1,12 @@
 use rune::{
-    Color, Cursor, Cx, El, KeyEvent, LineCap, PhysicalInput, PointerEvent, PointerPress,
-    ScrollSpec, Shape, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Color, Cursor, Cx, El, KeyEvent, PhysicalInput, PointerEvent, PointerPress, ScrollSpec,
+    TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
 use startmenu_omarchy::{AppBadge, DisplayRow, MenuKind, OpenWindow, PowerActionKind, RecentFile};
 use startmenu_style::{
-    HyprlandBorder, IconName, LauncherLayout, Look, PinnedLayout, ScrollBarLook,
-    bounded_scroll_with_bar, icons,
+    IconName, LauncherLayout, Look, PinnedLayout, ScrollBarLook, bounded_scroll_with_bar,
+    hyprland_border_overlay, icons,
 };
 
 use crate::state::{
@@ -70,9 +70,13 @@ pub fn view(state: &MenuState, _cx: &mut Cx<MenuState>) -> El {
 
     if look.panel_border {
         let border_overlay = match &look.hyprland_border {
-            Some(border) if border.is_gradient() => {
-                hyprland_gradient_border(border, panel_w, panel_h, panel_radius)
-            }
+            Some(border) if border.is_gradient() => hyprland_border_overlay(
+                "startmenu-hyprland-border",
+                border,
+                panel_w,
+                panel_h,
+                panel_radius,
+            ),
             Some(border) => solid_panel_border(panel_radius, border.width, border.solid_color()),
             None => solid_panel_border(
                 panel_radius,
@@ -116,113 +120,6 @@ fn solid_panel_border(radius: f32, width: f32, color: Color) -> El {
         .border(width, color)
         .inert()
         .a11y_hidden()
-}
-
-fn hyprland_gradient_border(border: &HyprlandBorder, w: f32, h: f32, radius: f32) -> El {
-    let bw = border.width;
-
-    if radius <= 0.01 {
-        let angle = border.css_angle_radians();
-        let stops = border.rune_stops();
-        let strip = |key: &'static str, x: f32, y: f32, sw: f32, sh: f32| {
-            el().key(key)
-                .absolute(x, y)
-                .size(sw, sh)
-                .clip_rounded(0.0)
-                .child(
-                    el().absolute(-x, -y)
-                        .size(w, h)
-                        .linear_gradient(angle, &stops),
-                )
-        };
-        let side_h = (h - 2.0 * bw).max(0.0);
-        return el()
-            .key("startmenu-hyprland-border")
-            .absolute(0.0, 0.0)
-            .size(w, h)
-            .inert()
-            .a11y_hidden()
-            .child(strip("startmenu-hyprland-border-top", 0.0, 0.0, w, bw))
-            .child(strip(
-                "startmenu-hyprland-border-bottom",
-                0.0,
-                h - bw,
-                w,
-                bw,
-            ))
-            .child(strip("startmenu-hyprland-border-left", 0.0, bw, bw, side_h))
-            .child(strip(
-                "startmenu-hyprland-border-right",
-                w - bw,
-                bw,
-                bw,
-                side_h,
-            ));
-    }
-
-    let shape = rounded_gradient_border_shape(border, w, h, radius);
-    el().key("startmenu-hyprland-border")
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .inert()
-        .a11y_hidden()
-        .shape(shape)
-}
-
-fn rounded_gradient_border_shape(border: &HyprlandBorder, w: f32, h: f32, radius: f32) -> Shape {
-    const EDGE_STEPS: usize = 32;
-    const ARC_STEPS: usize = 14;
-
-    let bw = border.width;
-    let half = bw * 0.5;
-    let x0 = half;
-    let y0 = half;
-    let x1 = (w - half).max(x0);
-    let y1 = (h - half).max(y0);
-    let max_r = ((x1 - x0).min(y1 - y0)) * 0.5;
-    let cr = (radius - half).clamp(0.0, max_r);
-
-    let mut pts = Vec::with_capacity((EDGE_STEPS + ARC_STEPS) * 4);
-    let push_line = |out: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2], steps: usize| {
-        for i in 0..steps {
-            let t = i as f32 / steps as f32;
-            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-        }
-    };
-    let push_arc = |out: &mut Vec<[f32; 2]>, cx: f32, cy: f32, start: f32, end: f32| {
-        if cr <= 0.01 {
-            return;
-        }
-        for i in 0..ARC_STEPS {
-            let t = i as f32 / ARC_STEPS as f32;
-            let theta = start + (end - start) * t;
-            let (sin, cos) = theta.sin_cos();
-            out.push([cx + cr * cos, cy + cr * sin]);
-        }
-    };
-
-    let pi = std::f32::consts::PI;
-    let frac_pi_2 = std::f32::consts::FRAC_PI_2;
-    push_line(&mut pts, [x0 + cr, y0], [x1 - cr, y0], EDGE_STEPS);
-    push_arc(&mut pts, x1 - cr, y0 + cr, -frac_pi_2, 0.0);
-    push_line(&mut pts, [x1, y0 + cr], [x1, y1 - cr], EDGE_STEPS);
-    push_arc(&mut pts, x1 - cr, y1 - cr, 0.0, frac_pi_2);
-    push_line(&mut pts, [x1 - cr, y1], [x0 + cr, y1], EDGE_STEPS);
-    push_arc(&mut pts, x0 + cr, y1 - cr, frac_pi_2, pi);
-    push_line(&mut pts, [x0, y1 - cr], [x0, y0 + cr], EDGE_STEPS);
-    push_arc(&mut pts, x0 + cr, y0 + cr, pi, pi + frac_pi_2);
-
-    let mut shape = Shape::new();
-    let count = pts.len();
-    for i in 0..count {
-        let a = pts[i];
-        let b = pts[(i + 1) % count];
-        let mid_x = (a[0] + b[0]) * 0.5;
-        let mid_y = (a[1] + b[1]) * 0.5;
-        let color = border.sample_color(mid_x, mid_y, w, h);
-        shape = shape.line(a, b, bw, LineCap::Butt, color);
-    }
-    shape
 }
 
 fn attach_context_menu(state: &MenuState, look: &Look, trigger: El, layer: &mut Vec<El>) -> El {

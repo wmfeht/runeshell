@@ -3183,6 +3183,7 @@ impl ShellHost {
                             ctrl.open_unified_settings(page);
                         }
                     })),
+                    on_open_modal: None,
                 }
             };
             let launcher_handle = mount_overlay(

@@ -1,5 +1,6 @@
 //! Strata-inspired design system, settings persistence, and icon catalogs for the standalone Omarchy start menu.
 
+pub mod border_el;
 pub mod color;
 pub mod entry_icon;
 pub mod hyprland;
@@ -9,6 +10,7 @@ pub mod omarchy;
 pub mod scrollbar;
 pub mod settings;
 
+pub use border_el::hyprland_border_overlay;
 pub use hyprland::{
     HyprlandBorder, LiveHyprlandBorder, MAX_HYPRLAND_BORDER_WIDTH, MIN_HYPRLAND_BORDER_WIDTH,
     parse_hyprland_color, read_live_hyprland_border_raw,
