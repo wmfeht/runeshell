@@ -1,0 +1,1028 @@
+--!strict
+-- runeshell.polkit/init.luau
+-- Native PolicyKit1 authentication modal and encrypted drive unlock dialog.
+--
+-- Security invariants:
+--   * Never render plaintext passwords — always display UTF-8 bullet dots (`•`).
+--   * Never log or return `state.password` via IPC or diagnostics.
+--   * Immediately wipe `state.password = ""` on submit, cancel, error, close, and destroy.
+
+local MODAL_ID = "runeshell.polkit"
+local BULLET = "•"
+
+export type PolkitIdentityItem = {
+	kind: string,
+	uid: number?,
+	username: string,
+}
+
+export type PolkitState = {
+	mode: "polkit" | "drive_unlock",
+	opened: boolean,
+	pending: boolean,
+	cookie: string,
+	action_id: string,
+	message: string,
+	icon_name: string,
+	prompt_text: string,
+	identities: { PolkitIdentityItem },
+	selected_identity: string,
+	drive_device: string,
+	drive_label: string,
+	password: string,
+	authenticating: boolean,
+	error_text: string,
+}
+
+local M = {}
+
+--------------------------------------------------------------------------------
+-- UTF-8 & Security Helpers
+--------------------------------------------------------------------------------
+
+local function trim(s: string): string
+	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local function utf8_char_len(s: string): number
+	local count = 0
+	local n = #s
+	for i = 1, n do
+		local b = string.byte(s, i)
+		if b ~= nil and (b < 0x80 or b >= 0xC0) then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function pop_utf8_char(s: string): string
+	local len = #s
+	if len == 0 then
+		return ""
+	end
+	local i = len
+	while i > 1 do
+		local b = string.byte(s, i)
+		if b ~= nil and b >= 0x80 and b <= 0xBF then
+			i -= 1
+		else
+			break
+		end
+	end
+	return string.sub(s, 1, i - 1)
+end
+
+local function is_printable_text(text: string): boolean
+	if #text == 0 then
+		return false
+	end
+	local b = string.byte(text, 1)
+	if b == nil or b < 0x20 or b == 0x7F then
+		return false
+	end
+	return true
+end
+
+local function mask_password(password: string): string
+	local n = utf8_char_len(password)
+	if n <= 0 then
+		return ""
+	end
+	return string.rep(BULLET, n)
+end
+
+local function wipe_password(state: PolkitState)
+	state.password = ""
+end
+
+--------------------------------------------------------------------------------
+-- Prompt Parsing & State Sync
+--------------------------------------------------------------------------------
+
+local function parse_identities(raw: any): { PolkitIdentityItem }
+	local out: { PolkitIdentityItem } = {}
+	if type(raw) ~= "table" then
+		return out
+	end
+	local seen: { [string]: boolean } = {}
+	for _, item in ipairs(raw) do
+		if type(item) == "string" and item ~= "" then
+			if not seen[item] then
+				seen[item] = true
+				table.insert(out, {
+					kind = "unix-user",
+					uid = nil,
+					username = item,
+				})
+			end
+		elseif type(item) == "table" then
+			local uname = item.username or item.name
+			if type(uname) == "string" and uname ~= "" and not seen[uname] then
+				seen[uname] = true
+				table.insert(out, {
+					kind = if type(item.kind) == "string" and item.kind ~= "" then item.kind else "unix-user",
+					uid = if type(item.uid) == "number" then item.uid else nil,
+					username = uname,
+				})
+			end
+		end
+	end
+	return out
+end
+
+local function has_identity(identities: { PolkitIdentityItem }, username: string): boolean
+	if username == "" then
+		return false
+	end
+	for _, id in ipairs(identities) do
+		if id.username == username then
+			return true
+		end
+	end
+	return false
+end
+
+local function parse_prompt_status(raw: any): (boolean, string)
+	if type(raw) == "string" then
+		local lower = string.lower(raw)
+		if lower == "authenticating" then
+			return true, ""
+		elseif lower == "error" then
+			return false, "Authentication failed. Please try again."
+		end
+		return false, ""
+	elseif type(raw) == "table" then
+		local st = raw.state
+		if type(st) == "string" then
+			local lower = string.lower(st)
+			if lower == "authenticating" then
+				return true, ""
+			elseif lower == "error" then
+				local msg = raw.message or raw.error
+				if type(msg) == "string" and trim(msg) ~= "" then
+					return false, trim(msg)
+				end
+				return false, "Authentication failed. Please try again."
+			end
+		end
+	end
+	return false, ""
+end
+
+local function fetch_active_prompt(): any
+	local ok, res = pcall(shell.polkit.active)
+	if ok and type(res) == "table" and type(res.cookie) == "string" and res.cookie ~= "" then
+		return res
+	end
+	return nil
+end
+
+local function apply_active_prompt(state: PolkitState, prompt: any)
+	local cookie = if type(prompt.cookie) == "string" then prompt.cookie else ""
+	local is_new_cookie = cookie ~= state.cookie
+
+	local kind_tbl = if type(prompt.kind) == "table" then prompt.kind else nil
+	local kind_tag = if kind_tbl ~= nil and type(kind_tbl.kind) == "string"
+		then kind_tbl.kind
+		elseif type(prompt.kind) == "string" then prompt.kind
+		else "polkit"
+
+	if kind_tag == "drive-unlock" or kind_tag == "drive_unlock" then
+		local dev = if kind_tbl ~= nil and type(kind_tbl.device) == "string" then kind_tbl.device else ""
+		local lbl = if kind_tbl ~= nil and type(kind_tbl.label) == "string" and trim(kind_tbl.label) ~= ""
+			then trim(kind_tbl.label)
+			else (if dev ~= "" then dev else "Encrypted Drive")
+		state.mode = "drive_unlock"
+		state.drive_device = dev
+		state.drive_label = lbl
+		state.message = if type(prompt.message) == "string" and trim(prompt.message) ~= ""
+			then trim(prompt.message)
+			else ("Unlock " .. lbl)
+		state.action_id = if dev ~= "" then dev else "org.omarchy.drive-unlock"
+		state.identities = {}
+		state.selected_identity = ""
+		state.prompt_text = if type(prompt.prompt_text) == "string" and trim(prompt.prompt_text) ~= ""
+			then trim(prompt.prompt_text)
+			else "Enter passphrase..."
+	else
+		state.mode = "polkit"
+		state.drive_device = ""
+		state.drive_label = ""
+		state.action_id = if type(prompt.action_id) == "string" then trim(prompt.action_id) else ""
+		state.message = if type(prompt.message) == "string" and trim(prompt.message) ~= ""
+			then trim(prompt.message)
+			else "Authentication is required"
+		state.icon_name = if type(prompt.icon_name) == "string" then prompt.icon_name else ""
+		state.prompt_text = if type(prompt.prompt_text) == "string" and trim(prompt.prompt_text) ~= ""
+			then trim(prompt.prompt_text)
+			else "Enter password..."
+
+		local ids = parse_identities(prompt.identities)
+		state.identities = ids
+		local incoming_sel = if type(prompt.selected_identity) == "string" then prompt.selected_identity else ""
+		if is_new_cookie then
+			if incoming_sel ~= "" then
+				state.selected_identity = incoming_sel
+			elseif #ids > 0 then
+				state.selected_identity = ids[1].username
+			else
+				state.selected_identity = ""
+			end
+		else
+			if not has_identity(ids, state.selected_identity) then
+				if incoming_sel ~= "" then
+					state.selected_identity = incoming_sel
+				elseif #ids > 0 then
+					state.selected_identity = ids[1].username
+				else
+					state.selected_identity = ""
+				end
+			elseif incoming_sel ~= "" and has_identity(ids, incoming_sel) then
+				state.selected_identity = incoming_sel
+			end
+		end
+	end
+
+	state.cookie = cookie
+	state.pending = cookie ~= ""
+
+	local is_auth, status_err = parse_prompt_status(prompt.status)
+	if is_new_cookie then
+		wipe_password(state)
+		state.authenticating = is_auth
+		state.error_text = status_err
+	else
+		state.authenticating = is_auth
+		if status_err ~= "" then
+			wipe_password(state)
+			state.error_text = status_err
+		elseif is_auth then
+			state.error_text = ""
+		end
+	end
+end
+
+local function extract_active_from_payload(payload: any): (boolean, any)
+	if type(payload) ~= "table" then
+		return false, nil
+	end
+	if type(payload.cookie) == "string" and payload.cookie ~= "" then
+		return true, payload
+	end
+	if payload.active ~= nil then
+		if type(payload.active) == "table" and type(payload.active.cookie) == "string" then
+			return true, payload.active
+		end
+		return true, nil
+	end
+	if payload.registered ~= nil or type(payload.queue) == "table" then
+		-- PolkitSnapshot with `active = nil`
+		return true, nil
+	end
+	return false, nil
+end
+
+local function cycle_identity(state: PolkitState, delta: number)
+	if state.mode ~= "polkit" or #state.identities <= 1 then
+		return
+	end
+	local cur_idx = 1
+	for i, id in ipairs(state.identities) do
+		if id.username == state.selected_identity then
+			cur_idx = i
+			break
+		end
+	end
+	local count = #state.identities
+	local next_idx = ((cur_idx - 1 + delta) % count) + 1
+	local next_user = state.identities[next_idx].username
+	state.selected_identity = next_user
+	if state.cookie ~= "" then
+		pcall(shell.polkit.select_identity, state.cookie, next_user)
+	end
+end
+
+local function cancel_and_close(state: PolkitState, reason: string)
+	wipe_password(state)
+	local cookie = state.cookie
+	local was_pending = state.pending
+	state.pending = false
+	state.cookie = ""
+	state.authenticating = false
+	state.error_text = ""
+	state.opened = false
+	if was_pending and cookie ~= "" then
+		pcall(shell.polkit.cancel, cookie)
+	end
+	pcall(shell.ui.close_modal, MODAL_ID, reason)
+end
+
+local function is_submit_success(res: any): boolean
+	if res == true then
+		return true
+	end
+	if type(res) == "table" then
+		if res.ok == true or res.success == true or res.outcome == "succeeded" then
+			return true
+		end
+	end
+	return false
+end
+
+local function is_submit_cancelled(res: any): boolean
+	if type(res) == "table" and res.outcome == "cancelled" then
+		return true
+	end
+	return false
+end
+
+local function is_submit_pending(res: any): boolean
+	if type(res) == "table" then
+		if res.pending == true or res.outcome == "pending" or res.status == "authenticating" then
+			return true
+		end
+	end
+	return false
+end
+
+local function extract_submit_error(ok: boolean, res: any, fallback: string): string
+	if not ok then
+		local err_str = trim(tostring(res))
+		if err_str ~= "" then
+			return err_str
+		end
+		return fallback
+	end
+	if type(res) == "table" then
+		local candidate = res.error or res.message
+		if type(candidate) == "string" and trim(candidate) ~= "" then
+			return trim(candidate)
+		end
+	elseif type(res) == "string" and trim(res) ~= "" then
+		return trim(res)
+	end
+	return fallback
+end
+
+local function submit_active(state: PolkitState)
+	if state.authenticating then
+		return
+	end
+
+	-- Extract secret and immediately wipe `state.password` before any host call
+	local secret = state.password
+	wipe_password(state)
+
+	if secret == "" then
+		state.error_text = if state.mode == "drive_unlock"
+			then "Passphrase is required"
+			else "Password is required"
+		return
+	end
+
+	state.authenticating = true
+	state.error_text = ""
+
+	if state.mode == "drive_unlock" then
+		local ok: boolean
+		local res: any
+		if state.cookie ~= "" then
+			ok, res = pcall(shell.polkit.submit, state.cookie, "", secret)
+		else
+			ok, res = pcall(shell.polkit.unlock_drive, state.drive_device, secret)
+		end
+		secret = ""
+
+		if ok and is_submit_success(res) then
+			state.authenticating = false
+			state.pending = false
+			state.cookie = ""
+			state.opened = false
+			wipe_password(state)
+			pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			return
+		elseif ok and is_submit_cancelled(res) then
+			state.authenticating = false
+			state.pending = false
+			state.cookie = ""
+			state.opened = false
+			wipe_password(state)
+			pcall(shell.ui.close_modal, MODAL_ID, "escape")
+			return
+		elseif ok and is_submit_pending(res) then
+			return
+		else
+			state.authenticating = false
+			wipe_password(state)
+			state.error_text = extract_submit_error(ok, res, "Incorrect passphrase. Please try again.")
+			return
+		end
+	end
+
+	-- System Polkit authentication mode
+	if state.cookie == "" then
+		secret = ""
+		state.authenticating = false
+		state.error_text = "No active authentication request"
+		return
+	end
+
+	local submitted_cookie = state.cookie
+	local identity = state.selected_identity
+	local ok, res = pcall(shell.polkit.submit, submitted_cookie, identity, secret)
+	secret = ""
+
+	if ok and is_submit_success(res) then
+		state.authenticating = false
+		wipe_password(state)
+		local next_prompt = fetch_active_prompt()
+		if next_prompt ~= nil and next_prompt.cookie ~= submitted_cookie then
+			apply_active_prompt(state, next_prompt)
+		else
+			state.pending = false
+			state.cookie = ""
+			state.opened = false
+			pcall(shell.ui.close_modal, MODAL_ID, "apply")
+		end
+	elseif ok and is_submit_cancelled(res) then
+		state.authenticating = false
+		state.pending = false
+		state.cookie = ""
+		state.opened = false
+		wipe_password(state)
+		pcall(shell.ui.close_modal, MODAL_ID, "escape")
+	elseif ok and is_submit_pending(res) then
+		-- Wait for `polkit.changed` event to settle authentication status
+		return
+	else
+		state.authenticating = false
+		wipe_password(state)
+		state.error_text = extract_submit_error(ok, res, "Authentication failed. Please try again.")
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Lifecycle Hooks
+--------------------------------------------------------------------------------
+
+function M.init(_ctx: any): PolkitState
+	pcall(shell.polkit.on_change)
+	pcall(shell.ipc.register, "polkit")
+	return {
+		mode = "polkit",
+		opened = false,
+		pending = false,
+		cookie = "",
+		action_id = "",
+		message = "Authentication is required",
+		icon_name = "",
+		prompt_text = "Enter password...",
+		identities = {},
+		selected_identity = "",
+		drive_device = "",
+		drive_label = "",
+		password = "",
+		authenticating = false,
+		error_text = "",
+	}
+end
+
+function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
+	wipe_password(state)
+	state.authenticating = false
+	state.error_text = ""
+	state.opened = true
+
+	local tbl = if type(args) == "table" then args else {}
+	local req_mode = if type(tbl.mode) == "string" then tbl.mode else ""
+
+	if req_mode == "drive_unlock" or req_mode == "drive-unlock" then
+		local device = if type(tbl.device) == "string" then trim(tbl.device) else ""
+		local label = if type(tbl.label) == "string" and trim(tbl.label) ~= ""
+			then trim(tbl.label)
+			else (if device ~= "" then device else "Encrypted Drive")
+		local cookie = if type(tbl.cookie) == "string" then trim(tbl.cookie) else ""
+
+		-- If a matching DriveUnlock prompt is already queued in PolkitAgent, adopt its cookie.
+		if cookie == "" then
+			local active = fetch_active_prompt()
+			if active ~= nil and type(active.kind) == "table" then
+				local k = active.kind
+				if (k.kind == "drive-unlock" or k.kind == "drive_unlock") and k.device == device then
+					cookie = active.cookie
+				end
+			end
+		end
+
+		state.mode = "drive_unlock"
+		state.drive_device = device
+		state.drive_label = label
+		state.cookie = cookie
+		state.pending = true
+		state.action_id = if device ~= "" then device else "org.omarchy.drive-unlock"
+		state.message = "Unlock " .. label
+		state.icon_name = "drive-harddisk-encrypted"
+		state.prompt_text = "Enter passphrase..."
+		state.identities = {}
+		state.selected_identity = ""
+		return { cancel = false }
+	end
+
+	-- System Polkit prompt mode
+	local active = fetch_active_prompt()
+	if active ~= nil then
+		apply_active_prompt(state, active)
+		return { cancel = false }
+	end
+
+	-- Fallback to explicit args when opened directly in tests or IPC
+	if type(tbl.cookie) == "string" and tbl.cookie ~= "" then
+		apply_active_prompt(state, tbl)
+		return { cancel = false }
+	end
+
+	state.mode = "polkit"
+	state.cookie = ""
+	state.pending = false
+	state.action_id = ""
+	state.message = "Authentication is required"
+	state.identities = {}
+	state.selected_identity = ""
+	return { cancel = false }
+end
+
+function M.on_close(state: PolkitState, reason: string)
+	wipe_password(state)
+	state.opened = false
+	state.authenticating = false
+	state.error_text = ""
+
+	local cookie = state.cookie
+	local was_pending = state.pending
+	state.pending = false
+	state.cookie = ""
+
+	if was_pending and cookie ~= "" and reason ~= "apply" and reason ~= "polkit-cleared" then
+		pcall(shell.polkit.cancel, cookie)
+	end
+end
+
+function M.destroy(state: PolkitState)
+	wipe_password(state)
+	local cookie = state.cookie
+	local was_pending = state.pending
+	state.pending = false
+	state.cookie = ""
+	state.opened = false
+	if was_pending and cookie ~= "" then
+		pcall(shell.polkit.cancel, cookie)
+	end
+end
+
+function M.on_event(state: PolkitState, topic: string, payload: any): boolean
+	if topic ~= "polkit.changed" then
+		return false
+	end
+
+	local has_payload, active = extract_active_from_payload(payload)
+	if not has_payload then
+		active = fetch_active_prompt()
+	end
+
+	if not state.opened then
+		-- Do not trigger redundant redraws when modal is closed
+		return false
+	end
+
+	if active ~= nil then
+		apply_active_prompt(state, active)
+		return true
+	end
+
+	-- No active prompt left in PolkitAgent
+	if state.mode == "drive_unlock" and state.cookie == "" then
+		-- Standalone drive_unlock modal (not backed by a PolkitAgent cookie)
+		return false
+	end
+
+	if state.pending or state.cookie ~= "" then
+		wipe_password(state)
+		state.pending = false
+		state.cookie = ""
+		state.authenticating = false
+		state.opened = false
+		pcall(shell.ui.close_modal, MODAL_ID, "polkit-cleared")
+		return true
+	end
+
+	return false
+end
+
+function M.on_key(state: PolkitState, ev: any): boolean
+	if type(ev) ~= "table" then
+		return false
+	end
+	local key = if type(ev.key) == "string" then ev.key else ""
+	local text = if type(ev.text) == "string" then ev.text else nil
+	local shift = ev.shift == true
+	local ctrl = ev.ctrl == true
+	local alt = ev.alt == true
+	local super_mod = (ev.super == true) or (ev.meta == true)
+
+	if key == "Escape" or key == "Esc" then
+		cancel_and_close(state, "escape")
+		return true
+	end
+
+	-- Block duplicate submit and edits while authentication is in flight
+	if state.authenticating then
+		return true
+	end
+
+	if key == "Enter" or key == "Return" or key == "KP_Enter" then
+		submit_active(state)
+		return true
+	elseif key == "Tab" or key == "ISO_Left_Tab" then
+		if state.mode == "polkit" and #state.identities > 1 then
+			local delta = if shift or key == "ISO_Left_Tab" then -1 else 1
+			cycle_identity(state, delta)
+		end
+		return true
+	elseif key == "Backspace" then
+		if state.password ~= "" then
+			state.password = pop_utf8_char(state.password)
+		end
+		return true
+	elseif ctrl and (key == "u" or key == "U") then
+		wipe_password(state)
+		state.error_text = ""
+		return true
+	end
+
+	if text ~= nil and not ctrl and not alt and not super_mod and is_printable_text(text) then
+		state.password = state.password .. text
+		state.error_text = ""
+		return true
+	end
+
+	return false
+end
+
+function M.on_action(state: PolkitState, action_id: string, payload: any)
+	if action_id == "submit" then
+		submit_active(state)
+	elseif action_id == "cancel" then
+		cancel_and_close(state, "escape")
+	elseif action_id == "select_identity" then
+		if not state.authenticating and state.mode == "polkit" and type(payload) == "table" then
+			local uname = payload.username
+			if type(uname) == "string" and has_identity(state.identities, uname) then
+				state.selected_identity = uname
+				if state.cookie ~= "" then
+					pcall(shell.polkit.select_identity, state.cookie, uname)
+				end
+			end
+		end
+	elseif action_id == "cycle_identity" then
+		if not state.authenticating then
+			cycle_identity(state, 1)
+		end
+	end
+end
+
+function M.on_ipc(state: PolkitState, action: string, args: any): any
+	if action == "ping" then
+		return "ok"
+	elseif action == "state" then
+		local id_names: { string } = {}
+		for i, id in ipairs(state.identities) do
+			id_names[i] = id.username
+		end
+		-- Security: NEVER expose `state.password` plaintext, only its UTF-8 length
+		return {
+			mode = state.mode,
+			opened = state.opened,
+			pending = state.pending,
+			cookie = state.cookie,
+			action_id = state.action_id,
+			message = state.message,
+			selected_identity = state.selected_identity,
+			identities = id_names,
+			drive_device = state.drive_device,
+			drive_label = state.drive_label,
+			password_len = utf8_char_len(state.password),
+			authenticating = state.authenticating,
+			error_text = state.error_text,
+		}
+	elseif action == "unlockDrive" or action == "unlock_drive" then
+		local device = if type(args) == "table" and type(args[1]) == "string" then args[1] else ""
+		local label = if type(args) == "table" and type(args[2]) == "string" and args[2] ~= ""
+			then args[2]
+			else device
+		if device == "" then
+			return "error: device is required"
+		end
+		pcall(shell.ui.open_modal, MODAL_ID, {
+			mode = "drive_unlock",
+			device = device,
+			label = label,
+		})
+		return "ok"
+	elseif action == "open" then
+		local open_args = if type(args) == "table" and type(args[1]) == "table" then args[1] else nil
+		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		return "ok"
+	end
+	return "error: unknown action '" .. action .. "'"
+end
+
+--------------------------------------------------------------------------------
+-- Declarative Modal Renderer
+--------------------------------------------------------------------------------
+
+function M.render_modal(state: PolkitState, modal_ctx: any): any
+	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
+		then modal_ctx.corner_radius
+		else 12
+	local radius = math.min(math.max(0, corner_radius), 12)
+	local field_radius = math.min(radius, 8)
+	local has_error = state.error_text ~= ""
+	local is_drive = state.mode == "drive_unlock"
+
+	local header_icon = if is_drive then "󰋊" else "󰌾"
+	local header_title = if state.message ~= ""
+		then state.message
+		elseif is_drive then ("Unlock " .. (if state.drive_label ~= "" then state.drive_label else "Encrypted Drive"))
+		else "Authentication is required"
+	local header_subtitle = if is_drive then state.drive_device else state.action_id
+
+	local header_children: { any } = {
+		ui.text(header_title, {
+			key = "polkit-title",
+			color = "text.strong",
+			font_size = 15,
+			font_weight = "semibold",
+			wrap = true,
+		}),
+	}
+	if header_subtitle ~= "" then
+		table.insert(
+			header_children,
+			ui.text(header_subtitle, {
+				key = "polkit-subtitle",
+				color = "text.muted",
+				font_size = 11,
+				ellipsize = true,
+			})
+		)
+	end
+
+	local header = ui.row({
+		key = "polkit-header",
+		align = "center",
+		gap = 12,
+	}, {
+		ui.box({
+			key = "polkit-icon-badge",
+			width = 40,
+			height = 40,
+			radius = field_radius,
+			bg = "surface.raised",
+			border_color = if has_error then "danger" else "border",
+			border_width = 1,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.text(header_icon, {
+				key = "polkit-icon",
+				color = if has_error then "danger" else "accent",
+				font_size = 20,
+				align = "center",
+			}),
+		}),
+		ui.col({
+			key = "polkit-header-text",
+			flex = 1,
+			gap = 3,
+		}, header_children),
+	})
+
+	local body_children: { any } = { header }
+
+	-- Identity selector (Polkit mode)
+	if not is_drive and #state.identities > 0 then
+		if #state.identities == 1 then
+			table.insert(
+				body_children,
+				ui.row({
+					key = "polkit-single-identity",
+					align = "center",
+					gap = 6,
+					padding = { v = 4, h = 8 },
+					radius = field_radius,
+					bg = "surface.raised",
+				}, {
+					ui.text("󰀄", {
+						key = "polkit-user-icon",
+						color = "text.muted",
+						font_size = 13,
+					}),
+					ui.text(state.selected_identity, {
+						key = "polkit-user-name",
+						color = "text.strong",
+						font_size = 12,
+						font_weight = "medium",
+					}),
+				})
+			)
+		else
+			local pills: { any } = {}
+			for i, id in ipairs(state.identities) do
+				local is_active = id.username == state.selected_identity
+				table.insert(
+					pills,
+					ui.button({
+						key = "polkit-identity:" .. tostring(i) .. ":" .. id.username,
+						label = id.username,
+						variant = if is_active then "pill" else "ghost",
+						active = is_active,
+						disabled = state.authenticating,
+						padding = { v = 4, h = 10 },
+						font_size = 12,
+						on_press = ui.action("select_identity", { username = id.username }),
+					})
+				)
+			end
+			table.insert(
+				body_children,
+				ui.row({
+					key = "polkit-identity-selector",
+					align = "center",
+					justify = "space-between",
+					gap = 8,
+				}, {
+					ui.row({
+						key = "polkit-identity-pills",
+						align = "center",
+						gap = 6,
+						flex = 1,
+					}, pills),
+					ui.text("Tab", {
+						key = "polkit-identity-tab-hint",
+						color = "text.muted",
+						font_size = 10,
+					}),
+				})
+			)
+		end
+	end
+
+	-- Masked password field (NEVER renders plaintext)
+	local masked = mask_password(state.password)
+	local has_input = #masked > 0
+	local placeholder = if state.authenticating
+		then (if is_drive then "Unlocking..." else "Verifying...")
+		elseif state.prompt_text ~= "" then state.prompt_text
+		elseif is_drive then "Enter passphrase..."
+		else "Enter password..."
+
+	local password_box = ui.row({
+		key = "polkit-password-field",
+		bg = "surface.raised",
+		border_color = if has_error then "danger" elseif state.authenticating then "border" else "accent",
+		border_width = 1.5,
+		radius = field_radius,
+		padding = { v = 10, h = 12 },
+		gap = 8,
+		align = "center",
+	}, {
+		ui.text(if is_drive then "󰌋" else "󰟵", {
+			key = "polkit-password-icon",
+			color = if has_error then "danger" elseif has_input then "accent" else "text.muted",
+			font_size = 14,
+		}),
+		ui.text(if has_input then masked else placeholder, {
+			key = "polkit-password-display",
+			flex = 1,
+			color = if has_input then "text.strong" else "text.muted",
+			font_size = if has_input then 16 else 13,
+			ellipsize = true,
+		}),
+	})
+	table.insert(body_children, password_box)
+
+	-- Authenticating / verifying progress banner
+	if state.authenticating then
+		table.insert(
+			body_children,
+			ui.col({
+				key = "polkit-verifying-banner",
+				gap = 6,
+			}, {
+				ui.progress({
+					key = "polkit-verifying-progress",
+					fraction = 0.65,
+					pulsing = true,
+					height = 4,
+					color = "accent",
+				}),
+				ui.text(if is_drive then "Unlocking encrypted drive..." else "Verifying credentials...", {
+					key = "polkit-verifying-label",
+					color = "text.muted",
+					font_size = 11,
+				}),
+			})
+		)
+	end
+
+	-- Error banner
+	if has_error then
+		table.insert(
+			body_children,
+			ui.row({
+				key = "polkit-error-banner",
+				bg = "surface.raised",
+				border_color = "danger",
+				border_width = 1,
+				radius = field_radius,
+				padding = { v = 8, h = 10 },
+				gap = 8,
+				align = "center",
+			}, {
+				ui.text("󰀪", {
+					key = "polkit-error-icon",
+					color = "danger",
+					font_size = 14,
+				}),
+				ui.text(state.error_text, {
+					key = "polkit-error-text",
+					flex = 1,
+					color = "danger",
+					font_size = 12,
+					wrap = true,
+				}),
+			})
+		)
+	end
+
+	table.insert(body_children, ui.separator({ key = "polkit-footer-sep" }))
+
+	-- Action buttons + keyboard hint
+	local submit_label = if state.authenticating
+		then (if is_drive then "Unlocking..." else "Verifying...")
+		elseif is_drive then "Unlock"
+		else "Authenticate"
+
+	local hint_text = if not is_drive and #state.identities > 1
+		then "Enter submit · Tab switch user · Esc cancel"
+		else "Enter submit · Esc cancel"
+
+	local footer = ui.row({
+		key = "polkit-footer",
+		align = "center",
+		justify = "space-between",
+		gap = 8,
+	}, {
+		ui.text(hint_text, {
+			key = "polkit-footer-hint",
+			color = "text.muted",
+			font_size = 11,
+			flex = 1,
+			ellipsize = true,
+		}),
+		ui.row({
+			key = "polkit-footer-actions",
+			align = "center",
+			gap = 8,
+		}, {
+			ui.button({
+				key = "polkit-cancel-btn",
+				label = "Cancel",
+				variant = "ghost",
+				padding = { v = 6, h = 12 },
+				font_size = 12,
+				on_press = ui.action("cancel"),
+			}),
+			ui.button({
+				key = "polkit-submit-btn",
+				label = submit_label,
+				variant = "primary",
+				disabled = state.authenticating,
+				padding = { v = 6, h = 14 },
+				font_size = 12,
+				on_press = ui.action("submit"),
+			}),
+		}),
+	})
+	table.insert(body_children, footer)
+
+	return ui.col({
+		key = "runeshell-polkit-modal",
+		width = 412,
+		padding = 16,
+		gap = 12,
+	}, body_children)
+end
+
+return M
