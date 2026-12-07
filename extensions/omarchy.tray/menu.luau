@@ -40,6 +40,93 @@ export type MenuStackFrame = {
 
 local Menu = {}
 
+local DEFAULT_DBUSMENU_INNER_WIDTH = 202
+local DEFAULT_MANAGE_INNER_WIDTH = 270
+local DEFAULT_PANEL_MAX_HEIGHT = 390
+
+local function trim(raw: string?): string
+	if type(raw) ~= "string" then
+		return ""
+	end
+	return (string.gsub(raw, "^%s*(.-)%s*$", "%1"))
+end
+
+local function resolve_panel_width(panel_ctx: PanelCtx?, fallback: number): number
+	if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0 then
+		return panel_ctx.width
+	end
+	return fallback
+end
+
+local function resolve_panel_max_height(panel_ctx: PanelCtx?, fallback: number): number
+	if type(panel_ctx) == "table" and type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0 then
+		return math.min(panel_ctx.max_height, fallback)
+	end
+	return fallback
+end
+
+local function strip_status_icon_suffix(raw: string): (string, boolean)
+	local lower = string.lower(raw)
+	local start_idx = string.find(lower, "_status_icon_%d+$")
+	if start_idx == nil then
+		start_idx = string.find(lower, "_status_icon$")
+	end
+	if start_idx == nil or start_idx <= 1 then
+		return raw, false
+	end
+	local prefix = trim(string.sub(raw, 1, start_idx - 1))
+	if prefix == "" then
+		return raw, false
+	end
+	return prefix, true
+end
+
+local function is_raw_status_icon_id(raw: string): boolean
+	local _, stripped = strip_status_icon_suffix(raw)
+	return stripped
+end
+
+local function clean_fallback_name(raw: string): string
+	local prefix, stripped = strip_status_icon_suffix(raw)
+	if not stripped then
+		return raw
+	end
+	local cleaned = trim((string.gsub(prefix, "[_%-]+", " ")))
+	if cleaned == "" then
+		return raw
+	end
+	if cleaned == string.lower(cleaned) then
+		return string.upper(string.sub(cleaned, 1, 1)) .. string.sub(cleaned, 2)
+	end
+	return cleaned
+end
+
+--- Chooses a human-readable display name for a tray item.
+--- Prefers non-empty human-readable `title` or `tooltip_title` over raw `*_status_icon_*` IDs,
+--- and cleans fallback `*_status_icon_*` identifiers when no human-readable title is provided.
+function Menu.display_name(item: TrayItem): string
+	local title = trim(item.title)
+	if title ~= "" and not is_raw_status_icon_id(title) then
+		return title
+	end
+
+	local tooltip = trim(item.tooltip_title)
+	if tooltip ~= "" and not is_raw_status_icon_id(tooltip) then
+		return tooltip
+	end
+
+	if title ~= "" then
+		return clean_fallback_name(title)
+	end
+
+	local id = trim(item.id)
+	if id ~= "" then
+		return clean_fallback_name(id)
+	end
+
+	return item.id
+end
+
 --- Strips DBusMenu mnemonic underscores (`_Quit` -> `Quit`, `__` -> `_`).
 function Menu.clean_label(raw: string?): string
 	if type(raw) ~= "string" then
@@ -94,12 +181,16 @@ local function is_visible_entry(entry: TrayMenuItem): boolean
 	return label ~= "" or (type(entry.children) == "table" and #entry.children > 0)
 end
 
---- Renders the DBusMenu PopupCard (`232px` wide, max `420px` tall) with submenu drill-down.
+--- Renders the DBusMenu body directly inside `panel_card_frame` (`panel_ctx.width`, fallback `202px`)
+--- with submenu drill-down.
 function Menu.render_dbusmenu(
 	item_title: string?,
 	root: any,
-	stack: { MenuStackFrame }
+	stack: { MenuStackFrame },
+	panel_ctx: PanelCtx?
 ): ViewNode
+	local inner_width = resolve_panel_width(panel_ctx, DEFAULT_DBUSMENU_INNER_WIDTH)
+	local inner_max_height = resolve_panel_max_height(panel_ctx, DEFAULT_PANEL_MAX_HEIGHT)
 	local entries = Menu.current_children(root, stack)
 	local rows: { ViewNode } = {}
 
@@ -206,18 +297,17 @@ function Menu.render_dbusmenu(
 
 	return ui.col({
 		key = "tray-dbusmenu-popup",
-		width = 232,
-		max_height = 420,
-		padding = 6,
+		width = inner_width,
+		max_height = inner_max_height,
 		gap = 2,
-		bg = "popup.bg",
-		border_color = "popup.border",
-		border_width = 1,
 	}, {
 		ui.scroll({
 			key = "tray-dbusmenu-scroll",
+			width = inner_width,
 			axis = "vertical",
-			max_height = 408,
+			max_height = inner_max_height,
+			clip = true,
+			gap = 2,
 		}, rows),
 	})
 end
@@ -260,12 +350,15 @@ local function render_item_icon(item: TrayItem, size: number): ViewNode
 	})
 end
 
---- Renders the Manage Tray PopupCard (`300px` wide, max `420px` tall).
+--- Renders the Manage Tray body directly inside `panel_card_frame` (`panel_ctx.width`, fallback `270px`).
 function Menu.render_manage(
 	items: { TrayItem },
 	pinned: { string },
-	hidden: { string }
+	hidden: { string },
+	panel_ctx: PanelCtx?
 ): ViewNode
+	local inner_width = resolve_panel_width(panel_ctx, DEFAULT_MANAGE_INNER_WIDTH)
+	local inner_max_height = resolve_panel_max_height(panel_ctx, DEFAULT_PANEL_MAX_HEIGHT)
 	local rows: { ViewNode } = {}
 
 	if #items == 0 then
@@ -274,36 +367,42 @@ function Menu.render_manage(
 			ui.text("No tray applications running", {
 				key = "tray-manage-empty",
 				opacity = 0.6,
-				padding = { v = 10, h = 8 },
+				padding = { v = 10, h = 4 },
 			})
 		)
 	else
 		for _, item in ipairs(items) do
 			local is_pinned = list_contains(pinned, item.id)
 			local is_hidden = list_contains(hidden, item.id)
-			local display_name = if type(item.title) == "string" and item.title ~= ""
-				then item.title
-				else item.id
+			local display_name = Menu.display_name(item)
 
 			table.insert(
 				rows,
 				ui.row({
 					key = "tray-manage-row:" .. item.id,
+					width = inner_width,
 					align = "center",
 					gap = 8,
-					padding = { v = 6, h = 8 },
+					padding = { v = 4, h = 2 },
 					opacity = if is_hidden then 0.5 else 1.0,
 				}, {
 					render_item_icon(item, 18),
 					ui.text(display_name, {
+						key = "tray-manage-label:" .. item.id,
 						flex = 1,
+						min_width = 0,
 						ellipsize = true,
 					}),
 					ui.button({
 						key = "tray-manage-hide:" .. item.id,
 						label = "",
 						icon = "\u{f06e}",
-						width = 30,
+						width = 28,
+						height = 28,
+						padding = { h = 2, v = 2 },
+						gap = 0,
+						justify = "center",
+						align = "center",
 						variant = if is_hidden then "ghost" else "default",
 						active = not is_hidden,
 						opacity = if is_hidden then 0.45 else 1.0,
@@ -314,7 +413,12 @@ function Menu.render_manage(
 						key = "tray-manage-pin:" .. item.id,
 						label = "",
 						icon = "\u{f08d}",
-						width = 30,
+						width = 28,
+						height = 28,
+						padding = { h = 2, v = 2 },
+						gap = 0,
+						justify = "center",
+						align = "center",
 						variant = if is_pinned then "primary" else "ghost",
 						active = is_pinned,
 						tooltip = if is_pinned then "Unpin from bar" else "Pin to bar",
@@ -327,13 +431,9 @@ function Menu.render_manage(
 
 	return ui.col({
 		key = "tray-manage-popup",
-		width = 300,
-		max_height = 420,
-		padding = 10,
+		width = inner_width,
+		max_height = inner_max_height,
 		gap = 6,
-		bg = "popup.bg",
-		border_color = "popup.border",
-		border_width = 1,
 	}, {
 		ui.section_header({
 			key = "tray-manage-header",
@@ -342,8 +442,11 @@ function Menu.render_manage(
 		ui.separator({ key = "tray-manage-sep" }),
 		ui.scroll({
 			key = "tray-manage-scroll",
+			width = inner_width,
 			axis = "vertical",
-			max_height = 356,
+			max_height = math.max(120, inner_max_height - 44),
+			clip = true,
+			gap = 2,
 		}, rows),
 	})
 end

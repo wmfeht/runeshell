@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult, IconSource,
-    ManifestSource, MonitorCtx, PanelCtx, ProcessRunOutput, ProcessRunRequest, ServiceDomain,
-    SettingFieldKind, UiCommand, ViewNode,
+    Align, EdgeInsets, ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult,
+    IconSource, Justify, ManifestSource, MonitorCtx, PanelCtx, ProcessRunOutput, ProcessRunRequest,
+    ServiceDomain, SettingFieldKind, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -889,7 +889,7 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
             && p == &json!([":1.12/StatusNotifierItem", 0, 0])
     }));
 
-    // Left click on `only_menu` item (`steam`) opens DBusMenu PopupCard (232px wide, max 420px).
+    // Left click on `only_menu` item (`steam`) opens DBusMenu PopupCard body sized to inner card bounds (202px, max 390px).
     mgr.on_action(
         "omarchy.tray",
         "item_activate",
@@ -913,8 +913,11 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
         .expect("dbusmenu popup");
     match &menu_panel {
         ViewNode::Col { props, .. } => {
-            assert_eq!(props.style.width, Some(232.0));
-            assert_eq!(props.style.max_height, Some(420.0));
+            assert_eq!(props.style.width, Some(202.0));
+            assert_eq!(props.style.max_height, Some(390.0));
+            assert_eq!(props.style.bg, None);
+            assert_eq!(props.style.border_width, None);
+            assert_eq!(props.style.padding, None);
         }
         other => panic!("expected dbusmenu Col, got {other:?}"),
     }
@@ -995,7 +998,7 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
         UiCommand::ClosePopup { popup_id: Some(id) } if id == "dbusmenu"
     )));
 
-    // Chevron opens Manage Tray PopupCard (300px wide, max 420px) with Hide/Show (\u{f06e}) and Pin/Unpin (\u{f08d}).
+    // Chevron opens Manage Tray PopupCard body sized to inner card bounds (270px, max 390px) with Hide/Show (\u{f06e}) and Pin/Unpin (\u{f08d}).
     mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
         .expect("open manage tray");
     let manage = mgr
@@ -1003,8 +1006,11 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
         .expect("manage tray popup");
     match &manage {
         ViewNode::Col { props, .. } => {
-            assert_eq!(props.style.width, Some(300.0));
-            assert_eq!(props.style.max_height, Some(420.0));
+            assert_eq!(props.style.width, Some(270.0));
+            assert_eq!(props.style.max_height, Some(390.0));
+            assert_eq!(props.style.bg, None);
+            assert_eq!(props.style.border_width, None);
+            assert_eq!(props.style.padding, None);
         }
         other => panic!("expected manage Col, got {other:?}"),
     }
@@ -1759,13 +1765,19 @@ fn tray_panel_id_preservation_compact_buttons_and_host_dismiss_sync() {
         .expect("manage panel must render for panel_id = 'omarchy.tray'");
     assert_eq!(node_key(&manage), Some("tray-manage-popup"));
 
-    // Manage Tray icon-only buttons must carry explicit compact width so `.w_full()` does not crush siblings.
+    // Manage Tray icon-only buttons must carry symmetric 28x28 dimensions so icons stay centered and siblings aren't crushed.
     match find_by_key(&manage, "tray-manage-hide:steam").expect("hide btn") {
-        ViewNode::Button { props, .. } => assert_eq!(props.style.width, Some(30.0)),
+        ViewNode::Button { props, .. } => {
+            assert_eq!(props.style.width, Some(28.0));
+            assert_eq!(props.style.height, Some(28.0));
+        }
         other => panic!("expected Button, got {other:?}"),
     }
     match find_by_key(&manage, "tray-manage-pin:steam").expect("pin btn") {
-        ViewNode::Button { props, .. } => assert_eq!(props.style.width, Some(30.0)),
+        ViewNode::Button { props, .. } => {
+            assert_eq!(props.style.width, Some(28.0));
+            assert_eq!(props.style.height, Some(28.0));
+        }
         other => panic!("expected Button, got {other:?}"),
     }
 
@@ -1948,5 +1960,274 @@ fn keyboard_layout_xkbcli_handles_double_quotes_and_yaml_section_boundaries() {
     match &weird {
         ViewNode::BarIconButton { label, .. } => assert_eq!(label.as_deref(), Some("WEI")),
         other => panic!("expected BarIconButton, got {other:?}"),
+    }
+}
+
+#[test]
+fn tray_manage_panel_has_no_double_card_frame_centers_icon_buttons_and_prefers_human_names() {
+    let host = ExtMockBridge::new();
+    host.set_tray_items(vec![
+        json!({
+            "service_key": ":1.30/StatusNotifierItem",
+            "id": "Cider_status_icon_1",
+            "title": "",
+            "tooltip_title": "Cider",
+            "status": "active"
+        }),
+        json!({
+            "service_key": ":1.31/StatusNotifierItem",
+            "id": "discord_status_icon_1",
+            "title": "discord_status_icon_1",
+            "tooltip_title": "Discord",
+            "status": "active"
+        }),
+        json!({
+            "service_key": ":1.32/StatusNotifierItem",
+            "id": "Cider_status_icon_2",
+            "title": "",
+            "tooltip_title": null,
+            "status": "active"
+        }),
+        json!({
+            "service_key": ":1.33/StatusNotifierItem",
+            "id": "slack_status_icon_1",
+            "title": null,
+            "tooltip_title": null,
+            "status": "active"
+        }),
+        json!({
+            "service_key": ":1.34/StatusNotifierItem",
+            "id": "hokum",
+            "title": "Hokum Notifications",
+            "tooltip_title": "Hokum",
+            "status": "active"
+        }),
+        json!({
+            "service_key": ":1.35/StatusNotifierItem",
+            "id": "custom-daemon",
+            "title": "   ",
+            "tooltip_title": "",
+            "status": "active"
+        }),
+    ]);
+
+    let mut mgr = load_manager(Arc::clone(&host));
+    mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
+        .expect("open manage tray");
+
+    let manage = mgr
+        .render_panel("omarchy.tray", &PanelCtx::default())
+        .expect("manage tray panel");
+
+    // 1. Root column has no redundant outer card bg/border/padding and fits inner width (270px).
+    match &manage {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.events.key.as_deref(), Some("tray-manage-popup"));
+            assert_eq!(props.style.width, Some(270.0));
+            assert_eq!(props.style.max_height, Some(390.0));
+            assert_eq!(
+                props.style.bg, None,
+                "panel_card_frame already paints outer card background"
+            );
+            assert_eq!(
+                props.style.border_width, None,
+                "panel_card_frame already paints outer card border"
+            );
+            assert_eq!(
+                props.style.border_color, None,
+                "panel_card_frame already paints outer card border color"
+            );
+            assert_eq!(
+                props.style.padding, None,
+                "panel_card_frame already supplies outer 14px card padding"
+            );
+        }
+        other => panic!("expected root Col, got {other:?}"),
+    }
+
+    match find_by_key(&manage, "tray-manage-scroll").expect("manage scroll") {
+        ViewNode::Scroll { props, .. } => {
+            assert_eq!(props.style.width, Some(270.0));
+            assert!(props.style.clip);
+        }
+        other => panic!("expected Scroll, got {other:?}"),
+    }
+
+    // 2. Display names prefer human-readable title/tooltip_title over raw `*_status_icon_*` IDs
+    //    and clean fallback `*_status_icon_*` IDs; labels flex cleanly with min_width = 0 & ellipsize.
+    let expected_names = [
+        ("Cider_status_icon_1", "Cider"),
+        ("discord_status_icon_1", "Discord"),
+        ("Cider_status_icon_2", "Cider"),
+        ("slack_status_icon_1", "Slack"),
+        ("hokum", "Hokum Notifications"),
+        ("custom-daemon", "custom-daemon"),
+    ];
+    for (id, expected_label) in expected_names {
+        let row_key = format!("tray-manage-row:{id}");
+        match find_by_key(&manage, &row_key).expect(&row_key) {
+            ViewNode::Row { props, .. } => {
+                assert_eq!(props.style.width, Some(270.0));
+                assert_eq!(props.style.align, Some(Align::Center));
+            }
+            other => panic!("expected Row for {row_key}, got {other:?}"),
+        }
+
+        let label_key = format!("tray-manage-label:{id}");
+        match find_by_key(&manage, &label_key).expect(&label_key) {
+            ViewNode::Text { text, props, .. } => {
+                assert_eq!(text, expected_label, "unexpected display label for {id}");
+                assert_eq!(props.style.flex, Some(1.0));
+                assert_eq!(props.style.min_width, Some(0.0));
+                assert!(props.style.ellipsize);
+            }
+            other => panic!("expected Text for {label_key}, got {other:?}"),
+        }
+    }
+
+    // 3. Eye and pin action buttons use symmetric 28x28 dimensions, gap=0, compact padding, and centered alignment.
+    let compact_pad = Some(EdgeInsets {
+        top: 2.0,
+        right: 2.0,
+        bottom: 2.0,
+        left: 2.0,
+    });
+    for btn_key in [
+        "tray-manage-hide:Cider_status_icon_1",
+        "tray-manage-pin:Cider_status_icon_1",
+        "tray-manage-hide:hokum",
+        "tray-manage-pin:hokum",
+    ] {
+        match find_by_key(&manage, btn_key).expect(btn_key) {
+            ViewNode::Button { label, props, .. } => {
+                assert!(label.is_empty(), "{btn_key} should be icon-only");
+                assert_eq!(props.style.width, Some(28.0), "{btn_key} width");
+                assert_eq!(props.style.height, Some(28.0), "{btn_key} height");
+                assert_eq!(props.style.gap, Some(0.0), "{btn_key} gap");
+                assert_eq!(props.style.padding, compact_pad, "{btn_key} padding");
+                assert_eq!(
+                    props.style.justify,
+                    Some(Justify::Center),
+                    "{btn_key} justify"
+                );
+                assert_eq!(props.style.align, Some(Align::Center), "{btn_key} align");
+            }
+            other => panic!("expected Button for {btn_key}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn tray_menu_module_respects_panel_ctx_width_and_max_height_directly() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let ext_dir = tmp.path().join("test.tray-menu-ctx");
+    std::fs::create_dir_all(&ext_dir).expect("create test ext dir");
+    std::fs::copy(
+        extensions_dir().join("omarchy.tray/menu.luau"),
+        ext_dir.join("menu.luau"),
+    )
+    .expect("copy tray menu.luau");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"id = "test.tray-menu-ctx"
+name = "Tray Menu Ctx Harness"
+version = "0.1.0"
+entry = "init.luau"
+kinds = ["panel"]
+"#,
+    )
+    .expect("write manifest.toml");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"--!strict
+local Menu = require("menu")
+
+local M = {}
+
+function M.init(_ctx: InitCtx)
+	return {}
+end
+
+function M.render_panel(_state: any, panel_ctx: PanelCtx): ViewNode?
+	if panel_ctx.panel_id == "dbusmenu" then
+		return Menu.render_dbusmenu("Steam", {
+			children = {
+				{ id = 1, label = "_Open", enabled = true, visible = true },
+			},
+		}, {}, panel_ctx)
+	end
+	return Menu.render_manage({
+		{ id = "Cider_status_icon_1", title = "", tooltip_title = "Cider", status = "active" },
+	}, {}, {}, panel_ctx)
+end
+
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let host = ExtMockBridge::new();
+    let mut mgr = ExtensionManager::with_dirs(host, None, None);
+    mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+        .expect("load tray menu harness");
+
+    // Manage Tray directly adopts panel_ctx.width (e.g. 336px) and caps height to panel_ctx.max_height (260px).
+    let manage_ctx = PanelCtx {
+        panel_id: Some("manage".to_owned()),
+        width: 336.0,
+        max_height: 260.0,
+        ..PanelCtx::default()
+    };
+    let manage = mgr
+        .render_panel("test.tray-menu-ctx", &manage_ctx)
+        .expect("manage panel with panel_ctx");
+    match &manage {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.style.width, Some(336.0));
+            assert_eq!(props.style.max_height, Some(260.0));
+            assert_eq!(props.style.bg, None);
+            assert_eq!(props.style.border_width, None);
+            assert_eq!(props.style.padding, None);
+        }
+        other => panic!("expected manage Col, got {other:?}"),
+    }
+    match find_by_key(&manage, "tray-manage-scroll").expect("manage scroll") {
+        ViewNode::Scroll { props, .. } => {
+            assert_eq!(props.style.width, Some(336.0));
+            assert_eq!(props.style.max_height, Some(216.0));
+        }
+        other => panic!("expected manage Scroll, got {other:?}"),
+    }
+    match find_by_key(&manage, "tray-manage-row:Cider_status_icon_1").expect("manage row") {
+        ViewNode::Row { props, .. } => assert_eq!(props.style.width, Some(336.0)),
+        other => panic!("expected manage Row, got {other:?}"),
+    }
+
+    // DBusMenu directly adopts panel_ctx.width (e.g. 248px) and caps height to panel_ctx.max_height (280px).
+    let dbusmenu_ctx = PanelCtx {
+        panel_id: Some("dbusmenu".to_owned()),
+        width: 248.0,
+        max_height: 280.0,
+        ..PanelCtx::default()
+    };
+    let dbusmenu = mgr
+        .render_panel("test.tray-menu-ctx", &dbusmenu_ctx)
+        .expect("dbusmenu panel with panel_ctx");
+    match &dbusmenu {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.style.width, Some(248.0));
+            assert_eq!(props.style.max_height, Some(280.0));
+            assert_eq!(props.style.bg, None);
+            assert_eq!(props.style.border_width, None);
+            assert_eq!(props.style.padding, None);
+        }
+        other => panic!("expected dbusmenu Col, got {other:?}"),
+    }
+    match find_by_key(&dbusmenu, "tray-dbusmenu-scroll").expect("dbusmenu scroll") {
+        ViewNode::Scroll { props, .. } => {
+            assert_eq!(props.style.width, Some(248.0));
+            assert_eq!(props.style.max_height, Some(280.0));
+        }
+        other => panic!("expected dbusmenu Scroll, got {other:?}"),
     }
 }
