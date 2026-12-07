@@ -8,8 +8,9 @@ Usage: install-local.sh [OPTIONS]
 
 Build (unless skipped) and install RuneShell locally for the current user,
 configure the systemd user service, switch Quickshell to RuneShell's no-op bar
-placeholder so omarchy.bar is unloaded, and rebind Hyprland SUPER + SPACE to
-RuneShell's embedded Start Menu.
+placeholder so omarchy.bar is unloaded, suppress duplicated Quickshell plugins,
+and rebind Hyprland shortcuts for RuneShell's embedded Start Menu and Theme /
+Background pickers.
 
 Options:
   --dry-run          Print every planned action without modifying disk or invoking services
@@ -92,7 +93,7 @@ quickshell_bar_dest="$omarchy_plugins_dir/$quickshell_bar_id"
 # Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces and must
 # suppress in Quickshell via `.disabledPlugins` while keeping enabled in RuneShell via
 # `.runeshellOwnedPlugins`.
-runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb"]'
+runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb","omarchy.image-picker"]'
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
 bindings_file="$config_home/hypr/bindings.lua"
 
@@ -440,7 +441,7 @@ else
   systemctl --user restart runeshell.service
 fi
 
-# 8. Wire Hyprland SUPER + SPACE in bindings.lua.
+# 8. Wire Hyprland Start Menu and Theme/Background picker bindings in bindings.lua.
 old_start_marker="-- omarchy-startmenu: super-space start"
 old_end_marker="-- omarchy-startmenu: super-space end"
 start_marker="-- runeshell: bindings start"
@@ -448,14 +449,16 @@ end_marker="-- runeshell: bindings end"
 
 quoted_bin="$(shell_quote_if_needed "$bin_path")"
 lua_rebind_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-launcher")"
+lua_theme_picker_cmd="$(escape_lua_string "$quoted_bin picker theme")"
+lua_bg_picker_cmd="$(escape_lua_string "$quoted_bin picker background")"
 
 if ((dry_run)); then
-  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher"
+  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background"
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
-  log "Wiring SUPER + SPACE in $bindings_file"
+  log "Wiring RuneShell Hyprland bindings in $bindings_file"
   install -d "$(dirname "$bindings_file")"
 
   tmp_bind="$(mktemp "$bindings_file.tmp.XXXXXX")"
@@ -481,6 +484,10 @@ else
   cat >> "$tmp_bind" <<EOF
 $start_marker
 o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
+o.rebind("SUPER + CTRL + T", "Theme picker", "$lua_theme_picker_cmd")
+o.rebind("SUPER + SHIFT + CTRL + SPACE", "Theme picker", "$lua_theme_picker_cmd")
+o.rebind("SUPER + CTRL + W", "Background picker", "$lua_bg_picker_cmd")
+o.rebind("SUPER + CTRL + SPACE", "Background picker", "$lua_bg_picker_cmd")
 $end_marker
 EOF
 
@@ -494,7 +501,7 @@ EOF
     hyprctl reload >/dev/null
     errors="$(hyprctl configerrors 2>/dev/null || true)"
     if [[ -n "${errors//[[:space:]]/}" ]]; then
-      printf 'Hyprland config errors after rebinding SUPER + SPACE:\n%s\n' "$errors" >&2
+      printf 'Hyprland config errors after rebinding RuneShell shortcuts:\n%s\n' "$errors" >&2
       exit 1
     fi
   fi

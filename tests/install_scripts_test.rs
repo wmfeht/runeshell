@@ -470,6 +470,16 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     assert!(ext_dest.join("omarchy.clock/manifest.toml").is_file());
     assert!(
         ext_dest
+            .join("omarchy.theme-picker/manifest.toml")
+            .is_file()
+    );
+    assert!(
+        ext_dest
+            .join("omarchy.background-picker/manifest.toml")
+            .is_file()
+    );
+    assert!(
+        ext_dest
             .join("local.omarchy-startmenu/manifest.toml")
             .is_file()
     );
@@ -558,12 +568,17 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             "omarchy.notifications",
             "omarchy.osd",
             "felixzsh.key-visualizer",
-            "io.github.ilkaydnc.omargb"
+            "io.github.ilkaydnc.omargb",
+            "omarchy.image-picker"
         ])
     );
     assert_eq!(
         shell_val["runeshellOwnedPlugins"],
-        json!(["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"])
+        json!([
+            "felixzsh.key-visualizer",
+            "io.github.ilkaydnc.omargb",
+            "omarchy.image-picker"
+        ])
     );
     assert_eq!(shell_val["bar"]["layout"]["center"][0]["format"], "HH:mm");
     assert_eq!(
@@ -584,9 +599,29 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         "o.rebind(\"SUPER + SPACE\", \"Start menu\", \"{} ipc call shell toggle-launcher\")",
         installed_bin.display()
     );
+    let expected_theme_t = format!(
+        "o.rebind(\"SUPER + CTRL + T\", \"Theme picker\", \"{} picker theme\")",
+        installed_bin.display()
+    );
+    let expected_theme_space = format!(
+        "o.rebind(\"SUPER + SHIFT + CTRL + SPACE\", \"Theme picker\", \"{} picker theme\")",
+        installed_bin.display()
+    );
+    let expected_bg_w = format!(
+        "o.rebind(\"SUPER + CTRL + W\", \"Background picker\", \"{} picker background\")",
+        installed_bin.display()
+    );
+    let expected_bg_space = format!(
+        "o.rebind(\"SUPER + CTRL + SPACE\", \"Background picker\", \"{} picker background\")",
+        installed_bin.display()
+    );
     assert!(
         bindings_text.contains("-- runeshell: bindings start")
             && bindings_text.contains(&expected_rebind)
+            && bindings_text.contains(&expected_theme_t)
+            && bindings_text.contains(&expected_theme_space)
+            && bindings_text.contains(&expected_bg_w)
+            && bindings_text.contains(&expected_bg_space)
             && bindings_text.contains("-- runeshell: bindings end"),
         "unexpected bindings.lua:\n{bindings_text}"
     );
@@ -717,8 +752,16 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     let expected_line = format!(
         "o.rebind(\"SUPER + SPACE\", \"Start menu\", \"'{expected_lua_bin}' ipc call shell toggle-launcher\")",
     );
+    let expected_theme_line = format!(
+        "o.rebind(\"SUPER + CTRL + T\", \"Theme picker\", \"'{expected_lua_bin}' picker theme\")",
+    );
+    let expected_bg_line = format!(
+        "o.rebind(\"SUPER + CTRL + W\", \"Background picker\", \"'{expected_lua_bin}' picker background\")",
+    );
     assert!(
-        bindings_text.contains(&expected_line),
+        bindings_text.contains(&expected_line)
+            && bindings_text.contains(&expected_theme_line)
+            && bindings_text.contains(&expected_bg_line),
         "expected POSIX+Lua-escaped path in bindings.lua:\nexpected: {expected_line}\nactual:\n{bindings_text}"
     );
     // Newly created shell.json & bindings.lua get mode 0644 (not mktemp's 0600).
@@ -919,6 +962,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/omarchy-startmenu toggle\")
 
 -- runeshell: bindings start
 o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell toggle-launcher\")
+o.rebind(\"SUPER + CTRL + T\", \"Theme picker\", \"/local/runeshell picker theme\")
+o.rebind(\"SUPER + SHIFT + CTRL + SPACE\", \"Theme picker\", \"/local/runeshell picker theme\")
+o.rebind(\"SUPER + CTRL + W\", \"Background picker\", \"/local/runeshell picker background\")
+o.rebind(\"SUPER + CTRL + SPACE\", \"Background picker\", \"/local/runeshell picker background\")
 -- runeshell: bindings end
 ",
     );
@@ -1012,6 +1059,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         "\
 -- runeshell: bindings start
 o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell toggle-launcher\")
+o.rebind(\"SUPER + CTRL + T\", \"Theme picker\", \"/local/runeshell picker theme\")
+o.rebind(\"SUPER + SHIFT + CTRL + SPACE\", \"Theme picker\", \"/local/runeshell picker theme\")
+o.rebind(\"SUPER + CTRL + W\", \"Background picker\", \"/local/runeshell picker background\")
+o.rebind(\"SUPER + CTRL + SPACE\", \"Background picker\", \"/local/runeshell picker background\")
 -- runeshell: bindings end
 ",
     );
@@ -1167,12 +1218,13 @@ fn install_and_uninstall_dedup_quickshell_plugins_idempotently_and_respect_user_
             "omarchy.notifications",
             "felixzsh.key-visualizer",
             "omarchy.osd",
-            "io.github.ilkaydnc.omargb"
+            "io.github.ilkaydnc.omargb",
+            "omarchy.image-picker"
         ])
     );
     assert_eq!(
         shell_after_1["runeshellOwnedPlugins"],
-        json!(["io.github.ilkaydnc.omargb"])
+        json!(["io.github.ilkaydnc.omargb", "omarchy.image-picker"])
     );
 
     // Second install must be byte-for-byte idempotent.
@@ -1249,12 +1301,17 @@ fn install_and_uninstall_dedup_quickshell_plugins_idempotently_and_respect_user_
             "omarchy.notifications",
             "omarchy.osd",
             "felixzsh.key-visualizer",
-            "io.github.ilkaydnc.omargb"
+            "io.github.ilkaydnc.omargb",
+            "omarchy.image-picker"
         ])
     );
     assert_eq!(
         sb2_installed["runeshellOwnedPlugins"],
-        json!(["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"])
+        json!([
+            "felixzsh.key-visualizer",
+            "io.github.ilkaydnc.omargb",
+            "omarchy.image-picker"
+        ])
     );
 
     let uninst2 = sb2.run_script("uninstall-local.sh", &[], None);
