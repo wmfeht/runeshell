@@ -525,6 +525,7 @@ impl BluetoothService {
             while is_active() {
                 let stop_fut = service.inner.stop_notify.notified();
                 tokio::pin!(stop_fut);
+                stop_fut.as_mut().enable();
                 if !is_active() {
                     break;
                 }
