@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use runeshell::cli::{
     ParsedIpcInvocation, discover_bundled_extensions_dir, discover_user_extensions_dir,
-    is_startmenu_shim_argv0, parse_ipc_args, parse_picker_args, parse_settings_args,
-    parse_startmenu_shim_args,
+    is_startmenu_shim_argv0, parse_debug_lock_args, parse_ipc_args, parse_picker_args,
+    parse_settings_args, parse_startmenu_shim_args,
 };
+use runeshell::debug_lock::run_debug_lock;
 use runeshell_components::{
     ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
     LuauStatusBar, QuickPanel,
@@ -43,6 +44,7 @@ fn main() -> Result<()> {
     match args[0].as_str() {
         "daemon" => run_daemon(&args[1..]),
         "preview" => run_preview(&args[1..]),
+        "debug-lock" => run_debug_lock_cmd(&args[1..]),
         "settings" => run_settings(&args[1..]),
         "picker" => run_picker(&args[1..]),
         "ipc" => run_ipc(&args[1..]),
@@ -247,6 +249,18 @@ fn run_preview(args: &[String]) -> Result<()> {
     host.run_preview()
 }
 
+fn run_debug_lock_cmd(args: &[String]) -> Result<()> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        print_debug_lock_usage();
+        return Ok(());
+    }
+    let opts = parse_debug_lock_args(args)?;
+    run_debug_lock(opts)
+}
+
 fn run_settings(args: &[String]) -> Result<()> {
     let invocation = parse_settings_args(args)?;
     dispatch_ipc(invocation)
@@ -295,6 +309,10 @@ runeshell — Unified Rune + Luau Wayland desktop shell
 USAGE:
   runeshell daemon [--socket <path>] [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
   runeshell preview [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
+  runeshell debug-lock [--size <WxH> | --width <px> --height <px>] [--bullets <N>]
+                       [--error <msg>] [--authenticating] [--caps-lock]
+                       [--theme <id|omarchy>] [--wallpaper <path> | --no-wallpaper]
+                       [--secondary] [--username <name>] [--out <path.png>]
   runeshell settings [--socket <path>] [page]
   runeshell picker theme [--socket <path>] [--filter <query>]
   runeshell picker background [--socket <path>] [--theme <slug>]
@@ -310,6 +328,41 @@ IPC COMMANDS:
   call <target> <action> [args...]  Invoke a shell, launcher, component, or .luau extension IPC target
   reload                            Reload live theme, config, and Hyprland state
   quit                              Shut down the shell daemon"
+    );
+}
+
+fn print_debug_lock_usage() {
+    eprintln!(
+        "\
+runeshell debug-lock — Preview the native lock screen safely without locking the desktop
+
+USAGE:
+  runeshell debug-lock [OPTIONS]
+
+OPTIONS:
+  --width <px>          Preview width in pixels (default: 1280)
+  --height <px>         Preview height in pixels (default: 720)
+  --size <WxH>          Preview dimensions (e.g. 1920x1080)
+  --bullets <N>         Initial masked password bullet count (0..=256)
+  --error <msg>         Initial error banner text (e.g. \"Authentication failed\")
+  --authenticating      Start in the verifying/authenticating state
+  --caps-lock           Start with the Caps Lock indicator active
+  --theme <id|omarchy>  Theme source (default: omarchy)
+  --wallpaper <path>    Override wallpaper image path
+  --no-wallpaper        Force theme gradient backdrop without wallpaper
+  --secondary           Preview secondary monitor clock-only layout
+  --username <name>     Override displayed username
+  --out <path.png>      Headless PNG export mode (renders one frame and exits)
+
+INTERACTIVE HOTKEYS:
+  Type / Backspace      Add or remove password bullets
+  Ctrl+U                Clear entered bullets and error banner
+  Enter                 Run 600ms mock auth (type \"unlock\" for mock unlock toast)
+  F1                    Toggle authenticating state
+  F2                    Toggle mock error message (\"Authentication failed\")
+  F3                    Toggle Caps Lock indicator
+  F4                    Toggle bottom debug hint overlay
+  Esc / Ctrl+Q          Close preview window"
     );
 }
 
