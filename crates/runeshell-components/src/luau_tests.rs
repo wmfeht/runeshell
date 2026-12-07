@@ -6047,7 +6047,7 @@ return M
             chrome: ModalChrome::Card,
             max_width_fraction: 0.6,
             max_height_fraction: 0.6,
-            ..spec
+            ..spec.clone()
         },
         open_generation: 8,
         args: serde_json::Value::Null,
@@ -6079,6 +6079,58 @@ return M
             .iter()
             .any(|e| e.key.as_deref() == Some("luau-modal-card-test.modal-hypr-border")),
         "gradient HyprlandBorder must emit luau-modal-card-test.modal-hypr-border overlay"
+    );
+
+    // 6. Verify bounded `ModalChrome::Frameless` (`Center`) swallows clicks on non-interactive
+    //    areas inside its content frame while outside clicks on the scrim still dismiss it.
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: ModalSpec {
+            placement: ModalPlacement::Center,
+            chrome: ModalChrome::Frameless,
+            width: Some(480.0),
+            height: Some(280.0),
+            dismiss_on_outside_click: true,
+            ..spec
+        },
+        open_generation: 9,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    dispatched.lock().expect("lock").clear();
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+
+    let frameless_content = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-content-test.modal"))
+        .expect("bounded frameless content");
+    let inner_blank_x = frameless_content.rect[0] + frameless_content.rect[2] - 10.0;
+    let inner_blank_y = frameless_content.rect[1] + frameless_content.rect[3] - 10.0;
+    rt.pointer_down(inner_blank_x, inner_blank_y);
+    rt.pointer_up(inner_blank_x, inner_blank_y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        active_modal.lock().expect("lock").is_some(),
+        "clicking non-interactive area inside bounded Frameless modal must not dismiss"
+    );
+    assert!(dispatched.lock().expect("lock").is_empty());
+
+    rt.pointer_down(12.0, 12.0);
+    rt.pointer_up(12.0, 12.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        active_modal.lock().expect("lock").is_none(),
+        "clicking outside bounded Frameless modal on scrim must dismiss"
+    );
+    assert_eq!(
+        *dispatched.lock().expect("lock"),
+        vec![ShellAction::CloseModal {
+            modal_id: Some("test.modal".to_owned()),
+            reason: Some("outside-click".to_owned()),
+        }]
     );
 }
 

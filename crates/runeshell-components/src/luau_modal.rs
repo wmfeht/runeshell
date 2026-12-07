@@ -321,7 +321,10 @@ impl LuauModalSurface {
                 if active.spec.placement == ModalPlacement::Fullscreen {
                     frame = frame.size(mon_w, mon_h);
                 } else {
-                    frame = frame.max_w(max_w).max_h(max_h);
+                    frame = frame
+                        .max_w(max_w)
+                        .max_h(max_h)
+                        .on_background_press(|_: &mut SurfaceHost| {});
                     if let Some(w) = target_w {
                         frame = frame.w(w);
                     }
