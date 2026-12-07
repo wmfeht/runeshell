@@ -110,6 +110,68 @@ pub fn parse_settings_args(args: &[String]) -> Result<ParsedIpcInvocation> {
     })
 }
 
+/// Parses `runeshell picker <theme|background> [--socket <path>] [--filter <query> | --theme <slug>]`
+/// into an IPC `shell open-modal` dispatch request.
+///
+/// # Errors
+/// Returns an error if the picker kind is missing/unknown, a flag value is missing, or an
+/// unsupported flag is provided.
+pub fn parse_picker_args(args: &[String]) -> Result<ParsedIpcInvocation> {
+    let (mut socket, rest) = split_leading_socket(args)?;
+    let Some((kind, tail)) = rest.split_first() else {
+        bail!("missing picker target (expected `theme` or `background`)");
+    };
+
+    let (modal_id, is_theme) = match kind.as_str() {
+        "theme" => ("omarchy.theme-picker", true),
+        "background" | "bg" => ("omarchy.background-picker", false),
+        other => bail!("unknown picker `{other}` (expected `theme` or `background`)"),
+    };
+
+    let mut payload = serde_json::Map::new();
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let Some(path) = tail.get(i) else {
+                    bail!("--socket requires a path argument");
+                };
+                socket = Some(PathBuf::from(path));
+            }
+            "--filter" if is_theme => {
+                i += 1;
+                let Some(query) = tail.get(i) else {
+                    bail!("--filter requires a query argument");
+                };
+                payload.insert(
+                    "filter".to_owned(),
+                    serde_json::Value::String(query.clone()),
+                );
+            }
+            "--theme" if !is_theme => {
+                i += 1;
+                let Some(slug) = tail.get(i) else {
+                    bail!("--theme requires a theme slug argument");
+                };
+                payload.insert("theme".to_owned(), serde_json::Value::String(slug.clone()));
+            }
+            other => bail!("unknown picker flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let payload_json = serde_json::Value::Object(payload).to_string();
+    Ok(ParsedIpcInvocation {
+        socket,
+        request: Request::Dispatch {
+            target: "shell".to_owned(),
+            action: "open-modal".to_owned(),
+            args: vec![modal_id.to_owned(), payload_json],
+        },
+    })
+}
+
 /// Parses `runeshell ipc [--socket <path>] <command> ...` into an IPC [`Request`].
 ///
 /// # Errors

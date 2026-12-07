@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use runeshell::cli::{
-    discover_bundled_extensions_dir_with, is_startmenu_shim_argv0, parse_settings_args,
-    parse_startmenu_shim_args,
+    discover_bundled_extensions_dir_with, is_startmenu_shim_argv0, parse_picker_args,
+    parse_settings_args, parse_startmenu_shim_args,
 };
 use runeshell_components::{
     ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
@@ -563,6 +563,64 @@ fn startmenu_argv0_shim_and_cli_parsing_translate_all_commands() {
             args: vec!["extensions".to_owned()],
         }
     );
+
+    // `runeshell picker theme|background` CLI translation.
+    let picker_theme = parse_picker_args(&s(&[
+        "theme",
+        "--socket",
+        "/tmp/p.sock",
+        "--filter",
+        "nord",
+    ]))
+    .expect("picker theme");
+    assert_eq!(picker_theme.socket, Some(PathBuf::from("/tmp/p.sock")));
+    assert_eq!(
+        picker_theme.request,
+        Request::Dispatch {
+            target: "shell".to_owned(),
+            action: "open-modal".to_owned(),
+            args: vec![
+                "omarchy.theme-picker".to_owned(),
+                r#"{"filter":"nord"}"#.to_owned(),
+            ],
+        }
+    );
+
+    let picker_bg = parse_picker_args(&s(&[
+        "--socket",
+        "/tmp/b.sock",
+        "background",
+        "--theme",
+        "gruvbox",
+    ]))
+    .expect("picker background");
+    assert_eq!(picker_bg.socket, Some(PathBuf::from("/tmp/b.sock")));
+    assert_eq!(
+        picker_bg.request,
+        Request::Dispatch {
+            target: "shell".to_owned(),
+            action: "open-modal".to_owned(),
+            args: vec![
+                "omarchy.background-picker".to_owned(),
+                r#"{"theme":"gruvbox"}"#.to_owned(),
+            ],
+        }
+    );
+
+    let picker_bg_default = parse_picker_args(&s(&["background"])).expect("picker bg default");
+    assert_eq!(picker_bg_default.socket, None);
+    assert_eq!(
+        picker_bg_default.request,
+        Request::Dispatch {
+            target: "shell".to_owned(),
+            action: "open-modal".to_owned(),
+            args: vec!["omarchy.background-picker".to_owned(), "{}".to_owned()],
+        }
+    );
+    assert!(parse_picker_args(&s(&[])).is_err());
+    assert!(parse_picker_args(&s(&["unknown"])).is_err());
+    assert!(parse_picker_args(&s(&["theme", "--theme", "nord"])).is_err());
+    assert!(parse_picker_args(&s(&["background", "--filter", "nord"])).is_err());
 
     // Extension directory discovery precedence: env > ../share/runeshell/extensions > ./extensions.
     let tmp = tempfile::tempdir().expect("tempdir");

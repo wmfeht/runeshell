@@ -5051,3 +5051,876 @@ fn omarchy_network_wifi_list_renders_strata_expanding_scrollbar_in_gutter() {
         bar_hidden.opacity
     );
 }
+
+/// Encodes a minimal valid uncompressed RGB/RGBA8 PNG in pure Rust so tests can generate
+/// arbitrary-resolution synthetic wallpapers without adding image-encoding dev dependencies.
+fn encode_synthetic_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % MOD;
+            b = (b + a) % MOD;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut crc_buf = Vec::with_capacity(4 + payload.len());
+        crc_buf.extend_from_slice(kind);
+        crc_buf.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_chunk(&mut out, b"IHDR", &ihdr);
+
+    let row_bytes = 1 + (width as usize) * 4;
+    let mut row = Vec::with_capacity(row_bytes);
+    row.push(0); // filter type 0
+    for _ in 0..width {
+        row.extend_from_slice(&rgba);
+    }
+    let mut raw = Vec::with_capacity(row_bytes * (height as usize));
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+
+    // Wrap raw scanlines in uncompressed stored DEFLATE blocks inside a zlib stream.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let is_final = offset + len >= raw.len();
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        zlib.extend_from_slice(&(len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    push_chunk(&mut out, b"IDAT", &zlib);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn motion_transform_visual_and_surface_effects_lowerings_verify_in_headless_rune() {
+    use runeshell_luau::{
+        BoxShadowSpec, LinearGradientSpec, LinearGradientStop, SpringSpec, SurfaceEffectsRole,
+        TransitionSpec,
+    };
+    use runeshell_services::{HyprlandBorder, LauncherSettings, SurfaceEffects};
+
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    // 1. `resolve_spring_spec` maps presets, custom specs, and collapses to `Spring::NONE` under reduce_motion.
+    assert_eq!(
+        crate::resolve_spring_spec(&SpringSpec::Preset("snap".to_owned()), false),
+        rune::Spring::new(0.25, 0.0)
+    );
+    assert_eq!(
+        crate::resolve_spring_spec(
+            &SpringSpec::Custom {
+                duration: 0.34,
+                bounce: 0.10,
+            },
+            false
+        ),
+        rune::Spring::new(0.34, 0.10)
+    );
+    assert_eq!(
+        crate::resolve_spring_spec(
+            &SpringSpec::Custom {
+                duration: 0.34,
+                bounce: 0.10,
+            },
+            true
+        ),
+        rune::Spring::NONE
+    );
+    assert_eq!(
+        crate::resolve_spring_spec(&SpringSpec::Preset("morph".to_owned()), true),
+        rune::Spring::NONE
+    );
+
+    // 2. Full motion/transform/visual node renders cleanly in headless Rune and reflects offsets/bounds.
+    let motion_card = ViewNode::Box {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(320.0),
+                height: Some(200.0),
+                x: Some(40.0),
+                y: Some(20.0),
+                translate_x: Some(50.0),
+                translate_y: Some(-10.0),
+                scale: Some(0.84),
+                rotate_deg: Some(4.0),
+                origin: Some([0.5, 0.5]),
+                press_scale: Some(0.97),
+                z_index: Some(100),
+                raise: true,
+                cache: true,
+                motion: Some(SpringSpec::Custom {
+                    duration: 0.34,
+                    bounce: 0.10,
+                }),
+                transition: Some(TransitionSpec {
+                    opacity: Some(0.0),
+                    scale: Some(0.92),
+                    offset_x: Some(0.0),
+                    offset_y: Some(12.0),
+                    blur: Some(1.5),
+                    enter_spring: Some(SpringSpec::Preset("glide".to_owned())),
+                    exit_spring: Some(SpringSpec::Preset("snap".to_owned())),
+                    enter_in_instant: true,
+                }),
+                matched_id: Some("hero-dot".to_owned()),
+                matched_in_place: true,
+                enter_delay: Some(0.04),
+                clip_fade: Some([48.0, 0.0, 48.0, 0.0]),
+                backdrop_blur: Some(8.0),
+                gradient: Some(LinearGradientSpec {
+                    angle_deg: 180.0,
+                    stops: vec![
+                        LinearGradientStop {
+                            pos: 0.0,
+                            color: "#00000000".to_owned(),
+                        },
+                        LinearGradientStop {
+                            pos: 1.0,
+                            color: "#000000aa".to_owned(),
+                        },
+                    ],
+                }),
+                shadow: Some(vec![BoxShadowSpec {
+                    x: 0.0,
+                    y: 8.0,
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: "#00000066".to_owned(),
+                    inset: false,
+                }]),
+                hover_bg: Some("#ffffff18".to_owned()),
+                hover_border: Some("accent".to_owned()),
+                radius: Some(12.0),
+                clip: true,
+                bg: Some("popup.bg".to_owned()),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("motion-card".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![ViewNode::Text {
+            props: NodeProps::default(),
+            text: "Everforest".to_owned(),
+            align: TextAlign::Left,
+        }],
+    };
+
+    for reduce_motion in [false, true] {
+        let ctx = RenderViewCtx {
+            reduce_motion,
+            ..RenderViewCtx::default()
+        };
+        let lowered = render_view_node(&motion_card, "omarchy.theme-picker", &ctx, &look, &sink);
+        let elements = layout_elements(
+            rune::col().size(640.0, 400.0).child(lowered),
+            (640.0, 400.0),
+        );
+        let card_info = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("omarchy.theme-picker:motion-card"))
+            .expect("motion-card element");
+        assert!(
+            (card_info.target[0] - 40.0).abs() < 1.0
+                && (card_info.target[1] - 20.0).abs() < 1.0
+                && (card_info.target[2] - 320.0).abs() < 1.0
+                && (card_info.target[3] - 200.0).abs() < 1.0,
+            "motion-card layout target should match absolute (40, 20, 320, 200) (reduce_motion={reduce_motion}), got {:?}",
+            card_info.target
+        );
+        // With offset=(50,-10), scale=0.84, rotate=4deg: transformed bounding box shifts and scales.
+        assert!(
+            card_info.rect[0] > 80.0 && (card_info.rect[2] - 279.88).abs() < 2.0,
+            "motion-card transformed rect should reflect offset/scale/rotate, got {:?}",
+            card_info.rect
+        );
+        assert!(
+            (card_info.scale - 0.84).abs() < 0.02,
+            "motion-card scale should be 0.84, got {}",
+            card_info.scale
+        );
+        assert!(
+            (card_info.backdrop_blur - 8.0).abs() < 0.1,
+            "motion-card backdrop_blur should be 8.0, got {}",
+            card_info.backdrop_blur
+        );
+        assert!(
+            card_info.raised,
+            "raise=true must set raised on ElementInfo"
+        );
+        assert!(
+            card_info.clips,
+            "clip+clip_fade must set clips on ElementInfo"
+        );
+    }
+
+    // 3. `surface_effects = Card` respects `panel_border = false`, solid border, gradient square,
+    //    and gradient rounded Hyprland borders.
+    let card_with_effects = ViewNode::Box {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(560.0),
+                height: Some(380.0),
+                radius: Some(12.0),
+                bg: Some("popup.bg".to_owned()),
+                surface_effects: Some(SurfaceEffectsRole::Card),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("hero".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: Vec::new(),
+    };
+
+    let gradient_border = HyprlandBorder::parse_gradient("#3ee0e8 #f2751a 45deg", 3.0)
+        .expect("parse gradient border");
+    let solid_border = HyprlandBorder::parse_gradient("#88c0d0", 2.0).expect("parse solid border");
+
+    // 3a. `panel_border = false` => ZERO border and NO hyprland border overlay.
+    let mut fx_off = SurfaceEffects::from_settings(
+        &LauncherSettings::default(),
+        look.glow.color,
+        look.glow.opacity,
+        false,
+    );
+    fx_off.panel_border = false;
+    let ctx_borderless = RenderViewCtx::default()
+        .with_surface_effects(fx_off)
+        .with_hyprland_border(Some(gradient_border.clone()));
+    let borderless_els = layout_elements(
+        rune::col().size(640.0, 440.0).child(render_view_node(
+            &card_with_effects,
+            "picker",
+            &ctx_borderless,
+            &look,
+            &sink,
+        )),
+        (640.0, 440.0),
+    );
+    let hero_borderless = borderless_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("picker:hero"))
+        .expect("picker:hero");
+    assert!(
+        hero_borderless.border_color.is_none(),
+        "panel_border=false must apply zero border"
+    );
+    assert!(
+        borderless_els
+            .iter()
+            .all(|e| e.key.as_deref() != Some("picker:hero-hypr-border")),
+        "panel_border=false must not emit hyprland border overlay"
+    );
+
+    // 3b. `panel_border = true` + solid border => solid `.border(...)` without gradient strips.
+    let mut fx_solid = SurfaceEffects::from_settings(
+        &LauncherSettings::default(),
+        look.glow.color,
+        look.glow.opacity,
+        false,
+    );
+    fx_solid.panel_border = true;
+    fx_solid =
+        fx_solid.with_panel_border(Some(solid_border.solid_color()), Some(solid_border.width));
+    let ctx_solid = RenderViewCtx::default()
+        .with_surface_effects(fx_solid)
+        .with_hyprland_border(Some(solid_border));
+    let solid_els = layout_elements(
+        rune::col().size(640.0, 440.0).child(render_view_node(
+            &card_with_effects,
+            "picker",
+            &ctx_solid,
+            &look,
+            &sink,
+        )),
+        (640.0, 440.0),
+    );
+    let hero_solid = solid_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("picker:hero"))
+        .expect("picker:hero solid");
+    assert!(
+        hero_solid.border_color.is_some(),
+        "solid panel_border=true must apply border color"
+    );
+    assert!(
+        solid_els
+            .iter()
+            .all(|e| e.key.as_deref() != Some("picker:hero-hypr-border-top")),
+        "solid border must not emit gradient edge strips"
+    );
+
+    // 3c. `panel_border = true` + gradient border + `corner_radius = 0.0` => square 4-strip overlay.
+    let mut fx_grad = SurfaceEffects::from_settings(
+        &LauncherSettings::default(),
+        look.glow.color,
+        look.glow.opacity,
+        false,
+    );
+    fx_grad.panel_border = true;
+    let mut ctx_grad_sq = RenderViewCtx::default()
+        .with_surface_effects(fx_grad)
+        .with_hyprland_border(Some(gradient_border.clone()));
+    ctx_grad_sq.corner_radius = 0.0;
+    let grad_sq_els = layout_elements(
+        rune::col().size(640.0, 440.0).child(render_view_node(
+            &card_with_effects,
+            "picker",
+            &ctx_grad_sq,
+            &look,
+            &sink,
+        )),
+        (640.0, 440.0),
+    );
+    for suffix in ["", "-top", "-bottom", "-left", "-right"] {
+        let expected_key = format!("picker:hero-hypr-border{suffix}");
+        assert!(
+            grad_sq_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some(expected_key.as_str())),
+            "square gradient border must emit `{expected_key}`"
+        );
+    }
+
+    // 3d. `panel_border = true` + gradient border + `corner_radius = 12.0` => rounded Shape overlay.
+    let mut ctx_grad_round = RenderViewCtx::default()
+        .with_surface_effects(fx_grad)
+        .with_hyprland_border(Some(gradient_border));
+    ctx_grad_round.corner_radius = 12.0;
+    let grad_round_els = layout_elements(
+        rune::col().size(640.0, 440.0).child(render_view_node(
+            &card_with_effects,
+            "picker",
+            &ctx_grad_round,
+            &look,
+            &sink,
+        )),
+        (640.0, 440.0),
+    );
+    assert!(
+        grad_round_els
+            .iter()
+            .any(|e| e.key.as_deref() == Some("picker:hero-hypr-border")),
+        "rounded gradient border must emit overlay container"
+    );
+    assert!(
+        grad_round_els
+            .iter()
+            .all(|e| e.key.as_deref() != Some("picker:hero-hypr-border-top")),
+        "rounded gradient border must use rounded Shape instead of square edge strips"
+    );
+}
+
+#[test]
+fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::ImageAnchor;
+
+    use crate::luau_renderer::{
+        DEFAULT_SCALED_IMAGE_LRU_CAP, ScaledImagePool, ScaledImageStatus, create_image_cache,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Synthetic 1280x720 PNG requested at decode_max_pt = 320.0 @ 1.0x -> downscales to 320x180!
+    let large_path = tmp.path().join("wallpaper-hd.png");
+    fs::write(
+        &large_path,
+        encode_synthetic_png(1280, 720, [0x44, 0x88, 0xcc, 0xff]),
+    )
+    .expect("write 1280x720 png");
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let pool = Arc::new(ScaledImagePool::new());
+    assert_eq!(pool.capacity(), DEFAULT_SCALED_IMAGE_LRU_CAP);
+    assert_eq!(DEFAULT_SCALED_IMAGE_LRU_CAP, 24);
+
+    assert!(matches!(
+        pool.request(&cache, &large_path, 320.0, 1.0),
+        ScaledImageStatus::Pending
+    ));
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scaled decode must wake image cache");
+
+    let img = match pool.request(&cache, &large_path, 320.0, 1.0) {
+        ScaledImageStatus::Ready(img) => img,
+        ScaledImageStatus::Pending => panic!("expected Ready after wake"),
+        ScaledImageStatus::Failed => panic!("unexpected Failed for valid synthetic PNG"),
+    };
+    let decoded_size = img.wait().expect("decoded image dimensions");
+    assert_eq!(
+        decoded_size,
+        [320, 180],
+        "1280x720 PNG must be downscaled to 320x180 (never decoded full-res)"
+    );
+
+    // 2. Loading 30 distinct PNG files through the pool must enforce strict 24-entry LRU cap.
+    let mut paths = Vec::with_capacity(30);
+    for idx in 0..30u8 {
+        let p = tmp.path().join(format!("wp-{idx:02}.png"));
+        fs::write(
+            &p,
+            encode_synthetic_png(64, 36, [idx.wrapping_mul(7), 0x40, 0x90, 0xff]),
+        )
+        .expect("write small png");
+        paths.push(p);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for p in &paths {
+        let _ = pool.request(&cache, p, 64.0, 1.0);
+    }
+    while Instant::now() < deadline {
+        if pool.len() == DEFAULT_SCALED_IMAGE_LRU_CAP {
+            // Wait briefly for remaining queued items to finish draining.
+            if wake_rx.recv_timeout(Duration::from_millis(80)).is_err() {
+                break;
+            }
+        } else {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+        }
+    }
+    assert!(
+        pool.len() <= DEFAULT_SCALED_IMAGE_LRU_CAP,
+        "LRU cap exceeded: len={}",
+        pool.len()
+    );
+    assert_eq!(
+        pool.len(),
+        DEFAULT_SCALED_IMAGE_LRU_CAP,
+        "pool should hold exactly 24 retained handles after 30 distinct images"
+    );
+
+    // 3. `ViewNode::Image` with `placeholder_bg` + `ImageFit::Cover` + `ImageAnchor::TopLeft`
+    //    renders clean placeholder fill (zero error border, zero icon child) when missing.
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx::default()
+        .with_image_cache(Arc::clone(&cache))
+        .with_scaled_image_pool(Arc::clone(&pool));
+    let missing_cover = ViewNode::Image {
+        props: NodeProps {
+            style: NodeStyle {
+                radius: Some(10.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("cover-missing".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        source: tmp
+            .path()
+            .join("nonexistent-bg.png")
+            .to_string_lossy()
+            .into_owned(),
+        width: Some(560.0),
+        height: Some(315.0),
+        symbolic_tint: false,
+        fit: ImageFit::Cover,
+        decode_width: Some(560.0),
+        decode_height: Some(315.0),
+        placeholder_bg: Some("#112233".to_owned()),
+        anchor: Some(ImageAnchor::TopLeft),
+    };
+    let lowered = render_view_node(
+        &missing_cover,
+        "omarchy.background-picker",
+        &ctx,
+        &look,
+        &sink,
+    );
+    let els = layout_elements(
+        rune::col().size(640.0, 400.0).child(lowered),
+        (640.0, 400.0),
+    );
+    let (idx, info) = els
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.key.as_deref() == Some("omarchy.background-picker:cover-missing"))
+        .expect("cover-missing element");
+    let children = els.iter().filter(|e| e.parent == Some(idx)).count();
+    assert!(
+        info.border_color.is_none() && children == 0,
+        "image with placeholder_bg must render clean fill without bordered error box (border={:?}, children={children})",
+        info.border_color
+    );
+}
+
+#[test]
+fn luau_modal_surface_renders_scrim_handles_click_outside_escape_and_placements() {
+    use runeshell_core::{
+        ActiveModal, ActiveModalState, ShellAction, ShellDispatcher, SurfaceHost,
+    };
+    use runeshell_luau::{
+        ExtensionManager, ManifestSource, ModalChrome, ModalPlacement, ModalSpec,
+    };
+
+    use crate::{LUAU_MODAL_ID, LuauModalSurface};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("test.modal");
+    fs::create_dir_all(&ext_dir).expect("mkdir ext");
+    fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.modal"
+name = "Test Modal"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui"]
+
+[modal]
+placement = "center"
+width = 480
+height = 280
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = true
+chrome = "card"
+commands = ["picker.test"]
+"#,
+    )
+    .expect("write manifest");
+    fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    return {
+        keys = {},
+        closed_reason = nil,
+        consume_escape = false,
+        clicks = 0,
+    }
+end
+
+function M.on_close(state, reason)
+    state.closed_reason = reason
+end
+
+function M.on_key(state, ev)
+    table.insert(state.keys, {
+        key = ev.key,
+        text = ev.text,
+        shift = ev.shift,
+        ctrl = ev.ctrl,
+        super_key = ev.super,
+    })
+    if ev.key == "Escape" then
+        return state.consume_escape
+    end
+    if ev.key == "Right" or ev.text == "a" then
+        return true
+    end
+    return false
+end
+
+function M.on_action(state, action_id, _payload)
+    if action_id == "card_click" then
+        state.clicks = state.clicks + 1
+    end
+end
+
+function M.render_modal(state, modal_ctx)
+    return ui.col({
+        key = "modal-body",
+        style = { width = 440, height = 220, gap = 8 },
+        children = {
+            ui.text({
+                key = "modal-title",
+                text = "Modal gen=" .. tostring(modal_ctx.open_generation) .. " clicks=" .. tostring(state.clicks),
+            }),
+            ui.button({
+                key = "inner-btn",
+                label = "Apply",
+                on_press = { handler = "card_click" },
+            }),
+        },
+    })
+end
+
+function M.on_ipc(state, action, _args)
+    if action == "status" then
+        return {
+            closed_reason = state.closed_reason,
+            key_count = #state.keys,
+            last_key = state.keys[#state.keys],
+            clicks = state.clicks,
+        }
+    elseif action == "consume_escape" then
+        state.consume_escape = true
+        return { ok = true }
+    elseif action == "release_escape" then
+        state.consume_escape = false
+        return { ok = true }
+    end
+    return nil
+end
+
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let host_bridge: Arc<dyn runeshell_luau::HostBridge> = Arc::new(runeshell_luau::NoopHostBridge);
+    let mut mgr = ExtensionManager::new(host_bridge);
+    mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+        .expect("load test modal");
+    let spec = mgr.modal_spec("test.modal").expect("modal spec");
+    let extensions = Arc::new(Mutex::new(mgr));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(Arc::clone(&extensions)));
+    let active_modal: ActiveModalState = Arc::new(Mutex::new(Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: spec.clone(),
+        open_generation: 3,
+        args: serde_json::json!({ "filter": "nord" }),
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    })));
+
+    let modal_surface = LuauModalSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&active_modal),
+    );
+    let surface_spec = modal_surface.spec();
+    assert_eq!(surface_spec.id, LUAU_MODAL_ID);
+    assert_eq!(surface_spec.placement, SurfacePlacement::FullScreen);
+    assert_eq!(surface_spec.level, rune::OverlayLevel::AboveStatus);
+    assert_eq!(surface_spec.keys, rune::KeyPolicy::Exclusive);
+    assert_eq!(surface_spec.input, rune::OverlayInput::All);
+    assert!(!surface_spec.visible_on_start);
+    assert!(!surface_spec.fit_height);
+
+    // 1. Mount inside headless Rune Runtime and verify scrim alpha (`menu_backdrop_dim = 60`),
+    //    centered placement, inner click vs outside-click dismiss.
+    let mut sctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    sctx.monitor_size = (1200.0, 800.0);
+    sctx.snapshot.theme.menu_backdrop_dim = 60;
+
+    let dispatched: Arc<Mutex<Vec<ShellAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let dispatched_cb = Arc::clone(&dispatched);
+    let dispatcher = ShellDispatcher::new(move |action| {
+        dispatched_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(action);
+    });
+
+    let host_state = SurfaceHost::new(Box::new(modal_surface), sctx.clone(), dispatcher.clone());
+    let mut rt = rune::Runtime::new(
+        host_state,
+        |h: &SurfaceHost, cx| h.component.view(&h.ctx, cx),
+        (1200.0, 800.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+
+    let scrim_info = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-scrim-test.modal"))
+        .expect("scrim element");
+    let scrim_fill = scrim_info.fill;
+    assert!(
+        (scrim_fill.a - 0.60).abs() < 0.02,
+        "scrim alpha must track menu_backdrop_dim=60 -> 0.60, got {}",
+        scrim_fill.a
+    );
+
+    let card_info = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-card-test.modal"))
+        .expect("centered modal card");
+    // Center of 1200x800 with 480x280 card -> x ≈ 360, y ≈ 260.
+    assert!(
+        (card_info.rect[0] - 360.0).abs() < 4.0 && (card_info.rect[1] - 260.0).abs() < 4.0,
+        "Center placement must center card at (360, 260), got {:?}",
+        card_info.rect
+    );
+
+    // Click inside button -> runs `card_click`, does NOT dismiss modal!
+    let btn_info = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("test.modal:inner-btn"))
+        .expect("inner button");
+    let bx = btn_info.rect[0] + btn_info.rect[2] * 0.5;
+    let by = btn_info.rect[1] + btn_info.rect[3] * 0.5;
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        active_modal.lock().expect("lock").is_some(),
+        "clicking inner button must not dismiss modal"
+    );
+    assert!(dispatched.lock().expect("lock").is_empty());
+
+    // Click outside on scrim (top-left corner) -> calls on_close("outside-click") + dispatches CloseModal.
+    rt.pointer_down(12.0, 12.0);
+    rt.pointer_up(12.0, 12.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        active_modal.lock().expect("lock").is_none(),
+        "clicking scrim outside content must clear active_modal"
+    );
+    let actions = dispatched.lock().expect("lock").clone();
+    assert_eq!(
+        actions,
+        vec![ShellAction::CloseModal {
+            modal_id: Some("test.modal".to_owned()),
+            reason: Some("outside-click".to_owned()),
+        }]
+    );
+    let status = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "status", vec![])
+        .expect("ipc status");
+    assert_eq!(status["closed_reason"], "outside-click");
+    assert_eq!(status["clicks"], 1);
+
+    // 2. Test `on_key` routing: printable text + consumed Escape vs unconsumed Escape dismiss.
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: ModalSpec {
+            placement: ModalPlacement::Fullscreen,
+            chrome: ModalChrome::Frameless,
+            backdrop_dim: false,
+            ..spec.clone()
+        },
+        open_generation: 4,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    dispatched.lock().expect("lock").clear();
+
+    // Verify Fullscreen placement + backdrop_dim=false scrim alpha=0.0 (after settling color spring).
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    let fs_scrim = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-scrim-test.modal"))
+        .expect("fullscreen scrim");
+    assert!(
+        fs_scrim.fill.a < 0.01,
+        "backdrop_dim=false must produce 0.0 scrim alpha, got {}",
+        fs_scrim.fill.a
+    );
+    let fs_content = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-content-test.modal"))
+        .expect("fullscreen content");
+    assert!(
+        (fs_content.rect[2] - 1200.0).abs() < 1.0 && (fs_content.rect[3] - 800.0).abs() < 1.0,
+        "Fullscreen placement must fill 1200x800, got {:?}",
+        fs_content.rect
+    );
+
+    let mut key_surface = LuauModalSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&active_modal),
+    );
+
+    // Printable character 'a' with text field consumed by extension.
+    let key_a = rune::KeyEvent {
+        key: rune::Key::Text("a".to_owned()),
+        mods: rune::Mods::default(),
+    };
+    assert!(key_surface.handle_key_event(&key_a, &dispatcher));
+    let st_a = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "status", vec![])
+        .expect("status");
+    assert_eq!(st_a["last_key"]["text"], "a");
+
+    // When extension consumes Escape (`true`), modal stays open and does not dispatch CloseModal.
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "consume_escape", vec![]);
+    let key_esc = rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    assert!(key_surface.handle_key_event(&key_esc, &dispatcher));
+    assert!(active_modal.lock().expect("lock").is_some());
+    assert!(dispatched.lock().expect("lock").is_empty());
+
+    // When extension returns false for Escape and `dismiss_on_escape = true`, closes with "escape".
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "release_escape", vec![]);
+    assert!(key_surface.handle_key_event(&key_esc, &dispatcher));
+    assert!(active_modal.lock().expect("lock").is_none());
+    assert_eq!(
+        *dispatched.lock().expect("lock"),
+        vec![ShellAction::CloseModal {
+            modal_id: Some("test.modal".to_owned()),
+            reason: Some("escape".to_owned()),
+        }]
+    );
+    let st_esc = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "status", vec![])
+        .expect("status");
+    assert_eq!(st_esc["closed_reason"], "escape");
+}

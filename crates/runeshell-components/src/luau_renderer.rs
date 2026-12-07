@@ -6,26 +6,31 @@
 //! and `OverlayInput::Regions` hit regions without re-entering the Luau VM during layout/paint.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread;
 use std::time::SystemTime;
 
 use rune::el::{Phase, PointerPress, ScrollSpec};
 use rune::{
-    Align as RuneAlign, Color, Cursor, Drag, El, Family, GesturePhase, GridTrack, Icon, ImageCache,
-    Key, KeyEvent, LineCap, Path as RunePath, Pixels, Shape, SurfaceFit, TextStyle, Tx, WheelEvent,
-    canvas, col, el, icon, row, spacer, text,
+    Align as RuneAlign, Color, Cursor, Drag, Effect, El, Family, GesturePhase, GridTrack, Icon,
+    Image, ImageCache, ImageLimits, Key, KeyEvent, LineCap, Path as RunePath, Pixels, Shadow,
+    Shape, Spring, SpringPair, SurfaceFit, TextStyle, Transition, Tx, Vec2, WheelEvent, canvas,
+    col, el, icon, row, spacer, text,
 };
 use runeshell_core::{BarEdge, LogicalRect, ShellAction, SurfaceContext, SurfaceHost};
 use runeshell_luau::{
     ActionBinding, ActionRef, Align as NodeAlign, BarSlotKind as LuauBarSlotKind, ButtonVariant,
-    CanvasOp, ChoiceOption, ExtensionManager, FontWeight, IconSource, ImageFit, Justify, NodeProps,
-    NodeStyle, ScrollAxis, SliderTick, TextAlign, ViewNode,
+    CanvasOp, ChoiceOption, ExtensionManager, FontWeight, IconSource, ImageAnchor, ImageFit,
+    Justify, NodeProps, NodeStyle, ScrollAxis, SliderTick, SpringSpec, SurfaceEffectsRole,
+    TextAlign, TransitionSpec, ViewNode,
 };
-use runeshell_services::{ScrollBar, ScrollBarLook, scrollbar};
+use runeshell_services::{
+    HyprlandBorder, ScrollBar, ScrollBarLook, SurfaceEffects, hyprland_border_overlay, scrollbar,
+};
 use serde_json::json;
 use strata_kit::icons::{IconName, catppuccin, lucide};
 use strata_kit::look::Look;
@@ -38,8 +43,9 @@ use crate::bar_chrome::{
 use crate::panel_ui::{
     ActionTone, MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
     normalize_slider_position, panel_action_button_styled, panel_hero_styled,
-    panel_section_header_styled, panel_separator, readable_accent_ink, resolve_panel_radius,
-    resolve_pill_radius, scale_text_style, segmented_control_styled, toggle_switch_styled,
+    panel_section_header_styled, panel_separator, readable_accent_ink, resolve_panel_card_border,
+    resolve_panel_radius, resolve_pill_radius, scale_text_style, segmented_control_styled,
+    toggle_switch_styled,
 };
 
 /// Default logical pixel delta per discrete detent step on high-resolution touchpads.
@@ -48,6 +54,12 @@ pub const DEFAULT_WHEEL_STEP_THRESHOLD: f32 = 24.0;
 const MAX_INTERNED_FONT_FAMILIES: usize = 64;
 /// Maximum number of failed local image fingerprints retained to avoid corrupt-file re-decode loops.
 const MAX_FAILED_IMAGE_ENTRIES: usize = 256;
+/// Strict default LRU handle cap for [`ScaledImagePool`] so departing wallpapers release RGBA/GPU memory.
+pub const DEFAULT_SCALED_IMAGE_LRU_CAP: usize = 24;
+/// Maximum logical point edge length requested for scaled raster decodes (`768pt * scale`).
+pub const MAX_SCALED_DECODE_PT: f32 = 768.0;
+const SCALED_IO_WORKERS: usize = 2;
+const MAX_SCALED_IO_QUEUE: usize = 128;
 
 /// Returns a process-wide lazily initialized fallback [`ImageCache`].
 ///
@@ -116,6 +128,349 @@ fn record_failed_image(key: PathBuf, fp: FailedImageFingerprint) {
         cache.clear();
     }
     cache.insert(key, fp);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ScaledImageKey {
+    canonical_path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    max_px: u32,
+}
+
+struct ScaledLruEntry {
+    image: Image,
+    last_used_seq: u64,
+}
+
+struct ScaledImagePoolInner {
+    capacity: usize,
+    seq: u64,
+    entries: HashMap<ScaledImageKey, ScaledLruEntry>,
+    in_flight: HashSet<ScaledImageKey>,
+}
+
+/// Lookup outcome returned by [`ScaledImagePool::request`].
+pub enum ScaledImageStatus {
+    /// Scaled image handle is present in the LRU and ready to attach to a Rune element.
+    Ready(Image),
+    /// Encoded file bytes are currently being read off the UI thread.
+    Pending,
+    /// File is missing, unreadable, or failed image decoding.
+    Failed,
+}
+
+struct ScaledIoJob {
+    pool: Weak<Mutex<ScaledImagePoolInner>>,
+    cache: Arc<ImageCache>,
+    path: PathBuf,
+    canonical_key: PathBuf,
+    fp: FailedImageFingerprint,
+    key: ScaledImageKey,
+    decode_max_pt: f32,
+    scale: f32,
+}
+
+struct ScaledIoQueue {
+    pending: Mutex<VecDeque<ScaledIoJob>>,
+    condvar: Condvar,
+}
+
+fn scaled_io_queue() -> &'static Arc<ScaledIoQueue> {
+    static QUEUE: OnceLock<Arc<ScaledIoQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let queue = Arc::new(ScaledIoQueue {
+            pending: Mutex::new(VecDeque::new()),
+            condvar: Condvar::new(),
+        });
+        for idx in 0..SCALED_IO_WORKERS {
+            let q = Arc::clone(&queue);
+            let _ = thread::Builder::new()
+                .name(format!("runeshell-imgio-{idx}"))
+                .spawn(move || scaled_io_worker_loop(&q));
+        }
+        queue
+    })
+}
+
+fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
+    // Allow decoding up to 8K 16:9 wallpapers (7680x4320 ~= 33.2M px, ~133 MiB) before
+    // downsampling to `decode_max_pt * scale`, while still rejecting extreme decompression bombs.
+    const PREVIEW_LIMITS: ImageLimits = ImageLimits::new()
+        .with_max_side(8192)
+        .with_max_pixels(36_000_000)
+        .with_max_alloc(160 * 1024 * 1024);
+
+    loop {
+        let job = {
+            let mut pending = queue
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while pending.is_empty() {
+                pending = queue
+                    .condvar
+                    .wait(pending)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            pending.pop_front()
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        let Some(pool) = job.pool.upgrade() else {
+            continue;
+        };
+
+        let bytes = match std::fs::read(&job.path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                {
+                    let mut state = pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.in_flight.remove(&job.key);
+                }
+                record_failed_image(job.canonical_key, job.fp);
+                continue;
+            }
+        };
+
+        // Hold the pool mutex across `load_scaled_with_limits` + LRU insertion (microseconds;
+        // `load_scaled_with_limits` only hashes bytes and enqueues onto Rune's decoder thread,
+        // never invoking the waker synchronously) so a wakeup on fast decode failure can never
+        // observe `Pending` before the handle is stored in the LRU.
+        let mut state = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let img =
+            job.cache
+                .load_scaled_with_limits(bytes, job.decode_max_pt, job.scale, PREVIEW_LIMITS);
+        state.seq = state.seq.wrapping_add(1);
+        let seq = state.seq;
+        state.entries.insert(
+            job.key.clone(),
+            ScaledLruEntry {
+                image: img,
+                last_used_seq: seq,
+            },
+        );
+        state.in_flight.remove(&job.key);
+        evict_lru_to_capacity(&mut state);
+    }
+}
+
+fn evict_lru_to_capacity(state: &mut ScaledImagePoolInner) {
+    while state.entries.len() > state.capacity {
+        let oldest_key = state
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used_seq)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest_key else {
+            break;
+        };
+        state.entries.remove(&key);
+    }
+}
+
+/// Tier-3 bounded LRU pool reading raster image bytes off the Rune UI thread and decoding them
+/// downscaled via [`ImageCache::load_scaled_with_limits`].
+///
+/// Retaining at most `capacity` (default [`DEFAULT_SCALED_IMAGE_LRU_CAP`] = 24) active
+/// [`rune::Image`] handles ensures departing wallpaper entries drop and allow [`ImageCache`]'s
+/// `Weak` storage to release decoded RGBA + GPU atlas memory promptly.
+pub struct ScaledImagePool {
+    inner: Arc<Mutex<ScaledImagePoolInner>>,
+}
+
+impl Default for ScaledImagePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScaledImagePool {
+    /// Creates a new [`ScaledImagePool`] with the default 24-entry LRU cap.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_SCALED_IMAGE_LRU_CAP)
+    }
+
+    /// Creates a new [`ScaledImagePool`] with an explicit LRU capacity (minimum `1`).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ScaledImagePoolInner {
+                capacity: capacity.max(1),
+                seq: 0,
+                entries: HashMap::new(),
+                in_flight: HashSet::new(),
+            })),
+        }
+    }
+
+    /// Returns the configured LRU handle limit.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity
+    }
+
+    /// Returns the number of currently retained [`rune::Image`] handles in the LRU.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Returns `true` when no [`rune::Image`] handles are currently retained.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops all retained [`rune::Image`] handles immediately.
+    pub fn clear(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.clear();
+        state.in_flight.clear();
+    }
+
+    /// Looks up a scaled raster handle for `path` at `(decode_max_pt, scale)` or enqueues a
+    /// non-blocking background file read + `ImageCache::load_scaled_with_limits` decode.
+    pub fn request(
+        &self,
+        cache: &Arc<ImageCache>,
+        path: &Path,
+        decode_max_pt: f32,
+        scale: f32,
+    ) -> ScaledImageStatus {
+        let Some((canonical_key, fp)) = image_file_key_and_fingerprint(path) else {
+            return ScaledImageStatus::Failed;
+        };
+        if is_known_failed_image(&canonical_key, fp) {
+            return ScaledImageStatus::Failed;
+        }
+        let safe_pt = if decode_max_pt.is_finite() {
+            decode_max_pt.clamp(1.0, MAX_SCALED_DECODE_PT)
+        } else {
+            MAX_SCALED_DECODE_PT
+        };
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let max_px = (safe_pt * safe_scale).ceil().clamp(1.0, 8192.0) as u32;
+        let key = ScaledImageKey {
+            canonical_path: canonical_key.clone(),
+            len: fp.len,
+            modified: fp.modified,
+            max_px,
+        };
+
+        let mut failed_decode = false;
+        let outcome = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = state.entries.get_mut(&key) {
+                if entry.image.error().is_some() {
+                    state.entries.remove(&key);
+                    failed_decode = true;
+                    ScaledImageStatus::Failed
+                } else {
+                    let img = entry.image.clone();
+                    state.seq = state.seq.wrapping_add(1);
+                    let seq = state.seq;
+                    if let Some(slot) = state.entries.get_mut(&key) {
+                        slot.last_used_seq = seq;
+                    }
+                    ScaledImageStatus::Ready(img)
+                }
+            } else if state.in_flight.contains(&key) {
+                ScaledImageStatus::Pending
+            } else {
+                state.in_flight.insert(key.clone());
+                let job = ScaledIoJob {
+                    pool: Arc::downgrade(&self.inner),
+                    cache: Arc::clone(cache),
+                    path: path.to_path_buf(),
+                    canonical_key: canonical_key.clone(),
+                    fp,
+                    key: key.clone(),
+                    decode_max_pt: safe_pt,
+                    scale: safe_scale,
+                };
+                drop(state);
+                let queue = scaled_io_queue();
+                {
+                    let mut pending = queue
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pending.push_front(job);
+                    while pending.len() > MAX_SCALED_IO_QUEUE {
+                        if let Some(evicted) = pending.pop_back()
+                            && let Some(evicted_pool) = evicted.pool.upgrade()
+                        {
+                            evicted_pool
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .in_flight
+                                .remove(&evicted.key);
+                        }
+                    }
+                }
+                queue.condvar.notify_one();
+                return ScaledImageStatus::Pending;
+            }
+        };
+
+        if failed_decode {
+            record_failed_image(canonical_key, fp);
+        }
+        outcome
+    }
+}
+
+type CachePoolEntry = (Weak<ImageCache>, Arc<ScaledImagePool>);
+
+/// Returns the persistent [`ScaledImagePool`] associated with `cache`, pruning dropped caches.
+#[must_use]
+pub fn scaled_image_pool_for_cache(cache: &Arc<ImageCache>) -> Arc<ScaledImagePool> {
+    static POOLS: OnceLock<Mutex<Vec<CachePoolEntry>>> = OnceLock::new();
+    let registry = POOLS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|(weak, _)| weak.strong_count() > 0);
+    for (weak, pool) in guard.iter() {
+        if let Some(existing) = weak.upgrade()
+            && Arc::ptr_eq(&existing, cache)
+        {
+            return Arc::clone(pool);
+        }
+    }
+    let pool = Arc::new(ScaledImagePool::new());
+    guard.push((Arc::downgrade(cache), Arc::clone(&pool)));
+    pool
+}
+
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
 }
 
 fn decode_hex_nibble(b: u8) -> Option<u8> {
@@ -359,6 +714,14 @@ pub struct RenderViewCtx {
     pub wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
     /// Optional Rune image cache used to decode local image files / SVGs.
     pub image_cache: Option<Arc<ImageCache>>,
+    /// Optional explicit Tier-3 [`ScaledImagePool`] (falls back to the persistent pool associated
+    /// with `image_cache` when `None`).
+    pub scaled_image_pool: Option<Arc<ScaledImagePool>>,
+    /// Resolved host [`SurfaceEffects`] (panel border, glow, drop shadow) applied to nodes declaring
+    /// `surface_effects = "panel" | "card"`.
+    pub effects: Option<SurfaceEffects>,
+    /// Full resolved Hyprland active border (including multi-stop angled gradients) when enabled.
+    pub hyprland_border: Option<HyprlandBorder>,
     /// Default slider track width when no explicit `width` is specified in `NodeStyle`.
     pub default_slider_width: f32,
     /// Named slot injections (e.g. `"tray-drawer-slot"` populated from `bar.layout.tray`).
@@ -384,6 +747,9 @@ impl Default for RenderViewCtx {
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: Some(default_image_cache()),
+            scaled_image_pool: None,
+            effects: None,
+            hyprland_border: None,
             default_slider_width: 240.0,
             slot_nodes: HashMap::new(),
             scrollbar_pool_id: None,
@@ -530,6 +896,9 @@ impl RenderViewCtx {
             layout_rects,
             wheel_accum,
             image_cache: Some(image_cache),
+            scaled_image_pool: None,
+            effects: Some(ctx.snapshot.theme.effects),
+            hyprland_border: ctx.snapshot.theme.hyprland_border.clone(),
             default_slider_width: 260.0,
             slot_nodes: HashMap::new(),
             scrollbar_pool_id: None,
@@ -540,6 +909,27 @@ impl RenderViewCtx {
     #[must_use]
     pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
         self.image_cache = Some(image_cache);
+        self
+    }
+
+    /// Attaches an explicit [`ScaledImagePool`] to this render context.
+    #[must_use]
+    pub fn with_scaled_image_pool(mut self, pool: Arc<ScaledImagePool>) -> Self {
+        self.scaled_image_pool = Some(pool);
+        self
+    }
+
+    /// Attaches explicit [`SurfaceEffects`] to this render context.
+    #[must_use]
+    pub const fn with_surface_effects(mut self, effects: SurfaceEffects) -> Self {
+        self.effects = Some(effects);
+        self
+    }
+
+    /// Attaches an explicit [`HyprlandBorder`] to this render context.
+    #[must_use]
+    pub fn with_hyprland_border(mut self, border: Option<HyprlandBorder>) -> Self {
+        self.hyprland_border = border;
         self
     }
 
@@ -1493,7 +1883,16 @@ fn render_node_at(
                 .grid_columns(&tracks)
                 .gaps(r_gap, c_gap)
                 .children(rendered);
-            let mut styled = apply_node_style(grid_el, &props.style, ctx, look, true, true, true);
+            let mut styled = apply_node_style(
+                grid_el,
+                &props.style,
+                &node_key,
+                ctx,
+                look,
+                true,
+                true,
+                true,
+            );
             if row_gap.is_some() || col_gap.is_some() {
                 styled = styled.gaps(r_gap, c_gap);
             }
@@ -1545,7 +1944,16 @@ fn render_node_at(
                 ctx,
                 look,
             );
-            let element = apply_node_style(element, &props.style, ctx, look, true, true, true);
+            let element = apply_node_style(
+                element,
+                &props.style,
+                &node_key,
+                ctx,
+                look,
+                true,
+                true,
+                true,
+            );
             apply_action_binding(
                 element,
                 &props.events,
@@ -1609,7 +2017,10 @@ fn render_node_at(
             height,
             symbolic_tint,
             fit,
-            ..
+            decode_width,
+            decode_height,
+            placeholder_bg,
+            anchor,
         } => {
             let element = render_image_node(
                 props,
@@ -1618,6 +2029,10 @@ fn render_node_at(
                 *height,
                 *symbolic_tint,
                 *fit,
+                *decode_width,
+                *decode_height,
+                placeholder_bg.as_deref(),
+                *anchor,
                 ctx,
                 look,
             );
@@ -1646,7 +2061,8 @@ fn render_node_at(
                     .unwrap_or(look.kit.c.border_base);
                 dot = dot.border(if bw > 0.0 { bw } else { 1.0 }, bc);
             }
-            let dot = apply_node_style(dot, &props.style, ctx, look, false, false, false);
+            let dot =
+                apply_node_style(dot, &props.style, &node_key, ctx, look, false, false, false);
             apply_action_binding(
                 dot,
                 &props.events,
@@ -1844,6 +2260,7 @@ fn render_node_at(
             let element = apply_node_style(
                 element,
                 &props.style,
+                &node_key,
                 ctx,
                 look,
                 track_color.is_none(),
@@ -1914,7 +2331,7 @@ fn render_node_at(
             } else {
                 panel_separator(look)
             };
-            let sep = apply_node_style(sep, &props.style, ctx, look, false, true, true);
+            let sep = apply_node_style(sep, &props.style, &node_key, ctx, look, false, true, true);
             apply_action_binding(
                 sep,
                 &props.events,
@@ -2382,9 +2799,23 @@ fn render_marquee_node(
     viewport.child(track)
 }
 
+fn map_image_anchor(anchor: ImageAnchor) -> (RuneAlign, RuneAlign) {
+    match anchor {
+        ImageAnchor::Center => (RuneAlign::Center, RuneAlign::Center),
+        ImageAnchor::Top => (RuneAlign::Center, RuneAlign::Start),
+        ImageAnchor::Bottom => (RuneAlign::Center, RuneAlign::End),
+        ImageAnchor::Left => (RuneAlign::Start, RuneAlign::Center),
+        ImageAnchor::Right => (RuneAlign::End, RuneAlign::Center),
+        ImageAnchor::TopLeft => (RuneAlign::Start, RuneAlign::Start),
+        ImageAnchor::TopRight => (RuneAlign::End, RuneAlign::Start),
+        ImageAnchor::BottomLeft => (RuneAlign::Start, RuneAlign::End),
+        ImageAnchor::BottomRight => (RuneAlign::End, RuneAlign::End),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "image variant forwards source, sizing, tinting, and fit properties"
+    reason = "image variant forwards source, sizing, tinting, fit, decode hints, placeholder, and anchor"
 )]
 fn render_image_node(
     props: &NodeProps,
@@ -2393,6 +2824,10 @@ fn render_image_node(
     height: Option<f32>,
     symbolic_tint: bool,
     fit: ImageFit,
+    decode_width: Option<f32>,
+    decode_height: Option<f32>,
+    placeholder_bg: Option<&str>,
+    anchor: Option<ImageAnchor>,
     ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
@@ -2410,35 +2845,89 @@ fn render_image_node(
         ImageFit::Cover | ImageFit::Fill => SurfaceFit::Fill,
         ImageFit::Contain | ImageFit::None => SurfaceFit::Fit,
     };
+    let effective_radius = ctx.effective_radius(props.style.radius.unwrap_or(0.0));
     let tint_color = props
         .style
         .color
         .as_deref()
         .and_then(|tok| resolve_color(tok, look))
         .unwrap_or(look.kit.c.text_strong);
+    let placeholder_color = placeholder_bg.and_then(|tok| resolve_color(tok, look));
 
-    if source.starts_with("http://") || source.starts_with("https://") {
-        let mut img_el = el().size(w, h).web_image_fit(source, surface_fit);
+    let finalize_image_el = |mut img_el: El| -> El {
         if symbolic_tint {
             img_el = img_el.pixels_tint(tint_color);
         }
-        return img_el;
+        if let Some(img_anchor) = anchor {
+            let (h_align, v_align) = map_image_anchor(img_anchor);
+            img_el = img_el.surface_anchor(h_align, v_align);
+        }
+        if fit == ImageFit::Cover {
+            img_el = img_el.clip_rounded(effective_radius);
+        }
+        img_el
+    };
+
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let mut img_el = el().size(w, h).web_image_fit(source, surface_fit);
+        if let Some(bg) = placeholder_color {
+            img_el = img_el.fill(bg);
+        }
+        return finalize_image_el(img_el);
     }
 
     if let Some(cache) = &ctx.image_cache
         && let Some(local_path) = resolve_local_image_path(source)
-        && let Some((canonical_key, fp)) = image_file_key_and_fingerprint(&local_path)
-        && !is_known_failed_image(&canonical_key, fp)
     {
-        let img = cache.file(&local_path, w.max(h), ctx.scale);
-        if img.error().is_none() {
-            let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
-            if symbolic_tint {
-                img_el = img_el.pixels_tint(tint_color);
+        if is_svg_path(&local_path) {
+            if let Some((canonical_key, fp)) = image_file_key_and_fingerprint(&local_path)
+                && !is_known_failed_image(&canonical_key, fp)
+            {
+                let img = cache.file(&local_path, w.max(h), ctx.scale);
+                if img.error().is_none() {
+                    let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
+                    if let Some(bg) = placeholder_color {
+                        img_el = img_el.fill(bg);
+                    }
+                    return finalize_image_el(img_el);
+                }
+                record_failed_image(canonical_key, fp);
             }
-            return img_el;
+        } else {
+            let decode_w = decode_width
+                .or(width)
+                .or(props.style.width)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(w);
+            let decode_h = decode_height
+                .or(height)
+                .or(props.style.height)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(h);
+            let decode_max_pt = decode_w.max(decode_h).clamp(1.0, MAX_SCALED_DECODE_PT);
+            let pool = ctx
+                .scaled_image_pool
+                .clone()
+                .unwrap_or_else(|| scaled_image_pool_for_cache(cache));
+            match pool.request(cache, &local_path, decode_max_pt, ctx.scale) {
+                ScaledImageStatus::Ready(img) => {
+                    let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
+                    if let Some(bg) = placeholder_color {
+                        img_el = img_el.fill(bg);
+                    }
+                    return finalize_image_el(img_el);
+                }
+                ScaledImageStatus::Pending => {
+                    let fill_color = placeholder_color.unwrap_or(look.kit.c.layer_01);
+                    let mut pending = el().size(w, h).radius(effective_radius).fill(fill_color);
+                    if fit == ImageFit::Cover {
+                        pending = pending.clip_rounded(effective_radius);
+                    }
+                    return pending;
+                }
+                ScaledImageStatus::Failed => {}
+            }
         }
-        record_failed_image(canonical_key, fp);
     }
 
     if let Some(named) = resolve_named_icon(source, look) {
@@ -2446,6 +2935,16 @@ fn render_image_node(
             .size(w, h)
             .center()
             .child(icon(named, w.min(h)).color(tint_color));
+    }
+
+    // When the caller explicitly supplied `placeholder_bg` (e.g. picker cards), render a clean
+    // muted fill without flashing a bordered error box.
+    if let Some(bg) = placeholder_color {
+        let mut clean = el().size(w, h).radius(effective_radius).fill(bg);
+        if fit == ImageFit::Cover {
+            clean = clean.clip_rounded(effective_radius);
+        }
+        return clean;
     }
 
     // Symbolic / missing-file fallback placeholder.
@@ -2700,7 +3199,7 @@ fn render_button_node(
         }
     };
 
-    btn = apply_node_style(btn, &props.style, ctx, look, true, true, true);
+    btn = apply_node_style(btn, &props.style, node_key, ctx, look, true, true, true);
     // Attach non-press events (secondary/middle/wheel/hover/tooltip/hit_region) without duplicating on_press.
     apply_action_binding(
         btn,
@@ -2773,7 +3272,7 @@ fn render_toggle_node(
         sw
     };
 
-    let root = apply_node_style(root, &props.style, ctx, look, true, true, true);
+    let root = apply_node_style(root, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         root,
         &props.events,
@@ -2925,7 +3424,16 @@ fn render_slider_node(
     }
 
     container = container.child(track);
-    let container = apply_node_style(container, &props.style, ctx, look, true, true, true);
+    let container = apply_node_style(
+        container,
+        &props.style,
+        node_key,
+        ctx,
+        look,
+        true,
+        true,
+        true,
+    );
     apply_action_binding(
         container,
         &props.events,
@@ -3055,7 +3563,7 @@ fn render_dropdown_node(
         trigger
     };
 
-    let root = apply_node_style(root, &props.style, ctx, look, true, true, true);
+    let root = apply_node_style(root, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         root,
         &props.events,
@@ -3164,7 +3672,7 @@ fn render_segmented_node(
         seg = seg.disabled(true).opacity(0.45);
     }
 
-    let seg = apply_node_style(seg, &props.style, ctx, look, true, true, true);
+    let seg = apply_node_style(seg, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         seg,
         &props.events,
@@ -3297,7 +3805,7 @@ fn render_text_field_node(
         );
     }
 
-    let field = apply_node_style(field, &props.style, ctx, look, true, true, true);
+    let field = apply_node_style(field, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         field,
         &props.events,
@@ -3459,7 +3967,16 @@ fn render_number_field_node(
         );
     }
 
-    let container = apply_node_style(container, &props.style, ctx, look, true, true, true);
+    let container = apply_node_style(
+        container,
+        &props.style,
+        node_key,
+        ctx,
+        look,
+        true,
+        true,
+        true,
+    );
     apply_action_binding(
         container,
         &props.events,
@@ -3808,7 +4325,7 @@ fn render_menu_row_node(
         r
     };
 
-    item = apply_node_style(item, &props.style, ctx, look, true, true, true);
+    item = apply_node_style(item, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         item,
         &props.events,
@@ -4081,7 +4598,7 @@ fn finish_element(
     look: &Look,
     dispatch: &Arc<dyn LuauActionSink>,
 ) -> El {
-    let styled = apply_node_style(element, &props.style, ctx, look, true, true, true);
+    let styled = apply_node_style(element, &props.style, node_key, ctx, look, true, true, true);
     apply_action_binding(
         styled,
         &props.events,
@@ -4093,9 +4610,114 @@ fn finish_element(
     )
 }
 
+/// Resolves a declarative [`SpringSpec`] into a native Rune [`Spring`], automatically collapsing
+/// to [`Spring::NONE`] when `reduce_motion` is `true`.
+#[must_use]
+pub fn resolve_spring_spec(spec: &SpringSpec, reduce_motion: bool) -> Spring {
+    if reduce_motion {
+        return Spring::NONE;
+    }
+    match spec {
+        SpringSpec::Preset(name) => match name.trim().to_ascii_lowercase().as_str() {
+            "none" => Spring::NONE,
+            "instant" => Spring::new(0.1, 0.0),
+            "snap" | "snappy" | "quick" => Spring::new(0.25, 0.0),
+            "settle" | "default" => Spring::new(0.3, 0.0),
+            "reflow" | "calm" => Spring::new(0.4, 0.0),
+            "glide" | "smooth" => Spring::new(0.32, 0.0),
+            "morph" => Spring::new(0.3, 0.16),
+            "pop" | "playful" => Spring::new(0.25, 0.15),
+            "drift" | "slow" => Spring::new(0.85, 0.0),
+            _ => Spring::new(0.3, 0.0),
+        },
+        SpringSpec::Custom { duration, bounce } => {
+            if !duration.is_finite() || *duration <= 0.0 {
+                return Spring::NONE;
+            }
+            let safe_duration = duration.clamp(1e-4, 9_999.0);
+            let safe_bounce = if bounce.is_finite() {
+                bounce.clamp(-0.999, 0.999)
+            } else {
+                0.0
+            };
+            Spring::new(safe_duration, safe_bounce)
+        }
+    }
+}
+
+fn build_transition(
+    spec: &TransitionSpec,
+    reduce_motion: bool,
+) -> (Transition, Option<(Spring, Spring)>) {
+    if reduce_motion {
+        return (Transition::none(), None);
+    }
+    let mut eff = Effect::IDENTITY;
+    if let Some(op) = spec.opacity
+        && op.is_finite()
+    {
+        eff.opacity = op.clamp(0.0, 1.0);
+    }
+    if let Some(sc) = spec.scale
+        && sc.is_finite()
+        && sc > 0.0
+    {
+        eff.scale = sc;
+        if sc < 0.9 {
+            eff.small_scale = true;
+        }
+    }
+    if spec.offset_x.is_some() || spec.offset_y.is_some() {
+        let ox = spec.offset_x.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let oy = spec.offset_y.filter(|v| v.is_finite()).unwrap_or(0.0);
+        eff.offset = Vec2::new(ox, oy);
+    }
+    if let Some(blur) = spec.blur
+        && blur.is_finite()
+        && blur >= 0.0
+    {
+        eff.blur = blur;
+    }
+
+    let enter_spring = spec
+        .enter_spring
+        .as_ref()
+        .map(|s| resolve_spring_spec(s, false))
+        .unwrap_or_else(|| Spring::new(0.3, 0.0));
+    let exit_spring = spec
+        .exit_spring
+        .as_ref()
+        .map(|s| resolve_spring_spec(s, false))
+        .unwrap_or_else(|| {
+            if spec.enter_spring.is_some() {
+                if enter_spring == Spring::NONE {
+                    Spring::NONE
+                } else {
+                    SpringPair::with_exit_ratio(enter_spring, 0.8).exit
+                }
+            } else {
+                Spring::new(0.24, 0.0)
+            }
+        });
+    let explicit_springs = (spec.enter_spring.is_some() || spec.exit_spring.is_some())
+        .then_some((enter_spring, exit_spring));
+    let transition = Transition {
+        insertion: eff,
+        removal: eff,
+        pop_layout: true,
+        springs: SpringPair::new(enter_spring, exit_spring),
+    };
+    (transition, explicit_springs)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node styling lowers layout, paint, motion, transform, and host surface effects"
+)]
 fn apply_node_style(
     mut element: El,
     style: &NodeStyle,
+    node_key: &str,
     ctx: &RenderViewCtx,
     look: &Look,
     apply_bg: bool,
@@ -4167,11 +4789,97 @@ fn apply_node_style(
             Justify::SpaceEvenly => element.justify_evenly(),
         };
     }
+    if style.x.is_some() || style.y.is_some() {
+        let x = style.x.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let y = style.y.filter(|v| v.is_finite()).unwrap_or(0.0);
+        element = element.absolute(x, y);
+    }
+    if style.translate_x.is_some() || style.translate_y.is_some() {
+        let tx = style.translate_x.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let ty = style.translate_y.filter(|v| v.is_finite()).unwrap_or(0.0);
+        element = element.offset(tx, ty);
+    }
+    if let Some(s) = style.scale
+        && s.is_finite()
+        && s > 0.0
+    {
+        element = element.scale(s);
+    }
+    if let Some(deg) = style.rotate_deg
+        && deg.is_finite()
+    {
+        element = element.rotate(deg.to_radians());
+    }
+    if let Some([ox, oy]) = style.origin
+        && ox.is_finite()
+        && oy.is_finite()
+    {
+        element = element.origin(ox, oy);
+    }
+    if let Some(ps) = style.press_scale
+        && ps.is_finite()
+        && ps > 0.0
+    {
+        element = element.press_scale(ps);
+    }
+    if let Some(z) = style.z_index {
+        let clamped = z.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        element = element.paint_order(clamped);
+    }
+    if style.raise {
+        element = element.raise();
+    }
+    if style.cache {
+        element = element.cache();
+    }
+    if let Some(spec) = &style.motion {
+        element = element.motion(resolve_spring_spec(spec, ctx.reduce_motion));
+    }
+    if let Some(spec) = &style.transition {
+        let (transition, explicit_springs) = build_transition(spec, ctx.reduce_motion);
+        element = element.transition(transition);
+        if let Some((enter, exit)) = explicit_springs {
+            element = element.transition_motion(enter, exit);
+        }
+        if spec.enter_in_instant {
+            element = element.enter_in_instant();
+        }
+    }
+    if let Some(matched_id) = style.matched_id.as_deref()
+        && !matched_id.is_empty()
+    {
+        element = element.matched(matched_id);
+        if style.matched_in_place {
+            element = element.matched_in_place();
+        }
+        if ctx.reduce_motion {
+            element = element.matched_motion(Spring::NONE);
+        }
+    }
+    if !ctx.reduce_motion
+        && let Some(delay) = style.enter_delay
+        && delay.is_finite()
+        && delay > 0.0
+    {
+        element = element.enter_delay(delay);
+    }
+
+    let effective_radius = ctx.effective_radius(style.radius.unwrap_or(0.0));
     if apply_radius && let Some(radius) = style.radius {
         element = element.radius(ctx.effective_radius(radius));
     }
     if style.clip {
-        element = element.clip_rounded(ctx.effective_radius(style.radius.unwrap_or(0.0)));
+        element = element.clip_rounded(effective_radius);
+    }
+    if let Some([l, t, r, b]) = style.clip_fade {
+        let ok = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        element = element.clip_fade(ok(l), ok(t), ok(r), ok(b));
+    }
+    if let Some(sigma) = style.backdrop_blur
+        && sigma.is_finite()
+        && sigma > 0.0
+    {
+        element = element.backdrop_blur(sigma);
     }
     if let Some(opacity) = style.opacity {
         element = element.opacity(opacity.clamp(0.0, 1.0));
@@ -4182,7 +4890,121 @@ fn apply_node_style(
     {
         element = element.fill(bg);
     }
-    if apply_border && (style.border_width.is_some_and(|w| w > 0.0) || style.border_color.is_some())
+    if let Some(grad) = &style.gradient
+        && grad.angle_deg.is_finite()
+    {
+        let stops: Vec<(f32, Color)> = grad
+            .stops
+            .iter()
+            .filter_map(|stop| {
+                if !stop.pos.is_finite() {
+                    return None;
+                }
+                let color = resolve_color(&stop.color, look)?;
+                Some((stop.pos.clamp(0.0, 1.0), color))
+            })
+            .collect();
+        if !stops.is_empty() {
+            element = element.linear_gradient(grad.angle_deg.to_radians(), &stops);
+        }
+    }
+    if let Some(shadows) = &style.shadow {
+        for sh in shadows {
+            let Some(color) = resolve_color(&sh.color, look) else {
+                continue;
+            };
+            let ok = |v: f32| if v.is_finite() { v } else { 0.0 };
+            element = element.box_shadow(Shadow {
+                x: ok(sh.x),
+                y: ok(sh.y),
+                blur: ok(sh.blur).max(0.0),
+                spread: ok(sh.spread),
+                color,
+                inset: sh.inset,
+            });
+        }
+    }
+    if let Some(tok) = style.hover_bg.as_deref()
+        && let Some(c) = resolve_color(tok, look)
+    {
+        element = element.hover_fill(c);
+    }
+    if let Some(tok) = style.hover_border.as_deref()
+        && let Some(c) = resolve_color(tok, look)
+    {
+        element = element.hover_border(c);
+    }
+
+    let managed_by_surface_effects = matches!(
+        style.surface_effects,
+        Some(SurfaceEffectsRole::Panel | SurfaceEffectsRole::Card)
+    );
+    if managed_by_surface_effects {
+        if let Some(effects) = ctx.effects {
+            element = effects.apply_to(element);
+            if apply_border && effects.panel_border {
+                let explicit_dims = style
+                    .width
+                    .zip(style.height)
+                    .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
+                if let (Some(hb), Some((w, h))) = (ctx.hyprland_border.as_ref(), explicit_dims)
+                    && hb.is_gradient()
+                {
+                    element = element.child(hyprland_border_overlay(
+                        &format!("{node_key}-hypr-border"),
+                        hb,
+                        w,
+                        h,
+                        effective_radius,
+                    ));
+                } else {
+                    let default_border = look
+                        .kit
+                        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.65);
+                    let (bw, bc) = resolve_panel_card_border(1.0, default_border, Some(&effects));
+                    if bw > 0.0 {
+                        element = element.border(bw, bc);
+                    }
+                }
+            }
+            // When `effects.panel_border == false`, intentionally apply ZERO border.
+        } else {
+            if look.glow.on {
+                element = element.shadow(
+                    4.0,
+                    look.glow.radius,
+                    look.glow.color.alpha(look.glow.opacity),
+                );
+            }
+            if apply_border {
+                let explicit_dims = style
+                    .width
+                    .zip(style.height)
+                    .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
+                if let (Some(hb), Some((w, h))) = (ctx.hyprland_border.as_ref(), explicit_dims)
+                    && hb.is_gradient()
+                {
+                    element = element.child(hyprland_border_overlay(
+                        &format!("{node_key}-hypr-border"),
+                        hb,
+                        w,
+                        h,
+                        effective_radius,
+                    ));
+                } else if let Some(hb) = ctx.hyprland_border.as_ref() {
+                    if hb.width.is_finite() && hb.width > 0.0 {
+                        element = element.border(hb.width, hb.solid_color());
+                    }
+                } else {
+                    let default_border = look
+                        .kit
+                        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.65);
+                    element = element.border(1.0, default_border);
+                }
+            }
+        }
+    } else if apply_border
+        && (style.border_width.is_some_and(|w| w > 0.0) || style.border_color.is_some())
     {
         let bw = style.border_width.unwrap_or(1.0).max(0.0);
         if bw > 0.0 {
@@ -4447,6 +5269,8 @@ pub fn key_event_to_json(ev: &KeyEvent) -> serde_json::Value {
         "ctrl": ev.mods.ctrl,
         "alt": ev.mods.alt,
         "meta": ev.mods.logo,
+        "super": ev.mods.logo,
+        "repeat": false,
     })
 }
 

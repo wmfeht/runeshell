@@ -25,11 +25,13 @@ use runeshell_luau::{
 };
 use runeshell_services::{
     HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, ServiceError, ServiceHub, ServiceSlice,
-    ShellConfig, ShellSnapshot, SliceRevisions, TcpSocketManager, UnixSocketManager, WatchGuard,
-    WatchTarget,
+    ShellConfig, ShellSnapshot, SliceRevisions, TcpSocketManager, ThumbnailReady,
+    UnixSocketManager, WatchGuard, WatchTarget,
     config::{resolve_shell_json_path, write_file_atomic},
     fs_watch::{DEFAULT_DEBOUNCE, spawn_debounced_watcher},
-    io_host, tz,
+    io_host,
+    thumbnails::DEFAULT_THUMBNAIL_MAX_PX,
+    tz,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -37,6 +39,7 @@ use tokio::process::Command;
 
 use crate::host::ShellController;
 use crate::settings_host::EXTENSION_SETTINGS_EXTRA_KEY;
+use crate::surface::ShellAction;
 
 /// Surface ID of the fullscreen Luau HUD overlay managed by `shell.ui.set_overlay` /
 /// `shell.ui.set_input_mode`.
@@ -45,6 +48,10 @@ pub const LUAU_HUD_SURFACE_ID: &str = "luau-hud";
 /// Surface ID of the anchored Luau popup/panel surface managed by `shell.ui.*_panel` /
 /// `shell.ui.*_popup`.
 pub const LUAU_PANEL_SURFACE_ID: &str = "luau-panel";
+
+/// Surface ID of the standalone fullscreen Luau modal surface managed by `shell.ui.*_modal`
+/// and `shell open-modal|toggle-modal|close-modal` IPC.
+pub const LUAU_MODAL_SURFACE_ID: &str = "luau-modal";
 
 /// [`ServiceSlice`]s fanned out into `.luau` extensions via [`ExtensionManager::on_event`].
 ///
@@ -488,6 +495,93 @@ impl RealHostBridge {
                 .map_err(map_service_err),
         }
     }
+
+    fn dispatch_theme_service(&self, method: &str, params: &Value) -> HostResult<Value> {
+        if method == "prefetch_thumbnails" {
+            let (paths, max_px) = parse_prefetch_thumbnails_params(params);
+            let event_tx = self.event_tx.clone();
+            let running = Arc::clone(&self.running);
+            let ctrl_slot = Arc::clone(&self.controller);
+            let hub = self.hub.clone();
+            self.hub
+                .thumbnail_manager()
+                .prefetch(paths, max_px, move |ready: ThumbnailReady| {
+                    if !running.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let payload = serde_json::to_value(&ready).unwrap_or_else(|_| {
+                        json!({
+                            "source_path": ready.source_path,
+                            "thumbnail_path": ready.thumbnail_path,
+                            "width": ready.width,
+                            "height": ready.height,
+                        })
+                    });
+                    let _ = event_tx.send(ExtensionDispatchMsg::Event {
+                        topic: "theme.thumbnail_ready".to_owned(),
+                        payload,
+                    });
+                    if let Some(ctrl) = upgrade_controller(&ctrl_slot) {
+                        let snap = hub.snapshot();
+                        ctrl.sync_all_surfaces(&snap);
+                    }
+                });
+            return Ok(Value::Bool(true));
+        }
+
+        self.hub
+            .query_domain("theme", method, params.clone())
+            .map_err(map_service_err)
+    }
+
+    fn dispatch_modal_action(&self, action: ShellAction) -> HostResult<Value> {
+        let Some(ctrl) = self.controller() else {
+            return Ok(json!({ "open": false, "attached": false }));
+        };
+
+        // Avoid re-entrant deadlock when a Luau modal invokes `shell.ui.{open,toggle,close}_modal`
+        // from inside `on_key` / `on_action` / `on_open` while `ExtensionManager`'s mutex is held
+        // on the current thread.
+        let extensions_locked = self.extensions().is_some_and(|ext| ext.try_lock().is_err());
+        if extensions_locked {
+            self.hub.spawn_blocking(move || {
+                ctrl.dispatch_shell_action(action);
+            });
+            return Ok(json!({ "queued": true }));
+        }
+
+        match action {
+            ShellAction::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                let opened = ctrl
+                    .open_modal(&modal_id, args, monitor.as_deref())
+                    .map_err(HostError::OperationFailed)?;
+                Ok(json!({ "open": opened }))
+            }
+            ShellAction::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                let opened = ctrl
+                    .toggle_modal(&modal_id, args, monitor.as_deref())
+                    .map_err(HostError::OperationFailed)?;
+                Ok(json!({ "open": opened }))
+            }
+            ShellAction::CloseModal { modal_id, reason } => {
+                let closed = ctrl
+                    .close_active_modal(modal_id.as_deref(), reason.as_deref().unwrap_or("ipc"));
+                Ok(json!({ "open": false, "closed": closed }))
+            }
+            other => {
+                ctrl.dispatch_shell_action(other);
+                Ok(json!({ "ok": true }))
+            }
+        }
+    }
 }
 
 impl Drop for RealHostBridge {
@@ -582,9 +676,27 @@ impl HostBridge for RealHostBridge {
                 }
                 Ok(json!({ "open": false }))
             }
-            UiCommand::OpenModal { .. }
-            | UiCommand::ToggleModal { .. }
-            | UiCommand::CloseModal { .. } => Ok(json!({ "open": false })),
+            UiCommand::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            } => self.dispatch_modal_action(ShellAction::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            }),
+            UiCommand::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            } => self.dispatch_modal_action(ShellAction::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            }),
+            UiCommand::CloseModal { modal_id, reason } => {
+                self.dispatch_modal_action(ShellAction::CloseModal { modal_id, reason })
+            }
             UiCommand::SetOverlay { visible, .. } => {
                 if let Some(ctrl) = self.controller() {
                     let _ = ctrl.set_surface_visible(LUAU_HUD_SURFACE_ID, visible);
@@ -1116,6 +1228,9 @@ impl HostBridge for RealHostBridge {
         if domain == ServiceDomain::Launcher {
             return self.dispatch_launcher_service(method, &params);
         }
+        if domain == ServiceDomain::Theme {
+            return self.dispatch_theme_service(method, &params);
+        }
         self.hub
             .query_domain(domain.as_str(), method, params)
             .map_err(map_service_err)
@@ -1132,7 +1247,39 @@ impl HostBridge for RealHostBridge {
 pub fn wire_service_events_to_bridge(hub: &ServiceHub, bridge: Arc<RealHostBridge>) {
     let last_slices: Arc<Mutex<Option<SliceRevisions>>> =
         Arc::new(Mutex::new(Some(hub.snapshot().slices)));
+    let last_bg: Arc<Mutex<Option<PathBuf>>> =
+        Arc::new(Mutex::new(hub.theme_catalog().current_background()));
+    let last_catalog_rev = Arc::new(AtomicU64::new(hub.theme_catalog().catalog_revision()));
 
+    {
+        let bridge_cat = Arc::clone(&bridge);
+        let rev_tracker = Arc::clone(&last_catalog_rev);
+        let bg_tracker = Arc::clone(&last_bg);
+        let catalog = hub.theme_catalog().clone();
+        hub.theme_catalog().subscribe_changes(move |rev| {
+            let prev = rev_tracker.swap(rev, Ordering::AcqRel);
+            if prev != rev {
+                bridge_cat.enqueue_event("theme.catalog_changed", json!({ "revision": rev }));
+            }
+            let current_bg = catalog.current_background();
+            let bg_changed = {
+                let mut guard = bg_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard != current_bg {
+                    *guard = current_bg.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if bg_changed {
+                bridge_cat.enqueue_event("background.changed", json!({ "background": current_bg }));
+            }
+        });
+    }
+
+    let catalog = hub.theme_catalog().clone();
     hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
         let changed = {
             let mut guard = last_slices
@@ -1148,6 +1295,27 @@ pub fn wire_service_events_to_bridge(hub: &ServiceHub, bridge: Arc<RealHostBridg
         let (events, config_changed) = collect_slice_events(snap, &changed);
         for (topic, payload) in events {
             bridge.enqueue_event(topic, payload);
+        }
+        if changed.contains(&ServiceSlice::Theme) {
+            let current_bg = catalog.current_background();
+            let bg_changed = {
+                let mut guard = last_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *guard != current_bg {
+                    *guard = current_bg.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if bg_changed {
+                bridge.enqueue_event("background.changed", json!({ "background": current_bg }));
+            }
+            let rev = catalog.catalog_revision();
+            if last_catalog_rev.swap(rev, Ordering::AcqRel) != rev {
+                bridge.enqueue_event("theme.catalog_changed", json!({ "revision": rev }));
+            }
         }
         if config_changed {
             bridge.enqueue_config_sync(snap.config.clone());
@@ -1177,7 +1345,45 @@ pub fn wire_service_events_to_extensions(
 
     let last_slices: Arc<Mutex<Option<SliceRevisions>>> =
         Arc::new(Mutex::new(Some(hub.snapshot().slices)));
+    let last_bg: Arc<Mutex<Option<PathBuf>>> =
+        Arc::new(Mutex::new(hub.theme_catalog().current_background()));
+    let last_catalog_rev = Arc::new(AtomicU64::new(hub.theme_catalog().catalog_revision()));
 
+    {
+        let tx_cat = tx.clone();
+        let rev_tracker = Arc::clone(&last_catalog_rev);
+        let bg_tracker = Arc::clone(&last_bg);
+        let catalog = hub.theme_catalog().clone();
+        hub.theme_catalog().subscribe_changes(move |rev| {
+            let prev = rev_tracker.swap(rev, Ordering::AcqRel);
+            if prev != rev {
+                let _ = tx_cat.send(ExtensionDispatchMsg::Event {
+                    topic: "theme.catalog_changed".to_owned(),
+                    payload: json!({ "revision": rev }),
+                });
+            }
+            let current_bg = catalog.current_background();
+            let bg_changed = {
+                let mut bg_guard = bg_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *bg_guard != current_bg {
+                    *bg_guard = current_bg.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if bg_changed {
+                let _ = tx_cat.send(ExtensionDispatchMsg::Event {
+                    topic: "background.changed".to_owned(),
+                    payload: json!({ "background": current_bg }),
+                });
+            }
+        });
+    }
+
+    let catalog = hub.theme_catalog().clone();
     hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
         let changed = {
             let mut slice_guard = last_slices
@@ -1196,6 +1402,33 @@ pub fn wire_service_events_to_extensions(
                 topic: topic.to_owned(),
                 payload,
             });
+        }
+        if changed.contains(&ServiceSlice::Theme) {
+            let current_bg = catalog.current_background();
+            let bg_changed = {
+                let mut bg_guard = last_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *bg_guard != current_bg {
+                    *bg_guard = current_bg.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if bg_changed {
+                let _ = tx.send(ExtensionDispatchMsg::Event {
+                    topic: "background.changed".to_owned(),
+                    payload: json!({ "background": current_bg }),
+                });
+            }
+            let rev = catalog.catalog_revision();
+            if last_catalog_rev.swap(rev, Ordering::AcqRel) != rev {
+                let _ = tx.send(ExtensionDispatchMsg::Event {
+                    topic: "theme.catalog_changed".to_owned(),
+                    payload: json!({ "revision": rev }),
+                });
+            }
         }
         if config_changed {
             let _ = tx.send(ExtensionDispatchMsg::ConfigSync {
@@ -1790,6 +2023,47 @@ fn param_i64(params: &Value, pos: usize, key: &str) -> Option<i64> {
         v.as_i64()
             .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
     })
+}
+
+fn parse_prefetch_thumbnails_params(params: &Value) -> (Vec<PathBuf>, u32) {
+    let extract_paths = |arr: &[Value]| -> Vec<PathBuf> {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect()
+    };
+    let extract_u32 = |v: Option<&Value>| -> Option<u32> {
+        v.and_then(|n| {
+            n.as_u64().or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        })
+        .and_then(|n| u32::try_from(n).ok())
+    };
+    match params {
+        Value::Object(map) => {
+            let paths = map
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| extract_paths(arr))
+                .unwrap_or_default();
+            let max_px = extract_u32(map.get("max_px")).unwrap_or(DEFAULT_THUMBNAIL_MAX_PX);
+            (paths, max_px)
+        }
+        Value::Array(arr) => {
+            if let Some(Value::Array(inner)) = arr.first() {
+                let paths = extract_paths(inner);
+                let max_px = extract_u32(arr.get(1)).unwrap_or(DEFAULT_THUMBNAIL_MAX_PX);
+                (paths, max_px)
+            } else {
+                (extract_paths(arr), DEFAULT_THUMBNAIL_MAX_PX)
+            }
+        }
+        Value::String(single) => (vec![PathBuf::from(single)], DEFAULT_THUMBNAIL_MAX_PX),
+        _ => (Vec::new(), DEFAULT_THUMBNAIL_MAX_PX),
+    }
 }
 
 fn param_f64(params: &Value, pos: usize, key: &str) -> Option<f64> {

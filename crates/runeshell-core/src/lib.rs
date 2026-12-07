@@ -32,9 +32,10 @@ pub use host::{
 };
 pub use luau_host::{
     EXTENSION_EVENT_SLICES, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
-    LUAU_PANEL_SURFACE_ID, RealHostBridge, detect_local_iana_zone, discover_xdg_paths,
-    dispatch_tz_query, read_merged_extension_config, spawn_extension_hot_reload,
-    theme_tokens_from_snapshot, wire_service_events_to_bridge, wire_service_events_to_extensions,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, RealHostBridge, detect_local_iana_zone,
+    discover_xdg_paths, dispatch_tz_query, read_merged_extension_config,
+    spawn_extension_hot_reload, theme_tokens_from_snapshot, wire_service_events_to_bridge,
+    wire_service_events_to_extensions,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarHitTarget, BarSection,
@@ -53,9 +54,9 @@ pub use settings_host::{
     load_monitor_workspace_blocks, parse_monitor_workspace_blocks,
 };
 pub use surface::{
-    BarBleedInsets, BarEdge, ShellAction, ShellComponent, ShellDispatcher, ShellPrefs,
-    SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec, SurfaceSummary,
-    compute_bar_bleed_insets, monitor_logical_size, monitor_logical_width,
+    ActiveModal, ActiveModalState, BarBleedInsets, BarEdge, ShellAction, ShellComponent,
+    ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
+    SurfaceSummary, compute_bar_bleed_insets, monitor_logical_size, monitor_logical_width,
 };
 
 /// Wayland `app_id` registered for the shell daemon and preview host.

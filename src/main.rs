@@ -8,14 +8,16 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use runeshell::cli::{
     ParsedIpcInvocation, discover_bundled_extensions_dir, discover_user_extensions_dir,
-    is_startmenu_shim_argv0, parse_ipc_args, parse_settings_args, parse_startmenu_shim_args,
+    is_startmenu_shim_argv0, parse_ipc_args, parse_picker_args, parse_settings_args,
+    parse_startmenu_shim_args,
 };
 use runeshell_components::{
-    ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
-    QuickPanel,
+    ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
+    LuauStatusBar, QuickPanel,
 };
 use runeshell_core::{
-    BarAnchorRegistry, DisplayCutouts, PopupCoordinator, RealHostBridge, ShellHost, ShellPrefs,
+    ActiveModalState, BarAnchorRegistry, DisplayCutouts, PopupCoordinator, RealHostBridge,
+    ShellHost, ShellPrefs,
 };
 use runeshell_ipc::{Response, default_socket_path, send_request};
 use runeshell_luau::ExtensionManager;
@@ -42,6 +44,7 @@ fn main() -> Result<()> {
         "daemon" => run_daemon(&args[1..]),
         "preview" => run_preview(&args[1..]),
         "settings" => run_settings(&args[1..]),
+        "picker" => run_picker(&args[1..]),
         "ipc" => run_ipc(&args[1..]),
         other => {
             print_usage();
@@ -157,6 +160,7 @@ fn build_shell_host(
     }
 
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let active_modal: ActiveModalState = Arc::new(Mutex::new(None));
     let bar_anchors = Arc::new(BarAnchorRegistry::new());
     let cutouts = DisplayCutouts::load_default();
     let sink: Arc<dyn LuauActionSink> = Arc::new(
@@ -178,11 +182,13 @@ fn build_shell_host(
         .with_extension_manager(Arc::clone(&extensions))
         .with_luau_bridge(bridge)
         .with_popup_coordinator(Arc::clone(&popups))
+        .with_active_modal(Arc::clone(&active_modal))
         .with_bar_anchors(Arc::clone(&bar_anchors))
         .with_cutouts(cutouts.clone());
 
     let bar_tooltip_sync = host.tooltip_sync_callback(false);
     let panel_tooltip_sync = host.tooltip_sync_callback(true);
+    let modal_tooltip_sync = host.tooltip_sync_callback(true);
 
     if multi_monitor_bars {
         let bar_extensions = Arc::clone(&extensions);
@@ -218,6 +224,13 @@ fn build_shell_host(
                 panel_tooltip_sync(mon_gid, updates);
             }),
     )
+    .register(
+        LuauModalSurface::new(Arc::clone(&extensions), Arc::clone(&sink), active_modal)
+            .with_image_cache(Arc::clone(&image_cache))
+            .with_monitor_tooltip_sync(move |mon_gid, updates| {
+                modal_tooltip_sync(mon_gid, updates);
+            }),
+    )
     .register(LuauHudSurface::new(extensions, sink).with_image_cache(image_cache))
     .register(QuickPanel::new())
 }
@@ -236,6 +249,11 @@ fn run_preview(args: &[String]) -> Result<()> {
 
 fn run_settings(args: &[String]) -> Result<()> {
     let invocation = parse_settings_args(args)?;
+    dispatch_ipc(invocation)
+}
+
+fn run_picker(args: &[String]) -> Result<()> {
+    let invocation = parse_picker_args(args)?;
     dispatch_ipc(invocation)
 }
 
@@ -278,6 +296,8 @@ USAGE:
   runeshell daemon [--socket <path>] [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
   runeshell preview [--floating] [--theme <id|omarchy>] [--extensions-dir <path>]
   runeshell settings [--socket <path>] [page]
+  runeshell picker theme [--socket <path>] [--filter <query>]
+  runeshell picker background [--socket <path>] [--theme <slug>]
   runeshell ipc [--socket <path>] <command>
 
 IPC COMMANDS:

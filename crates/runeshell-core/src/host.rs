@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
     sd_notify_stopping, write_response,
 };
-use runeshell_luau::{ExtensionManager, LuauError};
+use runeshell_luau::{ExtensionManager, LuauError, ModalCtx, ModalKeyPolicy};
 use runeshell_services::{
     BarPosition, BarZone, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub,
     ServiceSlice, ShellSnapshot, SliceRevisions,
@@ -38,9 +38,9 @@ use crate::APP_ID;
 use crate::cutout::DisplayCutouts;
 use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
 use crate::luau_host::{
-    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    RealHostBridge, spawn_extension_hot_reload, wire_service_events_to_bridge,
-    wire_service_events_to_extensions,
+    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID,
+    LUAU_PANEL_SURFACE_ID, RealHostBridge, spawn_extension_hot_reload,
+    wire_service_events_to_bridge, wire_service_events_to_extensions,
 };
 use crate::overlay_host::{
     BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
@@ -50,8 +50,9 @@ use crate::overlay_host::{
 };
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
-    BarEdge, ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
-    SurfacePlacement, SurfaceSpec, SurfaceSummary, monitor_logical_size,
+    ActiveModal, ActiveModalState, BarEdge, ShellAction, ShellComponent, ShellDispatcher,
+    ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec, SurfaceSummary,
+    monitor_logical_size,
 };
 
 /// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
@@ -251,6 +252,8 @@ pub struct ShellController {
     socket_path_display: String,
     tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
     popups: Arc<Mutex<PopupCoordinator>>,
+    active_modal: ActiveModalState,
+    modal_open_gen: AtomicU64,
     bar_anchors: Arc<BarAnchorRegistry>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
     settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
@@ -588,9 +591,16 @@ impl ShellController {
         self.sync_all_surfaces(&snap);
     }
 
-    /// Dismisses any open `QuickPanel`, `PopupCoordinator` popout, and floating tooltip so the
-    /// embedded launcher opens cleanly without overlapping chrome (mutual exclusion).
+    /// Dismisses any open `QuickPanel`, `PopupCoordinator` popout, active Luau modal, and floating
+    /// tooltip so the embedded launcher or Settings opens cleanly without overlapping chrome.
     fn dismiss_popouts_and_panels(&self) {
+        self.close_active_modal(None, "replaced");
+        self.dismiss_non_modal_popouts_and_panels();
+    }
+
+    /// Dismisses bar popouts, `QuickPanel`, and floating tooltips without touching the active modal
+    /// (used internally by `open_modal` before closing any previous modal).
+    fn dismiss_non_modal_popouts_and_panels(&self) {
         let now = Instant::now();
         if let Some(tt) = self.tooltip_manager() {
             let _ = tt.dismiss(now, false);
@@ -606,7 +616,9 @@ impl ShellController {
             .values()
             .filter_map(|kind| match kind {
                 MountedSurfaceKind::Component(s)
-                    if !s.spec.placement.is_bar() && s.id != LUAU_HUD_SURFACE_ID =>
+                    if !s.spec.placement.is_bar()
+                        && s.id != LUAU_HUD_SURFACE_ID
+                        && s.id != LUAU_MODAL_SURFACE_ID =>
                 {
                     Some(Arc::clone(s))
                 }
@@ -1488,8 +1500,305 @@ impl ShellController {
         }
     }
 
+    fn update_luau_modal_target(&self, resolved: &ResolvedMonitor) {
+        let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID) else {
+            return;
+        };
+        *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.global_id;
+        *surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.name.clone();
+
+        let target_display = display_target_for_output(resolved.global_id);
+        let display_changed = {
+            let mut last = surface
+                .last_display
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != target_display {
+                *last = target_display.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if display_changed {
+            surface.handle.set_display(target_display);
+        }
+
+        surface
+            .handle
+            .set_placement(Some(OverlayPlacement::FullScreen));
+
+        let resized = {
+            let mut last = surface
+                .last_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if (last.0 - resolved.size.0).abs() > 0.5 || (last.1 - resolved.size.1).abs() > 0.5 {
+                *last = resolved.size;
+                true
+            } else {
+                false
+            }
+        };
+        if resized {
+            surface.handle.resize(resolved.size);
+        }
+    }
+
+    /// Returns a cloned copy of the currently active standalone Luau modal, if any.
+    #[must_use]
+    pub fn active_modal(&self) -> Option<ActiveModal> {
+        self.active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the shared [`ActiveModalState`] handle coordinated with `LuauModalSurface`.
+    #[must_use]
+    pub fn active_modal_state(&self) -> ActiveModalState {
+        Arc::clone(&self.active_modal)
+    }
+
+    /// Opens a standalone [`runeshell_luau::ExtensionKind::Modal`] extension by ID or command
+    /// alias, enforcing strict mutual exclusion against the Start Menu, bar popouts/panels,
+    /// `QuickPanel`, tooltips, and any previously open modal.
+    ///
+    /// Returns `Ok(true)` if the modal opened, `Ok(false)` if cancelled by `on_open`, or
+    /// `Err(msg)` if no matching modal extension is loaded.
+    pub fn open_modal(
+        &self,
+        modal_id_or_alias: &str,
+        args: serde_json::Value,
+        monitor: Option<&str>,
+    ) -> Result<bool, String> {
+        let ext_mgr = self
+            .extensions
+            .as_ref()
+            .ok_or_else(|| "extension manager is not attached".to_owned())?;
+
+        let (ext_id, spec) = {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let resolved = mgr
+                .resolve_modal_id(modal_id_or_alias)
+                .ok_or_else(|| format!("unknown modal extension `{modal_id_or_alias}`"))?;
+            let spec = mgr
+                .modal_spec(&resolved)
+                .ok_or_else(|| format!("extension `{resolved}` is not a modal extension"))?;
+            (resolved, spec)
+        };
+
+        let snap = self.hub.snapshot();
+        let resolved = self.resolve_target_monitor(&snap, monitor, None, None);
+        let scale = resolved
+            .name
+            .as_deref()
+            .and_then(|name| {
+                snap.hyprland
+                    .monitors
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.scale)
+            })
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let corner_radius = if snap.geometry.corner_radius.is_finite() {
+            snap.geometry.corner_radius.max(0.0)
+        } else {
+            0.0
+        };
+        let open_generation = self
+            .modal_open_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let modal_ctx = ModalCtx {
+            monitor_name: resolved
+                .name
+                .clone()
+                .unwrap_or_else(|| "primary".to_owned()),
+            monitor_width: resolved.size.0.round().max(1.0) as u32,
+            monitor_height: resolved.size.1.round().max(1.0) as u32,
+            scale: f64::from(scale),
+            font_scale: snap.style.font_scale(),
+            corner_radius,
+            reduce_motion: !snap.geometry.animations_enabled,
+            is_light: snap.theme.is_light,
+            open_generation,
+            args: args.clone(),
+        };
+
+        // Strict mutual exclusion before invoking `on_open`: dismiss Start Menu, bar popouts,
+        // QuickPanel, tooltips, and any previously open modal (`"replaced"`).
+        self.hide_embedded_launcher_only();
+        self.dismiss_non_modal_popouts_and_panels();
+        self.close_active_modal(None, "replaced");
+
+        let outcome = {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.on_modal_open(&ext_id, args.clone(), &modal_ctx)
+        };
+        let Some(outcome) = outcome else {
+            return Err(format!("modal `{ext_id}` failed to open"));
+        };
+        if outcome.cancel {
+            if let Some(msg) = outcome.notify {
+                tracing::info!(modal = %ext_id, notify = %msg, "modal open cancelled by extension");
+            }
+            return Ok(false);
+        }
+
+        let active = ActiveModal {
+            ext_id,
+            spec: spec.clone(),
+            open_generation,
+            args,
+            monitor_name: resolved.name.clone(),
+            monitor_global_id: resolved.global_id,
+        };
+        *self
+            .active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active);
+
+        self.update_luau_modal_target(&resolved);
+        if let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID) {
+            surface.visible.store(true, Ordering::Release);
+            let animated = snap.geometry.animations_enabled;
+            let mon_name = resolved.name.clone();
+            let mon_gid = resolved.global_id;
+            let mon_size = resolved.size;
+            let snap_clone = snap.clone();
+            surface.handle.update(move |host, tx| {
+                host.ctx.snapshot = snap_clone;
+                host.ctx.monitor_name = mon_name;
+                host.ctx.monitor_global_id = mon_gid;
+                host.ctx.monitor_size = mon_size;
+                if animated {
+                    tx.animated();
+                }
+            });
+            surface.handle.show();
+            if spec.keys != ModalKeyPolicy::None {
+                surface.handle.request_keys();
+            } else {
+                surface.handle.release_keys();
+            }
+        }
+        self.sync_all_surfaces(&snap);
+        Ok(true)
+    }
+
+    /// Toggles a standalone modal extension by ID or command alias. Returns `Ok(true)` if opened,
+    /// `Ok(false)` if closed (or cancelled).
+    pub fn toggle_modal(
+        &self,
+        modal_id_or_alias: &str,
+        args: serde_json::Value,
+        monitor: Option<&str>,
+    ) -> Result<bool, String> {
+        let ext_mgr = self
+            .extensions
+            .as_ref()
+            .ok_or_else(|| "extension manager is not attached".to_owned())?;
+        let canonical_id = {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.resolve_modal_id(modal_id_or_alias)
+                .ok_or_else(|| format!("unknown modal extension `{modal_id_or_alias}`"))?
+        };
+        let is_same_open = self
+            .active_modal()
+            .is_some_and(|active| active.ext_id == canonical_id);
+        if is_same_open {
+            self.close_active_modal(Some(&canonical_id), "ipc");
+            Ok(false)
+        } else {
+            self.open_modal(&canonical_id, args, monitor)
+        }
+    }
+
+    /// Closes the currently active standalone modal (optionally filtered to `expected_modal_id` or
+    /// its command alias), invoking `on_close(state, reason)` once and hiding `"luau-modal"`.
+    pub fn close_active_modal(&self, expected_modal_id: Option<&str>, reason: &str) -> bool {
+        let resolved_expected = expected_modal_id.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            self.extensions
+                .as_ref()
+                .and_then(|ext_mgr| {
+                    ext_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .resolve_modal_id(trimmed)
+                })
+                .or_else(|| Some(trimmed.to_owned()))
+        });
+
+        let taken = {
+            let mut guard = self
+                .active_modal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (&*guard, resolved_expected.as_deref()) {
+                (Some(active), Some(expected)) if active.ext_id != expected => return false,
+                (Some(_), _) => guard.take(),
+                (None, _) => None,
+            }
+        };
+
+        let had_active = taken.is_some();
+        if let Some(active) = taken
+            && let Some(ext_mgr) = &self.extensions
+        {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.on_modal_close(&active.ext_id, reason);
+        }
+
+        let snap = self.hub.snapshot();
+        let mut hid_surface = false;
+        if let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID)
+            && surface.visible.swap(false, Ordering::AcqRel)
+        {
+            hid_surface = true;
+            let animated = snap.geometry.animations_enabled;
+            surface.handle.release_keys();
+            surface.handle.update(move |_host, tx| {
+                if animated {
+                    tx.animated();
+                }
+            });
+            surface.handle.hide();
+        }
+        if had_active || hid_surface {
+            self.sync_all_surfaces(&snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatches a [`ShellAction`] through this controller (used by `RealHostBridge`).
+    pub fn dispatch_shell_action(self: &Arc<Self>, action: ShellAction) {
+        self.execute_action(action);
+    }
+
     /// Opens an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`, closing the
-    /// embedded Start Menu launcher first for mutual exclusion.
+    /// embedded Start Menu launcher and any active modal first for mutual exclusion.
     pub fn open_luau_popout(
         &self,
         owner_id: &str,
@@ -1498,6 +1807,7 @@ impl ShellController {
         monitor: Option<&str>,
     ) {
         self.hide_embedded_launcher_only();
+        self.close_active_modal(None, "replaced");
         let now = Instant::now();
         if let Some(tt) = self.tooltip_manager() {
             let _ = tt.dismiss(now, false);
@@ -1936,6 +2246,9 @@ impl ShellController {
                 // dismiss an open Start Menu.
                 if show && !surface.spec.placement.is_bar() && surface.id != LUAU_HUD_SURFACE_ID {
                     self.hide_embedded_launcher_only();
+                    if surface.id != LUAU_MODAL_SURFACE_ID {
+                        self.close_active_modal(None, "replaced");
+                    }
                 }
 
                 let prev = surface.visible.swap(show, Ordering::AcqRel);
@@ -2057,6 +2370,27 @@ impl ShellController {
             ShellAction::OpenSettings { page } => {
                 self.open_unified_settings(page.as_deref());
             }
+            ShellAction::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                if let Err(err) = self.open_modal(&modal_id, args, monitor.as_deref()) {
+                    tracing::warn!(modal = %modal_id, error = %err, "failed to open modal");
+                }
+            }
+            ShellAction::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                if let Err(err) = self.toggle_modal(&modal_id, args, monitor.as_deref()) {
+                    tracing::warn!(modal = %modal_id, error = %err, "failed to toggle modal");
+                }
+            }
+            ShellAction::CloseModal { modal_id, reason } => {
+                self.close_active_modal(modal_id.as_deref(), reason.as_deref().unwrap_or("ipc"));
+            }
             ShellAction::ToggleDnd => {
                 if let Err(err) = self.hub.toggle_dnd() {
                     tracing::warn!(error = %err, "failed to toggle Hokum Do Not Disturb");
@@ -2093,8 +2427,10 @@ impl ShellController {
                 anchor_rect,
                 monitor_global_id,
             } => {
-                // Mutual exclusion: opening any bar popout/panel closes the embedded launcher first.
+                // Mutual exclusion: opening any bar popout/panel closes the embedded launcher and
+                // any active standalone modal first.
                 self.hide_embedded_launcher_only();
+                self.close_active_modal(None, "replaced");
                 let now = Instant::now();
                 if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.dismiss(now, false);
@@ -2595,6 +2931,70 @@ impl ShellController {
                     Ok(()) => Response::ok("sent test notification"),
                     Err(err) => Response::err(err.to_string()),
                 },
+                "open-modal" => {
+                    let Some(modal_id) = args.first() else {
+                        return Response::err("missing modal id argument");
+                    };
+                    let parsed_args = match args.get(1) {
+                        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                return Response::err(format!("invalid modal args JSON: {err}"));
+                            }
+                        },
+                        _ => serde_json::json!({}),
+                    };
+                    let monitor = args.get(2).map(String::as_str);
+                    match self.open_modal(modal_id, parsed_args, monitor) {
+                        Ok(opened) => Response::ok_data(
+                            if opened {
+                                "opened modal"
+                            } else {
+                                "modal open cancelled"
+                            },
+                            serde_json::json!({ "open": opened, "modal_id": modal_id }),
+                        ),
+                        Err(err) => Response::err(err),
+                    }
+                }
+                "toggle-modal" => {
+                    let Some(modal_id) = args.first() else {
+                        return Response::err("missing modal id argument");
+                    };
+                    let parsed_args = match args.get(1) {
+                        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                return Response::err(format!("invalid modal args JSON: {err}"));
+                            }
+                        },
+                        _ => serde_json::json!({}),
+                    };
+                    let monitor = args.get(2).map(String::as_str);
+                    match self.toggle_modal(modal_id, parsed_args, monitor) {
+                        Ok(opened) => Response::ok_data(
+                            if opened {
+                                "opened modal"
+                            } else {
+                                "closed modal"
+                            },
+                            serde_json::json!({ "open": opened, "modal_id": modal_id }),
+                        ),
+                        Err(err) => Response::err(err),
+                    }
+                }
+                "close-modal" => {
+                    let modal_id = args.first().map(String::as_str);
+                    let closed = self.close_active_modal(modal_id, "ipc");
+                    Response::ok_data(
+                        if closed {
+                            "closed modal"
+                        } else {
+                            "no active modal"
+                        },
+                        serde_json::json!({ "closed": closed }),
+                    )
+                }
                 "workspace" => {
                     let Some(raw) = args.first() else {
                         return Response::err("missing workspace id argument");
@@ -2812,6 +3212,7 @@ pub struct ShellHost {
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     luau_bridge: Option<Arc<RealHostBridge>>,
     popups: Option<Arc<Mutex<PopupCoordinator>>>,
+    active_modal: Option<ActiveModalState>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
     tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
 }
@@ -2831,6 +3232,7 @@ impl ShellHost {
             extensions: None,
             luau_bridge: None,
             popups: None,
+            active_modal: None,
             bar_anchors: None,
             tooltips: Arc::new(Mutex::new(None)),
         }
@@ -2884,6 +3286,14 @@ impl ShellHost {
     #[must_use]
     pub fn with_popup_coordinator(mut self, popups: Arc<Mutex<PopupCoordinator>>) -> Self {
         self.popups = Some(popups);
+        self
+    }
+
+    /// Shares a pre-created [`ActiveModalState`] between [`ShellController`] and
+    /// `LuauModalSurface`.
+    #[must_use]
+    pub fn with_active_modal(mut self, active_modal: ActiveModalState) -> Self {
+        self.active_modal = Some(active_modal);
         self
     }
 
@@ -2963,6 +3373,9 @@ impl ShellHost {
         let popups = self
             .popups
             .unwrap_or_else(|| Arc::new(Mutex::new(PopupCoordinator::new())));
+        let active_modal = self
+            .active_modal
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let bar_anchors = self
             .bar_anchors
             .unwrap_or_else(|| Arc::new(BarAnchorRegistry::new()));
@@ -2998,6 +3411,8 @@ impl ShellHost {
             socket_path_display,
             tooltips: self.tooltips,
             popups,
+            active_modal,
+            modal_open_gen: AtomicU64::new(0),
             bar_anchors,
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
@@ -3150,6 +3565,7 @@ impl ShellHost {
             let callbacks = {
                 let ctrl_vis = Arc::downgrade(&controller);
                 let ctrl_settings = Arc::downgrade(&controller);
+                let ctrl_modal = Arc::downgrade(&controller);
                 let hub_focus = self.hub.clone();
                 EmbeddedCallbacks {
                     on_visibility_changed: Arc::new(move |visible| {
@@ -3183,7 +3599,14 @@ impl ShellHost {
                             ctrl.open_unified_settings(page);
                         }
                     })),
-                    on_open_modal: None,
+                    on_open_modal: Some(Arc::new(
+                        move |modal_id: &str, args: serde_json::Value| {
+                            let Some(ctrl) = ctrl_modal.upgrade() else {
+                                return false;
+                            };
+                            matches!(ctrl.open_modal(modal_id, args, None), Ok(true))
+                        },
+                    )),
                 }
             };
             let launcher_handle = mount_overlay(
@@ -3451,6 +3874,43 @@ impl ShellController {
         embed_launcher: bool,
         cutouts: DisplayCutouts,
     ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_full(
+            hub,
+            components,
+            embed_launcher,
+            cutouts,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// Builds a headless [`ShellController`] with an attached [`ExtensionManager`] and shared
+    /// [`ActiveModalState`] for testing standalone modal coordination, mutual exclusion, and IPC.
+    pub(crate) fn headless_for_test_with_modal(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        extensions: Arc<Mutex<ExtensionManager>>,
+        active_modal: ActiveModalState,
+    ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_full(
+            hub,
+            components,
+            embed_launcher,
+            DisplayCutouts::default(),
+            Some(extensions),
+            active_modal,
+        )
+    }
+
+    fn headless_for_test_full(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        cutouts: DisplayCutouts,
+        extensions: Option<Arc<Mutex<ExtensionManager>>>,
+        active_modal: ActiveModalState,
+    ) -> (App<()>, Arc<Self>) {
         let mut app =
             App::new(AppSpec::new("TestShell", (1.0, 1.0), || (), |_, _| el())).windowless();
         let app_handle = app.handle();
@@ -3474,12 +3934,14 @@ impl ShellController {
             socket_path_display: "/tmp/test.sock".to_owned(),
             tooltips: Arc::new(Mutex::new(Some(Arc::new(TooltipManager::headless())))),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            active_modal,
+            modal_open_gen: AtomicU64::new(0),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
             last_launcher_slices: Mutex::new(None),
-            extensions: None,
+            extensions,
             luau_bridge: None,
             hot_reload: Mutex::new(None),
             service_events: Mutex::new(None),
