@@ -524,7 +524,7 @@ fn register_image_cache_waker(cache: &Arc<ImageCache>, waker: RedrawWaker) {
     });
 }
 
-fn waker_for_image_cache(cache: &Arc<ImageCache>) -> Option<RedrawWaker> {
+pub(crate) fn waker_for_image_cache(cache: &Arc<ImageCache>) -> Option<RedrawWaker> {
     let mut guard = cache_pool_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

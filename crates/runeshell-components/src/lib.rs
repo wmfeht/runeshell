@@ -39,13 +39,13 @@ pub use luau_renderer::{
     scaled_image_pool_for_cache, snap_slider_value,
 };
 pub use notifications_overlay::{
-    DispatcherNotificationCallbacks, MAX_NOTIFICATION_DECODE_PX, NOTIFICATION_CENTER_EXTENSION_ID,
-    NOTIFICATION_IMAGE_POOL_CAP, NOTIFICATION_TOAST_NAMESPACE, NOTIFICATION_TOAST_SURFACE_ID,
-    NoopNotificationCallbacks, NotificationImageKey, NotificationImagePool,
-    NotificationImageStatus, NotificationToastCallbacks, NotificationToastHooks,
-    NotificationToastMargins, NotificationToastSurface, ServiceNotificationCallbacks,
-    ToastDeckEntry, ToastDisplayPlan, compute_toast_margins, deck_key_for_toast,
-    format_relative_time, plan_toast_display, unpremultiply_rgba_to_straight,
+    DispatcherNotificationCallbacks, MAX_EXPANDED_DECK_VISIBLE, MAX_NOTIFICATION_DECODE_PX,
+    NOTIFICATION_CENTER_EXTENSION_ID, NOTIFICATION_IMAGE_POOL_CAP, NOTIFICATION_TOAST_NAMESPACE,
+    NOTIFICATION_TOAST_SURFACE_ID, NoopNotificationCallbacks, NotificationImageKey,
+    NotificationImagePool, NotificationImageStatus, NotificationToastCallbacks,
+    NotificationToastHooks, NotificationToastMargins, NotificationToastSurface,
+    ServiceNotificationCallbacks, ToastDeckEntry, ToastDisplayPlan, compute_toast_margins,
+    deck_key_for_toast, format_relative_time, plan_toast_display, unpremultiply_rgba_to_straight,
     visible_actions_for_toast,
 };
 pub use panel_ui::{

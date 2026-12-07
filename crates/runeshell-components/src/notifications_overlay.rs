@@ -38,7 +38,7 @@ use strata_kit::look::Look;
 
 use crate::bar_chrome::{BarMetrics, nerd_font_family};
 use crate::luau_bar::bar_position_to_edge;
-use crate::luau_renderer::default_image_cache;
+use crate::luau_renderer::{default_image_cache, waker_for_image_cache};
 use crate::panel_ui::{
     readable_accent_ink, resolve_panel_card_border, resolve_panel_radius, resolve_pill_radius,
     scale_text_style,
@@ -54,6 +54,9 @@ pub const NOTIFICATION_CENTER_EXTENSION_ID: &str = "runeshell.notifications";
 pub const NOTIFICATION_IMAGE_POOL_CAP: usize = 32;
 /// Hard physical pixel decode cap for local `image-path` / XDG icon images (`<= 192px`).
 pub const MAX_NOTIFICATION_DECODE_PX: u32 = 192;
+/// Maximum cards rendered inline when a per-app deck is expanded (head + children); excess members
+/// fold into `overflow_count` so `+N more notifications` routes them to Notification Center.
+pub const MAX_EXPANDED_DECK_VISIBLE: usize = 5;
 
 const DEFAULT_STACK_GAP: f32 = 8.0;
 const HEADER_ICON_SIZE: f32 = 18.0;
@@ -548,12 +551,13 @@ fn notif_io_worker_loop(queue: &NotifIoQueue) {
         let Some(pool) = job.pool.upgrade() else {
             continue;
         };
-        if pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation
-            != job.generation
-        {
+        let still_wanted = {
+            let state = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.generation == job.generation && state.in_flight.contains(&job.key)
+        };
+        if !still_wanted {
             continue;
         }
 
@@ -562,8 +566,7 @@ fn notif_io_worker_loop(queue: &NotifIoQueue) {
                 let mut state = pool
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.generation == job.generation {
-                    state.in_flight.remove(&job.key);
+                if state.generation == job.generation && state.in_flight.remove(&job.key) {
                     record_failed_file(&mut state, job.canonical_path, job.fp);
                     true
                 } else {
@@ -580,7 +583,7 @@ fn notif_io_worker_loop(queue: &NotifIoQueue) {
             let mut state = pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.generation != job.generation {
+            if state.generation != job.generation || !state.in_flight.remove(&job.key) {
                 continue;
             }
             let img = job.cache.load_scaled_with_limits(
@@ -599,7 +602,6 @@ fn notif_io_worker_loop(queue: &NotifIoQueue) {
                     last_used_seq: seq,
                 },
             );
-            state.in_flight.remove(&job.key);
             evict_pool_lru(&mut state);
             resolved
         };
@@ -714,6 +716,10 @@ impl NotificationImagePool {
     pub fn with_waker(mut self, waker: impl Fn() + Send + Sync + 'static) -> Self {
         self.waker = Some(Arc::new(waker));
         self
+    }
+
+    pub(crate) fn effective_waker(&self, cache: &Arc<ImageCache>) -> Option<RedrawWaker> {
+        self.waker.clone().or_else(|| waker_for_image_cache(cache))
     }
 
     /// Returns the configured LRU entry cap.
@@ -917,7 +923,7 @@ impl NotificationImagePool {
         pending.push_back(NotifIoJob {
             pool: Arc::downgrade(&self.inner),
             cache: Arc::clone(cache),
-            waker: self.waker.clone(),
+            waker: self.effective_waker(cache),
             path: canonical_path.clone(),
             canonical_path,
             fp,
@@ -1123,7 +1129,9 @@ pub fn plan_toast_display<'a>(
                 is_deck_child: false,
             });
             if is_expanded {
-                for &child in tail {
+                let max_inline_children = MAX_EXPANDED_DECK_VISIBLE.saturating_sub(1);
+                let shown_tail = tail.len().min(max_inline_children);
+                for &child in &tail[..shown_tail] {
                     entries.push(ToastDeckEntry {
                         toast: child,
                         deck_key: key.clone(),
@@ -1133,6 +1141,8 @@ pub fn plan_toast_display<'a>(
                         is_deck_child: true,
                     });
                 }
+                overflow_count =
+                    overflow_count.saturating_add(tail.len().saturating_sub(shown_tail));
             }
         }
     }
@@ -1610,33 +1620,14 @@ impl NotificationToastSurface {
         let active_deck_keys: HashSet<String> =
             active_toasts.iter().map(deck_key_for_toast).collect();
 
-        // Snapshot interaction state and prune stale IDs from dismissed toasts.
-        let (
-            keyboard_mode,
-            raw_selected_id,
-            hovered_cards,
-            expanded_toasts,
-            expanded_decks,
-            card_heights,
-            now_ms,
-        ) = {
+        // Prune stale expanded deck keys first so display planning reflects only live decks.
+        let expanded_decks = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.hovered_cards.retain(|id| active_ids.contains(id));
-            st.expanded_toasts.retain(|id| active_ids.contains(id));
-            st.card_heights.retain(|id, _| active_ids.contains(id));
             st.expanded_decks.retain(|k| active_deck_keys.contains(k));
-            (
-                st.keyboard_mode,
-                st.selected_toast_id,
-                st.hovered_cards.clone(),
-                st.expanded_toasts.clone(),
-                st.expanded_decks.clone(),
-                st.card_heights.clone(),
-                st.now_override_ms.unwrap_or_else(current_unix_ms),
-            )
+            st.expanded_decks.clone()
         };
 
         let plan = plan_toast_display(
@@ -1648,6 +1639,47 @@ impl NotificationToastSurface {
         let mut visual_entries = plan.entries;
         if cfg.anchor.is_bottom() {
             visual_entries.reverse();
+        }
+        let visible_ids: HashSet<u32> = visual_entries.iter().map(|e| e.toast.id()).collect();
+
+        // Snapshot interaction state, prune hover strictly against currently visible cards, and
+        // reconcile pause state immediately when a hovered card is dismissed, collapsed, or
+        // pushed into overflow while other toasts remain live.
+        let (
+            keyboard_mode,
+            raw_selected_id,
+            hovered_cards,
+            expanded_toasts,
+            card_heights,
+            now_ms,
+            pause_transition,
+        ) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.hovered_cards.retain(|id| visible_ids.contains(id));
+            st.expanded_toasts.retain(|id| active_ids.contains(id));
+            st.card_heights.retain(|id, _| active_ids.contains(id));
+            let next_paused = !st.hovered_cards.is_empty() || st.keyboard_mode;
+            let pause_transition = if next_paused != st.reported_paused {
+                st.reported_paused = next_paused;
+                Some(next_paused)
+            } else {
+                None
+            };
+            (
+                st.keyboard_mode,
+                st.selected_toast_id,
+                st.hovered_cards.clone(),
+                st.expanded_toasts.clone(),
+                st.card_heights.clone(),
+                st.now_override_ms.unwrap_or_else(current_unix_ms),
+                pause_transition,
+            )
+        };
+        if let Some(paused) = pause_transition {
+            self.callbacks.on_hover_pause(paused);
         }
 
         let effective_selected_id = if keyboard_mode && !visual_entries.is_empty() {
@@ -2065,14 +2097,24 @@ impl NotificationToastSurface {
             ));
         }
 
-        // Optional action pill strip (intrinsic content-width pills, wrapping with 6px gap).
+        // Optional action pill strip (intrinsic content-width pills bounded to card inner width,
+        // wrapping with 6px gap).
         let actions = visible_actions_for_toast(toast);
         if !actions.is_empty() {
+            let max_pill_w = (effective_w
+                - 24.0
+                - if is_critical {
+                    CRITICAL_ACCENT_BAR_WIDTH
+                } else {
+                    0.0
+                })
+            .max(80.0);
             body_col = body_col.child(build_action_pills(
                 id,
                 &actions,
                 is_critical,
                 keyboard_mode && is_selected,
+                max_pill_w,
                 look,
                 card_fill,
                 corner_radius,
@@ -2111,16 +2153,20 @@ impl NotificationToastSurface {
             .border_width
             .map_or(1.0, |w| w as f32);
         let default_border_color = kit.alpha(c.border_base, c.border_base.a.max(0.75));
-        let use_gradient_overlay = !is_critical
+        let wants_gradient_border = !is_critical
             && !is_selected
             && effects.panel_border
-            && measured_height.is_some_and(|h| h.is_finite() && h > 0.0)
             && ctx
                 .snapshot
                 .theme
                 .hyprland_border
                 .as_ref()
                 .is_some_and(HyprlandBorder::is_gradient);
+        let use_gradient_overlay =
+            wants_gradient_border && measured_height.is_some_and(|h| h.is_finite() && h > 0.0);
+        let layout_waker = wants_gradient_border
+            .then(|| self.image_pool.effective_waker(&self.image_cache))
+            .flatten();
 
         let (border_w, border_color) = if is_critical {
             (2.0, c.danger.fg)
@@ -2186,12 +2232,20 @@ impl NotificationToastSurface {
             .on_layout(move |_host: &mut SurfaceHost, rect: [f32; 4]| {
                 let h = rect[3];
                 if h.is_finite() && h > 0.0 {
-                    let mut st = layout_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let prev = st.card_heights.get(&id).copied().unwrap_or(0.0);
-                    if (prev - h).abs() > 0.5 {
-                        st.card_heights.insert(id, h);
+                    let changed = {
+                        let mut st = layout_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let prev = st.card_heights.get(&id).copied().unwrap_or(0.0);
+                        if (prev - h).abs() > 0.5 {
+                            st.card_heights.insert(id, h);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed && let Some(ref waker) = layout_waker {
+                        waker();
                     }
                 }
             })
@@ -2559,7 +2613,8 @@ fn build_rich_body_el(
         full_text.push_str(&span.text);
         let end = full_text.len();
 
-        let has_link = span.link.is_some();
+        let valid_link = span.link.as_deref().and_then(validate_url);
+        let has_link = valid_link.is_some();
         if span.bold || span.italic || span.underline || has_link {
             let mut rs = Span::new(start, end);
             if span.bold {
@@ -2568,11 +2623,11 @@ fn build_rich_body_el(
             if span.italic {
                 rs = rs.italic();
             }
-            if let Some(ref url) = span.link {
+            if let Some(url) = valid_link {
                 rs = rs.color(link_ink).underline(link_ink);
                 links.push(
                     Link::new(start..end, url.clone())
-                        .href(url.clone())
+                        .href(url)
                         .hover(LinkPaint::new().color(c.text_strong).underline(link_ink)),
                 );
             } else if span.underline {
@@ -2607,7 +2662,9 @@ fn build_rich_body_el(
     }
     if has_links {
         t = t.on_link(move |_host: &mut SurfaceHost, url: &str, _tx: &mut Tx| {
-            callbacks.on_open_url(url);
+            if let Some(valid) = validate_url(url) {
+                callbacks.on_open_url(&valid);
+            }
         });
     }
 
@@ -2677,13 +2734,14 @@ fn build_progress_bar(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "action pill builder requires notification ID, actions, urgency, keyboard hint flag, theme, and callback"
+    reason = "action pill builder requires notification ID, actions, urgency, keyboard hint flag, max width, theme, and callback"
 )]
 fn build_action_pills(
     id: u32,
     actions: &[&NotificationAction],
     is_critical: bool,
     show_key_hints: bool,
+    max_pill_w: f32,
     look: &Look,
     card_fill: Color,
     corner_radius: f32,
@@ -2745,6 +2803,8 @@ fn build_action_pills(
             .key(format!("notif-action-{id}-{}", action.key))
             .role("button")
             .label(label_text)
+            .max_w(max_pill_w)
+            .min_w(0.0)
             .px(10.0)
             .py(5.0)
             .radius(pill_r)
@@ -2756,7 +2816,7 @@ fn build_action_pills(
             .on_press(move |_host: &mut SurfaceHost| {
                 cb.on_invoke_action(id, &action_key);
             })
-            .child(text(display_label).font(pill_font).color(ink).nowrap());
+            .child(text(display_label).font(pill_font).color(ink).truncate());
 
         strip = strip.child(pill);
     }
@@ -3142,11 +3202,17 @@ mod tests {
             });
 
             let opened_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let invoked = Arc::new(Mutex::new(Vec::<u32>::new()));
             let invoked_actions = Arc::new(Mutex::new(Vec::<(u32, String)>::new()));
+            let dismissed = Arc::new(Mutex::new(Vec::<u32>::new()));
             let urls_sink = Arc::clone(&opened_urls);
+            let inv_sink = Arc::clone(&invoked);
             let act_sink = Arc::clone(&invoked_actions);
+            let dis_sink = Arc::clone(&dismissed);
 
             let hooks = NotificationToastHooks::new()
+                .on_invoke(move |id| inv_sink.lock().expect("lock").push(id))
+                .on_dismiss(move |id| dis_sink.lock().expect("lock").push(id))
                 .on_open_url(move |u| urls_sink.lock().expect("lock").push(u.to_owned()))
                 .on_invoke_action(move |id, key| {
                     act_sink.lock().expect("lock").push((id, key.to_owned()))
@@ -3232,6 +3298,14 @@ mod tests {
                 *invoked_actions.lock().expect("lock"),
                 vec![(1, "power-saver".to_owned())]
             );
+            assert!(
+                invoked.lock().expect("lock").is_empty(),
+                "{label}: clicking action pill must not bubble to card on_invoke"
+            );
+            assert!(
+                dismissed.lock().expect("lock").is_empty(),
+                "{label}: clicking action pill must not fire on_dismiss"
+            );
 
             // Clicking the rich hyperlink inside the body opens the URL without firing default invoke.
             let (lx, ly) = rt
@@ -3245,8 +3319,12 @@ mod tests {
                 *opened_urls.lock().expect("lock"),
                 vec!["https://example.com/power".to_owned()]
             );
+            assert!(
+                invoked.lock().expect("lock").is_empty(),
+                "{label}: clicking hyperlink must not bubble to card on_invoke"
+            );
 
-            // Clicking the compact `×` dismiss button fires on_dismiss cleanly.
+            // Clicking the compact `×` dismiss button fires on_dismiss cleanly without invoking card.
             let dismiss_rect = rt
                 .elements()
                 .into_iter()
@@ -3259,6 +3337,11 @@ mod tests {
             rt.pointer_down(dx, dy);
             rt.pointer_up(dx, dy);
             rt.frame(0.0);
+            assert_eq!(*dismissed.lock().expect("lock"), vec![1]);
+            assert!(
+                invoked.lock().expect("lock").is_empty(),
+                "{label}: clicking dismiss button must not bubble to card on_invoke"
+            );
         }
     }
 
@@ -3280,10 +3363,13 @@ mod tests {
         let center_sink = Arc::clone(&center_opened);
         let dismissed = Arc::new(Mutex::new(Vec::<u32>::new()));
         let dis_sink = Arc::clone(&dismissed);
+        let invoked = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let inv_sink = Arc::clone(&invoked);
 
         let hooks = NotificationToastHooks::new()
             .on_open_center(move || *center_sink.lock().expect("lock") += 1)
-            .on_dismiss(move |id| dis_sink.lock().expect("lock").push(id));
+            .on_dismiss(move |id| dis_sink.lock().expect("lock").push(id))
+            .on_invoke(move |id| inv_sink.lock().expect("lock").push(id));
 
         let surface =
             NotificationToastSurface::new(Arc::new(hooks)).with_now_ms_override(BASE_NOW_MS);
@@ -3366,6 +3452,10 @@ mod tests {
         rt.pointer_up(ov_x, ov_y);
         rt.frame(0.0);
         assert_eq!(*center_opened.lock().expect("lock"), 1);
+        assert!(
+            invoked.lock().expect("lock").is_empty(),
+            "clicking overflow pill must not invoke any card"
+        );
 
         // Click the Discord deck toggle badge -> expands inline to reveal card 11 + Clear button!
         let toggle_rect = rt
@@ -3380,6 +3470,10 @@ mod tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.0);
+        assert!(
+            invoked.lock().expect("lock").is_empty(),
+            "clicking deck toggle badge must not bubble to card on_invoke"
+        );
         let elems_expanded = rt.elements();
         assert!(
             elems_expanded
@@ -3394,7 +3488,7 @@ mod tests {
             "expanded deck must offer Clear deck button"
         );
 
-        // Click Clear deck button -> dismisses BOTH Discord notifications (10 & 11).
+        // Click Clear deck button -> dismisses BOTH Discord notifications (10 & 11) without invoking card.
         let clear_rect = elems_expanded
             .iter()
             .find(|e| e.key.as_deref() == Some("notif-deck-dismiss-discord"))
@@ -3407,6 +3501,10 @@ mod tests {
         rt.pointer_up(clx, cly);
         rt.frame(0.0);
         assert_eq!(*dismissed.lock().expect("lock"), vec![10, 11]);
+        assert!(
+            invoked.lock().expect("lock").is_empty(),
+            "clicking Clear deck button must not bubble to card on_invoke"
+        );
 
         // 2. Chronological flat stack (`group_by_app = false`, `max_visible = 4`):
         //    Shows 10, 11, 12, 13 directly with NO deck toggle pill, and +2 overflow!
@@ -3882,10 +3980,18 @@ mod tests {
         );
         ctx.snapshot.theme = theme;
 
-        let surface = NotificationToastSurface::noop().with_now_ms_override(BASE_NOW_MS);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_sink = Arc::clone(&wakes);
+        let cache = crate::luau_renderer::create_image_cache(move || {
+            wakes_sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let surface = NotificationToastSurface::noop()
+            .with_image_cache(cache)
+            .with_now_ms_override(BASE_NOW_MS);
         let mut rt = mount_runtime(surface, ctx);
 
-        // First frame captures layout height via on_layout; second frame renders gradient border overlay.
+        // First frame lays out the card and queues `on_layout`; the next frame delivers `on_layout`,
+        // triggers the redraw waker, and renders `notif-card-50-hypr-border` at the measured height.
         let card_before = rt
             .elements()
             .into_iter()
@@ -3908,9 +4014,11 @@ mod tests {
             shadows.len()
         );
 
-        // Trigger a re-render after on_layout stored the height -> gradient border overlay appears.
-        rt.update(|_, _| {});
-        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "on_layout height change must trigger redraw waker when gradient HyprlandBorder is active"
+        );
         assert!(
             rt.elements()
                 .iter()
@@ -4057,5 +4165,283 @@ mod tests {
         // Refresh context to confirm should_be_visible becomes false once service queue empties.
         svc_ctx.snapshot.notifications = svc.snapshot();
         assert!(!surface.should_be_visible(&svc_ctx));
+    }
+
+    #[test]
+    fn dismissing_hovered_toast_while_others_remain_resumes_timers_immediately() {
+        let pauses = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let pause_sink = Arc::clone(&pauses);
+        let hooks = NotificationToastHooks::new()
+            .on_hover_pause(move |p| pause_sink.lock().expect("lock").push(p));
+
+        let surface =
+            NotificationToastSurface::new(Arc::new(hooks)).with_now_ms_override(BASE_NOW_MS);
+        let ctx = make_ctx(
+            vec![
+                make_toast(1, "AppA", "First", "Hover target"),
+                make_toast(2, "AppB", "Second", "Still active"),
+            ],
+            NotificationsConfig::default(),
+            Look::fallback(true),
+            false,
+            8.0,
+        );
+        let mut rt = mount_runtime(surface, ctx);
+
+        // Hover card 1 -> pauses timers (`true`).
+        let card1 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("notif-card-1"))
+            .expect("card 1")
+            .rect;
+        rt.pointer_move(card1[0] + card1[2] * 0.5, card1[1] + card1[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(*pauses.lock().expect("lock"), vec![true]);
+
+        // Dismiss card 1 out-of-band (e.g. D-Bus CloseNotification) while card 2 stays active.
+        // Move pointer off card area first or keep it anywhere: compose_overlay_el prunes stale
+        // hovered ID 1 against visible_ids and must immediately resume timers (`false`).
+        rt.pointer_move(10.0, 10.0);
+        rt.update(|host, _| {
+            host.ctx
+                .snapshot
+                .notifications
+                .active_toasts
+                .retain(|t| t.id() != 1);
+        });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(
+            *pauses.lock().expect("lock"),
+            vec![true, false],
+            "dismissing hovered toast while another remains active must emit on_hover_pause(false)"
+        );
+
+        // Also test when pointer does NOT move at all while hovered card 2 is replaced out-of-band.
+        let card2 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("notif-card-2"))
+            .expect("card 2")
+            .rect;
+        rt.pointer_move(card2[0] + card2[2] * 0.5, card2[1] + card2[3] * 0.5);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(*pauses.lock().expect("lock"), vec![true, false, true]);
+
+        // Replace card 2 with card 3 without moving the pointer -> hover on card 2 is pruned
+        // immediately during compose_overlay_el so timers unpause cleanly!
+        rt.update(|host, _| {
+            host.ctx.snapshot.notifications.active_toasts =
+                vec![make_toast(3, "AppC", "Third", "Replacement")];
+        });
+        rt.frame(4.0 / 60.0);
+        assert_eq!(
+            *pauses.lock().expect("lock"),
+            vec![true, false, true, false],
+            "replacing hovered toast while another remains live must reconcile hover pause immediately"
+        );
+    }
+
+    #[test]
+    fn unsafe_markup_links_are_not_clickable_and_never_forwarded_to_on_open_url() {
+        let mut toast = make_toast(88, "Chat", "Link Safety", "");
+        toast.record.body_spans = vec![
+            MarkupSpan {
+                text: "JS ".to_owned(),
+                link: Some("javascript:alert(1)".to_owned()),
+                ..MarkupSpan::default()
+            },
+            MarkupSpan {
+                text: "FILE ".to_owned(),
+                link: Some("file:///etc/passwd".to_owned()),
+                ..MarkupSpan::default()
+            },
+            MarkupSpan {
+                text: "DATA ".to_owned(),
+                link: Some("data:text/html,<script>alert(1)</script>".to_owned()),
+                ..MarkupSpan::default()
+            },
+            MarkupSpan {
+                text: "SAFE".to_owned(),
+                link: Some("https://example.com/safe".to_owned()),
+                ..MarkupSpan::default()
+            },
+        ];
+
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&opened);
+        let hooks = NotificationToastHooks::new()
+            .on_open_url(move |u| sink.lock().expect("lock").push(u.to_owned()));
+
+        let surface =
+            NotificationToastSurface::new(Arc::new(hooks)).with_now_ms_override(BASE_NOW_MS);
+        let ctx = make_ctx(
+            vec![toast],
+            NotificationsConfig::default(),
+            Look::fallback(true),
+            false,
+            8.0,
+        );
+        let mut rt = mount_runtime(surface, ctx);
+
+        // Unsafe schemes must NOT be registered as Rune clickable Link ranges at all.
+        assert!(rt.find("javascript:alert(1)").is_none());
+        assert!(rt.find("file:///etc/passwd").is_none());
+        assert!(
+            rt.find("data:text/html,<script>alert(1)</script>")
+                .is_none()
+        );
+
+        // Safe HTTPS link IS clickable and forwarded cleanly.
+        let (sx, sy) = rt
+            .find("https://example.com/safe")
+            .expect("validated https link must be clickable");
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(
+            *opened.lock().expect("lock"),
+            vec!["https://example.com/safe".to_owned()]
+        );
+    }
+
+    #[test]
+    fn long_action_labels_truncate_within_card_width_while_short_labels_size_intrinsically() {
+        let mut toast = make_toast(91, "App", "Long Action", "Body");
+        toast.record.actions = vec![
+            NotificationAction {
+                key: "long".to_owned(),
+                label: "Very Long Freedesktop Action Label That Would Otherwise Overflow A 344pt Toast Card Width Easily".to_owned(),
+                icon_name: None,
+                omarchy_argv: None,
+            },
+            NotificationAction {
+                key: "ok".to_owned(),
+                label: "OK".to_owned(),
+                icon_name: None,
+                omarchy_argv: None,
+            },
+        ];
+
+        let ctx = make_ctx(
+            vec![toast],
+            NotificationsConfig {
+                width: 344,
+                ..NotificationsConfig::default()
+            },
+            Look::fallback(true),
+            false,
+            8.0,
+        );
+        let rt = mount_runtime(
+            NotificationToastSurface::noop().with_now_ms_override(BASE_NOW_MS),
+            ctx,
+        );
+        let elems = rt.elements();
+        let card = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("notif-card-91"))
+            .expect("card");
+        let long_pill = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("notif-action-91-long"))
+            .expect("long action pill");
+        let short_pill = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("notif-action-91-ok"))
+            .expect("short action pill");
+
+        assert!(
+            long_pill.rect[2] <= card.rect[2] - 20.0,
+            "long action pill must stay bounded inside card inner width (pill_w={}, card_w={})",
+            long_pill.rect[2],
+            card.rect[2]
+        );
+        assert!(
+            short_pill.rect[2] < 100.0,
+            "short action pill should still size intrinsically (got {})",
+            short_pill.rect[2]
+        );
+    }
+
+    #[test]
+    fn expanded_per_app_deck_caps_inline_cards_and_folds_excess_into_overflow_count() {
+        let toasts: Vec<ActiveToast> = (1..=12)
+            .map(|i| make_toast(i, "Discord", &format!("Message {i}"), "Body"))
+            .collect();
+
+        // Collapsed: 1 head card, 0 overflow (all 12 belong to the visible Discord deck).
+        let collapsed = plan_toast_display(&toasts, true, 4, &Default::default());
+        assert_eq!(collapsed.entries.len(), 1);
+        assert_eq!(collapsed.entries[0].deck_count, 12);
+        assert_eq!(collapsed.overflow_count, 0);
+
+        // Expanded: capped at MAX_EXPANDED_DECK_VISIBLE (5) inline cards (1 head + 4 children),
+        // with the remaining 7 hidden members folded into overflow_count!
+        let mut expanded_set = std::collections::HashSet::new();
+        expanded_set.insert("discord".to_owned());
+        let expanded = plan_toast_display(&toasts, true, 4, &expanded_set);
+        assert_eq!(expanded.entries.len(), super::MAX_EXPANDED_DECK_VISIBLE);
+        assert!(!expanded.entries[0].is_deck_child);
+        assert!(expanded.entries[1..].iter().all(|e| e.is_deck_child));
+        assert_eq!(
+            expanded.overflow_count,
+            12 - super::MAX_EXPANDED_DECK_VISIBLE
+        );
+    }
+
+    #[test]
+    fn image_pool_uses_cache_waker_fallback_and_skips_pruned_in_flight_jobs() {
+        let dir = TempDir::new().expect("tempdir");
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_sink = Arc::clone(&wakes);
+        let cache = crate::luau_renderer::create_image_cache(move || {
+            wakes_sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let pool = NotificationImagePool::new();
+
+        // 1. Missing/pruned job cancelled by retain_keys must not be inserted into the pool.
+        let pruned_svg = dir.path().join("pruned.svg");
+        fs::write(
+            &pruned_svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#e67e80"/></svg>"##,
+        )
+        .expect("write pruned svg");
+        let (key_opt, _) = pool.request_file(&cache, &pruned_svg, 24.0, 1.0);
+        assert!(key_opt.is_some());
+        // Immediately prune all keys -> removes from in_flight & entries.
+        pool.retain_keys(&std::collections::HashSet::new());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            pool.is_empty(),
+            "pruned in-flight job must not be re-inserted into pool"
+        );
+
+        // 2. Pool without explicit `.with_waker(...)` inherits `create_image_cache`'s waker.
+        let live_svg = dir.path().join("live.svg");
+        fs::write(
+            &live_svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="#a7c080"/></svg>"##,
+        )
+        .expect("write live svg");
+        let wakes_before = wakes.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = pool.request_file(&cache, &live_svg, 24.0, 1.0);
+        let mut decoded = false;
+        for _ in 0..100 {
+            if let (_, NotificationImageStatus::Ready(img)) =
+                pool.request_file(&cache, &live_svg, 24.0, 1.0)
+            {
+                let _ = img.wait();
+                decoded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(decoded, "live SVG should decode");
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst) > wakes_before,
+            "NotificationImagePool must invoke registered ImageCache redraw waker fallback"
+        );
     }
 }
