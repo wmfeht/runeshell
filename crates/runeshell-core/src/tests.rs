@@ -3050,6 +3050,7 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,
+        elapsed_secs: 0.0,
     };
 
     // Fullscreen `luau-panel` surface rewrites `ShowTooltip` -> `ShowPanelTooltip`.
@@ -3068,6 +3069,8 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         }),
         ctx: make_ctx(crate::LUAU_PANEL_SURFACE_ID),
         dispatcher: dispatcher.clone(),
+        animation_waker: None,
+        animation_armed: std::sync::atomic::AtomicBool::new(false),
     };
     panel_host.dispatch(ShellAction::ShowTooltip {
         owner_id: "omarchy.weather:refresh_btn".to_owned(),
@@ -3097,6 +3100,8 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         }),
         ctx: make_ctx("status-bar"),
         dispatcher,
+        animation_waker: None,
+        animation_armed: std::sync::atomic::AtomicBool::new(false),
     };
     bar_host.dispatch(ShellAction::ShowTooltip {
         owner_id: "omarchy.weather:bar_btn".to_owned(),
@@ -4241,4 +4246,147 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
     );
 
     hub.stop();
+}
+
+#[test]
+fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::host::poll_surface;
+    use crate::surface::{
+        ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfaceSpec,
+    };
+
+    struct AnimatedBar {
+        animating: Arc<AtomicBool>,
+    }
+
+    impl ShellComponent for AnimatedBar {
+        fn spec(&self) -> SurfaceSpec {
+            SurfaceSpec {
+                id: "status-bar",
+                namespace: "runeshell-bar",
+                placement: SurfacePlacement::Bar {
+                    edge: ScreenEdge::Top,
+                    height: 30.0,
+                    floating_margin_x: 12.0,
+                    floating_margin_y: 8.0,
+                },
+                level: OverlayLevel::Status,
+                keys: KeyPolicy::None,
+                input: OverlayInput::All,
+                visible_on_start: true,
+                fit_height: false,
+            }
+        }
+
+        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            rune::el().size(1440.0, 30.0)
+        }
+
+        fn needs_animation(&self, ctx: &SurfaceContext) -> bool {
+            self.animating.load(Ordering::Relaxed)
+                && ctx.snapshot.geometry.animations_enabled
+                && !ctx.bar_hidden
+                && !ctx.under_fullscreen
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let snap = hub.snapshot();
+    hub.stop();
+
+    let animating = Arc::new(AtomicBool::new(false));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+    let host = SurfaceHost {
+        component: Box::new(AnimatedBar {
+            animating: Arc::clone(&animating),
+        }),
+        ctx: SurfaceContext {
+            surface_id: "status-bar",
+            snapshot: snap,
+            prefs: ShellPrefs::default(),
+            visible_surfaces: Default::default(),
+            preview_mode: true,
+            socket_label: "test.sock".to_owned(),
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_global_id: Some(1),
+            monitor_size: (1440.0, 900.0),
+            floating_margins: (10.0, 8.0),
+            bar_hidden: false,
+            under_fullscreen: false,
+            active_popout_owner: None,
+            elapsed_secs: 0.0,
+        },
+        dispatcher: ShellDispatcher::noop(),
+        animation_waker: Some(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        })),
+        animation_armed: AtomicBool::new(false),
+    };
+
+    fn test_view(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+        let el = host.component.view(&host.ctx, cx);
+        let needs = host.component.needs_animation(&host.ctx);
+        let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);
+        if needs
+            && !was_armed
+            && let Some(wake) = &host.animation_waker
+        {
+            wake();
+        }
+        el
+    }
+
+    let mut rt = rune::Runtime::new(host, test_view, (1440.0, 30.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(poll_surface);
+
+    // 1. Idle (needs_animation == false): poll returns false, elapsed_secs stays 0.0, zero wakes.
+    rt.frame(1.5);
+    assert_eq!(rt.state.ctx.elapsed_secs, 0.0);
+    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(wake_count.load(Ordering::Relaxed), 0);
+
+    // 2. Animation turns on: poll updates elapsed_secs and schedules a ~16ms follow-up wake.
+    animating.store(true, Ordering::Relaxed);
+    rt.frame(0.75);
+    assert!(
+        (rt.state.ctx.elapsed_secs - 2.25).abs() < 1e-4,
+        "expected elapsed_secs=2.25, got {}",
+        rt.state.ctx.elapsed_secs
+    );
+    let next_wake = rt
+        .wake_deadline()
+        .expect("active animation must schedule next 16ms frame wake");
+    assert!(
+        (next_wake - (2.25 + 0.016)).abs() < 1e-3,
+        "expected wake at ~2.266s, got {next_wake}"
+    );
+
+    // Advance by one 16ms frame -> elapsed_secs keeps moving smoothly.
+    rt.frame(0.016);
+    assert!(
+        (rt.state.ctx.elapsed_secs - 2.266).abs() < 1e-3,
+        "expected elapsed_secs=2.266, got {}",
+        rt.state.ctx.elapsed_secs
+    );
+    assert!(rt.wake_deadline().is_some());
+
+    // 3. Animation turns off (e.g. paused/hidden): stops ticking immediately with zero idle wakes.
+    let frozen_at = rt.state.ctx.elapsed_secs;
+    animating.store(false, Ordering::Relaxed);
+    rt.frame(1.0);
+    assert_eq!(rt.state.ctx.elapsed_secs, frozen_at);
+    assert_eq!(rt.wake_deadline(), None);
 }

@@ -1972,14 +1972,13 @@ fn network_panel_layout_fits_within_inner_width_and_equal_stat_tiles() {
         other => panic!("expected Grid for network_stats_grid, got {other:?}"),
     }
 
-    // 4. Addr pills, Band pills, DNS pills, and Scroll list all fit strictly within inner_width
+    // 4. Addr pills, Band pills, DNS pills, and Scroll list fit strictly within inner_width,
+    //    while AP rows inside wifi_list_scroll reserve a 10px right scrollbar gutter.
     for key in [
         "network_addr_row",
         "wifi_band_pills",
         "dns_pills",
         "wifi_list_scroll",
-        "ap:MikroTik-6B468A",
-        "ap:MikroTik-6B468A-IoT",
     ] {
         let node = find_by_key(&panel, key).unwrap_or_else(|| panic!("missing node {key}"));
         let style_w = match node {
@@ -1990,6 +1989,19 @@ fn network_panel_layout_fits_within_inner_width_and_equal_stat_tiles() {
             style_w,
             Some(expected_inner_w),
             "node '{key}' width must match inner_width {expected_inner_w}"
+        );
+    }
+    let expected_ap_row_w = expected_inner_w - 10.0;
+    for key in ["ap:MikroTik-6B468A", "ap:MikroTik-6B468A-IoT"] {
+        let node = find_by_key(&panel, key).unwrap_or_else(|| panic!("missing node {key}"));
+        let style_w = match node {
+            ViewNode::Row { props, .. } => props.style.width,
+            _ => None,
+        };
+        assert_eq!(
+            style_w,
+            Some(expected_ap_row_w),
+            "AP row '{key}' width must match inner_width - 10 ({expected_ap_row_w})"
         );
     }
 }

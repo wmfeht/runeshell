@@ -446,7 +446,7 @@ impl RenderViewCtx {
             scale,
             corner_radius,
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
-            elapsed_secs: 0.0,
+            elapsed_secs: ctx.elapsed_secs,
             layout_rects,
             wheel_accum,
             image_cache: Some(image_cache),
@@ -2080,6 +2080,45 @@ fn extract_svg_path_data(svg: &str) -> Vec<&str> {
     paths
 }
 
+/// Resolves the [`TextStyle`], effective `max_width`, and measured logical advance width for a
+/// [`ViewNode::Marquee`].
+#[must_use]
+pub(crate) fn measure_marquee_metrics(
+    props: &NodeProps,
+    content: &str,
+    max_width: Option<f32>,
+    ctx: &RenderViewCtx,
+    look: &Look,
+) -> (TextStyle, f32, f32) {
+    let raw_font_size = props
+        .style
+        .font_size
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(look.kit.ty.small_medium.size);
+    let font_size = ctx.effective_font_size(raw_font_size);
+    let weight = props.style.font_weight.map_or(500.0, font_weight_to_f32);
+    let mut ts = TextStyle::new(font_size.max(1.0), weight);
+    if let Some(fam) = props.style.font_family.as_deref() {
+        ts = ts.family(resolve_font_family(fam));
+    }
+    let max_w = max_width
+        .or(props.style.max_width)
+        .filter(|v| v.is_finite())
+        .unwrap_or(180.0)
+        .max(16.0);
+    let text_w = if content.is_empty() {
+        0.0
+    } else {
+        let measured = rune::text::advance(content, ts);
+        if measured.is_finite() && measured > 0.0 {
+            measured
+        } else {
+            content.chars().count() as f32 * font_size * 0.62
+        }
+    };
+    (ts, max_w, text_w)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "marquee variant forwards layout, speed, pause, and gap parameters"
@@ -2094,17 +2133,7 @@ fn render_marquee_node(
     ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
-    let raw_font_size = props
-        .style
-        .font_size
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(look.kit.ty.small_medium.size);
-    let font_size = ctx.effective_font_size(raw_font_size);
-    let weight = props.style.font_weight.map_or(500.0, font_weight_to_f32);
-    let mut ts = TextStyle::new(font_size.max(1.0), weight);
-    if let Some(fam) = props.style.font_family.as_deref() {
-        ts = ts.family(resolve_font_family(fam));
-    }
+    let (ts, max_w, text_w) = measure_marquee_metrics(props, content, max_width, ctx, look);
     let ink = props
         .style
         .color
@@ -2112,14 +2141,11 @@ fn render_marquee_node(
         .and_then(|tok| resolve_color(tok, look))
         .unwrap_or(look.kit.c.text_strong);
 
-    let max_w = max_width
-        .or(props.style.max_width)
-        .unwrap_or(180.0)
-        .max(16.0);
-    let est_text_w = content.chars().count() as f32 * font_size * 0.62;
-    let safe_gap = gap.unwrap_or(32.0).max(8.0);
+    let safe_gap = gap.filter(|v| v.is_finite()).unwrap_or(28.0).max(8.0);
+    let overflows = text_w > max_w;
+    let actively_scrolling = overflows && !paused && !ctx.reduce_motion;
     let scroll_x = compute_marquee_offset(
-        est_text_w,
+        text_w,
         max_w,
         ctx.elapsed_secs,
         speed_px_per_sec.unwrap_or(28.0),
@@ -2128,18 +2154,34 @@ fn render_marquee_node(
         ctx.reduce_motion,
     );
 
-    let clip_r = ctx.effective_radius(props.style.radius.unwrap_or(0.0));
     let mut track = row()
         .items_center()
         .offset(-scroll_x, 0.0)
         .child(text(content).font(ts).color(ink).nowrap());
-    if est_text_w > max_w && !paused && !ctx.reduce_motion {
+    if actively_scrolling {
         track = track
             .gap(safe_gap)
             .child(text(content).font(ts).color(ink).nowrap());
     }
 
-    el().max_w(max_w).clip_rounded(clip_r).child(track)
+    let clip_r = ctx.effective_radius(props.style.radius.unwrap_or(0.0));
+    let mut viewport = el().max_w(max_w);
+    if overflows {
+        let fade_right = 12.0_f32.min(max_w * 0.25);
+        let fade_left = if actively_scrolling && scroll_x > 1.0 {
+            10.0_f32.min(max_w * 0.25)
+        } else {
+            0.0
+        };
+        viewport = viewport.clip_fade(fade_left, 0.0, fade_right, 0.0);
+        if clip_r > 0.0 {
+            viewport = viewport.radius(clip_r);
+        }
+    } else if clip_r > 0.0 {
+        viewport = viewport.clip_rounded(clip_r);
+    }
+
+    viewport.child(track)
 }
 
 #[expect(

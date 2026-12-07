@@ -7,6 +7,7 @@
 //! zones via [`compose_five_zone_bar`].
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::{Cx, El, ImageCache, KeyPolicy, OverlayInput, OverlayLevel, col, row};
@@ -23,7 +24,8 @@ use crate::bar_chrome::{
     BarBackgroundMode, BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar,
 };
 use crate::luau_renderer::{
-    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, render_view_node,
+    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, measure_marquee_metrics,
+    render_view_node,
 };
 
 /// Stable surface & IPC ID for the Luau-driven status bar.
@@ -68,6 +70,7 @@ pub struct LuauStatusBar {
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
     image_cache: Arc<ImageCache>,
     tooltip_sync: Option<TooltipSyncCallback>,
+    has_active_animation: AtomicBool,
 }
 
 impl LuauStatusBar {
@@ -86,6 +89,7 @@ impl LuauStatusBar {
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: default_image_cache(),
             tooltip_sync: None,
+            has_active_animation: AtomicBool::new(false),
         }
     }
 
@@ -301,6 +305,7 @@ impl LuauStatusBar {
             Arc::clone(&self.wheel_accum),
             Arc::clone(&self.image_cache),
         );
+        render_ctx.elapsed_secs = ctx.elapsed_secs;
         if !tray_nodes.is_empty() {
             render_ctx
                 .slot_nodes
@@ -309,6 +314,10 @@ impl LuauStatusBar {
                 .slot_nodes
                 .insert("tray_drawer_slot".to_owned(), tray_nodes.clone());
         }
+
+        let allow_animation =
+            ctx.snapshot.geometry.animations_enabled && !ctx.bar_hidden && !ctx.under_fullscreen;
+        let mut has_active_animation = false;
 
         let base_thickness = rendered.metrics.bar_thickness(rendered.edge);
         let effective_thickness = rendered
@@ -332,6 +341,10 @@ impl LuauStatusBar {
                 .map(|(order, (ext_id, node))| {
                     let has_explicit_slot = ext_id == TRAY_EXTENSION_ID
                         && node_contains_key(&node, TRAY_DRAWER_SLOT_KEY);
+                    if allow_animation && !has_active_animation {
+                        has_active_animation =
+                            view_node_needs_animation(&node, &render_ctx, look, true);
+                    }
                     if let Some(updates) = tooltip_updates.as_mut() {
                         collect_view_node_tooltips(&node, &ext_id, &render_ctx.slot_nodes, updates);
                     }
@@ -345,6 +358,14 @@ impl LuauStatusBar {
                             .iter()
                             .enumerate()
                             .map(|(tray_order, (tray_ext_id, tray_node))| {
+                                if allow_animation && !has_active_animation {
+                                    has_active_animation = view_node_needs_animation(
+                                        tray_node,
+                                        &render_ctx,
+                                        look,
+                                        false,
+                                    );
+                                }
                                 if let Some(updates) = tooltip_updates.as_mut() {
                                     collect_view_node_tooltips(
                                         tray_node,
@@ -409,6 +430,8 @@ impl LuauStatusBar {
             center_end: lower_zone(BarZone::CenterEnd, rendered.center_end),
             right: lower_zone(BarZone::Right, rendered.right),
         };
+        self.has_active_animation
+            .store(has_active_animation, Ordering::Relaxed);
 
         if let (Some(sync), Some(updates)) = (&self.tooltip_sync, tooltip_updates.as_deref())
             && !updates.is_empty()
@@ -481,6 +504,13 @@ impl ShellComponent for LuauStatusBar {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
         self.compose_bar_el(ctx)
+    }
+
+    fn needs_animation(&self, ctx: &SurfaceContext) -> bool {
+        self.has_active_animation.load(Ordering::Relaxed)
+            && ctx.snapshot.geometry.animations_enabled
+            && !ctx.bar_hidden
+            && !ctx.under_fullscreen
     }
 
     fn on_ipc(
@@ -640,6 +670,78 @@ const fn bar_edge_name(edge: BarEdge) -> &'static str {
         BarEdge::Bottom => "bottom",
         BarEdge::Left => "left",
         BarEdge::Right => "right",
+    }
+}
+
+fn view_node_needs_animation(
+    node: &ViewNode,
+    ctx: &RenderViewCtx,
+    look: &strata_kit::look::Look,
+    allow_slots: bool,
+) -> bool {
+    match node {
+        ViewNode::Marquee {
+            props,
+            text: content,
+            max_width,
+            paused,
+            ..
+        } => {
+            if *paused || ctx.reduce_motion {
+                return false;
+            }
+            let (_, max_w, text_w) = measure_marquee_metrics(props, content, *max_width, ctx, look);
+            text_w > max_w
+        }
+        ViewNode::Progress { pulsing, .. } => *pulsing && !ctx.reduce_motion,
+        ViewNode::Row { props, children }
+        | ViewNode::Col { props, children }
+        | ViewNode::Stack { props, children }
+        | ViewNode::Scroll {
+            props, children, ..
+        }
+        | ViewNode::Grid {
+            props, children, ..
+        }
+        | ViewNode::Box { props, children } => {
+            if children
+                .iter()
+                .any(|child| view_node_needs_animation(child, ctx, look, allow_slots))
+            {
+                return true;
+            }
+            if allow_slots
+                && let Some(entries) = props
+                    .events
+                    .key
+                    .as_deref()
+                    .and_then(|k| ctx.slot_nodes.get(k))
+            {
+                return entries
+                    .iter()
+                    .any(|(_, child)| view_node_needs_animation(child, ctx, look, false));
+            }
+            false
+        }
+        ViewNode::PanelHero { trailing, .. } | ViewNode::SectionHeader { trailing, .. } => trailing
+            .as_deref()
+            .is_some_and(|t| view_node_needs_animation(t, ctx, look, allow_slots)),
+        ViewNode::Spacer { .. }
+        | ViewNode::BarIconButton { .. }
+        | ViewNode::Text { .. }
+        | ViewNode::Icon { .. }
+        | ViewNode::Image { .. }
+        | ViewNode::Dot { .. }
+        | ViewNode::Button { .. }
+        | ViewNode::Toggle { .. }
+        | ViewNode::Slider { .. }
+        | ViewNode::Dropdown { .. }
+        | ViewNode::Segmented { .. }
+        | ViewNode::TextField { .. }
+        | ViewNode::NumberField { .. }
+        | ViewNode::Separator { .. }
+        | ViewNode::MenuRow { .. }
+        | ViewNode::Canvas { .. } => false,
     }
 }
 
@@ -999,6 +1101,7 @@ mod tests {
             bar_hidden: false,
             under_fullscreen: false,
             active_popout_owner: None,
+            elapsed_secs: 0.0,
         };
 
         let ctx_dp1 = make_ctx("DP-1", 10);

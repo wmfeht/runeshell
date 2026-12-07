@@ -708,12 +708,13 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 	local known, other = Panel.ordered_access_points(state)
 	local list_children: { any } = {}
 	local flat_idx = 0
+	local ap_row_width = math.max(120, inner_width - 10)
 
 	if #known > 0 then
 		table.insert(list_children, ui.text("KNOWN", { font_size = 10, font_weight = "semibold", color = "text.muted" }))
 		for _, ap in ipairs(known) do
 			flat_idx += 1
-			table.insert(list_children, build_ap_row(state, ap, flat_idx, true, inner_width))
+			table.insert(list_children, build_ap_row(state, ap, flat_idx, true, ap_row_width))
 		end
 	end
 
@@ -729,7 +730,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 		)
 		for _, ap in ipairs(other) do
 			flat_idx += 1
-			table.insert(list_children, build_ap_row(state, ap, flat_idx, false, inner_width))
+			table.insert(list_children, build_ap_row(state, ap, flat_idx, false, ap_row_width))
 		end
 	end
 
@@ -746,7 +747,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			axis = "vertical",
 			max_height = 220,
 			clip = true,
-			padding = { bottom = 4 },
+			padding = { right = 10, bottom = 4 },
 			gap = 4,
 		}, list_children)
 	)
