@@ -1,5 +1,5 @@
 id = "io.github.ilkaydnc.omargb"
-name = "OmaRGB"
+name = "RuneGB"
 version = "1.0.0"
 description = "Pure-Luau OpenRGB SDK v0-v4 hardware lighting client and control panel"
 entry = "init.luau"

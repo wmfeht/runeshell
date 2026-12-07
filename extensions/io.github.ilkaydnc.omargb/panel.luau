@@ -1,5 +1,5 @@
 --!strict
--- Declarative 400px KeyboardPanel view for OmaRGB hardware lighting control.
+-- Declarative KeyboardPanel view for RuneGB hardware lighting control.
 
 local model = require("model")
 
@@ -9,13 +9,24 @@ type SwatchEntry = model.SwatchEntry
 
 local M = {}
 
+local CARD_PADDING = 14
+local DEVICE_CONTROLS_INDENT = 26
+
 local function swatchRow(
 	swatches: { SwatchEntry },
 	selectedHex: string,
 	actionHandler: string,
 	deviceIndex: number?,
-	keyPrefix: string
+	keyPrefix: string,
+	availableWidth: number
 ): ViewNode
+	local count = #swatches
+	local diameter = 22
+	if count > 1 then
+		local maxDiameter = math.floor((availableWidth - (count - 1) * 4) / count)
+		diameter = model.clamp(maxDiameter, 16, 22)
+	end
+
 	local nodes: { ViewNode } = {}
 	for i, sw in ipairs(swatches) do
 		local isSelected = selectedHex ~= "" and selectedHex == sw.hex
@@ -31,7 +42,7 @@ local function swatchRow(
 			nodes,
 			ui.dot({
 				key = keyPrefix .. ":" .. tostring(i),
-				diameter = 22,
+				diameter = diameter,
 				fill = sw.hex,
 				border_color = borderColor,
 				border_width = if isSelected then 2 else 1,
@@ -41,8 +52,11 @@ local function swatchRow(
 		)
 	end
 	return ui.row({
-		gap = 6,
+		key = keyPrefix .. ":row",
+		width = availableWidth,
+		gap = 4,
 		align = "center",
+		justify = if count > 1 then "space-between" else "start",
 	}, nodes)
 end
 
@@ -81,7 +95,8 @@ local function renderDeviceRow(
 	state: any,
 	dev: DeviceInfo,
 	rowIndex: number,
-	swatches: { SwatchEntry }
+	swatches: { SwatchEntry },
+	innerWidth: number
 ): ViewNode
 	local mode = model.activeMode(dev)
 	local off = isDeviceOff(state, dev.name)
@@ -99,9 +114,11 @@ local function renderDeviceRow(
 
 	local header = ui.row({
 		key = "device-header:" .. tostring(rowIndex),
+		width = innerWidth,
 		gap = 10,
 		align = "center",
-		padding = { v = 6, h = 6 },
+		padding = { v = 6 },
+		radius = 6,
 		bg = if expanded then "#ffffff14" elseif selected then "#ffffff0c" else nil,
 		on_press = ui.action("toggle_expand", { index = rowIndex }),
 		on_secondary_press = ui.action("step_mode", { index = rowIndex, delta = 1 }),
@@ -114,6 +131,7 @@ local function renderDeviceRow(
 		}),
 		ui.col({
 			flex = 1,
+			min_width = 0,
 			gap = 2,
 			opacity = if off then 0.55 else 1.0,
 		}, {
@@ -141,6 +159,10 @@ local function renderDeviceRow(
 			label = "",
 			icon = "\u{f0425}",
 			variant = "ghost",
+			width = 28,
+			height = 28,
+			padding = { h = 5, v = 1 },
+			gap = 0,
 			opacity = if off then 1.0 else 0.55,
 			tooltip = if off then "Turn its lighting back on" else "Turn its lighting off",
 			on_press = ui.action("toggle_device_power", { index = rowIndex }),
@@ -150,12 +172,14 @@ local function renderDeviceRow(
 	local rowChildren: { ViewNode } = { header }
 
 	if expanded then
+		local controlsWidth = math.max(160, innerWidth - DEVICE_CONTROLS_INDENT)
 		local controlNodes: { ViewNode } = {}
 		table.insert(
 			controlNodes,
 			ui.dropdown({
 				key = "device-mode:" .. tostring(rowIndex),
 				label = "Mode",
+				width = controlsWidth,
 				selected = tostring(dev.activeMode),
 				options = model.modeOptions(dev),
 				on_change = ui.action("set_mode", { device_index = rowIndex }),
@@ -165,13 +189,21 @@ local function renderDeviceRow(
 		if mode ~= nil and mode.acceptsColor then
 			table.insert(
 				controlNodes,
-				swatchRow(swatches, colorHex, "pick_device_color", rowIndex, "swatch:dev:" .. tostring(rowIndex))
+				swatchRow(
+					swatches,
+					colorHex,
+					"pick_device_color",
+					rowIndex,
+					"swatch:dev:" .. tostring(rowIndex),
+					controlsWidth
+				)
 			)
 			table.insert(
 				controlNodes,
 				ui.slider({
 					key = "slider-hue:" .. tostring(rowIndex),
 					label = "Hue",
+					width = controlsWidth,
 					min = 0,
 					max = 359,
 					step = 1,
@@ -186,6 +218,7 @@ local function renderDeviceRow(
 				ui.slider({
 					key = "slider-sat:" .. tostring(rowIndex),
 					label = "Saturation",
+					width = controlsWidth,
 					min = 0,
 					max = 100,
 					step = 1,
@@ -200,6 +233,7 @@ local function renderDeviceRow(
 				ui.slider({
 					key = "slider-val:" .. tostring(rowIndex),
 					label = "Value",
+					width = controlsWidth,
 					min = 0,
 					max = 100,
 					step = 1,
@@ -215,6 +249,7 @@ local function renderDeviceRow(
 				ui.text(
 					mode.name .. " has no color of its own. Pick a swatch above to switch to a static color.",
 					{
+						width = controlsWidth,
 						color = "bar.fg",
 						opacity = 0.65,
 						font_size = 11,
@@ -231,6 +266,7 @@ local function renderDeviceRow(
 				ui.slider({
 					key = "slider-brightness:" .. tostring(rowIndex),
 					label = "Brightness",
+					width = controlsWidth,
 					min = 0,
 					max = 100,
 					step = 1,
@@ -248,6 +284,7 @@ local function renderDeviceRow(
 				ui.slider({
 					key = "slider-speed:" .. tostring(rowIndex),
 					label = "Speed",
+					width = controlsWidth,
 					min = 0,
 					max = 100,
 					step = 1,
@@ -265,6 +302,7 @@ local function renderDeviceRow(
 					key = "save-device:" .. tostring(rowIndex),
 					label = "Save to device",
 					icon = "\u{f0193}",
+					width = controlsWidth,
 					tooltip = "Write the current mode to the device's own memory so it survives a reboot",
 					on_press = ui.action("save_device", { index = rowIndex }),
 				})
@@ -274,7 +312,9 @@ local function renderDeviceRow(
 		table.insert(
 			rowChildren,
 			ui.col({
-				padding = { top = 4, right = 4, bottom = 8, left = 26 },
+				key = "device-controls:" .. tostring(rowIndex),
+				width = innerWidth,
+				padding = { top = 4, bottom = 8, left = DEVICE_CONTROLS_INDENT },
 				gap = 10,
 			}, controlNodes)
 		)
@@ -282,11 +322,13 @@ local function renderDeviceRow(
 
 	return ui.col({
 		key = "device-row:" .. tostring(rowIndex),
+		width = innerWidth,
+		align = "stretch",
 		gap = 4,
 	}, rowChildren)
 end
 
-function M.render(state: any, _panelCtx: PanelCtx): ViewNode
+function M.render(state: any, panelCtx: PanelCtx): ViewNode
 	local connected = state.client.connected == true
 	local devices: { DeviceInfo } = state.client.devices
 	local stealth = isStealth(state)
@@ -294,12 +336,22 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 	local deviceAccent = state.get_device_accent()
 	local swatches = model.swatches(deviceAccent)
 
+	local cardWidth = if panelCtx.width > 0 then panelCtx.width else 380
+	local innerWidth = math.max(240, cardWidth - CARD_PADDING * 2)
+	local maxHeight: number? = if panelCtx.max_height > 0
+		then math.max(200, panelCtx.max_height - CARD_PADDING * 2)
+		else nil
+
 	local heroTrailing: ViewNode? = nil
 	if connected and #devices > 0 then
 		heroTrailing = ui.toggle({
 			key = "master-stealth",
 			label = "",
 			checked = not stealth,
+			width = 36,
+			height = 24,
+			padding = { h = 1 },
+			gap = 0,
 			tooltip = if stealth
 				then "Lights back on"
 				else "Stealth mode — every light off, remembered per device",
@@ -311,7 +363,7 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 		ui.panel_hero({
 			key = "omargb-hero",
 			icon = "\u{f0335}",
-			title = "OmaRGB",
+			title = "RuneGB",
 			subtitle = heroStatus(state),
 			trailing = heroTrailing,
 		}),
@@ -335,6 +387,7 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 
 		local discNodes: { ViewNode } = {
 			ui.text(desc, {
+				width = innerWidth,
 				color = "bar.fg",
 				opacity = 0.7,
 				wrap = true,
@@ -348,6 +401,7 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 					key = "install-openrgb",
 					label = "Install OpenRGB",
 					icon = "\u{f01da}",
+					width = innerWidth,
 					tooltip = "Install OpenRGB via floating terminal",
 					on_press = "install_openrgb",
 				})
@@ -359,18 +413,28 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 					key = "start-openrgb",
 					label = "Start OpenRGB server",
 					icon = "\u{f0425}",
+					width = innerWidth,
 					on_press = "start_server",
 				})
 			)
 		end
 
-		table.insert(children, ui.col({ key = "omargb-disconnected", gap = 10 }, discNodes))
+		table.insert(
+			children,
+			ui.col({
+				key = "omargb-disconnected",
+				width = innerWidth,
+				align = "stretch",
+				gap = 10,
+			}, discNodes)
+		)
 	else
 		if state.action_error ~= "" then
 			table.insert(
 				children,
 				ui.text(state.action_error, {
 					key = "omargb-error",
+					width = innerWidth,
 					color = "urgent",
 					wrap = true,
 				})
@@ -380,15 +444,48 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 		-- All Devices section
 		table.insert(
 			children,
-			ui.col({ key = "omargb-all-devices", gap = 10 }, {
+			ui.col({
+				key = "omargb-all-devices",
+				width = innerWidth,
+				align = "stretch",
+				gap = 10,
+			}, {
 				ui.section_header({ title = "ALL DEVICES" }),
-				swatchRow(swatches, summary, "set_all", nil, "swatch:all"),
-				ui.toggle({
-					key = "theme-sync-toggle",
-					label = "Follow the theme accent",
-					description = "Repaint every device with the accent whenever the theme changes",
-					checked = state.config.themeSync == true,
-					on_change = "toggle_theme_sync",
+				swatchRow(swatches, summary, "set_all", nil, "swatch:all", innerWidth),
+				ui.col({
+					key = "theme-sync-row",
+					width = innerWidth,
+					gap = 2,
+				}, {
+					ui.row({
+						width = innerWidth,
+						align = "center",
+						gap = 10,
+					}, {
+						ui.text("Follow the theme accent", {
+							flex = 1,
+							color = "bar.fg",
+							ellipsize = true,
+							on_press = "toggle_theme_sync",
+						}),
+						ui.toggle({
+							key = "theme-sync-toggle",
+							label = "",
+							checked = state.config.themeSync == true,
+							width = 36,
+							height = 24,
+							padding = { h = 1 },
+							gap = 0,
+							on_change = "toggle_theme_sync",
+						}),
+					}),
+					ui.text("Repaint every device with the accent whenever the theme changes", {
+						width = innerWidth,
+						color = "bar.fg",
+						opacity = 0.65,
+						font_size = 11,
+						wrap = true,
+					}),
 				}),
 			})
 		)
@@ -404,6 +501,10 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 					label = "",
 					icon = "\u{f0450}",
 					variant = "ghost",
+					width = 28,
+					height = 28,
+					padding = { h = 5, v = 1 },
+					gap = 0,
 					tooltip = "Refresh devices",
 					on_press = "refresh",
 				}),
@@ -416,6 +517,7 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 				ui.text(
 					"OpenRGB found no devices. Check `openrgb --list-devices` after installing its udev rules.",
 					{
+						width = innerWidth,
 						color = "bar.fg",
 						opacity = 0.65,
 						wrap = true,
@@ -424,20 +526,32 @@ function M.render(state: any, _panelCtx: PanelCtx): ViewNode
 			)
 		else
 			for i, dev in ipairs(devices) do
-				table.insert(deviceNodes, renderDeviceRow(state, dev, i, swatches))
+				table.insert(deviceNodes, renderDeviceRow(state, dev, i, swatches, innerWidth))
 			end
 		end
 
-		table.insert(children, ui.col({ key = "omargb-devices", gap = 4 }, deviceNodes))
+		table.insert(
+			children,
+			ui.col({
+				key = "omargb-devices",
+				width = innerWidth,
+				align = "stretch",
+				gap = 4,
+			}, deviceNodes)
+		)
 	end
 
 	return ui.scroll({
 		key = "omargb-panel",
-		width = 400,
-		padding = 14,
+		width = innerWidth,
+		max_height = maxHeight,
 		on_key = "panel_key",
 	}, {
-		ui.col({ gap = 12 }, children),
+		ui.col({
+			width = innerWidth,
+			align = "stretch",
+			gap = 12,
+		}, children),
 	})
 end
 

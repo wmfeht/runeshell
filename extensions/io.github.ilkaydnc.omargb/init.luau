@@ -1,5 +1,5 @@
 --!strict
--- OmaRGB extension entry point: bar dot indicator, pure-Luau OpenRGB SDK client,
+-- RuneGB extension entry point: bar dot indicator, pure-Luau OpenRGB SDK client,
 -- live themeSync with 350ms debounce, smart blackout stealth mode, and 11 IPC commands.
 
 local model = require("model")
@@ -511,11 +511,11 @@ function M.render_bar(state: State, monitorCtx: MonitorCtx): ViewNode
 
 	local tip: string
 	if connected then
-		tip = "OmaRGB · " .. model.plural(#devices, "device")
+		tip = "RuneGB · " .. model.plural(#devices, "device")
 	elseif state.client.serverStarting then
-		tip = "OmaRGB · starting server"
+		tip = "RuneGB · starting server"
 	else
-		tip = "OmaRGB · not connected"
+		tip = "RuneGB · not connected"
 	end
 
 	local scale = if monitorCtx.font_scale > 0 then monitorCtx.font_scale else 1.0

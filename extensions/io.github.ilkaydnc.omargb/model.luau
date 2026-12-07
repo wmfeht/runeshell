@@ -1,6 +1,6 @@
 --!strict
 -- Pure color math, device type icons/labels, swatches, and range normalization
--- for the OmaRGB OpenRGB extension.
+-- for the RuneGB OpenRGB extension.
 
 export type RgbColor = {
 	r: number,

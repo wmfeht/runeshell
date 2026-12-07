@@ -875,7 +875,7 @@ fn load_extension(host: Arc<TestHostBridge>, folder: &str) -> (ExtensionManager,
 }
 
 // ============================================================================
-// WI-21: OmaRGB Pure-Luau OpenRGB Client & Panel Tests
+// WI-21: RuneGB (io.github.ilkaydnc.omargb) Pure-Luau OpenRGB Client & Panel Tests
 // ============================================================================
 
 #[test]
@@ -885,6 +885,7 @@ fn omargb_manifest_and_openrgb_v4_binary_handshake_and_parsing() {
     assert_eq!(id, "io.github.ilkaydnc.omargb");
 
     let manifest = mgr.extension_manifest(&id).expect("manifest");
+    assert_eq!(manifest.name, "RuneGB");
     assert!(manifest.has_kind(ExtensionKind::BarWidget));
     assert!(manifest.has_kind(ExtensionKind::Panel));
     assert!(manifest.has_capability(Capability::SocketTcp));
@@ -941,7 +942,7 @@ fn omargb_manifest_and_openrgb_v4_binary_handshake_and_parsing() {
             assert_eq!(fill.as_deref(), Some("#ff0000"));
             assert_eq!(*border_width, Some(1.5));
             assert_eq!(border_color.as_deref(), Some("#c0caf5d9"));
-            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 2 devices"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("RuneGB · 2 devices"));
         }
         other => panic!("expected ViewNode::Dot, got {other:?}"),
     }
@@ -952,7 +953,8 @@ fn omargb_manifest_and_openrgb_v4_binary_handshake_and_parsing() {
         .expect("panel node");
     let mut texts = Vec::new();
     collect_texts(&panel, &mut texts);
-    assert!(texts.iter().any(|t| t == "OmaRGB"));
+    assert!(texts.iter().any(|t| t == "RuneGB"));
+    assert!(!texts.iter().any(|t| t.contains("OmaRGB")));
     assert!(texts.iter().any(|t| t == "2 devices"));
     assert!(texts.iter().any(|t| t == "Apex Pro TKL"));
     assert!(texts.iter().any(|t| t == "Keyboard · Direct · 3 LEDs"));
@@ -992,7 +994,7 @@ fn omargb_v0_protocol_fallback_and_unsolicited_device_list_updated() {
     let dot = find_node_by_key(&bar, "omargb-bar-dot").expect("bar dot");
     match dot {
         ViewNode::Dot { props, .. } => {
-            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 2 devices"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("RuneGB · 2 devices"));
         }
         other => panic!("expected Dot, got {other:?}"),
     }
@@ -1282,7 +1284,7 @@ fn omargb_disconnected_autostart_and_all_11_ipc_commands() {
             assert_eq!(border_color.as_deref(), Some("#c0caf566"));
             assert_eq!(
                 props.events.tooltip.as_deref(),
-                Some("OmaRGB · not connected")
+                Some("RuneGB · not connected")
             );
         }
         other => panic!("expected Dot, got {other:?}"),
@@ -1904,7 +1906,7 @@ fn omargb_chunked_rx_zero_devices_and_corrupt_packet_resilience() {
     match find_node_by_key(&bar, "omargb-bar-dot") {
         Some(ViewNode::Dot { fill, props, .. }) => {
             assert_eq!(fill.as_deref(), Some("#ff0000"));
-            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 2 devices"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("RuneGB · 2 devices"));
         }
         other => panic!("expected lit Dot after fragmented TCP reassembly, got {other:?}"),
     }
@@ -1930,7 +1932,7 @@ fn omargb_chunked_rx_zero_devices_and_corrupt_packet_resilience() {
         }) => {
             assert_eq!(fill.as_deref(), Some("transparent"));
             assert_eq!(border_color.as_deref(), Some("#c0caf5d9"));
-            assert_eq!(props.events.tooltip.as_deref(), Some("OmaRGB · 0 devices"));
+            assert_eq!(props.events.tooltip.as_deref(), Some("RuneGB · 0 devices"));
         }
         other => panic!("expected transparent connected Dot, got {other:?}"),
     }
@@ -1978,7 +1980,7 @@ fn omargb_chunked_rx_zero_devices_and_corrupt_packet_resilience() {
             Some(ViewNode::Dot { props, .. }) => {
                 assert_eq!(
                     props.events.tooltip.as_deref(),
-                    Some("OmaRGB · not connected"),
+                    Some("RuneGB · not connected"),
                     "{label} must drop connection cleanly"
                 );
             }
@@ -2071,6 +2073,131 @@ fn omargb_dropdown_collision_key_action_and_set_all_cancels_preview() {
         host.take_sent_packets().is_empty(),
         "setAll must clear pending preview colors so flush_colors cannot overwrite it"
     );
+}
+
+#[test]
+fn runegb_panel_fits_card_width_and_aligns_sections_and_expanded_controls() {
+    let host = TestHostBridge::new();
+    let (mut mgr, id) = load_extension(host, "io.github.ilkaydnc.omargb");
+
+    // Expand device 1 so both collapsed and expanded geometry are checked.
+    mgr.on_action(&id, "toggle_expand", json!({ "index": 1 }))
+        .expect("expand device 1");
+
+    for card_width in [380.0_f32, 320.0_f32] {
+        let expected_inner = (card_width - 28.0).max(240.0);
+        let expected_controls = (expected_inner - 26.0).max(160.0);
+        let ctx = PanelCtx {
+            width: card_width,
+            max_height: 600.0,
+            ..PanelCtx::default()
+        };
+        let panel = mgr.render_panel(&id, &ctx).expect("panel node");
+
+        // 1. Root scroll must not add redundant outer padding and must fit inside panel_card_frame.
+        match &panel {
+            ViewNode::Scroll { props, .. } => {
+                assert_eq!(props.events.key.as_deref(), Some("omargb-panel"));
+                assert!(
+                    props.style.padding.is_none(),
+                    "panel_card_frame already supplies 14px card padding"
+                );
+                assert_eq!(props.style.width, Some(expected_inner));
+                assert_eq!(props.style.max_height, Some(572.0));
+            }
+            other => panic!("expected root ViewNode::Scroll, got {other:?}"),
+        }
+
+        // 2. Hero title is RuneGB and trailing master-stealth toggle has compact explicit width.
+        match find_node_by_key(&panel, "omargb-hero") {
+            Some(ViewNode::PanelHero {
+                title, trailing, ..
+            }) => {
+                assert_eq!(title, "RuneGB");
+                match trailing.as_deref() {
+                    Some(ViewNode::Toggle { props, .. }) => {
+                        assert_eq!(props.events.key.as_deref(), Some("master-stealth"));
+                        assert!(
+                            props.style.width.is_some_and(|w| w <= 40.0),
+                            "hero trailing toggle must have compact explicit width so it does not overflow"
+                        );
+                    }
+                    other => panic!("expected master-stealth Toggle trailing hero, got {other:?}"),
+                }
+            }
+            other => panic!("expected PanelHero, got {other:?}"),
+        }
+
+        // 3. Theme-sync row and device headers stay flush with inner_width (no inward drift).
+        match find_node_by_key(&panel, "theme-sync-row") {
+            Some(ViewNode::Col { props, .. }) => {
+                assert_eq!(props.style.width, Some(expected_inner));
+                assert!(props.style.padding.is_none());
+            }
+            other => panic!("expected theme-sync-row Col, got {other:?}"),
+        }
+        match find_node_by_key(&panel, "theme-sync-toggle") {
+            Some(ViewNode::Toggle { props, .. }) => {
+                assert!(
+                    props.style.width.is_some_and(|w| w <= 40.0),
+                    "theme-sync toggle switch must have compact explicit width"
+                );
+            }
+            other => panic!("expected theme-sync-toggle, got {other:?}"),
+        }
+
+        match find_node_by_key(&panel, "device-header:1") {
+            Some(ViewNode::Row { props, .. }) => {
+                assert_eq!(props.style.width, Some(expected_inner));
+                let pad = props.style.padding.expect("vertical padding");
+                assert_eq!(
+                    pad.left, 0.0,
+                    "device row must align flush with section headers"
+                );
+                assert_eq!(pad.right, 0.0, "device row must align flush on right edge");
+            }
+            other => panic!("expected device-header:1 Row, got {other:?}"),
+        }
+
+        // Refresh button and per-device power button share identical compact width for vertical alignment.
+        let refresh_w = match find_node_by_key(&panel, "refresh-devices") {
+            Some(ViewNode::Button { props, .. }) => props.style.width,
+            other => panic!("expected refresh-devices Button, got {other:?}"),
+        };
+        let power_w = match find_node_by_key(&panel, "device-power:1") {
+            Some(ViewNode::Button { props, .. }) => props.style.width,
+            other => panic!("expected device-power:1 Button, got {other:?}"),
+        };
+        assert_eq!(refresh_w, Some(28.0));
+        assert_eq!(power_w, refresh_w);
+
+        // 4. Expanded device controls fit strictly within inner_width - 26px indent.
+        for key in [
+            "device-mode:1",
+            "swatch:dev:1:row",
+            "slider-hue:1",
+            "slider-sat:1",
+            "slider-val:1",
+            "slider-brightness:1",
+            "slider-speed:1",
+            "save-device:1",
+        ] {
+            let node = find_node_by_key(&panel, key)
+                .unwrap_or_else(|| panic!("expected expanded node `{key}`"));
+            let w = match node {
+                ViewNode::Dropdown { props, .. }
+                | ViewNode::Row { props, .. }
+                | ViewNode::Slider { props, .. }
+                | ViewNode::Button { props, .. } => props.style.width,
+                other => panic!("unexpected node type for `{key}`: {other:?}"),
+            };
+            assert_eq!(
+                w,
+                Some(expected_controls),
+                "`{key}` must fit strictly inside expanded controls width"
+            );
+        }
+    }
 }
 
 #[test]
