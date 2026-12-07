@@ -2360,6 +2360,12 @@ pub fn modal_request_for_action(
     item_id: &str,
     command: Option<&str>,
 ) -> Option<(&'static str, String)> {
+    // Synthetic internal keys (`__recent__.file.*`, `__window__.*`, `__power__.*`) never map to
+    // picker modals, even if a recent file path or window title mentions a picker binary name.
+    if item_id.starts_with("__") {
+        return None;
+    }
+
     match item_id {
         "appearance.theme" => return Some(("omarchy.theme-picker", "{}".to_owned())),
         "appearance.background" => return Some(("omarchy.background-picker", "{}".to_owned())),
@@ -2367,7 +2373,10 @@ pub fn modal_request_for_action(
     }
 
     if let Some(cmd) = command {
-        if let Some((_, rest)) = cmd.split_once("omarchy.image-picker") {
+        let exe = command_executable_basename(cmd);
+        if exe != Some("xdg-open")
+            && let Some(rest) = image_picker_payload_after_token(cmd)
+        {
             let compact: String = rest
                 .chars()
                 .filter(|c| !c.is_whitespace() && *c != '\\')
@@ -2379,10 +2388,10 @@ pub fn modal_request_for_action(
                 return Some(("omarchy.background-picker", "{}".to_owned()));
             }
         }
-        if command_invokes_binary(cmd, "omarchy-theme-switcher") {
+        if exe == Some("omarchy-theme-switcher") {
             return Some(("omarchy.theme-picker", "{}".to_owned()));
         }
-        if command_invokes_binary(cmd, "omarchy-theme-bg-switcher") {
+        if exe == Some("omarchy-theme-bg-switcher") {
             return Some(("omarchy.background-picker", "{}".to_owned()));
         }
     }
@@ -2390,12 +2399,75 @@ pub fn modal_request_for_action(
     None
 }
 
-fn command_invokes_binary(cmd: &str, binary: &str) -> bool {
-    cmd.split_whitespace().any(|raw_tok| {
-        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | '&' | '|'));
-        let name = tok.rsplit('/').next().unwrap_or(tok);
-        name == binary
-    })
+/// Returns the remainder of `cmd` immediately following an exact whitespace-delimited
+/// `omarchy.image-picker` token (ignoring surrounding quotes), preventing prefix/suffix collisions
+/// such as `omarchy.image-picker-foo` or `custom-omarchy.image-picker`.
+fn image_picker_payload_after_token(cmd: &str) -> Option<&str> {
+    let mut rest = cmd;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        let token_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let raw_tok = &trimmed[..token_len];
+        let after = &trimmed[token_len..];
+        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"'));
+        if tok == "omarchy.image-picker" {
+            return Some(after);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Extracts the basename of the primary executable invoked by `cmd`, skipping leading shell
+/// environment assignments and launcher wrappers (`uwsm-app --`, `env`, `setsid`, `nohup`, `exec`)
+/// so file arguments passed to `xdg-open` or editors are never mistaken for the executable.
+fn command_executable_basename(cmd: &str) -> Option<&str> {
+    let mut iter = cmd.split_whitespace().peekable();
+    while let Some(raw_tok) = iter.next() {
+        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"'));
+        if tok.is_empty() {
+            continue;
+        }
+        if !tok.starts_with('=') && tok.contains('=') && !tok.contains('/') {
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        match base {
+            "env" => {
+                while let Some(next_raw) = iter.peek() {
+                    let next = next_raw.trim_matches(|c| matches!(c, '\'' | '"'));
+                    if next == "--" {
+                        iter.next();
+                        break;
+                    }
+                    if next.starts_with('-') || (next.contains('=') && !next.contains('/')) {
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "uwsm-app" | "setsid" | "nohup" | "exec" => {
+                while let Some(next_raw) = iter.peek() {
+                    let next = next_raw.trim_matches(|c| matches!(c, '\'' | '"'));
+                    if next == "--" {
+                        iter.next();
+                        break;
+                    }
+                    if next.starts_with('-') {
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return Some(base),
+        }
+    }
+    None
 }
 
 /// Maps `Alt+1`..`Alt+9` to slots `0..=8` and `Alt+0` to slot `9`.
@@ -4298,6 +4370,51 @@ mod tests {
             modal_request_for_action(
                 "custom.other-picker",
                 Some(r#"omarchy-shell shell summon omarchy.image-picker '{"source":"icons"}'"#),
+            ),
+            None
+        );
+
+        // Token-boundary collisions must not falsely match.
+        assert_eq!(
+            modal_request_for_action(
+                "custom.suffix-collision",
+                Some(
+                    r#"omarchy-shell shell summon omarchy.image-picker-foo '{"source":"themes"}'"#
+                ),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.prefix-collision",
+                Some(r#"custom-omarchy.image-picker '{"source":"themes"}'"#),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action("custom.binary-suffix", Some("omarchy-theme-switcher-foo")),
+            None
+        );
+
+        // Recent-file `xdg-open` and other synthetic/file-argument commands must never be intercepted.
+        assert_eq!(
+            modal_request_for_action(
+                &recent_file_launch_key(Path::new("/usr/share/omarchy/bin/omarchy-theme-switcher")),
+                Some("uwsm-app -- xdg-open '/usr/share/omarchy/bin/omarchy-theme-switcher'"),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.open-script",
+                Some("uwsm-app -- xdg-open '/usr/share/omarchy/bin/omarchy-theme-switcher'"),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.edit-bg-script",
+                Some("nvim /usr/share/omarchy/bin/omarchy-theme-bg-switcher"),
             ),
             None
         );
