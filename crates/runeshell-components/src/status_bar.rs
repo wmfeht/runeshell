@@ -17,7 +17,7 @@ use crate::quick_panel::QUICK_PANEL_ID;
 
 /// Stable surface & IPC id for the top status bar.
 pub const STATUS_BAR_ID: &str = "status-bar";
-/// Logical height of the top bar in Wayland points (matches `addreserved` in `hyprland-dev.conf`).
+/// Logical height of the top bar in Wayland points (reserved natively via `zwlr_layer_shell_v1`).
 pub const BAR_HEIGHT: f32 = 38.0;
 
 const MIN_WORKSPACE_SLOTS: i32 = 5;

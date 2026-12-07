@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-base_config="$repo_root/dev/hyprland/hyprland-dev.conf"
+base_config="$repo_root/dev/hyprland/hyprland-dev.lua"
 
 build_profile="debug"
 do_build=1
@@ -192,13 +192,6 @@ trap cleanup EXIT INT TERM
 printf '%s\n' "$dev_socket" > "$pointer_file"
 
 launch_cfg="$base_config"
-if [[ "$resolution" != "1440x900@60" ]]; then
-  launch_cfg="$dev_dir/hyprland-dev-override.conf"
-  cat > "$launch_cfg" <<EOF
-source = $base_config
-monitor = WL-1, $resolution, 0x0, 1
-EOF
-fi
 
 extra_flags=""
 if (( floating )); then
@@ -238,6 +231,7 @@ env \
   -u SWAYSOCK \
   -u I3SOCK \
   RUNESHELL_BIN="$runeshell_bin" \
+  RUNESHELL_DEV_RES="$resolution" \
   RUNESHELL_SOCKET="$dev_socket" \
   RUNESHELL_LAUNCHER_BIN="$launcher_bin" \
   RUNESHELL_LAUNCHER_SOCKET="${launcher_bin:+$launcher_socket}" \

@@ -49,8 +49,8 @@ description = "Check spelling across the repository"
 run = "typos"
 
 [tasks.hypr-verify]
-description = "Verify dev/hyprland/hyprland-dev.conf with Hyprland --verify-config"
-run = "Hyprland --verify-config --config dev/hyprland/hyprland-dev.conf"
+description = "Verify dev/hyprland/hyprland-dev.lua with Hyprland --verify-config"
+run = "Hyprland --verify-config --config dev/hyprland/hyprland-dev.lua"
 
 [tasks.fetch-hokum]
 description = "Download the latest dev build of Anomalyco's Hokum into .cache/hokum"

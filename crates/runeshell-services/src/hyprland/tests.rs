@@ -60,9 +60,9 @@ fn queries_mock_hyprland_command_socket() {
     let listener = UnixListener::bind(&sock).expect("bind mock hyprland socket");
 
     let server = thread::spawn(move || {
-        for _ in 0..5 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut cmd = [0u8; 128];
+            let mut cmd = [0u8; 256];
             let n = stream.read(&mut cmd).expect("read cmd");
             let text = std::str::from_utf8(&cmd[..n]).expect("utf8");
             let reply = match text {
@@ -74,7 +74,8 @@ fn queries_mock_hyprland_command_socket() {
                 "j/monitors" => {
                     r#"[{"id":0,"name":"WL-1","width":1440,"height":900,"scale":1.0,"activeWorkspace":{"id":1},"focused":true}]"#
                 }
-                "dispatch workspace 3" => "ok",
+                "dispatch hl.dsp.focus({ workspace = 3 })" => "ok",
+                r#"dispatch hl.dsp.exec_cmd("notify-send \"hi\"")"# => "ok",
                 other => panic!("unexpected mock query: {other}"),
             };
             stream.write_all(reply.as_bytes()).expect("write reply");
@@ -90,5 +91,8 @@ fn queries_mock_hyprland_command_socket() {
     assert_eq!(snap.monitors.len(), 1);
 
     client.dispatch_workspace(3).expect("dispatch workspace");
+    client
+        .dispatch_exec(r#"notify-send "hi""#)
+        .expect("dispatch exec");
     server.join().expect("server thread");
 }

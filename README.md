@@ -11,7 +11,7 @@ Prototype Rust desktop shell runtime built on [Rune](https://github.com/anomalyc
 | `crates/runeshell-services` | Reactive service hub: zero-fork Hyprland IPC (`.socket.sock` queries + `.socket2.sock` live event stream), `../startmenu-concept` launcher IPC (`RUNESHELL_LAUNCHER_SOCKET`), Anomalyco's Hokum (`hokum dnd --json --watch`, Sound, Bluetooth, notifications), local wall-clock ticker, and live Omarchy Quattro / bundled `strata-kit` theme resolution. |
 | `crates/runeshell-core` | Quickshell-style `ShellComponent` trait, declarative `SurfaceSpec` / `SurfacePlacement`, multi-overlay `ShellHost` on a single warm windowless Rune `App`, IPC target dispatch, and standalone preview window. |
 | `crates/runeshell-components` | Demonstrated Strata-styled components: `StatusBar` (top layer-shell bar with `START` launcher trigger, live Hyprland workspaces, active window, Hokum `Vol`/`BT`/`Notif`+`DND` group, theme chip, clock, and panel toggle) and `QuickPanel` (toggleable top-right control drawer). |
-| `dev/hyprland/hyprland-dev.conf` | Isolated nested Hyprland configuration (`WL-1` windowed output, `ALT` keybindings including `Alt+Space` for `omarchy-startmenu` and Hokum notification/Sound/Bluetooth binds, `exec-once` launching `runeshell daemon`, `omarchy-startmenu daemon`, and `hokum service`). |
+| `dev/hyprland/hyprland-dev.lua` | Isolated nested Hyprland Lua configuration (`WL-1` windowed output, `ALT` keybindings including `Alt+Space` for `omarchy-startmenu` and Hokum notification/Sound/Bluetooth binds, `hyprland.start` launching `runeshell daemon`, `omarchy-startmenu daemon`, and `hokum service`). |
 | `dev/hokum/config.kdl` & `dev/hokum/themes/runeshell.kdl` | Isolated Hokum config and custom `RuneShell` KDL theme matching `StatusBar`, `QuickPanel`, and `startmenu-concept` (auto-synced live by `runeshell` whenever the shell theme changes). |
 | `scripts/fetch-hokum.sh` | Downloads and SHA-256 verifies the `dev` channel build of Anomalyco's Hokum into `.cache/hokum/hokum`. |
 | `scripts/hyprland-dev.sh` | Builds and launches `runeshell` inside a windowed, isolated development instance of Hyprland without touching the host compositor session. |
@@ -68,7 +68,7 @@ mise run hypr-ipc -- call shell workspace 2
 mise run dev         # Floating preview window (no nested compositor needed)
 mise run check       # fmt, compile, clippy, isolated headless tests, typos, hypr-verify
 mise run test        # Isolated headless test suite
-mise run hypr-verify # Validate dev/hyprland/hyprland-dev.conf with Hyprland --verify-config
+mise run hypr-verify # Validate dev/hyprland/hyprland-dev.lua with Hyprland --verify-config
 ```
 
 ## Notes on Upstream Rune Layer-Shell Capabilities (`rev 657ec3e`)

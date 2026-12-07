@@ -244,21 +244,25 @@ impl HyprlandClient {
         }
     }
 
-    /// Dispatches `workspace <id>` to Hyprland.
+    /// Dispatches `hl.dsp.focus({ workspace = <id> })` to Hyprland.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if Hyprland cannot be reached or rejects the dispatch.
     pub fn dispatch_workspace(&self, workspace_id: i32) -> Result<(), ServiceError> {
-        let reply = self.query(&format!("dispatch workspace {workspace_id}"))?;
+        let reply = self.query(&format!(
+            "dispatch hl.dsp.focus({{ workspace = {workspace_id} }})"
+        ))?;
         check_ok_reply(&reply)
     }
 
-    /// Dispatches `exec <command>` to Hyprland so spawned apps inherit the nested compositor env.
+    /// Dispatches `hl.dsp.exec_cmd(<command>)` to Hyprland so spawned apps inherit the nested
+    /// compositor env.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if Hyprland cannot be reached or rejects the dispatch.
     pub fn dispatch_exec(&self, command: &str) -> Result<(), ServiceError> {
-        let reply = self.query(&format!("dispatch exec {command}"))?;
+        let quoted = lua_quote_string(command);
+        let reply = self.query(&format!("dispatch hl.dsp.exec_cmd({quoted})"))?;
         check_ok_reply(&reply)
     }
 
@@ -337,6 +341,29 @@ fn check_ok_reply(reply: &str) -> Result<(), ServiceError> {
     } else {
         Err(ServiceError::HyprlandReply(trimmed.to_owned()))
     }
+}
+
+fn lua_quote_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                for byte in c.to_string().as_bytes() {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\{byte:03}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Returns `true` when a raw Hyprland `.socket2.sock` event line affects shell UI state.
