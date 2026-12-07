@@ -805,8 +805,14 @@ fn percent_decode_path(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
+fn has_file_uri_prefix(raw: &str) -> bool {
+    raw.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
 fn parse_icon_file_uri(raw: &str) -> Option<PathBuf> {
-    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("file://") {
+    if !has_file_uri_prefix(raw) {
         return None;
     }
     let rest = &raw[7..];
@@ -971,7 +977,7 @@ pub fn resolve_xdg_icon_with_themes(
         return None;
     }
 
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if has_file_uri_prefix(trimmed) {
         let uri_path = parse_icon_file_uri(trimmed)?;
         return resolve_direct_icon_path(&uri_path);
     }
@@ -2664,6 +2670,21 @@ mod tests {
             ),
             None
         );
+
+        // Multi-byte UTF-8 icon names (where byte index 7 is mid-codepoint) must never panic
+        // and resolve normally when present on disk.
+        let utf8_icon = icons_root.join("hicolor/48x48/apps/日本語アイコン.png");
+        fs::write(&utf8_icon, b"png").expect("write utf8 icon");
+        assert_eq!(
+            resolve_xdg_icon_with_themes(
+                "日本語アイコン",
+                None,
+                std::slice::from_ref(&icons_root),
+                &[]
+            ),
+            Some(utf8_icon)
+        );
+        assert_eq!(parse_icon_file_uri("日本語アイコン"), None);
     }
 
     #[test]
