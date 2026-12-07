@@ -51,6 +51,8 @@ export type ThemePickerState = {
 	drag_start_index: number?,
 	last_hero_w: number,
 	diffuse_backdrop: boolean,
+	allow_direct_fallback: { [string]: boolean },
+	fallback_timer_id: string?,
 }
 
 export type CardTransform = {
@@ -224,7 +226,8 @@ function Card.render(
 	hero_w: number,
 	hero_h: number,
 	transform: CardTransform,
-	modal_ctx: any
+	modal_ctx: any,
+	allow_fallback: boolean?
 ): any
 	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
@@ -246,7 +249,11 @@ function Card.render(
 	if type(entry.thumbnail_path) == "string" and entry.thumbnail_path ~= "" then
 		img_source = entry.thumbnail_path
 	elseif type(entry.preview_path) == "string" and entry.preview_path ~= "" then
-		if entry.preview_file_size == nil or entry.preview_file_size <= LARGE_IMAGE_BYTES then
+		if
+			allow_fallback == true
+			or entry.preview_file_size == nil
+			or entry.preview_file_size <= LARGE_IMAGE_BYTES
+		then
 			img_source = entry.preview_path
 		end
 	end
@@ -263,7 +270,7 @@ function Card.render(
 				fit = "cover",
 				decode_width = decode_w,
 				decode_height = decode_h,
-				placeholder_bg = palette_color(entry.palette, "background", "surface"),
+				placeholder_bg = palette_color(entry.palette, "background", "surface.opaque"),
 			})
 		)
 	else

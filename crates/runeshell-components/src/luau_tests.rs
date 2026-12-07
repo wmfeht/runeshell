@@ -6319,6 +6319,59 @@ fn scaled_image_pool_caps_physical_decode_to_960px_at_hidpi() {
         "physical decode must be capped to <= {MAX_SCALED_DECODE_PX}px even at 2x scale, got {w}x{h}"
     );
     assert_eq!([w, h], [960, 540]);
+
+    // Fractional HiDPI scales must never round up to 961px via divide/multiply drift!
+    for (idx, scale) in [1.5625_f32, 1.6_f32, 3.125_f32].into_iter().enumerate() {
+        let p = tmp.path().join(format!("wallpaper-frac-{idx}.png"));
+        fs::write(
+            &p,
+            encode_synthetic_png(1920, 1080, [0x20 + idx as u8, 0x55, 0x88, 0xff]),
+        )
+        .expect("write fractional-scale png");
+        while wake_rx.try_recv().is_ok() {}
+        assert!(matches!(
+            pool.request(&cache, &p, 768.0, scale),
+            ScaledImageStatus::Pending
+        ));
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fractional-scale decode must wake image cache");
+        let frac_img = match pool.request(&cache, &p, 768.0, scale) {
+            ScaledImageStatus::Ready(img) => img,
+            ScaledImageStatus::Pending => panic!("expected Ready for scale {scale}"),
+            ScaledImageStatus::Failed => panic!("unexpected Failed for scale {scale}"),
+        };
+        let [fw, fh] = frac_img.wait().expect("decoded fractional dimensions");
+        assert!(
+            fw <= MAX_SCALED_DECODE_PX && fh <= MAX_SCALED_DECODE_PX,
+            "scale {scale} must clamp physical decode <= {MAX_SCALED_DECODE_PX}px, got {fw}x{fh}"
+        );
+        assert_eq!([fw, fh], [960, 540]);
+    }
+
+    // Generation guard: queued / in-flight jobs submitted before `clear()` must NOT re-insert
+    // into `entries` after `clear()`.
+    let race_pool = Arc::new(ScaledImagePool::with_capacity(16));
+    let mut batch_paths = Vec::with_capacity(12);
+    for idx in 0..12u8 {
+        let p = tmp.path().join(format!("gen-race-{idx:02}.png"));
+        fs::write(
+            &p,
+            encode_synthetic_png(320, 180, [idx.wrapping_mul(19), 0x44, 0x77, 0xff]),
+        )
+        .expect("write gen-race png");
+        batch_paths.push(p);
+    }
+    for p in &batch_paths {
+        let _ = race_pool.request(&cache, p, 320.0, 1.0);
+    }
+    race_pool.clear();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        race_pool.is_empty(),
+        "pre-clear queued/in-flight jobs must not repopulate pool after clear(), len={}",
+        race_pool.len()
+    );
 }
 
 #[test]
@@ -6403,7 +6456,7 @@ return M
     });
     let shared_pool = scaled_image_pool_for_cache(&shared_cache);
 
-    let modal = LuauModalSurface::new(
+    let mut modal = LuauModalSurface::new(
         Arc::clone(&extensions),
         Arc::clone(&sink),
         Arc::clone(&active_modal),
@@ -6435,7 +6488,23 @@ return M
         "shared bar/panel pool must remain untouched by modal wallpaper decodes"
     );
 
-    // Closing the modal (`active_modal = None`) and composing clears the dedicated pool immediately!
+    // `ShellComponent::on_hide()` clears the dedicated pool immediately even without a follow-up
+    // `compose_modal_el()` / `view()` render on a hidden Wayland layer-shell surface!
+    modal.on_hide();
+    assert_eq!(
+        modal_pool.len(),
+        0,
+        "LuauModalSurface::on_hide() must immediately empty its dedicated ScaledImagePool"
+    );
+
+    // Re-populate while open, then verify closing (`active_modal = None`) + `compose_modal_el`
+    // also clears the pool.
+    let _ = modal.compose_modal_el(&ctx);
+    let deadline_reopen = Instant::now() + Duration::from_secs(5);
+    while modal_pool.is_empty() && Instant::now() < deadline_reopen {
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert_eq!(modal_pool.len(), 1);
     *active_modal.lock().expect("lock active_modal") = None;
     let _ = modal.compose_modal_el(&ctx);
     assert_eq!(
@@ -6464,5 +6533,50 @@ return M
         modal_pool.len(),
         0,
         "dropping LuauModalSurface must clear its dedicated ScaledImagePool"
+    );
+}
+
+#[test]
+fn surface_opaque_and_bg_opaque_stay_fully_opaque_under_surface_transparency() {
+    use std::path::Path;
+
+    use runeshell_services::{LauncherSettings, ShellTheme, ThemeSource, TransparencySettings};
+
+    use crate::luau_renderer::resolve_color;
+
+    let translucent_settings = LauncherSettings {
+        transparency: TransparencySettings {
+            enabled: true,
+            background_transparency: 35,
+            raised_surface_transparency: 25,
+            frosted_glass: true,
+            unfocused_multiplier: 1.25,
+        },
+        ..LauncherSettings::default()
+    };
+    let look = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+        &translucent_settings,
+    )
+    .look;
+    assert!(
+        look.transparency.enabled,
+        "test look must have transparency enabled"
+    );
+
+    let surface_opaque = resolve_color("surface.opaque", &look).expect("resolve surface.opaque");
+    let bg_opaque = resolve_color("bg.opaque", &look).expect("resolve bg.opaque");
+    assert!(
+        (surface_opaque.a - 1.0).abs() < f32::EPSILON,
+        "surface.opaque must resolve with alpha == 1.0 even when transparency is enabled, got {}",
+        surface_opaque.a
+    );
+    assert!(
+        (bg_opaque.a - 1.0).abs() < f32::EPSILON,
+        "bg.opaque must resolve with alpha == 1.0 even when transparency is enabled, got {}",
+        bg_opaque.a
     );
 }

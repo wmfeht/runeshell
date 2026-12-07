@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use runeshell_luau::{
     Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, ImageFit,
     ManifestSource, ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, NodeProps,
-    ServiceDomain, SpringSpec, SurfaceEffectsRole, UiCommand, ViewNode,
+    ServiceDomain, SpringSpec, SurfaceEffectsRole, TimerSpec, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -138,6 +138,9 @@ struct PickerMockState {
     backgrounds: Vec<Value>,
     ui_commands: Vec<(String, UiCommand)>,
     service_calls: Vec<(String, ServiceDomain, String, Value)>,
+    scheduled_timers: Vec<(String, String, TimerSpec)>,
+    cancelled_timers: Vec<(String, String)>,
+    next_timer_id: u64,
 }
 
 struct PickerMockHost {
@@ -152,6 +155,9 @@ impl PickerMockHost {
                 backgrounds,
                 ui_commands: Vec::new(),
                 service_calls: Vec::new(),
+                scheduled_timers: Vec::new(),
+                cancelled_timers: Vec::new(),
+                next_timer_id: 1,
             }),
         })
     }
@@ -172,10 +178,28 @@ impl PickerMockHost {
             .clone()
     }
 
+    fn scheduled_timers(&self) -> Vec<(String, String, TimerSpec)> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .scheduled_timers
+            .clone()
+    }
+
+    fn cancelled_timers(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .cancelled_timers
+            .clone()
+    }
+
     fn clear_records(&self) {
         let mut s = self.state.lock().expect("lock mock state");
         s.ui_commands.clear();
         s.service_calls.clear();
+        s.scheduled_timers.clear();
+        s.cancelled_timers.clear();
     }
 
     fn set_backgrounds(&self, backgrounds: Vec<Value>) {
@@ -223,6 +247,22 @@ impl HostBridge for PickerMockHost {
             (ServiceDomain::Theme, _) => Ok(json!({ "ok": true })),
             _ => Ok(json!(true)),
         }
+    }
+
+    fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let mut s = self.state.lock().expect("lock mock state");
+        let id = format!("timer-{}", s.next_timer_id);
+        s.next_timer_id += 1;
+        s.scheduled_timers
+            .push((ext_id.to_owned(), id.clone(), spec));
+        Ok(id)
+    }
+
+    fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        let mut s = self.state.lock().expect("lock mock state");
+        s.cancelled_timers
+            .push((ext_id.to_owned(), timer_id.to_owned()));
+        Ok(true)
     }
 }
 
@@ -1842,4 +1882,157 @@ fn pickers_diffuse_backdrop_defaults_on_and_toggles_via_on_config_changed() {
         let tree_reenabled = mgr.render_modal(ext_id, &ctx).expect("render re-enabled");
         assert!(find_by_key(&tree_reenabled, backdrop_key).is_some());
     }
+}
+
+#[test]
+fn pickers_thumb_fallback_timer_coalesces_and_falls_back_non_video_entries_only() {
+    let bgs = vec![
+        make_bg(
+            "/wp/large-a.exotic",
+            "large-a.exotic",
+            "gruvbox",
+            true,
+            false,
+            None,
+        ),
+        make_bg(
+            "/wp/video-b.mp4",
+            "video-b.mp4",
+            "gruvbox",
+            false,
+            true,
+            None,
+        ),
+        make_bg(
+            "/wp/large-c.exotic",
+            "large-c.exotic",
+            "gruvbox",
+            false,
+            false,
+            None,
+        ),
+    ];
+    let themes = vec![
+        json!({
+            "slug": "huge-theme",
+            "name": "Huge Theme",
+            "dir": "/themes/huge-theme",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/themes/huge-theme/preview.exotic",
+            "preview_file_size": 4_500_000,
+            "thumbnail_path": null,
+            "background_count": 1,
+            "palette": sample_palette("#1a1b26", "#7aa2f7"),
+        }),
+        make_theme(
+            "cached-theme",
+            "Cached Theme",
+            false,
+            false,
+            Some("/themes/cached/preview.png"),
+            Some("/cache/cached.jpg"),
+        ),
+    ];
+
+    let host = PickerMockHost::new(themes, bgs);
+    let mut mgr = load_both_pickers(host.clone());
+    let ctx = default_modal_ctx();
+
+    // --- Background Picker ---
+    host.clear_records();
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx)
+        .expect("open background picker");
+    assert_eq!(
+        host.scheduled_timers(),
+        vec![(
+            "omarchy.background-picker".to_owned(),
+            "timer-1".to_owned(),
+            TimerSpec::AfterMs {
+                delay_ms: 600,
+                topic: "thumb_fallback".to_owned(),
+            },
+        )],
+        "on_open with large uncached non-video wallpapers must schedule a single 600ms thumb_fallback timer"
+    );
+
+    // Stepping while the timer is still pending must coalesce (no duplicate timer scheduled).
+    assert!(mgr.on_modal_key("omarchy.background-picker", key_ev("ArrowRight")));
+    assert_eq!(
+        host.scheduled_timers().len(),
+        1,
+        "subsequent prefetch_window calls must coalesce onto the single pending fallback timer"
+    );
+
+    // Before thumb_fallback fires, both large non-video and video entries stay on opaque placeholder.
+    let bg_before = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render bg before fallback");
+    let bg_card = find_by_key(&bg_before, "bg-card:/wp/large-a.exotic").expect("bg card");
+    assert_eq!(
+        node_props(bg_card).style.bg.as_deref(),
+        Some("surface.opaque"),
+        "background picker cards must use surface.opaque so transparency never causes bleed-through"
+    );
+    assert!(find_by_key(&bg_before, "bg-placeholder:/wp/large-a.exotic").is_some());
+    assert!(find_by_key(&bg_before, "bg-img:/wp/large-a.exotic").is_none());
+    assert!(find_by_key(&bg_before, "bg-placeholder:/wp/video-b.mp4").is_some());
+    assert!(find_by_key(&bg_before, "bg-img:/wp/video-b.mp4").is_none());
+
+    // When thumb_fallback fires (e.g. vipsthumbnail missing or skipped format), non-video entries
+    // fall back to direct rendering via ScaledImagePool, while video entries remain on placeholder!
+    mgr.on_event("thumb_fallback", json!({}));
+    let bg_after = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render bg after fallback");
+    assert!(find_by_key(&bg_after, "bg-placeholder:/wp/large-a.exotic").is_none());
+    assert!(matches!(
+        find_by_key(&bg_after, "bg-img:/wp/large-a.exotic"),
+        Some(ViewNode::Image { source, .. }) if source == "/wp/large-a.exotic"
+    ));
+    assert!(matches!(
+        find_by_key(&bg_after, "bg-img:/wp/large-c.exotic"),
+        Some(ViewNode::Image { source, .. }) if source == "/wp/large-c.exotic"
+    ));
+    assert!(
+        find_by_key(&bg_after, "bg-placeholder:/wp/video-b.mp4").is_some(),
+        "uncached video entries must remain on placeholder even after thumb_fallback"
+    );
+    assert!(find_by_key(&bg_after, "bg-img:/wp/video-b.mp4").is_none());
+
+    // Re-opening resets allow_direct_fallback and starts clean on placeholder again; closing cancels timer.
+    host.clear_records();
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx)
+        .expect("reopen bg picker");
+    let bg_reopened = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render reopened bg picker");
+    assert!(find_by_key(&bg_reopened, "bg-placeholder:/wp/large-a.exotic").is_some());
+    assert!(find_by_key(&bg_reopened, "bg-img:/wp/large-a.exotic").is_none());
+    mgr.on_modal_close("omarchy.background-picker", "escape");
+    assert_eq!(host.cancelled_timers().len(), 1);
+
+    // --- Theme Picker ---
+    host.clear_records();
+    mgr.on_modal_open("omarchy.theme-picker", json!({}), &ctx)
+        .expect("open theme picker");
+    assert_eq!(host.scheduled_timers().len(), 1);
+    let th_before = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme before fallback");
+    assert!(find_by_key(&th_before, "theme-poster:huge-theme").is_some());
+    assert!(find_by_key(&th_before, "theme-img:huge-theme").is_none());
+
+    mgr.on_event("thumb_fallback", json!({}));
+    let th_after = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme after fallback");
+    assert!(find_by_key(&th_after, "theme-poster:huge-theme").is_none());
+    assert!(matches!(
+        find_by_key(&th_after, "theme-img:huge-theme"),
+        Some(ViewNode::Image { source, .. }) if source == "/themes/huge-theme/preview.exotic"
+    ));
 }

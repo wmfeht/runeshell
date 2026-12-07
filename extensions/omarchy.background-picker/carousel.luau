@@ -222,7 +222,11 @@ function Carousel.render(state: BackgroundPickerState, modal_ctx: any): any
 		local entry = state.backgrounds[idx]
 		local delta = idx - selected
 		local transform = card_transform(delta, hero_w, stage_w)
-		table.insert(stage_children, Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx))
+		local allow_fallback = state.allow_direct_fallback[entry.path] == true
+		table.insert(
+			stage_children,
+			Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx, allow_fallback)
+		)
 	end
 
 	local stage_el = ui.stack({

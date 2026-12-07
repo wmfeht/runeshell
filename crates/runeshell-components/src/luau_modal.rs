@@ -362,6 +362,8 @@ impl LuauModalSurface {
         if active.spec.dismiss_on_outside_click {
             let active_slot = Arc::clone(&self.active_modal);
             let extensions = Arc::clone(&self.extensions);
+            let scaled_image_pool = Arc::clone(&self.scaled_image_pool);
+            let scrollbar_pool_id = self.scrollbar_pool_id;
             let expected_id = active.ext_id.clone();
             scrim = scrim.on_background_press(move |host: &mut SurfaceHost| {
                 let closed_id = {
@@ -375,6 +377,8 @@ impl LuauModalSurface {
                     }
                 };
                 if let Some(ext_id) = closed_id {
+                    scaled_image_pool.clear();
+                    sync_scrollbar_pool_owner(scrollbar_pool_id, None);
                     {
                         let mut mgr = extensions
                             .lock()
@@ -448,6 +452,8 @@ impl LuauModalSurface {
                 }
             };
             if let Some(ext_id) = closed_id {
+                self.clear_image_pool();
+                sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
                 {
                     let mut mgr = self
                         .extensions
@@ -483,6 +489,11 @@ impl ShellComponent for LuauModalSurface {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
         self.compose_modal_el(ctx)
+    }
+
+    fn on_hide(&mut self) {
+        self.clear_image_pool();
+        sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
     }
 
     fn on_key(

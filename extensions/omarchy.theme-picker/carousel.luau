@@ -250,7 +250,12 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): any
 			local entry = state.filtered[idx]
 			local delta = idx - selected
 			local transform = card_transform(delta, hero_w, stage_w)
-			table.insert(stage_children, Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx))
+			local allow_fallback = entry.preview_path ~= nil
+				and state.allow_direct_fallback[entry.preview_path] == true
+			table.insert(
+				stage_children,
+				Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx, allow_fallback)
+			)
 		end
 	else
 		local empty_msg = if state.filter ~= "" then "No matching themes" else "No themes found"

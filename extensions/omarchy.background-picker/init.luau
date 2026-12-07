@@ -11,8 +11,48 @@ type BackgroundPickerState = Card.BackgroundPickerState
 local MODAL_ID = "omarchy.background-picker"
 local PREFETCH_RADIUS = 4
 local PREFETCH_MAX_PX = 960
+local LARGE_IMAGE_BYTES = 1048576
+local THUMB_FALLBACK_TOPIC = "thumb_fallback"
+local THUMB_FALLBACK_DELAY_MS = 600
 
 local M = {}
+
+local function cancel_fallback_timer(state: BackgroundPickerState)
+	if state.fallback_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.fallback_timer_id)
+		state.fallback_timer_id = nil
+	end
+end
+
+local function schedule_fallback_timer(state: BackgroundPickerState)
+	if state.fallback_timer_id ~= nil then
+		return
+	end
+	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
+	if ok and type(tid) == "string" and tid ~= "" then
+		state.fallback_timer_id = tid
+	end
+end
+
+local function mark_visible_direct_fallback(state: BackgroundPickerState)
+	local total = #state.backgrounds
+	if total == 0 or state.selected < 1 or state.selected > total then
+		return
+	end
+	local first_idx = math.max(1, state.selected - PREFETCH_RADIUS)
+	local last_idx = math.min(total, state.selected + PREFETCH_RADIUS)
+	for idx = first_idx, last_idx do
+		local entry = state.backgrounds[idx]
+		if
+			entry.is_video ~= true
+			and (entry.thumbnail_path == nil or entry.thumbnail_path == "")
+			and entry.file_size ~= nil
+			and entry.file_size > LARGE_IMAGE_BYTES
+		then
+			state.allow_direct_fallback[entry.path] = true
+		end
+	end
+end
 
 local function resolve_diffuse_backdrop(cfg: any): boolean
 	if type(cfg) == "table" and type(cfg.diffuse_backdrop) == "boolean" then
@@ -92,14 +132,25 @@ local function prefetch_window(state: BackgroundPickerState)
 
 	local paths: { string } = {}
 	local seen: { [string]: boolean } = {}
+	local needs_fallback = false
 	local function push_idx(idx: number)
 		if idx < 1 or idx > total then
 			return
 		end
-		local path = state.backgrounds[idx].path
+		local entry = state.backgrounds[idx]
+		local path = entry.path
 		if path ~= "" and not seen[path] then
 			seen[path] = true
 			table.insert(paths, path)
+			if
+				entry.is_video ~= true
+				and (entry.thumbnail_path == nil or entry.thumbnail_path == "")
+				and entry.file_size ~= nil
+				and entry.file_size > LARGE_IMAGE_BYTES
+				and state.allow_direct_fallback[path] ~= true
+			then
+				needs_fallback = true
+			end
 		end
 	end
 
@@ -112,6 +163,9 @@ local function prefetch_window(state: BackgroundPickerState)
 
 	if #paths > 0 then
 		pcall(shell.theme.prefetch_thumbnails, paths, PREFETCH_MAX_PX)
+	end
+	if needs_fallback then
+		schedule_fallback_timer(state)
 	end
 end
 
@@ -144,6 +198,7 @@ function M.init(ctx: any): BackgroundPickerState
 	shell.on("theme.changed")
 	shell.on("theme.catalog_changed")
 	shell.on("theme.thumbnail_ready")
+	shell.on(THUMB_FALLBACK_TOPIC)
 
 	local opts: { [string]: any } = {}
 	local backgrounds = fetch_backgrounds(opts)
@@ -154,6 +209,8 @@ function M.init(ctx: any): BackgroundPickerState
 		drag_start_index = nil,
 		last_hero_w = 640,
 		diffuse_backdrop = resolve_diffuse_backdrop(if type(ctx) == "table" then ctx.config else nil),
+		allow_direct_fallback = {},
+		fallback_timer_id = nil,
 	}
 end
 
@@ -171,6 +228,8 @@ function M.on_open(state: BackgroundPickerState, args: any, _modal_ctx: any): an
 			opts.all_themes = true
 		end
 	end
+	cancel_fallback_timer(state)
+	state.allow_direct_fallback = {}
 	state.query_opts = opts
 	state.backgrounds = fetch_backgrounds(opts)
 	state.selected = find_active_index(state.backgrounds)
@@ -181,7 +240,13 @@ function M.on_open(state: BackgroundPickerState, args: any, _modal_ctx: any): an
 end
 
 function M.on_close(state: BackgroundPickerState, _reason: string)
+	cancel_fallback_timer(state)
+	state.allow_direct_fallback = {}
 	state.drag_start_index = nil
+end
+
+function M.destroy(state: BackgroundPickerState)
+	cancel_fallback_timer(state)
 end
 
 function M.render_modal(state: BackgroundPickerState, modal_ctx: any): any
@@ -332,6 +397,9 @@ function M.on_event(state: BackgroundPickerState, topic: string, payload: any)
 			local kept = find_index_by_path(state.backgrounds, if cur then cur.path else nil)
 			state.selected = if kept ~= nil then kept else find_active_index(state.backgrounds)
 		end
+	elseif topic == THUMB_FALLBACK_TOPIC then
+		state.fallback_timer_id = nil
+		mark_visible_direct_fallback(state)
 	end
 end
 

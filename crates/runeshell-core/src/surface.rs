@@ -875,6 +875,11 @@ pub trait ShellComponent: Send + 'static {
         false
     }
 
+    /// Optional lifecycle hook invoked when the host hides this surface so components can release
+    /// transient resources (such as modal wallpaper decode pools) immediately even if Rune skips
+    /// `view()` while hidden.
+    fn on_hide(&mut self) {}
+
     /// Optional keyboard handler for focusable overlays (`KeyPolicy::OnDemand` / `Exclusive`).
     fn on_key(
         &mut self,

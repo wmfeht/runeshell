@@ -12,8 +12,50 @@ type ThemePickerState = Card.ThemePickerState
 local MODAL_ID = "omarchy.theme-picker"
 local PREFETCH_RADIUS = 4
 local PREFETCH_MAX_PX = 960
+local LARGE_IMAGE_BYTES = 1048576
+local THUMB_FALLBACK_TOPIC = "thumb_fallback"
+local THUMB_FALLBACK_DELAY_MS = 600
 
 local M = {}
+
+local function cancel_fallback_timer(state: ThemePickerState)
+	if state.fallback_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.fallback_timer_id)
+		state.fallback_timer_id = nil
+	end
+end
+
+local function schedule_fallback_timer(state: ThemePickerState)
+	if state.fallback_timer_id ~= nil then
+		return
+	end
+	local ok, tid = pcall(shell.timer.after_ms, THUMB_FALLBACK_DELAY_MS, THUMB_FALLBACK_TOPIC)
+	if ok and type(tid) == "string" and tid ~= "" then
+		state.fallback_timer_id = tid
+	end
+end
+
+local function mark_visible_direct_fallback(state: ThemePickerState)
+	local total = #state.filtered
+	if total == 0 or state.selected < 1 or state.selected > total then
+		return
+	end
+	local first_idx = math.max(1, state.selected - PREFETCH_RADIUS)
+	local last_idx = math.min(total, state.selected + PREFETCH_RADIUS)
+	for idx = first_idx, last_idx do
+		local entry = state.filtered[idx]
+		local path = entry.preview_path
+		if
+			type(path) == "string"
+			and path ~= ""
+			and (entry.thumbnail_path == nil or entry.thumbnail_path == "")
+			and entry.preview_file_size ~= nil
+			and entry.preview_file_size > LARGE_IMAGE_BYTES
+		then
+			state.allow_direct_fallback[path] = true
+		end
+	end
+end
 
 local function resolve_diffuse_backdrop(cfg: any): boolean
 	if type(cfg) == "table" and type(cfg.diffuse_backdrop) == "boolean" then
@@ -134,6 +176,7 @@ local function prefetch_window(state: ThemePickerState)
 
 	local paths: { string } = {}
 	local seen: { [string]: boolean } = {}
+	local needs_fallback = false
 	local function push_idx(idx: number)
 		if idx < 1 or idx > total then
 			return
@@ -143,6 +186,14 @@ local function prefetch_window(state: ThemePickerState)
 		if type(path) == "string" and path ~= "" and not seen[path] then
 			seen[path] = true
 			table.insert(paths, path)
+			if
+				(entry.thumbnail_path == nil or entry.thumbnail_path == "")
+				and entry.preview_file_size ~= nil
+				and entry.preview_file_size > LARGE_IMAGE_BYTES
+				and state.allow_direct_fallback[path] ~= true
+			then
+				needs_fallback = true
+			end
 		end
 	end
 
@@ -155,6 +206,9 @@ local function prefetch_window(state: ThemePickerState)
 
 	if #paths > 0 then
 		pcall(shell.theme.prefetch_thumbnails, paths, PREFETCH_MAX_PX)
+	end
+	if needs_fallback then
+		schedule_fallback_timer(state)
 	end
 end
 
@@ -257,6 +311,7 @@ function M.init(ctx: any): ThemePickerState
 	shell.on("theme.changed")
 	shell.on("theme.catalog_changed")
 	shell.on("theme.thumbnail_ready")
+	shell.on(THUMB_FALLBACK_TOPIC)
 
 	local themes = fetch_themes()
 	local state: ThemePickerState = {
@@ -271,6 +326,8 @@ function M.init(ctx: any): ThemePickerState
 		drag_start_index = nil,
 		last_hero_w = 520,
 		diffuse_backdrop = resolve_diffuse_backdrop(if type(ctx) == "table" then ctx.config else nil),
+		allow_direct_fallback = {},
+		fallback_timer_id = nil,
 	}
 	rebuild_filtered(state, nil, true)
 	return state
@@ -281,6 +338,8 @@ function M.on_config_changed(state: ThemePickerState, new_config: any)
 end
 
 function M.on_open(state: ThemePickerState, args: any, _modal_ctx: any): any
+	cancel_fallback_timer(state)
+	state.allow_direct_fallback = {}
 	state.themes = fetch_themes()
 	state.filter = if type(args) == "table" and type(args.filter) == "string" then args.filter else ""
 	state.confirm_delete = nil
@@ -295,10 +354,16 @@ function M.on_open(state: ThemePickerState, args: any, _modal_ctx: any): any
 end
 
 function M.on_close(state: ThemePickerState, _reason: string)
+	cancel_fallback_timer(state)
+	state.allow_direct_fallback = {}
 	revert_preview(state)
 	state.confirm_delete = nil
 	state.confirm_choice = "cancel"
 	state.drag_start_index = nil
+end
+
+function M.destroy(state: ThemePickerState)
+	cancel_fallback_timer(state)
 end
 
 function M.render_modal(state: ThemePickerState, modal_ctx: any): any
@@ -534,6 +599,9 @@ function M.on_event(state: ThemePickerState, topic: string, payload: any)
 			state.themes = fetch_themes()
 			rebuild_filtered(state, if cur then cur.slug else nil, cur == nil)
 		end
+	elseif topic == THUMB_FALLBACK_TOPIC then
+		state.fallback_timer_id = nil
+		mark_visible_direct_fallback(state)
 	end
 end
 

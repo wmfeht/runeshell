@@ -23,6 +23,8 @@ export type BackgroundPickerState = {
 	drag_start_index: number?,
 	last_hero_w: number,
 	diffuse_backdrop: boolean,
+	allow_direct_fallback: { [string]: boolean },
+	fallback_timer_id: string?,
 }
 
 export type CardTransform = {
@@ -54,7 +56,8 @@ function Card.render(
 	hero_w: number,
 	hero_h: number,
 	transform: CardTransform,
-	modal_ctx: any
+	modal_ctx: any,
+	allow_fallback: boolean?
 ): any
 	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
@@ -72,7 +75,11 @@ function Card.render(
 		img_source = entry.thumbnail_path
 	elseif
 		entry.is_video ~= true
-		and (entry.file_size == nil or entry.file_size <= LARGE_IMAGE_BYTES)
+		and (
+			allow_fallback == true
+			or entry.file_size == nil
+			or entry.file_size <= LARGE_IMAGE_BYTES
+		)
 	then
 		img_source = entry.path
 	end
@@ -89,7 +96,7 @@ function Card.render(
 				fit = "cover",
 				decode_width = decode_w,
 				decode_height = decode_h,
-				placeholder_bg = "surface",
+				placeholder_bg = "surface.opaque",
 			})
 		)
 	else
@@ -100,7 +107,7 @@ function Card.render(
 				width = hero_w,
 				height = hero_h,
 				radius = card_radius,
-				bg = "surface",
+				bg = "surface.opaque",
 			})
 		)
 	end
@@ -187,7 +194,7 @@ function Card.render(
 		width = hero_w,
 		height = hero_h,
 		radius = card_radius,
-		bg = "surface",
+		bg = "surface.opaque",
 		clip = true,
 		translate_x = transform.translate_x,
 		translate_y = transform.translate_y,

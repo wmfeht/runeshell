@@ -178,8 +178,6 @@ struct ScaledIoJob {
     canonical_key: PathBuf,
     fp: FailedImageFingerprint,
     key: ScaledImageKey,
-    decode_max_pt: f32,
-    scale: f32,
     generation: u64,
 }
 
@@ -279,8 +277,8 @@ fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
             }
             let img = job.cache.load_scaled_with_limits(
                 bytes,
-                job.decode_max_pt,
-                job.scale,
+                job.key.max_px as f32,
+                1.0,
                 PREVIEW_LIMITS,
             );
             let resolved = img.size().is_some() || img.error().is_some();
@@ -421,7 +419,6 @@ impl ScaledImagePool {
         let max_px = (safe_pt * safe_scale)
             .ceil()
             .clamp(1.0, MAX_SCALED_DECODE_PX as f32) as u32;
-        let effective_pt = max_px as f32 / safe_scale;
         let key = ScaledImageKey {
             canonical_path: canonical_key.clone(),
             len: fp.len,
@@ -462,8 +459,6 @@ impl ScaledImagePool {
                     canonical_key: canonical_key.clone(),
                     fp,
                     key: key.clone(),
-                    decode_max_pt: effective_pt,
-                    scale: safe_scale,
                     generation,
                 };
                 drop(state);
@@ -478,11 +473,12 @@ impl ScaledImagePool {
                         if let Some(evicted) = pending.pop_back()
                             && let Some(evicted_pool) = evicted.pool.upgrade()
                         {
-                            evicted_pool
+                            let mut evicted_state = evicted_pool
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .in_flight
-                                .remove(&evicted.key);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if evicted_state.generation == evicted.generation {
+                                evicted_state.in_flight.remove(&evicted.key);
+                            }
                         }
                     }
                 }
@@ -1176,7 +1172,9 @@ pub fn resolve_color(token: &str, look: &Look) -> Option<Color> {
         "muted" | "text.muted" => Some(c.text_muted),
         "subtle" | "faint" | "text.faint" => Some(c.text_faint),
         "inverse" | "text.inverse" => Some(c.text_inverse),
+        "bg.opaque" => Some(look.transparency.opaque(c.bg_base)),
         "surface" => Some(c.layer_01),
+        "surface.opaque" => Some(look.transparency.opaque(c.layer_01)),
         "surface.raised" | "surface.card" | "surface.tile" => Some(look.fill.muted),
         "surface.deep" => Some(c.bg_deep),
         "border" => Some(c.border_base),
