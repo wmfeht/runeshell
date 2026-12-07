@@ -520,7 +520,7 @@ pub const OMARCHY_PRESETS: &[(&str, ThemeAtmospherePreset)] = &[
         preset(
             AtmosphereArchetype::OrganicDepth,
             glow_off(false),
-            shadow_on(0.48, 24.0, -2.0, 8.0, false),
+            shadow_on(0.48, 16.0, -1.0, 5.0, true),
             true,
             true,
             true,
@@ -1290,7 +1290,7 @@ pub const STRATA_PRESETS: &[(&str, ThemeAtmospherePreset)] = &[
         preset(
             AtmosphereArchetype::OrganicDepth,
             glow_off(false),
-            shadow_on(0.46, 24.0, -2.0, 8.0, false),
+            shadow_on(0.46, 16.0, -1.0, 5.0, true),
             true,
             true,
             true,
@@ -1302,7 +1302,7 @@ pub const STRATA_PRESETS: &[(&str, ThemeAtmospherePreset)] = &[
         preset(
             AtmosphereArchetype::OrganicDepth,
             glow_off(false),
-            shadow_on(0.48, 24.0, -2.0, 8.0, false),
+            shadow_on(0.48, 16.0, -1.0, 5.0, true),
             true,
             true,
             true,
@@ -1314,7 +1314,7 @@ pub const STRATA_PRESETS: &[(&str, ThemeAtmospherePreset)] = &[
         preset(
             AtmosphereArchetype::OrganicDepth,
             glow_off(false),
-            shadow_on(0.42, 20.0, -1.0, 6.0, false),
+            shadow_on(0.42, 14.0, -1.0, 4.0, true),
             true,
             true,
             false,

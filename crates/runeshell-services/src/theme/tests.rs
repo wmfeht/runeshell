@@ -482,7 +482,7 @@ hyprland_active_border = "#3ee0e8 #27b2b9 #108389 #914208 #c25c11 #f2751a 45deg"
     assert_eq!(mirai.menu_backdrop_dim, 42);
     assert!(mirai.hyprland_border.is_some());
 
-    // 2. Everforest: Organic Depth (glow off, deep shadow on, 36% dim)
+    // 2. Everforest: Organic Depth (glow off, tighter shadow + bar shadow on, 36% dim)
     fs::write(current.join("theme.name"), "everforest\n").expect("write everforest slug");
     fs::write(
         theme_dir.join("colors.toml"),
@@ -494,7 +494,11 @@ hyprland_active_border = "#3ee0e8 #27b2b9 #108389 #914208 #c25c11 #f2751a 45deg"
     assert!(!everforest.effects.glow_on);
     assert!(!everforest.look.glow.on);
     assert!(everforest.effects.shadow_on);
-    assert!((everforest.effects.shadow_blur - 24.0).abs() < f32::EPSILON);
+    assert!(everforest.effects.bar_shadow);
+    assert!(everforest.effects.for_bar().shadow_on);
+    assert!((everforest.effects.shadow_blur - 16.0).abs() < f32::EPSILON);
+    assert!((everforest.effects.shadow_spread - -1.0).abs() < f32::EPSILON);
+    assert!((everforest.effects.shadow_offset_y - 5.0).abs() < f32::EPSILON);
     assert_eq!(everforest.menu_backdrop_dim, 36);
     assert!(everforest.hyprland_border.is_some());
 

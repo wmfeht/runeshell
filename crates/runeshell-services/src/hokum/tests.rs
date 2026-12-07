@@ -577,9 +577,14 @@ fn atmosphere_presets_sync_all_four_hokum_shadow_tokens_and_border_overrides() {
             "glow",
         ),
         (
+            "gruvbox",
+            "mode = \"dark\"\nbackground = \"#282828\"\ndark_background = \"#1e1e1e\"\nforeground = \"#d4be98\"\naccent = \"#7daea3\"\n",
+            "deep",
+        ),
+        (
             "everforest",
             "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nforeground = \"#d3c6aa\"\naccent = \"#7fbbb3\"\n",
-            "deep",
+            "soft",
         ),
         (
             "catppuccin-latte",
