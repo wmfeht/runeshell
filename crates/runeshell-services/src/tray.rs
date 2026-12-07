@@ -232,31 +232,59 @@ pub fn format_sni_service_key(bus_name: &str, object_path: &str) -> String {
     format!("{bus_name}{path}")
 }
 
-/// Selects the best ARGB32 pixmap from `IconPixmap`, preferring the smallest valid icon `>= 24px`
-/// or otherwise the largest available positive-dimension pixmap.
+/// Maximum accepted width/height (in pixels) for an SNI `IconPixmap` entry to guard against
+/// malformed D-Bus payloads.
+const MAX_PIXMAP_DIMENSION: u32 = 4096;
+
+/// Returns `true` when `(width, height)` are valid positive dimensions within bounds and
+/// `byte_len` contains at least `width * height * 4` bytes.
+fn has_complete_pixels(width: i32, height: i32, byte_len: usize) -> bool {
+    let Ok(w) = u32::try_from(width) else {
+        return false;
+    };
+    let Ok(h) = u32::try_from(height) else {
+        return false;
+    };
+    if w == 0 || h == 0 || w > MAX_PIXMAP_DIMENSION || h > MAX_PIXMAP_DIMENSION {
+        return false;
+    }
+    usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|need| byte_len >= need)
+}
+
+/// Selects the best ARGB32 pixmap entry from `IconPixmap` / `AttentionIconPixmap`, preferring
+/// complete pixel buffers with the smallest dimension `>= 32px` (crisp on 1x-2x displays) or
+/// otherwise the largest available positive-dimension pixmap.
 #[must_use]
-pub fn select_best_pixmap(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<TrayPixmapMeta> {
-    let best = pixmaps
+pub fn select_best_pixmap_entry(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<&(i32, i32, Vec<u8>)> {
+    pixmaps
         .iter()
         .filter(|(w, h, data)| *w > 0 && *h > 0 && !data.is_empty())
-        .min_by_key(|(w, h, _)| {
+        .min_by_key(|(w, h, data)| {
+            let invalid_rank = u8::from(!has_complete_pixels(*w, *h, data.len()));
             let max_dim = (*w).max(*h);
-            if max_dim >= 24 {
-                (0u8, max_dim - 24)
+            let size_rank = if max_dim >= 32 {
+                (0u8, max_dim - 32)
             } else {
-                (1u8, 24 - max_dim)
-            }
-        })?;
-    let expected = usize::try_from(best.0)
-        .ok()
-        .and_then(|w| usize::try_from(best.1).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4));
-    let has_pixels = expected.is_some_and(|need| best.2.len() >= need);
+                (1u8, 32 - max_dim)
+            };
+            (invalid_rank, size_rank)
+        })
+}
+
+/// Selects the best ARGB32 pixmap metadata from `IconPixmap`, preferring complete valid icons
+/// closest to `>= 32px` or otherwise the largest available positive-dimension pixmap.
+#[must_use]
+pub fn select_best_pixmap(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<TrayPixmapMeta> {
+    let best = select_best_pixmap_entry(pixmaps)?;
     Some(TrayPixmapMeta {
         width: best.0,
         height: best.1,
         byte_len: best.2.len(),
-        has_pixels,
+        has_pixels: has_complete_pixels(best.0, best.1, best.2.len()),
     })
 }
 
@@ -273,6 +301,198 @@ pub fn argb32_to_rgba8888(argb: &[u8]) -> Vec<u8> {
     rgba
 }
 
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for part in parts {
+        for &byte in *part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&[&chunk_type, data]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Encodes straight RGBA8888 pixel data into a standards-compliant 8-bit RGBA PNG using
+/// uncompressed DEFLATE stored blocks inside a zlib stream.
+#[must_use]
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_PIXMAP_DIMENSION || height > MAX_PIXMAP_DIMENSION {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let row_bytes = w.checked_mul(4)?;
+    let expected_rgba = row_bytes.checked_mul(h)?;
+    if rgba.len() < expected_rgba {
+        return None;
+    }
+
+    let raw_len = row_bytes.checked_add(1)?.checked_mul(h)?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in 0..h {
+        raw.push(0u8); // Filter type 0 (None)
+        let start = row * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+
+    const MAX_STORED_BLOCK: usize = 65_535;
+    let num_blocks = raw.len().div_ceil(MAX_STORED_BLOCK).max(1);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + num_blocks * 5 + 4);
+    zlib.push(0x78); // CMF: DEFLATE, 32K window
+    zlib.push(0x01); // FLG: no dict, fastest, check bits valid ((0x7801 % 31) == 0)
+
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let remaining = raw.len() - offset;
+        let block_len = remaining.min(MAX_STORED_BLOCK);
+        let is_final = offset + block_len >= raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = u16::try_from(block_len).ok()?;
+        let nlen_u16 = !len_u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&nlen_u16.to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + block_len]);
+        offset += block_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth: 8
+    ihdr[9] = 6; // color type: RGBA
+    ihdr[10] = 0; // compression: deflate
+    ihdr[11] = 0; // filter: adaptive
+    ihdr[12] = 0; // interlace: none
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&PNG_SIGNATURE);
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &zlib);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    Some(png)
+}
+
+/// Default cache directory for PNG files synthesized from SNI `IconPixmap` / `AttentionIconPixmap`
+/// buffers (`$XDG_CACHE_HOME/runeshell/tray-icons`).
+#[must_use]
+pub fn default_tray_icon_cache_dir() -> PathBuf {
+    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME")
+        && !xdg_cache.trim().is_empty()
+    {
+        return PathBuf::from(xdg_cache).join("runeshell/tray-icons");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache/runeshell/tray-icons");
+    }
+    std::env::temp_dir().join("runeshell/tray-icons")
+}
+
+fn fnv1a_128_pixmap_hash(width: u32, height: u32, argb_bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for byte in width
+        .to_be_bytes()
+        .into_iter()
+        .chain(height.to_be_bytes())
+        .chain(argb_bytes.iter().copied())
+    {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+/// Converts a big-endian ARGB32 SNI pixmap into an RGBA8 PNG and caches it atomically under
+/// `cache_dir/<hash>.png`.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the pixmap dimensions or byte length are invalid, or if disk I/O
+/// fails.
+pub fn cache_pixmap_png(
+    cache_dir: &Path,
+    width: i32,
+    height: i32,
+    argb32: &[u8],
+) -> Result<PathBuf, ServiceError> {
+    if !has_complete_pixels(width, height, argb32.len()) {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid SNI pixmap dimensions or length: {width}x{height} ({} bytes)",
+            argb32.len()
+        )));
+    }
+    let w = u32::try_from(width)
+        .map_err(|_| ServiceError::InvalidArgs(format!("invalid pixmap width: {width}")))?;
+    let h = u32::try_from(height)
+        .map_err(|_| ServiceError::InvalidArgs(format!("invalid pixmap height: {height}")))?;
+    let pixel_bytes = usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ServiceError::InvalidArgs("pixmap byte size overflow".to_owned()))?;
+    let exact_argb = &argb32[..pixel_bytes];
+
+    let hash = fnv1a_128_pixmap_hash(w, h, exact_argb);
+    let dest = cache_dir.join(format!("{hash}.png"));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    std::fs::create_dir_all(cache_dir)?;
+    let rgba = argb32_to_rgba8888(exact_argb);
+    let png_bytes = encode_rgba_png(w, h, &rgba)
+        .ok_or_else(|| ServiceError::InvalidArgs("failed to encode pixmap as PNG".to_owned()))?;
+
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(cache_dir)?;
+    tmp.write_all(&png_bytes)?;
+    tmp.flush()?;
+    match tmp.persist(&dest) {
+        Ok(_) => Ok(dest),
+        Err(err) => {
+            if dest.is_file() {
+                Ok(dest)
+            } else {
+                Err(ServiceError::Io(err.error))
+            }
+        }
+    }
+}
+
+fn push_unique_path(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidate.as_os_str().is_empty() && !dirs.iter().any(|existing| existing == &candidate) {
+        dirs.push(candidate);
+    }
+}
+
 /// Default XDG icon theme search directories on Linux.
 #[must_use]
 pub fn default_xdg_icon_dirs() -> Vec<PathBuf> {
@@ -280,90 +500,558 @@ pub fn default_xdg_icon_dirs() -> Vec<PathBuf> {
     if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
         && !xdg_data.trim().is_empty()
     {
-        dirs.push(PathBuf::from(xdg_data).join("icons"));
+        let data_home = PathBuf::from(xdg_data);
+        push_unique_path(&mut dirs, data_home.join("icons"));
+        push_unique_path(&mut dirs, data_home.join("pixmaps"));
+        push_unique_path(&mut dirs, data_home.join("flatpak/exports/share/icons"));
     } else if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        dirs.push(PathBuf::from(&home).join(".local/share/icons"));
-        dirs.push(PathBuf::from(home).join(".icons"));
+        let home_path = PathBuf::from(&home);
+        push_unique_path(&mut dirs, home_path.join(".local/share/icons"));
+        push_unique_path(&mut dirs, home_path.join(".icons"));
+        push_unique_path(&mut dirs, home_path.join(".local/share/pixmaps"));
+        push_unique_path(
+            &mut dirs,
+            home_path.join(".local/share/flatpak/exports/share/icons"),
+        );
     }
-    dirs.push(PathBuf::from("/usr/share/icons"));
-    dirs.push(PathBuf::from("/usr/share/pixmaps"));
+    if let Ok(xdg_data_dirs) = std::env::var("XDG_DATA_DIRS") {
+        for raw_dir in xdg_data_dirs.split(':') {
+            let trimmed = raw_dir.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let base = PathBuf::from(trimmed);
+            push_unique_path(&mut dirs, base.join("icons"));
+            push_unique_path(&mut dirs, base.join("pixmaps"));
+        }
+    }
+    push_unique_path(&mut dirs, PathBuf::from("/usr/local/share/icons"));
+    push_unique_path(&mut dirs, PathBuf::from("/usr/share/icons"));
+    push_unique_path(&mut dirs, PathBuf::from("/usr/share/icons/hicolor"));
+    push_unique_path(&mut dirs, PathBuf::from("/usr/share/pixmaps"));
+    push_unique_path(
+        &mut dirs,
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+    );
     dirs
 }
 
-/// Resolves an SNI `icon_name` against `icon_theme_path` and standard XDG icon search roots.
+fn push_unique_theme(themes: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim().trim_matches(|c| c == '"' || c == '\'');
+    if !trimmed.is_empty() && !themes.iter().any(|existing| existing == trimmed) {
+        themes.push(trimmed.to_owned());
+    }
+}
+
+fn parse_gtk_icon_theme(contents: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("gtk-icon-theme-name")
+        {
+            let theme = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !theme.is_empty() {
+                return Some(theme.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Detects active icon theme names from explicit Omarchy and XDG config directories.
+#[must_use]
+pub fn detect_active_icon_themes_from(
+    config_home: Option<&Path>,
+    omarchy_current: Option<&Path>,
+) -> Vec<String> {
+    let mut themes = Vec::new();
+    if let Some(omarchy_dir) = omarchy_current
+        && let Ok(raw) = std::fs::read_to_string(omarchy_dir.join("theme/icons.theme"))
+        && let Some(first) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        push_unique_theme(&mut themes, first);
+    }
+    if let Some(cfg_dir) = config_home {
+        for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+            if let Ok(raw) = std::fs::read_to_string(cfg_dir.join(rel))
+                && let Some(theme) = parse_gtk_icon_theme(&raw)
+            {
+                push_unique_theme(&mut themes, &theme);
+            }
+        }
+    }
+    themes
+}
+
+/// Detects active icon themes from the live Omarchy theme and GTK 3/4 `settings.ini`.
+#[must_use]
+pub fn detect_active_icon_themes() -> Vec<String> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        });
+    let omarchy_current = crate::theme::omarchy_current_dir();
+    detect_active_icon_themes_from(config_home.as_deref(), Some(&omarchy_current))
+}
+
+fn parse_index_theme_inherits(contents: &str) -> Vec<String> {
+    let mut in_icon_theme = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_icon_theme = trimmed.eq_ignore_ascii_case("[Icon Theme]");
+            continue;
+        }
+        if in_icon_theme
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("Inherits")
+        {
+            return value
+                .split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn expand_theme_search_order(active_themes: &[String], roots: &[PathBuf]) -> Vec<String> {
+    const FALLBACK_THEMES: &[&str] = &[
+        "hicolor",
+        "Adwaita",
+        "Papirus-Dark",
+        "Papirus",
+        "Yaru",
+        "breeze-dark",
+        "breeze",
+    ];
+    const MAX_THEMES: usize = 24;
+
+    let mut ordered = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    for theme in active_themes {
+        let trimmed = theme.trim();
+        if !trimmed.is_empty() && !ordered.iter().any(|t: &String| t == trimmed) {
+            ordered.push(trimmed.to_owned());
+            queue.push_back(trimmed.to_owned());
+        }
+    }
+
+    while let Some(theme) = queue.pop_front() {
+        if ordered.len() >= MAX_THEMES {
+            break;
+        }
+        for root in roots {
+            let index_path = root.join(&theme).join("index.theme");
+            if let Ok(contents) = std::fs::read_to_string(&index_path) {
+                for parent in parse_index_theme_inherits(&contents) {
+                    if ordered.len() >= MAX_THEMES {
+                        break;
+                    }
+                    if !ordered.iter().any(|existing| existing == &parent) {
+                        ordered.push(parent.clone());
+                        queue.push_back(parent);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    for &fallback in FALLBACK_THEMES {
+        push_unique_theme(&mut ordered, fallback);
+    }
+    ordered
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(decoded) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn parse_icon_file_uri(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+        format!("/{after_host}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        return None;
+    };
+    Some(PathBuf::from(percent_decode_path(&path_part)))
+}
+
+const ICON_EXTENSIONS: &[&str] = &["svg", "png", "xpm"];
+
+const THEME_SUBDIRS: &[&str] = &[
+    "scalable/status",
+    "scalable/apps",
+    "scalable/panel",
+    "scalable/actions",
+    "scalable/devices",
+    "scalable",
+    "48x48/status",
+    "48x48/apps",
+    "48x48/panel",
+    "48x48",
+    "32x32/status",
+    "32x32/apps",
+    "32x32/panel",
+    "32x32",
+    "64x64/status",
+    "64x64/apps",
+    "64x64",
+    "24x24/status",
+    "24x24/apps",
+    "24x24/panel",
+    "24x24",
+    "22x22/status",
+    "22x22/apps",
+    "22x22/panel",
+    "22x22",
+    "128x128/apps",
+    "128x128/status",
+    "128x128",
+    "256x256/apps",
+    "256x256",
+    "16x16/status",
+    "16x16/apps",
+    "16x16/panel",
+    "16x16",
+    // Category-first layouts used by themes such as Papirus, Breeze, and Colloid.
+    "status/scalable",
+    "apps/scalable",
+    "panel/scalable",
+    "status/48",
+    "apps/48",
+    "status/32",
+    "apps/32",
+    "status/24",
+    "apps/24",
+    "panel/24",
+    "status/22",
+    "apps/22",
+    "panel/22",
+    "status/16",
+    "apps/16",
+    "panel/16",
+    "symbolic/status",
+    "symbolic/apps",
+    "status",
+    "apps",
+    "panel",
+];
+
+fn has_known_icon_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".svg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".xpm")
+        || lower.ends_with(".ico")
+}
+
+fn find_icon_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    if has_known_icon_extension(name) {
+        let exact = dir.join(name);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        if let Some(stem) = Path::new(name).file_stem().and_then(|s| s.to_str()) {
+            for ext in ICON_EXTENSIONS {
+                let candidate = dir.join(format!("{stem}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+
+    for ext in ICON_EXTENSIONS {
+        let candidate = dir.join(format!("{name}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    None
+}
+
+fn find_icon_in_theme_root(theme_root: &Path, name: &str) -> Option<PathBuf> {
+    if !theme_root.is_dir() {
+        return None;
+    }
+    for sub in THEME_SUBDIRS {
+        let sub_dir = theme_root.join(sub);
+        if sub_dir.is_dir()
+            && let Some(found) = find_icon_in_dir(&sub_dir, name)
+        {
+            return Some(found);
+        }
+    }
+    find_icon_in_dir(theme_root, name)
+}
+
+fn resolve_direct_icon_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if path.extension().is_none()
+        && let Some(raw) = path.to_str()
+    {
+        for ext in ICON_EXTENSIONS {
+            let candidate = PathBuf::from(format!("{raw}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves an SNI `icon_name` against `icon_theme_path`, explicit `active_themes`, and XDG icon
+/// search roots.
+#[must_use]
+pub fn resolve_xdg_icon_with_themes(
+    icon_name: &str,
+    icon_theme_path: Option<&str>,
+    extra_roots: &[PathBuf],
+    active_themes: &[String],
+) -> Option<PathBuf> {
+    let trimmed = icon_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(uri_path) = parse_icon_file_uri(trimmed) {
+        return resolve_direct_icon_path(&uri_path);
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() {
+        return resolve_direct_icon_path(direct);
+    }
+
+    let mut all_roots = Vec::new();
+    let app_theme_root = icon_theme_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref p) = app_theme_root {
+        all_roots.push(p.clone());
+    }
+    all_roots.extend(extra_roots.iter().cloned());
+
+    let themes = expand_theme_search_order(active_themes, &all_roots);
+
+    // 1. App-supplied IconThemePath always takes highest priority (flat files, direct size
+    //    subdirs like `48x48/` or `scalable/`, and nested theme dirs like `hicolor/`).
+    if let Some(ref theme_root) = app_theme_root
+        && theme_root.is_dir()
+    {
+        if let Some(found) = find_icon_in_dir(theme_root, trimmed) {
+            return Some(found);
+        }
+        if let Some(found) = find_icon_in_theme_root(theme_root, trimmed) {
+            return Some(found);
+        }
+        for theme in &themes {
+            let nested = theme_root.join(theme);
+            if let Some(found) = find_icon_in_theme_root(&nested, trimmed) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Active Omarchy / GTK icon themes (plus inherited & fallback themes) across XDG roots.
+    for theme in &themes {
+        for root in extra_roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let theme_dir = root.join(theme);
+            if let Some(found) = find_icon_in_theme_root(&theme_dir, trimmed) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 3. Direct theme roots (e.g. `/usr/share/icons/hicolor`) and flat directories
+    //    (e.g. `/usr/share/pixmaps`).
+    for root in extra_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Some(found) = find_icon_in_theme_root(root, trimmed) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Resolves an SNI `icon_name` against `icon_theme_path`, active GTK/Omarchy icon themes, and
+/// standard XDG icon search roots.
 #[must_use]
 pub fn resolve_xdg_icon(
     icon_name: &str,
     icon_theme_path: Option<&str>,
     extra_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    let trimmed = icon_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let direct = Path::new(trimmed);
-    if direct.is_absolute() && direct.is_file() {
-        return Some(direct.to_path_buf());
-    }
+    let active_themes = detect_active_icon_themes();
+    resolve_xdg_icon_with_themes(icon_name, icon_theme_path, extra_roots, &active_themes)
+}
 
-    let mut roots = Vec::new();
-    if let Some(theme_path) = icon_theme_path
-        && !theme_path.trim().is_empty()
-    {
-        roots.push(PathBuf::from(theme_path.trim()));
-    }
-    roots.extend(extra_roots.iter().cloned());
+/// Inputs extracted from `org.kde.StatusNotifierItem` properties for icon resolution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SniIconInput<'a> {
+    pub status: TrayStatus,
+    pub icon_name: Option<&'a str>,
+    pub attention_icon_name: Option<&'a str>,
+    pub icon_theme_path: Option<&'a str>,
+    pub icon_pixmaps: Option<&'a [(i32, i32, Vec<u8>)]>,
+    pub attention_icon_pixmaps: Option<&'a [(i32, i32, Vec<u8>)]>,
+}
 
-    let extensions = ["svg", "png", "xpm"];
-    let size_subdirs = [
-        "scalable/apps",
-        "scalable/status",
-        "scalable/panel",
-        "24x24/status",
-        "24x24/apps",
-        "22x22/status",
-        "22x22/apps",
-        "32x32/apps",
-        "48x48/apps",
-        "64x64/apps",
-        "128x128/apps",
-        "hicolor/scalable/apps",
-        "hicolor/scalable/status",
-        "hicolor/24x24/apps",
-        "hicolor/24x24/status",
-        "hicolor/32x32/apps",
-        "hicolor/48x48/apps",
-        "Adwaita/scalable/status",
-        "Adwaita/scalable/apps",
-    ];
+/// Resolved icon metadata produced from SNI icon names and/or ARGB32 pixmap fallbacks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedTrayIcon {
+    pub icon_path: Option<String>,
+    pub is_symbolic: bool,
+    pub pixmap: Option<TrayPixmapMeta>,
+}
 
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        // Direct file inside root
-        for ext in extensions {
-            let candidate = root.join(format!("{trimmed}.{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        let exact = root.join(trimmed);
-        if exact.is_file() {
-            return Some(exact);
-        }
-        for sub in size_subdirs {
-            for ext in extensions {
-                let candidate = root.join(sub).join(format!("{trimmed}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+/// Resolves the effective on-disk `icon_path` for an SNI item, honoring `NeedsAttention` icons
+/// and falling back to caching `AttentionIconPixmap` / `IconPixmap` as an atomic PNG under
+/// `cache_dir`.
+#[must_use]
+pub fn resolve_sni_icon(
+    input: &SniIconInput<'_>,
+    icon_dirs: &[PathBuf],
+    active_themes: &[String],
+    cache_dir: &Path,
+) -> ResolvedTrayIcon {
+    let mut icon_path: Option<String> = None;
+    let mut is_symbolic = false;
+    let mut best_pixmap_meta: Option<TrayPixmapMeta> = None;
+
+    let try_pixmap =
+        |pixmaps: Option<&[(i32, i32, Vec<u8>)]>| -> (Option<String>, Option<TrayPixmapMeta>) {
+            let Some(list) = pixmaps else {
+                return (None, None);
+            };
+            let Some(best) = select_best_pixmap_entry(list) else {
+                return (None, None);
+            };
+            let meta = TrayPixmapMeta {
+                width: best.0,
+                height: best.1,
+                byte_len: best.2.len(),
+                has_pixels: has_complete_pixels(best.0, best.1, best.2.len()),
+            };
+            let cached_path = if meta.has_pixels {
+                match cache_pixmap_png(cache_dir, best.0, best.1, &best.2) {
+                    Ok(path) => Some(path.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to cache SNI pixmap PNG");
+                        None
+                    }
                 }
+            } else {
+                None
+            };
+            (cached_path, Some(meta))
+        };
+
+    if input.status == TrayStatus::NeedsAttention {
+        if let Some(att_name) = input.attention_icon_name.filter(|s| !s.trim().is_empty())
+            && let Some(resolved) = resolve_xdg_icon_with_themes(
+                att_name,
+                input.icon_theme_path,
+                icon_dirs,
+                active_themes,
+            )
+        {
+            let path_str = resolved.to_string_lossy().into_owned();
+            is_symbolic = is_symbolic_icon(att_name) || is_symbolic_icon(&path_str);
+            icon_path = Some(path_str);
+        }
+        if icon_path.is_none() {
+            let (cached, meta) = try_pixmap(input.attention_icon_pixmaps);
+            if meta.is_some() {
+                best_pixmap_meta = meta;
+            }
+            if let Some(path_str) = cached {
+                icon_path = Some(path_str);
+                is_symbolic = false;
             }
         }
     }
-    None
+
+    if icon_path.is_none()
+        && let Some(name) = input.icon_name.filter(|s| !s.trim().is_empty())
+        && let Some(resolved) =
+            resolve_xdg_icon_with_themes(name, input.icon_theme_path, icon_dirs, active_themes)
+    {
+        let path_str = resolved.to_string_lossy().into_owned();
+        is_symbolic = is_symbolic_icon(name) || is_symbolic_icon(&path_str);
+        icon_path = Some(path_str);
+    }
+
+    if icon_path.is_none() {
+        let (cached, meta) = try_pixmap(input.icon_pixmaps);
+        if best_pixmap_meta.is_none() {
+            best_pixmap_meta = meta;
+        }
+        if let Some(path_str) = cached {
+            icon_path = Some(path_str);
+            is_symbolic = false;
+        }
+    } else if best_pixmap_meta.is_none() {
+        best_pixmap_meta = input.icon_pixmaps.and_then(select_best_pixmap);
+    }
+
+    if icon_path.is_none() {
+        let fallback_name = if input.status == TrayStatus::NeedsAttention {
+            input.attention_icon_name.or(input.icon_name)
+        } else {
+            input.icon_name
+        };
+        is_symbolic = fallback_name.is_some_and(is_symbolic_icon);
+    }
+
+    ResolvedTrayIcon {
+        icon_path,
+        is_symbolic,
+        pixmap: best_pixmap_meta,
+    }
 }
 
 /// Raw `com.canonical.dbusmenu` layout node `(id, properties, children)`.
@@ -416,6 +1104,58 @@ fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
 fn prop_i32(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i32> {
     let val = props.get(key)?;
     i32::try_from(val).ok()
+}
+
+fn parse_pixmaps_value(val: &OwnedValue) -> Option<Vec<(i32, i32, Vec<u8>)>> {
+    if let Ok(list) = Vec::<(i32, i32, Vec<u8>)>::try_from(val.clone()) {
+        return Some(list);
+    }
+    let mut inner: &Value<'_> = val;
+    while let Value::Value(v) = inner {
+        inner = v;
+    }
+    let Value::Array(arr) = inner else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr.iter() {
+        let mut elem_inner = elem;
+        while let Value::Value(v) = elem_inner {
+            elem_inner = v;
+        }
+        let Value::Structure(s) = elem_inner else {
+            continue;
+        };
+        let fields = s.fields();
+        if fields.len() != 3 {
+            continue;
+        }
+        let Ok(w) = i32::try_from(&fields[0]) else {
+            continue;
+        };
+        let Ok(h) = i32::try_from(&fields[1]) else {
+            continue;
+        };
+        let Value::Array(bytes_arr) = &fields[2] else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(bytes_arr.len());
+        for b in bytes_arr.iter() {
+            if let Ok(byte) = u8::try_from(b) {
+                bytes.push(byte);
+            }
+        }
+        out.push((w, h, bytes));
+    }
+    Some(out)
+}
+
+fn prop_pixmaps(
+    props: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Option<Vec<(i32, i32, Vec<u8>)>> {
+    let val = props.get(key)?;
+    parse_pixmaps_value(val)
 }
 
 /// Shared state for our in-process `org.kde.StatusNotifierWatcher` D-Bus object.
@@ -533,6 +1273,7 @@ struct TrayServiceInner {
     snapshot: RwLock<TraySnapshot>,
     connection: AsyncMutex<Option<Connection>>,
     icon_dirs: Vec<PathBuf>,
+    icon_cache_dir: PathBuf,
 }
 
 /// Reactive System Tray service managing `StatusNotifierWatcher`, SNI items, and DBusMenu trees.
@@ -550,6 +1291,7 @@ impl TrayService {
                 snapshot: RwLock::new(TraySnapshot::default()),
                 connection: AsyncMutex::new(None),
                 icon_dirs: default_xdg_icon_dirs(),
+                icon_cache_dir: default_tray_icon_cache_dir(),
             }),
         }
     }
@@ -777,6 +1519,7 @@ impl TrayService {
                                     matches!(
                                         m.as_str(),
                                         "NewIcon"
+                                            | "NewIconThemePath"
                                             | "NewOverlayIcon"
                                             | "NewAttentionIcon"
                                             | "NewStatus"
@@ -931,7 +1674,38 @@ impl TrayService {
             .ok()?;
 
         let iface = zbus::names::InterfaceName::try_from(SNI_INTERFACE).ok()?;
-        let all = props_proxy.get_all(iface).await.ok()?;
+        let all = match props_proxy.get_all(iface.clone()).await {
+            Ok(map) => map,
+            Err(err) => {
+                tracing::debug!(
+                    service_key,
+                    error = %err,
+                    "Properties.GetAll failed for SNI item; falling back to individual Get calls"
+                );
+                let mut map = HashMap::new();
+                for prop in [
+                    "Id",
+                    "Title",
+                    "Status",
+                    "IconName",
+                    "AttentionIconName",
+                    "IconThemePath",
+                    "IconPixmap",
+                    "AttentionIconPixmap",
+                    "ToolTip",
+                    "ItemIsMenu",
+                    "Menu",
+                ] {
+                    if let Ok(val) = props_proxy.get(iface.clone(), prop).await {
+                        map.insert(prop.to_owned(), val);
+                    }
+                }
+                if map.is_empty() {
+                    return None;
+                }
+                map
+            }
+        };
 
         let id = prop_string(&all, "Id").unwrap_or_else(|| service_key.to_owned());
         let title = prop_string(&all, "Title").unwrap_or_else(|| id.clone());
@@ -939,18 +1713,74 @@ impl TrayService {
             .map(|s| TrayStatus::parse(&s))
             .unwrap_or(TrayStatus::Active);
         let icon_name = prop_string(&all, "IconName").filter(|s| !s.is_empty());
+        let attention_icon_name = prop_string(&all, "AttentionIconName").filter(|s| !s.is_empty());
         let icon_theme_path = prop_string(&all, "IconThemePath").filter(|s| !s.is_empty());
-        let icon_path = icon_name.as_deref().and_then(|name| {
-            resolve_xdg_icon(name, icon_theme_path.as_deref(), &self.inner.icon_dirs)
-                .map(|p| p.to_string_lossy().into_owned())
-        });
-        let is_symbolic = icon_name.as_deref().is_some_and(is_symbolic_icon)
-            || icon_path.as_deref().is_some_and(is_symbolic_icon);
 
-        let pixmap = all
-            .get("IconPixmap")
-            .and_then(|v| Vec::<(i32, i32, Vec<u8>)>::try_from(v.clone()).ok())
-            .and_then(|list| select_best_pixmap(&list));
+        let mut icon_pixmaps = prop_pixmaps(&all, "IconPixmap");
+        let mut attention_icon_pixmaps = if status == TrayStatus::NeedsAttention {
+            prop_pixmaps(&all, "AttentionIconPixmap")
+        } else {
+            None
+        };
+
+        let active_themes = detect_active_icon_themes();
+        let mut resolved = resolve_sni_icon(
+            &SniIconInput {
+                status,
+                icon_name: icon_name.as_deref(),
+                attention_icon_name: attention_icon_name.as_deref(),
+                icon_theme_path: icon_theme_path.as_deref(),
+                icon_pixmaps: icon_pixmaps.as_deref(),
+                attention_icon_pixmaps: attention_icon_pixmaps.as_deref(),
+            },
+            &self.inner.icon_dirs,
+            &active_themes,
+            &self.inner.icon_cache_dir,
+        );
+
+        // Some Electron/Qt/AppIndicator items omit pixmap byte arrays from `GetAll`; fetch them
+        // explicitly on demand when no on-disk icon could be resolved yet.
+        if resolved.icon_path.is_none() {
+            let mut fetched_new_pixmap = false;
+            if status == TrayStatus::NeedsAttention
+                && attention_icon_pixmaps.as_ref().is_none_or(Vec::is_empty)
+                && let Ok(val) = props_proxy.get(iface.clone(), "AttentionIconPixmap").await
+                && let Some(list) = parse_pixmaps_value(&val)
+                && !list.is_empty()
+            {
+                attention_icon_pixmaps = Some(list);
+                fetched_new_pixmap = true;
+            }
+            if icon_pixmaps.as_ref().is_none_or(Vec::is_empty)
+                && let Ok(val) = props_proxy.get(iface.clone(), "IconPixmap").await
+                && let Some(list) = parse_pixmaps_value(&val)
+                && !list.is_empty()
+            {
+                icon_pixmaps = Some(list);
+                fetched_new_pixmap = true;
+            }
+            if fetched_new_pixmap {
+                resolved = resolve_sni_icon(
+                    &SniIconInput {
+                        status,
+                        icon_name: icon_name.as_deref(),
+                        attention_icon_name: attention_icon_name.as_deref(),
+                        icon_theme_path: icon_theme_path.as_deref(),
+                        icon_pixmaps: icon_pixmaps.as_deref(),
+                        attention_icon_pixmaps: attention_icon_pixmaps.as_deref(),
+                    },
+                    &self.inner.icon_dirs,
+                    &active_themes,
+                    &self.inner.icon_cache_dir,
+                );
+            }
+        }
+
+        let ResolvedTrayIcon {
+            icon_path,
+            is_symbolic,
+            pixmap,
+        } = resolved;
 
         let (tooltip_title, tooltip_description) = all
             .get("ToolTip")
@@ -1282,6 +2112,317 @@ mod tests {
         assert_eq!(
             argb32_to_rgba8888(&[0xFF, 0x11, 0x22, 0x33]),
             vec![0x11, 0x22, 0x33, 0xFF]
+        );
+    }
+
+    /// Minimal structural PNG parser for test verification (signature, chunk CRCs, IHDR, IDAT, IEND).
+    fn parse_and_verify_png(bytes: &[u8]) -> (u32, u32, u8, u8, Vec<u8>) {
+        assert!(bytes.len() > 8, "PNG too short");
+        assert_eq!(&bytes[..8], &PNG_SIGNATURE, "invalid PNG signature");
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut bit_depth = 0u8;
+        let mut color_type = 0u8;
+        let mut idat = Vec::new();
+        let mut saw_iend = false;
+
+        while pos < bytes.len() {
+            assert!(pos + 12 <= bytes.len(), "truncated PNG chunk");
+            let len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let chunk_type = &bytes[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let data_end = data_start + len;
+            assert!(data_end + 4 <= bytes.len(), "chunk exceeds PNG length");
+            let data = &bytes[data_start..data_end];
+            let stored_crc = u32::from_be_bytes([
+                bytes[data_end],
+                bytes[data_end + 1],
+                bytes[data_end + 2],
+                bytes[data_end + 3],
+            ]);
+            let calc_crc = crc32_ieee(&[chunk_type, data]);
+            assert_eq!(stored_crc, calc_crc, "CRC mismatch on chunk {chunk_type:?}");
+
+            match chunk_type {
+                b"IHDR" => {
+                    assert_eq!(data.len(), 13);
+                    width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                    bit_depth = data[8];
+                    color_type = data[9];
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => {
+                    assert_eq!(len, 0);
+                    assert_eq!(stored_crc, 0xAE42_6082);
+                    saw_iend = true;
+                }
+                _ => {}
+            }
+            pos = data_end + 4;
+        }
+        assert!(saw_iend, "missing IEND chunk");
+        assert!(idat.len() >= 6, "IDAT zlib stream too short");
+        assert_eq!((u16::from(idat[0]) * 256 + u16::from(idat[1])) % 31, 0);
+
+        // Decode uncompressed stored DEFLATE blocks and verify Adler-32.
+        let mut zpos = 2usize;
+        let mut raw = Vec::new();
+        loop {
+            assert!(zpos + 5 <= idat.len() - 4, "truncated DEFLATE block header");
+            let bfinal = idat[zpos];
+            assert!(bfinal == 0 || bfinal == 1, "expected stored DEFLATE block");
+            let blen = u16::from_le_bytes([idat[zpos + 1], idat[zpos + 2]]);
+            let bnlen = u16::from_le_bytes([idat[zpos + 3], idat[zpos + 4]]);
+            assert_eq!(blen, !bnlen, "DEFLATE NLEN mismatch");
+            zpos += 5;
+            let end = zpos + usize::from(blen);
+            assert!(end <= idat.len() - 4, "DEFLATE block overflows IDAT");
+            raw.extend_from_slice(&idat[zpos..end]);
+            zpos = end;
+            if bfinal == 1 {
+                break;
+            }
+        }
+        assert_eq!(zpos + 4, idat.len(), "trailing bytes after DEFLATE stream");
+        let stored_adler =
+            u32::from_be_bytes([idat[zpos], idat[zpos + 1], idat[zpos + 2], idat[zpos + 3]]);
+        assert_eq!(stored_adler, adler32(&raw), "zlib Adler-32 mismatch");
+        (width, height, bit_depth, color_type, raw)
+    }
+
+    #[test]
+    fn argb32_pixmap_decodes_to_valid_cached_png_and_picks_best_resolution() {
+        let cache = tempfile::tempdir().expect("tempdir");
+
+        // Build ARGB32 big-endian pixmaps:
+        // - 16x16 valid (too small)
+        // - 48x48 valid (best >= 32px)
+        // - 64x64 truncated (invalid, must be skipped in favor of complete pixmap)
+        let small = vec![0xFFu8; 16 * 16 * 4];
+        let mut best_48 = vec![0u8; 48 * 48 * 4];
+        // First pixel: ARGB = [0x80, 0x12, 0x34, 0x56] -> RGBA = [0x12, 0x34, 0x56, 0x80]
+        best_48[0..4].copy_from_slice(&[0x80, 0x12, 0x34, 0x56]);
+        let truncated_64 = vec![0xFFu8; 100];
+
+        let pixmaps = vec![
+            (16, 16, small),
+            (64, 64, truncated_64),
+            (48, 48, best_48.clone()),
+        ];
+
+        let resolved = resolve_sni_icon(
+            &SniIconInput {
+                status: TrayStatus::Active,
+                icon_name: Some("nonexistent-steam-icon"),
+                attention_icon_name: None,
+                icon_theme_path: None,
+                icon_pixmaps: Some(&pixmaps),
+                attention_icon_pixmaps: None,
+            },
+            &[],
+            &[],
+            cache.path(),
+        );
+
+        let icon_path = resolved
+            .icon_path
+            .as_deref()
+            .expect("pixmap fallback must populate icon_path");
+        assert!(
+            !resolved.is_symbolic,
+            "pixmap icons must not be symbolic-tinted"
+        );
+        assert!(icon_path.ends_with(".png"));
+        let meta = resolved.pixmap.expect("pixmap meta");
+        assert_eq!((meta.width, meta.height, meta.has_pixels), (48, 48, true));
+
+        let png_bytes = fs::read(icon_path).expect("read cached PNG");
+        let (w, h, depth, color_type, raw) = parse_and_verify_png(&png_bytes);
+        assert_eq!((w, h, depth, color_type), (48, 48, 8, 6));
+        assert_eq!(raw.len(), 48 * (1 + 48 * 4));
+        // Scanline 0: filter=0 followed by RGBA [0x12, 0x34, 0x56, 0x80].
+        assert_eq!(&raw[0..5], &[0x00, 0x12, 0x34, 0x56, 0x80]);
+
+        // Re-caching identical bytes hits cache and returns the same path.
+        let cached_again = cache_pixmap_png(cache.path(), 48, 48, &best_48).expect("cache hit");
+        assert_eq!(cached_again.to_string_lossy(), icon_path);
+
+        // Mutating pixel bytes produces a distinct content-addressed PNG path (for NewIcon updates).
+        let mut updated_48 = best_48;
+        updated_48[0..4].copy_from_slice(&[0xFF, 0xAA, 0xBB, 0xCC]);
+        let updated_path =
+            cache_pixmap_png(cache.path(), 48, 48, &updated_48).expect("cache updated");
+        assert_ne!(updated_path.to_string_lossy(), icon_path);
+        assert!(updated_path.is_file());
+
+        // Multi-block DEFLATE stored stream (> 65535 raw bytes: 140x140 = 78,540 bytes).
+        let big_argb = vec![0xFFu8; 140 * 140 * 4];
+        let big_path = cache_pixmap_png(cache.path(), 140, 140, &big_argb).expect("big png");
+        let (bw, bh, _, _, braw) = parse_and_verify_png(&fs::read(&big_path).expect("read big"));
+        assert_eq!((bw, bh, braw.len()), (140, 140, 140 * (1 + 140 * 4)));
+    }
+
+    #[test]
+    fn resolve_sni_icon_prefers_attention_pixmap_when_needs_attention_and_parses_dbus_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let icons = dir.path().join("icons");
+        let cache = dir.path().join("cache");
+        let apps_dir = icons.join("hicolor/48x48/apps");
+        fs::create_dir_all(&apps_dir).expect("mkdir");
+        let normal_png = apps_dir.join("chat-app.png");
+        fs::write(&normal_png, b"normal").expect("write normal");
+
+        let att_pix = vec![(32, 32, vec![0xFFu8; 32 * 32 * 4])];
+        // Verify D-Bus OwnedValue round-trip for a(iiay).
+        let dbus_val = OwnedValue::try_from(Value::from(att_pix.clone())).expect("OwnedValue");
+        let parsed = parse_pixmaps_value(&dbus_val).expect("parse a(iiay)");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            (parsed[0].0, parsed[0].1, parsed[0].2.len()),
+            (32, 32, 32 * 32 * 4)
+        );
+
+        // When NeedsAttention, AttentionIconPixmap overrides normal IconName.
+        let resolved = resolve_sni_icon(
+            &SniIconInput {
+                status: TrayStatus::NeedsAttention,
+                icon_name: Some("chat-app"),
+                attention_icon_name: None,
+                icon_theme_path: None,
+                icon_pixmaps: None,
+                attention_icon_pixmaps: Some(&parsed),
+            },
+            std::slice::from_ref(&icons),
+            &[],
+            &cache,
+        );
+        let path = resolved.icon_path.expect("attention icon path");
+        assert!(path.starts_with(cache.to_string_lossy().as_ref()));
+        assert!(Path::new(&path).is_file());
+
+        // When Active, normal IconName resolves to hicolor icon.
+        let active = resolve_sni_icon(
+            &SniIconInput {
+                status: TrayStatus::Active,
+                icon_name: Some("chat-app"),
+                attention_icon_name: None,
+                icon_theme_path: None,
+                icon_pixmaps: None,
+                attention_icon_pixmaps: Some(&parsed),
+            },
+            &[icons],
+            &[],
+            &cache,
+        );
+        assert_eq!(
+            active.icon_path.as_deref(),
+            Some(normal_png.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn resolve_xdg_icon_handles_flat_theme_path_absolute_file_uri_pixmaps_and_active_theme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Flat file directly inside IconThemePath (Steam / sni-qt pattern).
+        let steam_theme = dir.path().join("steam_tmp_icons");
+        fs::create_dir_all(&steam_theme).expect("mkdir steam");
+        let steam_flat = steam_theme.join("steam_tray_mono.png");
+        fs::write(&steam_flat, b"png").expect("write steam");
+        assert_eq!(
+            resolve_xdg_icon_with_themes(
+                "steam_tray_mono",
+                Some(steam_theme.to_str().expect("utf8")),
+                &[],
+                &[]
+            ),
+            Some(steam_flat.clone())
+        );
+
+        // 2. Size subdir directly inside IconThemePath (e.g. `48x48/app.png`) & icon with extension.
+        let steam_48 = steam_theme.join("48x48");
+        fs::create_dir_all(&steam_48).expect("mkdir 48");
+        let steam_48_icon = steam_48.join("steam_alt.png");
+        fs::write(&steam_48_icon, b"png").expect("write 48");
+        assert_eq!(
+            resolve_xdg_icon_with_themes(
+                "steam_alt.png",
+                Some(steam_theme.to_str().expect("utf8")),
+                &[],
+                &[]
+            ),
+            Some(steam_48_icon)
+        );
+
+        // 3. Direct absolute path and `file://` URI (including percent-encoded spaces).
+        let spaced_dir = dir.path().join("my icons");
+        fs::create_dir_all(&spaced_dir).expect("mkdir spaced");
+        let abs_icon = spaced_dir.join("tray icon.png");
+        fs::write(&abs_icon, b"png").expect("write abs");
+        assert_eq!(
+            resolve_xdg_icon_with_themes(abs_icon.to_str().expect("utf8"), None, &[], &[]),
+            Some(abs_icon.clone())
+        );
+        let uri = format!(
+            "file://{}/my%20icons/tray%20icon.png",
+            dir.path().to_str().expect("utf8")
+        );
+        assert_eq!(
+            resolve_xdg_icon_with_themes(&uri, None, &[], &[]),
+            Some(abs_icon)
+        );
+
+        // 4. Pixmaps flat directory fallback.
+        let pixmaps = dir.path().join("pixmaps");
+        fs::create_dir_all(&pixmaps).expect("mkdir pixmaps");
+        let discord_pix = pixmaps.join("discord.png");
+        fs::write(&discord_pix, b"png").expect("write discord");
+        assert_eq!(
+            resolve_xdg_icon_with_themes("discord", None, std::slice::from_ref(&pixmaps), &[]),
+            Some(discord_pix)
+        );
+
+        // 5. Active Omarchy / GTK icon theme detection + `Inherits=` priority over hicolor.
+        let cfg_home = dir.path().join("config");
+        let gtk3 = cfg_home.join("gtk-3.0");
+        fs::create_dir_all(&gtk3).expect("mkdir gtk3");
+        fs::write(
+            gtk3.join("settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=CustomGTK\n",
+        )
+        .expect("write gtk3");
+        let omarchy_cur = dir.path().join("omarchy/current");
+        fs::create_dir_all(omarchy_cur.join("theme")).expect("mkdir omarchy");
+        fs::write(omarchy_cur.join("theme/icons.theme"), "OmarchyIcons\n").expect("write omarchy");
+
+        let detected = detect_active_icon_themes_from(Some(&cfg_home), Some(&omarchy_cur));
+        assert_eq!(
+            detected,
+            vec!["OmarchyIcons".to_owned(), "CustomGTK".to_owned()]
+        );
+
+        let icons_root = dir.path().join("icons");
+        fs::create_dir_all(icons_root.join("OmarchyIcons")).expect("mkdir theme");
+        fs::write(
+            icons_root.join("OmarchyIcons/index.theme"),
+            "[Icon Theme]\nName=OmarchyIcons\nInherits=InheritedBase,hicolor\n",
+        )
+        .expect("write index.theme");
+        let inherited_dir = icons_root.join("InheritedBase/48x48/apps");
+        fs::create_dir_all(&inherited_dir).expect("mkdir inherited");
+        let inherited_icon = inherited_dir.join("spotify.svg");
+        fs::write(&inherited_icon, "<svg/>").expect("write inherited");
+        let hicolor_dir = icons_root.join("hicolor/16x16/apps");
+        fs::create_dir_all(&hicolor_dir).expect("mkdir hicolor");
+        fs::write(hicolor_dir.join("spotify.png"), b"small").expect("write hicolor");
+
+        assert_eq!(
+            resolve_xdg_icon_with_themes("spotify", None, &[icons_root, pixmaps], &detected),
+            Some(inherited_icon)
         );
     }
 
