@@ -2546,7 +2546,14 @@ mod tests {
         );
         rt.poll = Some(poll_settings);
 
-        for query in ["drop shadow", "spread", "offset", "blur"] {
+        for query in [
+            "element",
+            "element glow",
+            "drop shadow",
+            "spread",
+            "offset",
+            "blur",
+        ] {
             rt.state.search_query = TextEdit::new(query);
             assert!(
                 rt.state

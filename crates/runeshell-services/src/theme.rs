@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use startmenu_style::{LauncherSettings, OmarchyVariant, SurfaceEffects, ThemeMode};
+use startmenu_style::{
+    CornerRoundness, LauncherSettings, OmarchyVariant, SurfaceEffects, ThemeMode,
+};
 use strata_kit::look::Look;
 use strata_kit::theme::{self, Theme, omarchy};
 use strata_kit::transparency::Transparency;
@@ -80,19 +82,50 @@ pub struct ShellTheme {
     pub effects: SurfaceEffects,
 }
 
+/// Default shell corner roundness percentage (`85%`) used when no `settings.toml` exists yet,
+/// preserving Strata's subtle chip/pill rounding while letting explicit `settings.toml` values
+/// (including `0%` square corners) take full effect.
+const DEFAULT_SHELL_CORNER_ROUNDNESS_PERCENT: u16 = 85;
+
+/// Default [`LauncherSettings`] used by shell surfaces when no persisted `settings.toml` exists.
+#[must_use]
+pub(crate) fn default_shell_settings() -> LauncherSettings {
+    LauncherSettings {
+        corner_roundness: CornerRoundness::new(DEFAULT_SHELL_CORNER_ROUNDNESS_PERCENT),
+        ..LauncherSettings::default()
+    }
+}
+
+/// Loads live [`LauncherSettings`] from disk if a user settings file (or Strata seed) exists,
+/// falling back to [`default_shell_settings`] when no config file is present.
+#[must_use]
+pub(crate) fn load_live_shell_settings() -> LauncherSettings {
+    if let Some(path) = LauncherSettings::default_path()
+        && let Ok(raw) = fs::read_to_string(&path)
+    {
+        return LauncherSettings::parse_tolerant(&raw);
+    }
+    if let Some(strata_path) = LauncherSettings::strata_seed_path()
+        && let Ok(raw) = fs::read_to_string(&strata_path)
+    {
+        return LauncherSettings::parse_tolerant(&raw);
+    }
+    default_shell_settings()
+}
+
 impl ShellTheme {
     /// Resolves a [`ShellTheme`] from `source`, honoring live [`LauncherSettings`] from disk.
     #[must_use]
     pub fn load(source: &ThemeSource) -> Self {
-        let settings = LauncherSettings::load_live();
+        let settings = load_live_shell_settings();
         Self::load_from_dir_with_settings(source, &omarchy_current_dir(), &settings)
     }
 
-    /// Resolves a [`ShellTheme`] using an explicit Omarchy directory and default settings
+    /// Resolves a [`ShellTheme`] using an explicit Omarchy directory and default shell settings
     /// (deterministic for unit tests, never reading `~/.config/omarchy-startmenu/settings.toml`).
     #[must_use]
     pub fn load_from_dir(source: &ThemeSource, omarchy_dir: &Path) -> Self {
-        Self::load_from_dir_with_settings(source, omarchy_dir, &LauncherSettings::default())
+        Self::load_from_dir_with_settings(source, omarchy_dir, &default_shell_settings())
     }
 
     /// Resolves a [`ShellTheme`] using an explicit Omarchy directory and explicit
@@ -175,8 +208,18 @@ fn apply_settings_to_look(
     is_light: bool,
     settings: &LauncherSettings,
 ) -> SurfaceEffects {
-    // Match Strata's crisp shell aesthetic with subtle rounded corners on chips & pills.
-    look.roundness = 0.85;
+    let roundness = settings.corner_roundness.factor();
+    look.roundness = roundness;
+    look.kit.radius.xs =
+        strata_kit::shape::scale_radius(strata_kit::shape::BASE_RADIUS.xs, roundness);
+    look.kit.radius.sm =
+        strata_kit::shape::scale_radius(strata_kit::shape::BASE_RADIUS.sm, roundness);
+    look.kit.radius.md =
+        strata_kit::shape::scale_radius(strata_kit::shape::BASE_RADIUS.md, roundness);
+    look.kit.radius.lg =
+        strata_kit::shape::scale_radius(strata_kit::shape::BASE_RADIUS.lg, roundness);
+    look.kit.radius.xl =
+        strata_kit::shape::scale_radius(strata_kit::shape::BASE_RADIUS.xl, roundness);
 
     let resolved = Transparency::resolve(settings.transparency.to_params(true), !is_light);
     look.transparency = resolved;

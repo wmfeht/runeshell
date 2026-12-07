@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use rune::{KeyPolicy, OverlayInput, ScreenEdge};
 use runeshell_core::{BarEdge, ShellAction, ShellComponent, ShellDispatcher, SurfacePlacement};
-use runeshell_services::{ShellTheme, ThemeSource};
+use std::path::Path;
+
+use runeshell_services::{LauncherSettings, ShellTheme, ThemeSource, TransparencySettings};
 use strata_kit::icons::IconName;
 
 use crate::{
@@ -176,9 +178,12 @@ fn background_modes_and_quake_console_blend_resolve_consistently() {
         BarBackgroundMode::Opaque
     );
 
-    let look = ShellTheme::load(&ThemeSource::Bundled {
-        id: "catppuccin-mocha".to_owned(),
-    })
+    let look = ShellTheme::load_from_dir(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+    )
     .look;
     let transparent = BarChromePalette::from_look(&look, BarBackgroundMode::Transparent, false);
     assert_eq!(transparent.bg.a, 0.0);
@@ -186,13 +191,44 @@ fn background_modes_and_quake_console_blend_resolve_consistently() {
     // Quake console active forces opaque blend even when bar mode is Transparent.
     let quake = BarChromePalette::from_look(&look, BarBackgroundMode::Transparent, true);
     assert!(quake.bg.a > 0.9);
+
+    // Even when global transparency is enabled in LauncherSettings, BarBackgroundMode::Opaque
+    // (and Quake-console forced opaque mode) stays completely opaque.
+    let translucent_settings = LauncherSettings {
+        transparency: TransparencySettings {
+            enabled: true,
+            background_transparency: 35,
+            raised_surface_transparency: 20,
+            frosted_glass: true,
+            unfocused_multiplier: 1.25,
+        },
+        ..LauncherSettings::default()
+    };
+    let translucent_look = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+        &translucent_settings,
+    )
+    .look;
+    assert!(translucent_look.kit.c.bg_base.a < 0.7);
+    let opaque_bar =
+        BarChromePalette::from_look(&translucent_look, BarBackgroundMode::Opaque, false);
+    assert!((opaque_bar.bg.a - 1.0).abs() < 0.001);
+    let quake_bar =
+        BarChromePalette::from_look(&translucent_look, BarBackgroundMode::Transparent, true);
+    assert!((quake_bar.bg.a - 1.0).abs() < 0.001);
 }
 
 #[test]
 fn bar_chrome_and_panel_ui_primitives_build_cleanly_headless() {
-    let look = ShellTheme::load(&ThemeSource::Bundled {
-        id: "catppuccin-mocha".to_owned(),
-    })
+    let look = ShellTheme::load_from_dir(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+    )
     .look;
     let metrics = BarMetrics::default();
 

@@ -54,6 +54,9 @@ pub use power::{
     BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
     PowerProfileSnapshot, PowerService, PowerSnapshot,
 };
+pub use startmenu_style::{
+    CornerRoundness, LauncherSettings, SurfaceEffects, TransparencySettings,
+};
 pub use theme::{LiveOmarchyDisk, ShellTheme, ThemeSource};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
 pub use tz::{
@@ -431,11 +434,15 @@ impl ConfigPaths {
 
     fn load_launcher_settings(&self) -> startmenu_style::LauncherSettings {
         match &self.launcher_settings {
-            LauncherSettingsSource::Live => startmenu_style::LauncherSettings::load_live(),
+            LauncherSettingsSource::Live => theme::load_live_shell_settings(),
             LauncherSettingsSource::Explicit(path) => {
-                startmenu_style::LauncherSettings::load_from(path)
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    startmenu_style::LauncherSettings::parse_tolerant(&raw)
+                } else {
+                    theme::default_shell_settings()
+                }
             }
-            LauncherSettingsSource::DefaultOnly => startmenu_style::LauncherSettings::default(),
+            LauncherSettingsSource::DefaultOnly => theme::default_shell_settings(),
         }
     }
 
@@ -955,14 +962,25 @@ impl ServiceHub {
                 move || {
                     let settings_changed = if let Some(path) = settings_path.as_deref() {
                         let current_settings = std::fs::read_to_string(path).ok();
-                        let mut guard = last_settings
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard != current_settings {
-                            *guard = current_settings;
-                            true
-                        } else {
+                        if let Some(ref raw) = current_settings
+                            && let Err(err) = toml::from_str::<toml::Table>(raw)
+                        {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "ignoring malformed settings.toml during live theme reload"
+                            );
                             false
+                        } else {
+                            let mut guard = last_settings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *guard != current_settings {
+                                *guard = current_settings;
+                                true
+                            } else {
+                                false
+                            }
                         }
                     } else {
                         false

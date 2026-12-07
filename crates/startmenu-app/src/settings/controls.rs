@@ -82,11 +82,15 @@ impl Range {
     #[must_use]
     pub fn round(self, value: f64) -> f64 {
         let factor = 10_f64.powi(i32::from(self.decimals));
-        (value * factor).round() / factor
+        let rounded = (value * factor).round() / factor;
+        if rounded == 0.0 { 0.0 } else { rounded }
     }
 
     #[must_use]
     pub fn snap_to_grid(self, value: f64) -> f64 {
+        if !value.is_finite() {
+            return self.min;
+        }
         let clamped = value.clamp(self.min, self.max);
         let k = ((clamped - self.min) / self.step).round();
         let on = self.min + k * self.step;
@@ -115,11 +119,17 @@ impl Range {
 
     #[must_use]
     pub fn fraction(self, value: f64) -> f64 {
+        if !value.is_finite() || self.max <= self.min {
+            return 0.0;
+        }
         ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
     }
 
     #[must_use]
     pub fn at(self, frac: f64) -> f64 {
+        if !frac.is_finite() {
+            return self.min;
+        }
         self.min + frac.clamp(0.0, 1.0) * (self.max - self.min)
     }
 
@@ -2172,4 +2182,86 @@ pub fn keyed_slider_control(
             .border(1.0, control_border(look))
             .child(text(readout).font(kit.ty.ui_compact).color(c.text_base)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_number_field_parsing_normalizes_negative_zero_and_rejects_out_of_range() {
+        let offset_range = Range::new(-24.0, 24.0, 1.0);
+        let mut field = NumberFieldState::new(0.0, offset_range).suffix("px");
+
+        // Negative integer parses and commits cleanly.
+        field.edit.replace_text("-6".to_owned());
+        field.edited();
+        assert!(!field.invalid);
+        assert_eq!(field.commit_text(), Some(-6.0));
+        assert_eq!(field.edit.text, "-6");
+        assert_eq!(field.value_text(), "-6px");
+
+        // Negative integer with unit suffix parses cleanly.
+        field.edit.replace_text("-12px".to_owned());
+        field.edited();
+        assert!(!field.invalid);
+        assert_eq!(field.commit_text(), Some(-12.0));
+        assert_eq!(field.edit.text, "-12");
+        assert_eq!(field.value_text(), "-12px");
+
+        // "-0" normalizes to positive 0.0 and never formats as "-0" / "-0px".
+        field.edit.replace_text("-0".to_owned());
+        field.edited();
+        assert!(!field.invalid);
+        let committed = field.commit_text().expect("expected move from -12 to 0");
+        assert_eq!(committed, 0.0);
+        assert!(!committed.is_sign_negative());
+        assert_eq!(field.edit.text, "0");
+        assert_eq!(field.value_text(), "0px");
+
+        // Out-of-range negative input is marked invalid and reverts on commit.
+        field.edit.replace_text("-25".to_owned());
+        field.edited();
+        assert!(field.invalid);
+        assert_eq!(field.commit_text(), None);
+        assert!(!field.invalid);
+        assert_eq!(field.value(), 0.0);
+        assert_eq!(field.edit.text, "0");
+    }
+
+    #[test]
+    fn range_and_slider_field_guard_nan_infinity_negative_zero_and_zero_span() {
+        let range = Range::new(-12.0, 24.0, 1.0);
+        assert_eq!(range.round(-0.0), 0.0);
+        assert!(!range.round(-0.0).is_sign_negative());
+        assert_eq!(range.format(-0.0), "0");
+
+        // Non-finite values stay bounded and finite.
+        assert_eq!(range.clamp(f64::NAN), -12.0);
+        assert_eq!(range.clamp(f64::INFINITY), -12.0);
+        assert_eq!(range.clamp(f64::NEG_INFINITY), -12.0);
+        assert_eq!(range.fraction(f64::NAN), 0.0);
+        assert_eq!(range.fraction(f64::INFINITY), 0.0);
+        assert_eq!(range.at(f64::NAN), -12.0);
+        assert_eq!(range.at(f64::INFINITY), -12.0);
+        assert_eq!(range.snap_to_grid(f64::NAN), -12.0);
+
+        // Zero-span range never divides by zero or produces NaN.
+        let zero_span = Range::new(5.0, 5.0, 1.0);
+        assert_eq!(zero_span.fraction(5.0), 0.0);
+        assert_eq!(zero_span.fraction(10.0), 0.0);
+        assert_eq!(zero_span.at(0.5), 5.0);
+        assert_eq!(zero_span.at(f64::NAN), 5.0);
+
+        // SliderFieldState handles NaN/zero-span safely.
+        let mut sf = SliderFieldState::new(f64::NAN, range, "px");
+        assert_eq!(sf.slider.value(), -12.0);
+        assert_eq!(sf.field.value(), -12.0);
+        sf.sync(f64::INFINITY);
+        assert_eq!(sf.slider.value(), -12.0);
+        sf.set_from_slider(-0.0);
+        assert_eq!(sf.field.value_text(), "0px");
+        sf.set_from_field(f64::NAN);
+        assert_eq!(sf.slider.value(), -12.0);
+    }
 }

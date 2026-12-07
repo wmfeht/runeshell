@@ -26,7 +26,7 @@ use super::{SettingsState, ThemeFilter};
 const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects glow spread offset drop shadow animations reduce motion";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow spread offset drop shadow animations reduce motion";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]

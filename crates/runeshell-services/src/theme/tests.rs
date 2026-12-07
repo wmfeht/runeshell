@@ -87,6 +87,7 @@ color1 = "#e67e80"
     let manual_settings = LauncherSettings {
         mode: ThemeMode::Theme,
         theme: "tokyo-night".to_owned(),
+        corner_roundness: startmenu_style::CornerRoundness::new(150),
         element_glow: false,
         glow_blur: 32.0,
         glow_spread: 5.0,
@@ -113,11 +114,32 @@ color1 = "#e67e80"
     );
     assert!(!manual.from_omarchy);
     assert_eq!(manual.id, "tokyo-night");
+    assert!((manual.look.roundness - 1.5).abs() < 0.001);
+    assert!((manual.look.round(10.0) - 15.0).abs() < 0.01);
+    assert!((manual.look.kit.radius.md - strata_kit::shape::BASE_RADIUS.md * 1.5).abs() < 0.01);
     assert!(manual.look.transparency.enabled);
     assert!(manual.look.transparency.frosted_glass);
     assert!((manual.look.kit.c.bg_base.a - 0.80).abs() < 0.01);
     assert!(!manual.look.glow.on);
     assert!((manual.look.glow.radius - 32.0).abs() < f32::EPSILON);
+
+    // 3. Explicit 0% corner_roundness squares every corner radius.
+    let square_settings = LauncherSettings {
+        corner_roundness: startmenu_style::CornerRoundness::SQUARE,
+        ..LauncherSettings::default()
+    };
+    let square = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &square_settings,
+    );
+    assert_eq!(square.look.roundness, 0.0);
+    assert_eq!(square.look.round(10.0), 0.0);
+    assert_eq!(square.look.kit.radius.xs, 0.0);
+    assert_eq!(square.look.kit.radius.sm, 0.0);
+    assert_eq!(square.look.kit.radius.md, 0.0);
+    assert_eq!(square.look.kit.radius.lg, 0.0);
+    assert_eq!(square.look.kit.radius.xl, 0.0);
 
     assert!(!manual.effects.glow_on);
     assert!((manual.effects.glow_blur - 32.0).abs() < f32::EPSILON);
@@ -189,4 +211,35 @@ fn service_hub_watches_launcher_settings_toml_and_reloads_shell_theme_live() {
     assert!((glow_blur - 26.0).abs() < f32::EPSILON);
     assert!(shadow_on);
     assert!((shadow_offset_y - 11.0).abs() < f32::EPSILON);
+
+    // Transient truncated/malformed settings.toml must NOT flash default theme or trigger reload.
+    fs::write(&settings_path, "element_glow = \"unterminated").expect("write malformed toml");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "malformed settings.toml must not trigger reload or flash defaults"
+    );
+    let preserved = hub.snapshot().theme.effects;
+    assert!(!preserved.glow_on);
+    assert!((preserved.glow_blur - 26.0).abs() < f32::EPSILON);
+    assert!(preserved.shadow_on);
+    assert!((preserved.shadow_offset_y - 11.0).abs() < f32::EPSILON);
+
+    // Subsequent valid write recovers and reloads cleanly.
+    let recovered = LauncherSettings {
+        element_glow: true,
+        glow_blur: 30.0,
+        element_shadow: true,
+        shadow_offset_y: 8.0,
+        ..LauncherSettings::default()
+    };
+    recovered
+        .save_to(&settings_path)
+        .expect("save recovered settings.toml");
+    let (glow_on, glow_blur, shadow_on, shadow_offset_y) = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("inotify reload after valid recovery");
+    assert!(glow_on);
+    assert!((glow_blur - 30.0).abs() < f32::EPSILON);
+    assert!(shadow_on);
+    assert!((shadow_offset_y - 8.0).abs() < f32::EPSILON);
 }

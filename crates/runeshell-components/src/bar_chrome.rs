@@ -164,7 +164,9 @@ impl BarChromePalette {
         };
 
         let (bg, border) = match effective_mode {
-            BarBackgroundMode::Opaque => (kit.c.bg_base, kit.c.border_muted),
+            BarBackgroundMode::Opaque => {
+                (look.transparency.opaque(kit.c.bg_base), kit.c.border_muted)
+            }
             BarBackgroundMode::Glassy => (
                 kit.alpha(kit.c.bg_base, 0.72),
                 kit.alpha(kit.c.border_base, 0.65),
