@@ -1046,6 +1046,7 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		clear_globe_drag(state)
 		if state.globe_mode then
 			ensure_world_rings(state)
+			recompute_clocks(state)
 			local cur = state.cities[state.focused_index]
 			if cur and cur.lat ~= nil and cur.lon ~= nil then
 				fly_globe_to(state, cur.lat, cur.lon)

@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    BarSlotKind, CanvasOp, ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult,
-    HttpRequest, HttpResponse, MonitorCtx, PanelCtx, ProcessRunOutput, ProcessRunRequest,
-    ProcessSpawnRequest, SettingFieldKind, TimerSpec, UiCommand, ViewNode, XdgPaths,
+    BarSlotKind, CanvasOp, CanvasPoint, ExtensionManager, ExtensionStatus, HostBridge, HostError,
+    HostResult, HttpRequest, HttpResponse, MonitorCtx, PanelCtx, ProcessRunOutput,
+    ProcessRunRequest, ProcessSpawnRequest, SettingFieldKind, TimerSpec, UiCommand, ViewNode,
+    XdgPaths,
 };
 use serde_json::{Value, json};
 
@@ -2892,5 +2893,631 @@ fn regression_elsewhen_scrub_drag_and_drag_reorder_cumulative_multiframe_and_can
         city_order(&mut mgr),
         vec!["Paris", "Berlin"],
         "on_config_changed must invalidate active reorder_drag snapshot"
+    );
+}
+
+fn segments_strictly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let ccw = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| -> f64 {
+        (r.1 - p.1) * (q.0 - p.0) - (q.1 - p.1) * (r.0 - p.0)
+    };
+    let d1 = ccw(c, d, a);
+    let d2 = ccw(c, d, b);
+    let d3 = ccw(a, b, c);
+    let d4 = ccw(a, b, d);
+    let eps = 1e-6;
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+}
+
+fn polygon_has_self_intersection(poly: &[(f64, f64)]) -> bool {
+    let n = poly.len();
+    for i in 0..n {
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segments_strictly_intersect(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn point_in_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if (yi > py) != (yj > py) {
+            let x_cross = (xj - xi) * (py - yi) / (yj - yi) + xi;
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn point_to_polyline_dist(px: f64, py: f64, line: &[(f64, f64)]) -> f64 {
+    let mut best = f64::INFINITY;
+    for seg in line.windows(2) {
+        let (ax, ay) = seg[0];
+        let (bx, by) = seg[1];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-12 {
+            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = (px - (ax + t * dx)).hypot(py - (ay + t * dy));
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn extract_canvas_terminator_ops(
+    ops: &[CanvasOp],
+) -> (Option<&[CanvasPoint]>, Option<&[CanvasPoint]>, bool) {
+    let mut term_line: Option<&[CanvasPoint]> = None;
+    let mut night_poly: Option<&[CanvasPoint]> = None;
+    let mut full_night = false;
+    for op in ops {
+        match op {
+            CanvasOp::Polyline { points, stroke, .. } if stroke == "#e5c736aa" => {
+                assert!(
+                    term_line.is_none(),
+                    "expected at most 1 terminator polyline, got duplicate"
+                );
+                term_line = Some(points.as_slice());
+            }
+            CanvasOp::Polygon {
+                points,
+                fill: Some(f),
+                ..
+            } if f == "#080c1878" => {
+                assert!(
+                    night_poly.is_none(),
+                    "expected at most 1 night shading polygon, got duplicate"
+                );
+                night_poly = Some(points.as_slice());
+            }
+            CanvasOp::Circle { fill: Some(f), .. } if f == "#080c1878" => {
+                full_night = true;
+            }
+            _ => {}
+        }
+    }
+    (term_line, night_poly, full_night)
+}
+
+#[test]
+fn elsewhen_globe_terminator_spherical_accuracy_and_simple_night_polygon() {
+    let globe_path = workspace_extensions_dir().join("omarchy.elsewhen/globe.luau");
+    let source = std::fs::read_to_string(&globe_path).expect("read globe.luau");
+
+    let lua = mlua::Lua::new();
+    let globe: mlua::Table = lua
+        .load(&source)
+        .set_name("globe.luau")
+        .eval()
+        .expect("eval globe.luau");
+
+    let terminator_fn: mlua::Function = globe.get("terminator").expect("Globe.terminator");
+    let solar_elev_fn: mlua::Function =
+        globe.get("solar_elevation").expect("Globe.solar_elevation");
+    let is_daylight_fn: mlua::Function = globe.get("is_daylight").expect("Globe.is_daylight");
+    let project_fn: mlua::Function = globe.get("project").expect("Globe.project");
+    let term_geom_fn: mlua::Function = globe
+        .get("terminator_geometry")
+        .expect("Globe.terminator_geometry");
+    let visible_segs_fn: mlua::Function = globe
+        .get("visible_segments")
+        .expect("Globe.visible_segments");
+
+    let make_sub = |lat: f64, lon: f64| -> mlua::Table {
+        let t = lua.create_table().expect("subsolar table");
+        t.set("lat", lat).expect("set lat");
+        t.set("lon", lon).expect("set lon");
+        t
+    };
+
+    // 1. Every point returned by Globe.terminator(subsolar) has solar elevation ~0 deg (< 0.1 deg)
+    // across equinox, June solstice, December solstice, and multiple longitudes (incl. antimeridian).
+    let seasons = [
+        ("equinox", 0.0_f64),
+        ("june_solstice", 23.44_f64),
+        ("december_solstice", -23.44_f64),
+        ("mid_north", 15.0_f64),
+        ("mid_south", -15.0_f64),
+    ];
+    let sub_lons = [-179.0_f64, -90.0, -30.0, 0.0, 45.0, 90.0, 175.0];
+
+    for (label, sub_lat) in seasons {
+        for sub_lon in sub_lons {
+            let sub = make_sub(sub_lat, sub_lon);
+            let pts: mlua::Table = terminator_fn
+                .call((sub.clone(), 72_i64))
+                .expect("Globe.terminator");
+            assert_eq!(
+                pts.raw_len(),
+                73,
+                "{label} lon={sub_lon} should emit 73 points"
+            );
+            for i in 1..=pts.raw_len() {
+                let pt: mlua::Table = pts.raw_get(i).expect("terminator point");
+                let lat: f64 = pt.raw_get(1).expect("lat");
+                let lon: f64 = pt.raw_get(2).expect("lon");
+                let elev: f64 = solar_elev_fn
+                    .call((lat, lon, sub.clone()))
+                    .expect("solar_elevation");
+                assert!(
+                    elev.abs() < 0.1,
+                    "terminator point ({lat:.3}, {lon:.3}) for {label} ({sub_lat}, {sub_lon}) has elevation {elev:.4} deg"
+                );
+            }
+        }
+    }
+
+    // 2. Across spins (0, 90, 180, -90, plus tilted/day-crescent orientations) and view_lat tilts:
+    // - Endpoints sit cleanly on the exact globe limb (radius r)
+    // - Projected terminator matches Globe.project of every visible Globe.terminator point
+    // - No limb-crossing chord jumps
+    // - Night-side shading polygon is strictly simple (zero self-intersections)
+    // - Night-side polygon agrees with Globe.is_daylight across a global lat/lon sample grid
+    let r = 110.0_f64;
+    let cx = 156.0_f64;
+    let cy = 131.0_f64;
+    let test_subs = [
+        (0.0_f64, 0.0_f64),
+        (23.44, -77.0),
+        (-23.44, -77.0),
+        (-22.6, 175.0),
+        (15.0, -30.0),
+    ];
+    let spins = [
+        -180.0_f64, -135.0, -90.0, -75.0, -30.0, 0.0, 45.0, 90.0, 135.0, 180.0,
+    ];
+    let view_lats = [-45.0_f64, 0.0, 20.0, 41.85, 60.0];
+
+    for (sub_lat, sub_lon) in test_subs {
+        let sub = make_sub(sub_lat, sub_lon);
+        let term_pts: mlua::Table = terminator_fn
+            .call((sub.clone(), 72_i64))
+            .expect("Globe.terminator");
+        for view_lat in view_lats {
+            for spin in spins {
+                let geom: mlua::Table = term_geom_fn
+                    .call((spin, view_lat, sub.clone(), r, cx, cy, 48_i64))
+                    .expect("terminator_geometry");
+                let mode: String = geom.get("mode").expect("mode");
+                if mode != "split" {
+                    let center_elev: f64 = solar_elev_fn
+                        .call((view_lat, spin, sub.clone()))
+                        .expect("center solar_elevation");
+                    if mode == "full-night" {
+                        assert!(
+                            center_elev <= -88.5,
+                            "unexpected full-night at center_elev={center_elev}"
+                        );
+                    } else {
+                        assert_eq!(mode, "full-day");
+                        assert!(
+                            center_elev >= 88.5,
+                            "unexpected full-day at center_elev={center_elev}"
+                        );
+                    }
+                    continue;
+                }
+
+                let line_tbl: mlua::Table = geom.get("line_points").expect("line_points");
+                let poly_tbl: mlua::Table = geom.get("night_polygon").expect("night_polygon");
+                let mut line = Vec::with_capacity(line_tbl.raw_len());
+                for i in 1..=line_tbl.raw_len() {
+                    let p: mlua::Table = line_tbl.raw_get(i).expect("line pt");
+                    line.push((p.get::<f64>("x").expect("x"), p.get::<f64>("y").expect("y")));
+                }
+                let mut poly = Vec::with_capacity(poly_tbl.raw_len());
+                for i in 1..=poly_tbl.raw_len() {
+                    let p: mlua::Table = poly_tbl.raw_get(i).expect("poly pt");
+                    poly.push((p.get::<f64>("x").expect("x"), p.get::<f64>("y").expect("y")));
+                }
+
+                // Exact limb endpoints
+                let r_start = (line[0].0 - cx).hypot(line[0].1 - cy);
+                let r_end = (line[line.len() - 1].0 - cx).hypot(line[line.len() - 1].1 - cy);
+                assert!(
+                    (r_start - r).abs() < 1e-4 && (r_end - r).abs() < 1e-4,
+                    "terminator endpoints must lie on exact limb r={r}, got r_start={r_start:.4}, r_end={r_end:.4} at sub=({sub_lat},{sub_lon}) view=({view_lat},{spin})"
+                );
+
+                // Smooth polyline with no limb-crossing chord jumps
+                let max_step = line
+                    .windows(2)
+                    .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_step < r * 0.12,
+                    "terminator polyline must not have chord jumps (max_step={max_step:.2}, r={r}) at sub=({sub_lat},{sub_lon}) view=({view_lat},{spin})"
+                );
+
+                // Strictly simple (non-self-intersecting) night polygon
+                assert!(
+                    !polygon_has_self_intersection(&poly),
+                    "night_polygon self-intersects at sub=({sub_lat},{sub_lon}) view=({view_lat},{spin})"
+                );
+
+                // Every visible point on Globe.terminator(sub) must project directly onto line_points
+                for i in 1..=term_pts.raw_len() {
+                    let pt: mlua::Table = term_pts.raw_get(i).expect("term pt");
+                    let lat: f64 = pt.raw_get(1).expect("lat");
+                    let lon: f64 = pt.raw_get(2).expect("lon");
+                    let pr: mlua::Table = project_fn
+                        .call((lat, lon, spin, view_lat, r))
+                        .expect("Globe.project");
+                    let vis: bool = pr.get("visible").expect("visible");
+                    if vis {
+                        let px = cx + pr.get::<f64>("x").expect("x");
+                        let py = cy + pr.get::<f64>("y").expect("y");
+                        let dist = point_to_polyline_dist(px, py, &line);
+                        assert!(
+                            dist < 0.6,
+                            "visible terminator city ({lat:.2},{lon:.2}) projected to ({px:.2},{py:.2}) is {dist:.3}px off terminator polyline at sub=({sub_lat},{sub_lon}) view=({view_lat},{spin})"
+                        );
+                    }
+                }
+
+                // Sample grid of cities inside the visible disc agrees with Globe.is_daylight
+                for lat in [-60.0_f64, -30.0, 0.0, 30.0, 60.0] {
+                    for lon in [-150.0_f64, -90.0, -30.0, 30.0, 90.0, 150.0] {
+                        let pr: mlua::Table = project_fn
+                            .call((lat, lon, spin, view_lat, r))
+                            .expect("project");
+                        let cosc: f64 = pr.get("cosc").expect("cosc");
+                        if cosc > 0.08 {
+                            let elev: f64 = solar_elev_fn
+                                .call((lat, lon, sub.clone()))
+                                .expect("solar_elevation");
+                            if elev.abs() > 2.0 {
+                                let is_day: bool = is_daylight_fn
+                                    .call((lat, lon, sub.clone()))
+                                    .expect("is_daylight");
+                                let px = cx + pr.get::<f64>("x").expect("x");
+                                let py = cy + pr.get::<f64>("y").expect("y");
+                                let in_night = point_in_polygon(px, py, &poly);
+                                assert_eq!(
+                                    in_night, !is_day,
+                                    "night polygon mismatch for ({lat},{lon}) at sub=({sub_lat},{sub_lon}) view=({view_lat},{spin}): elev={elev:.2} is_day={is_day} in_night={in_night}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Antimeridian limb crossing via Globe.visible_segments clips cleanly to exact radius r
+    let anti_pts = lua.create_table().expect("antimeridian polyline");
+    for (idx, (lat, lon)) in [(0.0_f64, 175.0_f64), (0.0, -175.0)].iter().enumerate() {
+        let pair = lua.create_table().expect("pair");
+        pair.raw_set(1, *lat).expect("lat");
+        pair.raw_set(2, *lon).expect("lon");
+        anti_pts.raw_set(idx + 1, pair).expect("push");
+    }
+    // At spin = 90 deg, (0, 175) has cosc = cos(85 deg) > 0 (visible) and (0, -175) has cosc = cos(-265 deg) = -cos(85 deg) < 0 (invisible)
+    let segs: mlua::Table = visible_segs_fn
+        .call((anti_pts, 90.0_f64, 0.0_f64, r))
+        .expect("visible_segments across antimeridian");
+    assert_eq!(
+        segs.raw_len(),
+        1,
+        "antimeridian crossing must emit 1 clipped segment"
+    );
+    let seg: mlua::Table = segs.raw_get(1).expect("seg 1");
+    assert_eq!(
+        seg.raw_len(),
+        2,
+        "antimeridian crossing must include limb exit point"
+    );
+    let exit_pt: mlua::Table = seg.raw_get(2).expect("exit pt");
+    let exit_r = exit_pt
+        .get::<f64>("x")
+        .expect("x")
+        .hypot(exit_pt.get::<f64>("y").expect("y"));
+    assert!(
+        (exit_r - r).abs() < 1e-4,
+        "antimeridian limb crossing must sit at exact radius r={r}, got {exit_r:.4}"
+    );
+}
+
+#[test]
+fn elsewhen_terminator_tracks_globe_rotation_on_full_and_mini_globe() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        sample_elsewhen_batch_weather_json(),
+    );
+
+    let mut mgr = ExtensionManager::new(host.clone());
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.elsewhen"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load elsewhen");
+
+    // Set December solstice subsolar point near Chicago's midday longitude (-77 deg)
+    // so dragging across spin exercises both day-crescent (previously self-intersecting!)
+    // and night-gibbous views.
+    let sub_lat = -22.6_f64;
+    let sub_lon = -77.0_f64;
+    host.set_subsolar(sub_lat, sub_lon);
+    mgr.on_ipc("omarchy.elsewhen", "globe", vec![])
+        .expect("enter globe mode");
+
+    let panel_ctx = PanelCtx {
+        width: 312.0,
+        max_height: 680.0,
+        ..PanelCtx::default()
+    };
+
+    struct GlobeTerminatorSnapshot {
+        cx: f64,
+        cy: f64,
+        r: f64,
+        line: Vec<(f64, f64)>,
+        poly: Vec<(f64, f64)>,
+        full_night: bool,
+    }
+
+    let render_both = |m: &mut ExtensionManager| -> (
+        GlobeTerminatorSnapshot,
+        GlobeTerminatorSnapshot,
+        Vec<(f64, f64, String)>,
+    ) {
+        let view = m
+            .render_panel("omarchy.elsewhen", &panel_ctx)
+            .expect("render globe panel");
+        let mut canvases = Vec::new();
+        collect_canvases(&view, &mut canvases);
+
+        let extract = |key: &str| {
+            let (_, w, h, ops) = canvases
+                .iter()
+                .find(|(k, _, _, _)| k.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing canvas {key}"));
+            let (line_opt, poly_opt, full_night) = extract_canvas_terminator_ops(ops);
+            let line: Vec<(f64, f64)> = line_opt
+                .unwrap_or(&[])
+                .iter()
+                .map(|p| (f64::from(p.x), f64::from(p.y)))
+                .collect();
+            let poly: Vec<(f64, f64)> = poly_opt
+                .unwrap_or(&[])
+                .iter()
+                .map(|p| (f64::from(p.x), f64::from(p.y)))
+                .collect();
+            let r = if key == "elsewhen-mini-globe" {
+                f64::from(*w) * 0.44
+            } else {
+                f64::from(w.min(*h)) * 0.42
+            };
+            GlobeTerminatorSnapshot {
+                cx: f64::from(*w) * 0.5,
+                cy: f64::from(*h) * 0.5,
+                r,
+                line,
+                poly,
+                full_night,
+            }
+        };
+
+        let full = extract("elsewhen-globe-canvas");
+        let mini = extract("elsewhen-mini-globe");
+
+        // Also capture tracked city marker dots (gold=#e5c736 daylight, green=#9ece6a night)
+        let (_, _, _, full_ops) = canvases
+            .iter()
+            .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-globe-canvas"))
+            .expect("full globe canvas");
+        let markers: Vec<(f64, f64, String)> = full_ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Circle {
+                    cx,
+                    cy,
+                    radius,
+                    fill: Some(f),
+                    ..
+                } if (*radius - 3.5).abs() < 0.01 && (f == "#e5c736" || f == "#9ece6a") => {
+                    Some((f64::from(*cx), f64::from(*cy), f.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        (full, mini, markers)
+    };
+
+    let mut full_midpoints = Vec::new();
+    let mut mini_midpoints = Vec::new();
+
+    // Rotate 180+ degrees in 15 wheel increments (12 deg each) and verify every frame
+    for step in 0..16 {
+        let (full, mini, tracked_markers) = render_both(&mut mgr);
+        for (label, snap) in [("full", &full), ("mini", &mini)] {
+            assert!(
+                !snap.full_night,
+                "{label} globe should show split terminator at step {step}"
+            );
+            assert!(
+                snap.line.len() >= 13 && snap.poly.len() >= 24,
+                "{label} globe must emit smooth terminator + night polygon at step {step}"
+            );
+            let r0 = (snap.line[0].0 - snap.cx).hypot(snap.line[0].1 - snap.cy);
+            let r1 = (snap.line[snap.line.len() - 1].0 - snap.cx)
+                .hypot(snap.line[snap.line.len() - 1].1 - snap.cy);
+            assert!(
+                (r0 - snap.r).abs() < 0.15 && (r1 - snap.r).abs() < 0.15,
+                "{label} terminator endpoints must touch exact limb r={:.2} at step {step}, got {r0:.2}, {r1:.2}",
+                snap.r
+            );
+            assert!(
+                !polygon_has_self_intersection(&snap.poly),
+                "{label} night shading polygon must never self-intersect at step {step}"
+            );
+        }
+
+        // Full and mini globe terminators must agree in normalized disc coordinates
+        let full_mid = full.line[full.line.len() / 2];
+        let mini_mid = mini.line[mini.line.len() / 2];
+        let full_norm = (
+            (full_mid.0 - full.cx) / full.r,
+            (full_mid.1 - full.cy) / full.r,
+        );
+        let mini_norm = (
+            (mini_mid.0 - mini.cx) / mini.r,
+            (mini_mid.1 - mini.cy) / mini.r,
+        );
+        assert!(
+            (full_norm.0 - mini_norm.0).hypot(full_norm.1 - mini_norm.1) < 0.03,
+            "full and mini globe terminators must move in lockstep at step {step}: full={full_norm:?} mini={mini_norm:?}"
+        );
+
+        // Every visible tracked city marker's daylight color (#e5c736 vs #9ece6a) must match
+        // whether its projected position lies outside vs inside BOTH full and mini night polygons!
+        for (mx, my, col) in &tracked_markers {
+            let dist_to_term = point_to_polyline_dist(*mx, *my, &full.line);
+            if dist_to_term > 3.0 {
+                let expected_night = col == "#9ece6a";
+                let in_full_night = point_in_polygon(*mx, *my, &full.poly);
+                assert_eq!(
+                    in_full_night, expected_night,
+                    "full globe night polygon disagrees with is_daylight marker {col} at ({mx:.1},{my:.1}) step {step}"
+                );
+                // Map the same normalized disc coordinate onto the mini globe
+                let mini_x = mini.cx + (*mx - full.cx) / full.r * mini.r;
+                let mini_y = mini.cy + (*my - full.cy) / full.r * mini.r;
+                let in_mini_night = point_in_polygon(mini_x, mini_y, &mini.poly);
+                assert_eq!(
+                    in_mini_night, expected_night,
+                    "mini globe night polygon disagrees with is_daylight marker {col} at step {step}"
+                );
+            }
+        }
+
+        full_midpoints.push(full_norm);
+        mini_midpoints.push(mini_norm);
+
+        mgr.on_action("omarchy.elsewhen", "globe_wheel", json!({"dy": 1.0}))
+            .expect("spin globe by wheel");
+    }
+
+    // Verify terminator actually moved substantially across the rotation (not frozen!)
+    let mut moved_steps = 0;
+    for pair in full_midpoints.windows(2) {
+        let delta = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+        if delta > 0.02 {
+            moved_steps += 1;
+        }
+        assert!(
+            delta < 0.65,
+            "terminator must move smoothly between adjacent 12-deg steps without jumping, got delta={delta:.3}"
+        );
+    }
+    assert!(
+        moved_steps >= 12,
+        "terminator midpoint must move continuously as globe rotates (moved_steps={moved_steps}, pts={full_midpoints:?})"
+    );
+    let mini_moved = mini_midpoints
+        .windows(2)
+        .filter(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) > 0.02)
+        .count();
+    assert!(
+        mini_moved >= 12,
+        "mini globe terminator must also rotate continuously (mini_moved={mini_moved})"
+    );
+
+    // Dragging the globe (both horizontal spin and vertical view_lat tilt) must also move
+    // both terminators cleanly and keep night polygons simple
+    let (before_drag_full, before_drag_mini, _) = render_both(&mut mgr);
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "down", "dx": 0.0, "dy": 0.0, "w": 312.0, "h": 262.0}),
+    )
+    .expect("drag down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "move", "dx": 90.0, "dy": -45.0, "w": 312.0, "h": 262.0}),
+    )
+    .expect("drag move");
+    let (after_drag_full, after_drag_mini, _) = render_both(&mut mgr);
+    assert!(!polygon_has_self_intersection(&after_drag_full.poly));
+    assert!(!polygon_has_self_intersection(&after_drag_mini.poly));
+    let before_mid = before_drag_full.line[before_drag_full.line.len() / 2];
+    let after_mid = after_drag_full.line[after_drag_full.line.len() / 2];
+    assert!(
+        (after_mid.0 - before_mid.0).hypot(after_mid.1 - before_mid.1) > 8.0,
+        "dragging globe must move full terminator curve"
+    );
+    let before_m = before_drag_mini.line[before_drag_mini.line.len() / 2];
+    let after_m = after_drag_mini.line[after_drag_mini.line.len() / 2];
+    assert!(
+        (after_m.0 - before_m.0).hypot(after_m.1 - before_m.1) > 0.8,
+        "dragging globe must move mini globe terminator curve"
+    );
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "dx": 90.0, "dy": -45.0, "w": 312.0, "h": 262.0}),
+    )
+    .expect("drag up");
+
+    // Time scrubbing (`l` key) must refresh subsolar and move both terminators cleanly
+    host.set_subsolar(15.0, 45.0);
+    mgr.on_action("omarchy.elsewhen", "panel_key", json!({"key": "l"}))
+        .expect("scrub +1h in globe mode");
+    let (after_scrub_full, after_scrub_mini, _) = render_both(&mut mgr);
+    assert!(!polygon_has_self_intersection(&after_scrub_full.poly));
+    assert!(!polygon_has_self_intersection(&after_scrub_mini.poly));
+    let scrub_mid = after_scrub_full.line[after_scrub_full.line.len() / 2];
+    assert!(
+        (scrub_mid.0 - after_mid.0).hypot(scrub_mid.1 - after_mid.1) > 10.0,
+        "time scrubbing must move full globe terminator"
+    );
+    let scrub_mini_mid = after_scrub_mini.line[after_scrub_mini.line.len() / 2];
+    assert!(
+        (scrub_mini_mid.0 - after_m.0).hypot(scrub_mini_mid.1 - after_m.1) > 1.0,
+        "time scrubbing must move mini globe terminator"
+    );
+
+    // Full-night check on BOTH full globe and mini globe (opposite Chicago)
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("fly home");
+    host.set_subsolar(-41.85, 92.35);
+    mgr.on_action("omarchy.elsewhen", "refresh", Value::Null)
+        .expect("refresh full-night subsolar");
+    let (dark_full, dark_mini, _) = render_both(&mut mgr);
+    assert!(
+        dark_full.full_night,
+        "full globe must render full-night disc"
+    );
+    assert!(
+        dark_mini.full_night,
+        "mini globe must render full-night disc"
     );
 }

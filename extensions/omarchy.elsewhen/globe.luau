@@ -18,6 +18,12 @@ export type SubsolarPoint = {
 	lon: number,
 }
 
+export type TerminatorGeometry = {
+	mode: string, -- "split" | "full-night" | "full-day"
+	line_points: { { x: number, y: number } },
+	night_polygon: { { x: number, y: number } },
+}
+
 export type GlobeCityMarker = {
 	name: string,
 	zone: string,
@@ -144,7 +150,8 @@ function Globe.terminator(sub: SubsolarPoint, steps: number?): { { number } }
 	return out
 end
 
--- Bisects a [lat, lon] segment to locate its horizon crossing.
+-- Computes the exact great-circle horizon (`cosc == 0`) crossing between `a` and `b`
+-- in 3D orthographic camera coordinates, avoiding antimeridian and polar discontinuities.
 local function limb_crossing(
 	a: { number },
 	b: { number },
@@ -152,21 +159,25 @@ local function limb_crossing(
 	view_lat: number,
 	r: number
 ): ProjectedPoint?
-	if math.abs(b[2] - a[2]) > 180 then
+	local pa = Globe.project(a[1], a[2], spin, view_lat, 1.0)
+	local pb = Globe.project(b[1], b[2], spin, view_lat, 1.0)
+	local denom = pa.cosc - pb.cosc
+	if math.abs(denom) <= 1e-12 then
 		return nil
 	end
-	local lo = 0.0
-	local hi = 1.0
-	for _ = 1, 7 do
-		local m = (lo + hi) * 0.5
-		local p = Globe.project(a[1] + (b[1] - a[1]) * m, a[2] + (b[2] - a[2]) * m, spin, view_lat, r)
-		if p.visible then
-			lo = m
-		else
-			hi = m
-		end
+	local t = math.clamp(pa.cosc / denom, 0.0, 1.0)
+	local vx = pa.x + (pb.x - pa.x) * t
+	local vy = pa.y + (pb.y - pa.y) * t
+	local len = math.sqrt(vx * vx + vy * vy)
+	if len < 1e-12 then
+		return nil
 	end
-	return Globe.project(a[1] + (b[1] - a[1]) * lo, a[2] + (b[2] - a[2]) * lo, spin, view_lat, r)
+	return {
+		x = r * (vx / len),
+		y = r * (vy / len),
+		visible = true,
+		cosc = 0.0,
+	}
 end
 
 -- Extracts visible runs of a [lat, lon] polyline clipped cleanly to the orthographic horizon.
@@ -378,35 +389,72 @@ local function moon_lit_polygon(
 	return pts
 end
 
--- Rotates a closed great-circle polyline (pts[1] == pts[#pts]) to start/end at an invisible vertex
--- so `visible_segments` emits at most one unbroken limb-to-limb visible arc.
-local function rotate_ring_to_invisible(
-	pts: { { number } },
+-- Computes the exact orthographic visible solar terminator half-ellipse and strictly simple
+-- (x-monotone, non-self-intersecting) night-side shading polygon in canvas coordinates.
+function Globe.terminator_geometry(
 	spin: number,
 	view_lat: number,
-	r: number
-): ({ { number } }, boolean)
-	local unique_n = #pts - 1
-	if unique_n < 3 then
-		return pts, false
+	subsolar: SubsolarPoint,
+	r: number,
+	cx: number,
+	cy: number,
+	steps: number?
+): TerminatorGeometry
+	local n = math.max(12, math.floor(steps or 48))
+	local sub_p = Globe.project(subsolar.lat, subsolar.lon, spin, view_lat, 1.0)
+	local sx = sub_p.x
+	local sy = sub_p.y
+	local sz = math.clamp(sub_p.cosc, -1.0, 1.0)
+	local rho = math.sqrt(sx * sx + sy * sy)
+
+	-- Full-night / full-day when subsolar point is within ~1° of the viewing axis.
+	if sz <= -0.99985 or (rho < 1e-5 and sz < 0) then
+		return { mode = "full-night", line_points = {}, night_polygon = {} }
 	end
-	local start_idx: number? = nil
-	for i = 1, unique_n do
-		local p = Globe.project(pts[i][1], pts[i][2], spin, view_lat, r)
-		if not p.visible then
-			start_idx = i
-			break
-		end
+	if sz >= 0.99985 or rho < 1e-5 then
+		return { mode = "full-day", line_points = {}, night_polygon = {} }
 	end
-	if start_idx == nil then
-		return pts, false
+
+	-- Screen-plane orthonormal basis:
+	-- `u = (ux, uy)` points toward the subsolar projection (day limb);
+	-- `t = (tx, ty)` runs along the exact limb-to-limb terminator diameter.
+	local ux = sx / rho
+	local uy = sy / rho
+	local tx = -uy
+	local ty = ux
+
+	local line_pts: { { x: number, y: number } } = table.create(n + 1)
+	for k = 0, n do
+		local theta = (k / n) * math.pi
+		local ct = math.cos(theta)
+		local st = math.sin(theta)
+		line_pts[k + 1] = {
+			x = cx + r * (tx * ct - sz * ux * st),
+			y = cy + r * (ty * ct - sz * uy * st),
+		}
 	end
-	local rotated: { { number } } = table.create(unique_n + 1)
-	for offset = 0, unique_n do
-		local idx = ((start_idx - 1 + offset) % unique_n) + 1
-		rotated[offset + 1] = pts[idx]
+
+	-- Close along the night-side limb (`-u` hemisphere) at matching `cos(theta)` abscissas so
+	-- every edge pair stays strictly separated (zero self-intersections during ear-clipping).
+	local night_poly: { { x: number, y: number } } = table.create(n * 2)
+	for k = 1, n + 1 do
+		night_poly[k] = line_pts[k]
 	end
-	return rotated, true
+	for k = n - 1, 1, -1 do
+		local theta = (k / n) * math.pi
+		local ct = math.cos(theta)
+		local st = math.sin(theta)
+		table.insert(night_poly, {
+			x = cx + r * (tx * ct - ux * st),
+			y = cy + r * (ty * ct - uy * st),
+		})
+	end
+
+	return {
+		mode = "split",
+		line_points = line_pts,
+		night_polygon = night_poly,
+	}
 end
 
 -- Emits one rect when end_f > start_f, or two midnight-wrapping rects [start_f, 1] + [0, end_f]
@@ -502,17 +550,24 @@ function Globe.render_mini_globe(
 		end
 	end
 
-	-- Mini terminator line
-	local mini_term_raw = Globe.terminator(subsolar, 36)
-	local mini_term_rot, mini_has_invis = rotate_ring_to_invisible(mini_term_raw, spin, view_lat, r)
-	local mini_term_segs = if mini_has_invis then Globe.visible_segments(mini_term_rot, spin, view_lat, r) else {}
-	for _, seg in ipairs(mini_term_segs) do
-		local pts: { { x: number, y: number } } = {}
-		for _, p in ipairs(seg) do
-			table.insert(pts, { x = cx + p.x, y = cy + p.y })
+	-- Mini terminator line & night-side shading
+	local mini_term = Globe.terminator_geometry(spin, view_lat, subsolar, r, cx, cy, 24)
+	if mini_term.mode == "full-night" then
+		table.insert(
+			ops,
+			ui.draw.circle({
+				cx = cx,
+				cy = cy,
+				radius = r,
+				fill = "#080c1878",
+			})
+		)
+	elseif mini_term.mode == "split" then
+		if #mini_term.night_polygon >= 3 then
+			table.insert(ops, ui.draw.polygon({ points = mini_term.night_polygon, fill = "#080c1878" }))
 		end
-		if #pts >= 2 then
-			table.insert(ops, ui.draw.polyline({ points = pts, stroke = "#e5c736aa", stroke_width = 0.9 }))
+		if #mini_term.line_points >= 2 then
+			table.insert(ops, ui.draw.polyline({ points = mini_term.line_points, stroke = "#e5c736aa", stroke_width = 0.9 }))
 		end
 	end
 
@@ -703,8 +758,8 @@ function Globe.render_globe(
 	end
 
 	-- 4. Solar day/night terminator + translucent night-side shading polygon
-	local center_elev = Globe.solar_elevation(view_lat, spin, subsolar)
-	if center_elev <= -89.0 then
+	local term_geom = Globe.terminator_geometry(spin, view_lat, subsolar, r, cx, cy, 48)
+	if term_geom.mode == "full-night" then
 		table.insert(
 			ops,
 			ui.draw.circle({
@@ -714,67 +769,19 @@ function Globe.render_globe(
 				fill = "#080c1878",
 			})
 		)
-	elseif center_elev < 89.0 then
-		local term_raw = Globe.terminator(subsolar, 72)
-		local term_rot, has_invisible = rotate_ring_to_invisible(term_raw, spin, view_lat, r)
-		local term_segs = if has_invisible then Globe.visible_segments(term_rot, spin, view_lat, r) else {}
-		-- Antisolar center tells us which side of the disc is night
-		local anti_lat = -subsolar.lat
-		local anti_lon = ((subsolar.lon + 360) % 360) - 180
-		local anti_proj = Globe.project(anti_lat, anti_lon, spin, view_lat, r)
-
-		if #term_segs == 0 then
-			if not Globe.is_daylight(view_lat, spin, subsolar) then
-				table.insert(
-					ops,
-					ui.draw.circle({
-						cx = cx,
-						cy = cy,
-						radius = r,
-						fill = "#080c1878",
-					})
-				)
-			end
-		else
-			for _, seg in ipairs(term_segs) do
-				local line_pts: { { x: number, y: number } } = {}
-				for _, p in ipairs(seg) do
-					table.insert(line_pts, { x = cx + p.x, y = cy + p.y })
-				end
-				if #line_pts >= 2 then
-					-- Build night hemisphere shading polygon by closing along the antisolar limb arc
-					local first_p = seg[1]
-					local last_p = seg[#seg]
-					local a_end = math.atan2(last_p.y, last_p.x)
-					local a_start = math.atan2(first_p.y, first_p.x)
-					local ccw = ((a_start - a_end) % TWO_PI + TWO_PI) % TWO_PI
-					local mid_ccw = a_end + ccw * 0.5
-					local mid_cw = a_end - (TWO_PI - ccw) * 0.5
-					-- Choose whichever limb arc midpoint is closer to the antisolar point
-					local d_ccw = (r * math.cos(mid_ccw) - anti_proj.x) ^ 2 + (r * math.sin(mid_ccw) - anti_proj.y) ^ 2
-					local d_cw = (r * math.cos(mid_cw) - anti_proj.x) ^ 2 + (r * math.sin(mid_cw) - anti_proj.y) ^ 2
-					local sweep = if d_ccw <= d_cw then ccw else -(TWO_PI - ccw)
-
-					local night_poly: { { x: number, y: number } } = table.clone(line_pts)
-					local arc_steps = math.max(6, math.floor(math.abs(sweep) / 0.18 + 0.5))
-					for s_idx = 1, arc_steps - 1 do
-						local ang = a_end + sweep * (s_idx / arc_steps)
-						table.insert(night_poly, { x = cx + r * math.cos(ang), y = cy + r * math.sin(ang) })
-					end
-					if #night_poly >= 3 then
-						table.insert(ops, ui.draw.polygon({ points = night_poly, fill = "#080c1878" }))
-					end
-
-					table.insert(
-						ops,
-						ui.draw.polyline({
-							points = line_pts,
-							stroke = "#e5c736aa",
-							stroke_width = 1.4,
-						})
-					)
-				end
-			end
+	elseif term_geom.mode == "split" then
+		if #term_geom.night_polygon >= 3 then
+			table.insert(ops, ui.draw.polygon({ points = term_geom.night_polygon, fill = "#080c1878" }))
+		end
+		if #term_geom.line_points >= 2 then
+			table.insert(
+				ops,
+				ui.draw.polyline({
+					points = term_geom.line_points,
+					stroke = "#e5c736aa",
+					stroke_width = 1.4,
+				})
+			)
 		end
 	end
 
