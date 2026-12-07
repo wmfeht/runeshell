@@ -33,6 +33,7 @@ export type ThemeEntry = {
 	is_active: boolean,
 	is_light: boolean,
 	preview_path: string?,
+	preview_file_size: number?,
 	thumbnail_path: string?,
 	background_count: number,
 	palette: ThemePalette,
@@ -49,6 +50,7 @@ export type ThemePickerState = {
 	confirm_choice: string,
 	drag_start_index: number?,
 	last_hero_w: number,
+	diffuse_backdrop: boolean,
 }
 
 export type CardTransform = {
@@ -59,10 +61,13 @@ export type CardTransform = {
 	scale: number,
 	opacity: number,
 	z_index: number,
+	abs_delta: number,
 	is_active: boolean,
 }
 
 local Card = {}
+
+local LARGE_IMAGE_BYTES = 1048576
 
 local DEFAULT_BG = "#1a1b26"
 local DEFAULT_LIGHTER_BG = "#24283b"
@@ -225,6 +230,7 @@ function Card.render(
 		then modal_ctx.corner_radius
 		else 12
 	local reduce_motion: boolean = modal_ctx.reduce_motion == true
+	local is_light: boolean = modal_ctx.is_light == true
 	local card_radius = resolve_radius(corner_radius, 14)
 	local swatch_radius = resolve_radius(corner_radius, 4)
 	local badge_radius = if corner_radius <= 0 then 0 else 999
@@ -233,11 +239,16 @@ function Card.render(
 	local footer_h = hero_h - media_h
 	local vignette_h = math.floor(media_h * 0.42)
 
+	local decode_w = if transform.is_active then hero_w else math.floor(hero_w * 0.55)
+	local decode_h = if transform.is_active then media_h else math.floor(media_h * 0.55)
+
 	local img_source: string? = nil
 	if type(entry.thumbnail_path) == "string" and entry.thumbnail_path ~= "" then
 		img_source = entry.thumbnail_path
 	elseif type(entry.preview_path) == "string" and entry.preview_path ~= "" then
-		img_source = entry.preview_path
+		if entry.preview_file_size == nil or entry.preview_file_size <= LARGE_IMAGE_BYTES then
+			img_source = entry.preview_path
+		end
 	end
 
 	local media_children: { any } = {}
@@ -250,8 +261,8 @@ function Card.render(
 				width = hero_w,
 				height = media_h,
 				fit = "cover",
-				decode_width = hero_w,
-				decode_height = media_h,
+				decode_width = decode_w,
+				decode_height = decode_h,
 				placeholder_bg = palette_color(entry.palette, "background", "surface"),
 			})
 		)
@@ -319,6 +330,17 @@ function Card.render(
 		)
 	end
 
+	local scrim_opacity = 0.0
+	if transform.abs_delta == 1 then
+		scrim_opacity = if is_light then 0.22 else 0.28
+	elseif transform.abs_delta == 2 then
+		scrim_opacity = if is_light then 0.38 else 0.48
+	elseif transform.abs_delta >= 3 then
+		scrim_opacity = if is_light then 0.50 else 0.62
+	end
+
+	local card_motion: any = if reduce_motion then "none" else { duration = 0.34, bounce = 0.10 }
+
 	local card_props: { [string]: any } = {
 		key = "theme-card:" .. entry.slug,
 		x = transform.x,
@@ -326,6 +348,7 @@ function Card.render(
 		width = hero_w,
 		height = hero_h,
 		radius = card_radius,
+		bg = palette_color(entry.palette, "background", DEFAULT_BG),
 		clip = true,
 		translate_x = transform.translate_x,
 		translate_y = transform.translate_y,
@@ -333,7 +356,7 @@ function Card.render(
 		opacity = transform.opacity,
 		z_index = transform.z_index,
 		press_scale = 0.985,
-		motion = if reduce_motion then "none" else { duration = 0.34, bounce = 0.10 },
+		motion = card_motion,
 		surface_effects = if transform.is_active then "card" else "none",
 		on_press = ui.action("select_card", { index = index, slug = entry.slug }),
 	}
@@ -357,7 +380,11 @@ function Card.render(
 		}
 	end
 
-	return ui.col(card_props, {
+	local card_body = ui.col({
+		key = "theme-card-body:" .. entry.slug,
+		width = hero_w,
+		height = hero_h,
+	}, {
 		ui.stack({
 			key = "theme-media:" .. entry.slug,
 			width = hero_w,
@@ -388,6 +415,20 @@ function Card.render(
 			}, swatches),
 		}),
 	})
+
+	local card_scrim = ui.box({
+		key = "theme-card-scrim:" .. entry.slug,
+		x = 0,
+		y = 0,
+		width = hero_w,
+		height = hero_h,
+		radius = card_radius,
+		bg = "#000000",
+		opacity = scrim_opacity,
+		motion = card_motion,
+	})
+
+	return ui.stack(card_props, { card_body, card_scrim })
 end
 
 return Card

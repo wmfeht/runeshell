@@ -559,6 +559,17 @@ pub struct SurfaceSpec {
 }
 
 impl SurfaceSpec {
+    /// Returns whether this surface should allocate an offscreen prewarm buffer before first show.
+    ///
+    /// Always-visible surfaces (`visible_on_start = true`, e.g. bars and active HUDs) and small
+    /// non-fullscreen popups prewarm for instant first-frame presentation, while hidden-on-start
+    /// [`SurfacePlacement::FullScreen`] overlays (`luau-modal`, `luau-panel`, hidden `luau-hud`)
+    /// stay lazy (`false`) so idle fullscreen buffers are not pinned 24/7.
+    #[must_use]
+    pub const fn should_prewarm(&self) -> bool {
+        self.visible_on_start || !matches!(self.placement, SurfacePlacement::FullScreen)
+    }
+
     /// Builds Rune's [`OverlayOptions`] for the current monitor width and shell preferences.
     #[must_use]
     pub fn overlay_options(
@@ -582,7 +593,7 @@ impl SurfaceSpec {
             level: self.level,
             keys: self.keys,
             input: self.input,
-            prewarm: true,
+            prewarm: self.should_prewarm(),
             ..OverlayOptions::default()
         };
         (size, options)

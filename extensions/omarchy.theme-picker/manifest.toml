@@ -17,3 +17,13 @@ dismiss_on_escape = false
 chrome = "frameless"
 preload_on_start = true
 commands = ["picker.theme", "theme-picker"]
+
+[defaults]
+diffuse_backdrop = true
+
+[[settings_schema]]
+key = "diffuse_backdrop"
+label = "Diffuse shadow backdrop"
+description = "Render a soft ambient shadow halo behind the carousel to separate cards from busy wallpapers."
+section = "Appearance"
+type = "bool"

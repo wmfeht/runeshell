@@ -10,9 +10,16 @@ type BackgroundPickerState = Card.BackgroundPickerState
 
 local MODAL_ID = "omarchy.background-picker"
 local PREFETCH_RADIUS = 4
-local PREFETCH_MAX_PX = 768
+local PREFETCH_MAX_PX = 960
 
 local M = {}
+
+local function resolve_diffuse_backdrop(cfg: any): boolean
+	if type(cfg) == "table" and type(cfg.diffuse_backdrop) == "boolean" then
+		return cfg.diffuse_backdrop
+	end
+	return true
+end
 
 local function normalize_backgrounds(raw: any): { BackgroundEntry }
 	local out: { BackgroundEntry } = {}
@@ -132,7 +139,7 @@ local function apply_selected(state: BackgroundPickerState, keep_open: boolean)
 	end
 end
 
-function M.init(_ctx: any): BackgroundPickerState
+function M.init(ctx: any): BackgroundPickerState
 	shell.on("background.changed")
 	shell.on("theme.changed")
 	shell.on("theme.catalog_changed")
@@ -146,7 +153,12 @@ function M.init(_ctx: any): BackgroundPickerState
 		query_opts = opts,
 		drag_start_index = nil,
 		last_hero_w = 640,
+		diffuse_backdrop = resolve_diffuse_backdrop(if type(ctx) == "table" then ctx.config else nil),
 	}
+end
+
+function M.on_config_changed(state: BackgroundPickerState, new_config: any)
+	state.diffuse_backdrop = resolve_diffuse_backdrop(new_config)
 end
 
 function M.on_open(state: BackgroundPickerState, args: any, _modal_ctx: any): any

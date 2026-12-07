@@ -11,9 +11,16 @@ type ThemePickerState = Card.ThemePickerState
 
 local MODAL_ID = "omarchy.theme-picker"
 local PREFETCH_RADIUS = 4
-local PREFETCH_MAX_PX = 768
+local PREFETCH_MAX_PX = 960
 
 local M = {}
+
+local function resolve_diffuse_backdrop(cfg: any): boolean
+	if type(cfg) == "table" and type(cfg.diffuse_backdrop) == "boolean" then
+		return cfg.diffuse_backdrop
+	end
+	return true
+end
 
 local function normalize_theme_list(raw: any): { ThemeEntry }
 	local out: { ThemeEntry } = {}
@@ -34,6 +41,9 @@ local function normalize_theme_list(raw: any): { ThemeEntry }
 				is_light = item.is_light == true,
 				preview_path = if type(item.preview_path) == "string" and item.preview_path ~= ""
 					then item.preview_path
+					else nil,
+				preview_file_size = if type(item.preview_file_size) == "number"
+					then item.preview_file_size
 					else nil,
 				thumbnail_path = if type(item.thumbnail_path) == "string" and item.thumbnail_path ~= ""
 					then item.thumbnail_path
@@ -243,7 +253,7 @@ local function is_printable_text(text: string): boolean
 	return true
 end
 
-function M.init(_ctx: any): ThemePickerState
+function M.init(ctx: any): ThemePickerState
 	shell.on("theme.changed")
 	shell.on("theme.catalog_changed")
 	shell.on("theme.thumbnail_ready")
@@ -260,9 +270,14 @@ function M.init(_ctx: any): ThemePickerState
 		confirm_choice = "cancel",
 		drag_start_index = nil,
 		last_hero_w = 520,
+		diffuse_backdrop = resolve_diffuse_backdrop(if type(ctx) == "table" then ctx.config else nil),
 	}
 	rebuild_filtered(state, nil, true)
 	return state
+end
+
+function M.on_config_changed(state: ThemePickerState, new_config: any)
+	state.diffuse_backdrop = resolve_diffuse_backdrop(new_config)
 end
 
 function M.on_open(state: ThemePickerState, args: any, _modal_ctx: any): any

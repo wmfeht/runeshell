@@ -5454,14 +5454,15 @@ fn motion_transform_visual_and_surface_effects_lowerings_verify_in_headless_rune
 }
 
 #[test]
-fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
+fn scaled_image_pool_downscales_large_png_and_honors_lru_caps() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use runeshell_luau::ImageAnchor;
 
     use crate::luau_renderer::{
-        DEFAULT_SCALED_IMAGE_LRU_CAP, ScaledImagePool, ScaledImageStatus, create_image_cache,
+        DEFAULT_SCALED_IMAGE_LRU_CAP, MAX_SCALED_DECODE_PX, ScaledImagePool, ScaledImageStatus,
+        create_image_cache,
     };
 
     let tmp = TempDir::new().expect("tempdir");
@@ -5480,7 +5481,8 @@ fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
     });
     let pool = Arc::new(ScaledImagePool::new());
     assert_eq!(pool.capacity(), DEFAULT_SCALED_IMAGE_LRU_CAP);
-    assert_eq!(DEFAULT_SCALED_IMAGE_LRU_CAP, 24);
+    assert_eq!(DEFAULT_SCALED_IMAGE_LRU_CAP, 16);
+    assert_eq!(MAX_SCALED_DECODE_PX, 960);
 
     assert!(matches!(
         pool.request(&cache, &large_path, 320.0, 1.0),
@@ -5502,7 +5504,8 @@ fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
         "1280x720 PNG must be downscaled to 320x180 (never decoded full-res)"
     );
 
-    // 2. Loading 30 distinct PNG files through the pool must enforce strict 24-entry LRU cap.
+    // 2. Loading 24 distinct PNG files through the default pool must enforce strict 16-entry LRU cap,
+    //    while an explicit `with_capacity(24)` pool honors its custom cap.
     let mut paths = Vec::with_capacity(30);
     for idx in 0..30u8 {
         let p = tmp.path().join(format!("wp-{idx:02}.png"));
@@ -5515,7 +5518,7 @@ fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    for p in &paths {
+    for p in &paths[..24] {
         let _ = pool.request(&cache, p, 64.0, 1.0);
     }
     while Instant::now() < deadline {
@@ -5536,7 +5539,28 @@ fn scaled_image_pool_downscales_large_png_and_honors_24_entry_lru_cap() {
     assert_eq!(
         pool.len(),
         DEFAULT_SCALED_IMAGE_LRU_CAP,
-        "pool should hold exactly 24 retained handles after 30 distinct images"
+        "default pool should hold exactly 16 retained handles after 24 distinct images"
+    );
+
+    let custom_pool = Arc::new(ScaledImagePool::with_capacity(24));
+    assert_eq!(custom_pool.capacity(), 24);
+    let custom_deadline = Instant::now() + Duration::from_secs(5);
+    for p in &paths {
+        let _ = custom_pool.request(&cache, p, 64.0, 1.0);
+    }
+    while Instant::now() < custom_deadline {
+        if custom_pool.len() == 24 {
+            if wake_rx.recv_timeout(Duration::from_millis(80)).is_err() {
+                break;
+            }
+        } else {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+        }
+    }
+    assert_eq!(
+        custom_pool.len(),
+        24,
+        "explicit with_capacity(24) pool should hold exactly 24 retained handles after 30 distinct images"
     );
 
     // 3. `ViewNode::Image` with `placeholder_bg` + `ImageFit::Cover` + `ImageAnchor::TopLeft`
@@ -6250,4 +6274,195 @@ fn scaled_image_pool_wakes_on_duplicate_bytes_eviction_re_request_and_read_error
         }
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
     }
+}
+
+#[test]
+fn scaled_image_pool_caps_physical_decode_to_960px_at_hidpi() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::luau_renderer::{
+        MAX_SCALED_DECODE_PX, ScaledImagePool, ScaledImageStatus, create_image_cache,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let hidpi_png = tmp.path().join("wallpaper-1920x1080.png");
+    fs::write(
+        &hidpi_png,
+        encode_synthetic_png(1920, 1080, [0x30, 0x60, 0x90, 0xff]),
+    )
+    .expect("write 1920x1080 png");
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let pool = Arc::new(ScaledImagePool::new());
+
+    // Request 768pt at 2.0x HiDPI scale (unclamped would decode 1536x864); must cap at <= 960px!
+    assert!(matches!(
+        pool.request(&cache, &hidpi_png, 768.0, 2.0),
+        ScaledImageStatus::Pending
+    ));
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HiDPI scaled decode must wake image cache");
+
+    let img = match pool.request(&cache, &hidpi_png, 768.0, 2.0) {
+        ScaledImageStatus::Ready(img) => img,
+        ScaledImageStatus::Pending => panic!("expected Ready after wake"),
+        ScaledImageStatus::Failed => panic!("unexpected Failed for valid 1920x1080 PNG"),
+    };
+    let [w, h] = img.wait().expect("decoded HiDPI dimensions");
+    assert!(
+        w <= MAX_SCALED_DECODE_PX && h <= MAX_SCALED_DECODE_PX,
+        "physical decode must be capped to <= {MAX_SCALED_DECODE_PX}px even at 2x scale, got {w}x{h}"
+    );
+    assert_eq!([w, h], [960, 540]);
+}
+
+#[test]
+fn luau_modal_surface_uses_dedicated_pool_and_clears_on_close_and_drop() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use runeshell_core::{ActiveModal, ActiveModalState};
+    use runeshell_luau::{ExtensionManager, ManifestSource, ModalSpec};
+
+    use crate::luau_renderer::{create_image_cache, scaled_image_pool_for_cache};
+    use crate::{LuauModalSurface, MODAL_SCALED_IMAGE_LRU_CAP};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let wp_path = tmp.path().join("modal-wp.png");
+    fs::write(
+        &wp_path,
+        encode_synthetic_png(640, 360, [0x22, 0x77, 0xaa, 0xff]),
+    )
+    .expect("write modal wallpaper png");
+
+    let ext_dir = tmp.path().join("test.modal-img");
+    fs::create_dir_all(&ext_dir).expect("mkdir modal ext");
+    fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.modal-img"
+name = "Test Modal Image"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui"]
+
+[modal]
+placement = "center"
+chrome = "frameless"
+commands = ["test.modal-img"]
+"#,
+    )
+    .expect("write manifest");
+    fs::write(
+        ext_dir.join("init.luau"),
+        format!(
+            r#"
+local M = {{}}
+function M.init(_ctx) return {{}} end
+function M.render_modal(_state, _ctx)
+    return ui.image({{
+        key = "modal-wp",
+        source = {:?},
+        width = 520,
+        height = 292,
+        fit = "cover",
+        decode_width = 520,
+        decode_height = 292,
+        placeholder_bg = "surface",
+    }})
+end
+return M
+"#,
+            wp_path.to_string_lossy()
+        ),
+    )
+    .expect("write init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+    mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+        .expect("load test.modal-img");
+    let extensions = Arc::new(Mutex::new(mgr));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let active_modal: ActiveModalState = Arc::new(Mutex::new(Some(ActiveModal {
+        ext_id: "test.modal-img".to_owned(),
+        spec: ModalSpec::default(),
+        open_generation: 1,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: None,
+    })));
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let shared_cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let shared_pool = scaled_image_pool_for_cache(&shared_cache);
+
+    let modal = LuauModalSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&active_modal),
+    )
+    .with_image_cache(Arc::clone(&shared_cache));
+
+    let modal_pool = modal.scaled_image_pool();
+    assert_eq!(modal_pool.capacity(), MODAL_SCALED_IMAGE_LRU_CAP);
+    assert_eq!(MODAL_SCALED_IMAGE_LRU_CAP, 11);
+    assert!(
+        !Arc::ptr_eq(&modal_pool, &shared_pool),
+        "LuauModalSurface::with_image_cache must keep its dedicated ScaledImagePool separate from the shared cache pool"
+    );
+
+    let ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    let _ = modal.compose_modal_el(&ctx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while modal_pool.is_empty() && Instant::now() < deadline {
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert_eq!(
+        modal_pool.len(),
+        1,
+        "active modal image decode should populate the dedicated modal pool"
+    );
+    assert_eq!(
+        shared_pool.len(),
+        0,
+        "shared bar/panel pool must remain untouched by modal wallpaper decodes"
+    );
+
+    // Closing the modal (`active_modal = None`) and composing clears the dedicated pool immediately!
+    *active_modal.lock().expect("lock active_modal") = None;
+    let _ = modal.compose_modal_el(&ctx);
+    assert_eq!(
+        modal_pool.len(),
+        0,
+        "closing LuauModalSurface must empty its dedicated ScaledImagePool"
+    );
+
+    // Re-open, populate again, and verify `Drop for LuauModalSurface` also clears the pool.
+    *active_modal.lock().expect("lock active_modal") = Some(ActiveModal {
+        ext_id: "test.modal-img".to_owned(),
+        spec: ModalSpec::default(),
+        open_generation: 2,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: None,
+    });
+    let _ = modal.compose_modal_el(&ctx);
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while modal_pool.is_empty() && Instant::now() < deadline2 {
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert_eq!(modal_pool.len(), 1);
+    drop(modal);
+    assert_eq!(
+        modal_pool.len(),
+        0,
+        "dropping LuauModalSurface must clear its dedicated ScaledImagePool"
+    );
 }

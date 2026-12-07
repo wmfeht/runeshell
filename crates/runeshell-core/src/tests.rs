@@ -5236,3 +5236,97 @@ return M
 
     bridge.shutdown();
 }
+
+#[test]
+fn surface_spec_disables_prewarm_for_hidden_fullscreen_overlays_only() {
+    use crate::surface::SurfaceSpec;
+
+    let status_bar = SurfaceSpec {
+        id: "status-bar",
+        namespace: "runeshell-bar",
+        placement: SurfacePlacement::Bar {
+            edge: ScreenEdge::Top,
+            height: 28.0,
+            floating_margin_x: 12.0,
+            floating_margin_y: 8.0,
+        },
+        level: OverlayLevel::Status,
+        keys: KeyPolicy::None,
+        input: OverlayInput::All,
+        visible_on_start: true,
+        fit_height: false,
+    };
+    assert!(status_bar.should_prewarm());
+    let (_, bar_opts) =
+        status_bar.overlay_options_for_size((3840.0, 2160.0), &ShellPrefs::default());
+    assert!(
+        bar_opts.prewarm,
+        "always-visible status-bar must remain prewarmed"
+    );
+
+    let luau_modal = SurfaceSpec {
+        id: crate::LUAU_MODAL_SURFACE_ID,
+        namespace: "runeshell-modal",
+        placement: SurfacePlacement::FullScreen,
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::Exclusive,
+        input: OverlayInput::All,
+        visible_on_start: false,
+        fit_height: false,
+    };
+    assert!(!luau_modal.should_prewarm());
+    let (_, modal_opts) =
+        luau_modal.overlay_options_for_size((3840.0, 2160.0), &ShellPrefs::default());
+    assert!(
+        !modal_opts.prewarm,
+        "hidden fullscreen luau-modal must not prewarm idle 4K buffers"
+    );
+
+    let luau_panel = SurfaceSpec {
+        id: crate::LUAU_PANEL_SURFACE_ID,
+        namespace: "runeshell-luau-panel",
+        placement: SurfacePlacement::FullScreen,
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::OnDemand,
+        input: OverlayInput::All,
+        visible_on_start: false,
+        fit_height: false,
+    };
+    assert!(!luau_panel.should_prewarm());
+    let (_, panel_opts) =
+        luau_panel.overlay_options_for_size((3840.0, 2160.0), &ShellPrefs::default());
+    assert!(
+        !panel_opts.prewarm,
+        "hidden fullscreen luau-panel must not prewarm idle buffers"
+    );
+
+    let hidden_hud = SurfaceSpec {
+        id: crate::LUAU_HUD_SURFACE_ID,
+        namespace: "runeshell-luau-hud",
+        placement: SurfacePlacement::FullScreen,
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::None,
+        input: OverlayInput::Regions,
+        visible_on_start: false,
+        fit_height: false,
+    };
+    assert!(!hidden_hud.should_prewarm());
+    let (_, hidden_hud_opts) =
+        hidden_hud.overlay_options_for_size((3840.0, 2160.0), &ShellPrefs::default());
+    assert!(
+        !hidden_hud_opts.prewarm,
+        "hidden fullscreen luau-hud must not prewarm idle buffers"
+    );
+
+    let visible_hud = SurfaceSpec {
+        visible_on_start: true,
+        ..hidden_hud
+    };
+    assert!(visible_hud.should_prewarm());
+    let (_, visible_hud_opts) =
+        visible_hud.overlay_options_for_size((3840.0, 2160.0), &ShellPrefs::default());
+    assert!(
+        visible_hud_opts.prewarm,
+        "visible-on-start HUD surface should remain prewarmed"
+    );
+}

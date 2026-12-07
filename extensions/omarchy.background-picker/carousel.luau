@@ -65,12 +65,10 @@ local function card_transform(
 	end
 
 	local opacity = 1.0
-	if abs_d == 1 then
-		opacity = 0.72
-	elseif abs_d == 2 then
+	if abs_d == 3 then
 		opacity = 0.45
-	elseif abs_d >= 3 then
-		opacity = 0.20
+	elseif abs_d >= 4 then
+		opacity = 0.25
 	end
 
 	return {
@@ -81,8 +79,42 @@ local function card_transform(
 		scale = scale,
 		opacity = opacity,
 		z_index = 100 - abs_d * 10,
+		abs_delta = abs_d,
 		is_active = abs_d == 0,
 	}
+end
+
+local function render_diffuse_backdrop(
+	hero_w: number,
+	hero_h: number,
+	stage_w: number,
+	modal_ctx: any
+): any
+	local is_light: boolean = modal_ctx.is_light == true
+	local backdrop_w = math.floor(hero_w * 1.35)
+	local backdrop_h = math.floor(hero_h * 0.86)
+	local backdrop_r = math.floor(hero_h * 0.43)
+	local bg = if is_light then "#0000000a" else "#00000018"
+	local shadows = if is_light
+		then {
+			{ x = 0, y = 10, blur = 96, spread = 24, color = "#00000038" },
+			{ x = 0, y = 14, blur = 40, spread = 4, color = "#00000024" },
+		}
+		else {
+			{ x = 0, y = 12, blur = 110, spread = 32, color = "#00000080" },
+			{ x = 0, y = 16, blur = 48, spread = 6, color = "#0000005c" },
+		}
+	return ui.box({
+		key = "bg-carousel-diffuse-backdrop",
+		x = math.floor((stage_w - backdrop_w) * 0.5),
+		y = math.floor(24 + (hero_h - backdrop_h) * 0.5),
+		width = backdrop_w,
+		height = backdrop_h,
+		radius = backdrop_r,
+		bg = bg,
+		shadow = shadows,
+		z_index = 1,
+	})
 end
 
 local function render_dot_rail(count: number, selected: number, modal_ctx: any): any?
@@ -193,16 +225,30 @@ function Carousel.render(state: BackgroundPickerState, modal_ctx: any): any
 		table.insert(stage_children, Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx))
 	end
 
-	local column_children: { any } = {
-		ui.stack({
-			key = "bg-carousel-stage",
+	local stage_el = ui.stack({
+		key = "bg-carousel-stage",
+		width = stage_w,
+		height = stage_h,
+		clip = true,
+		clip_fade = { 96, 0, 96, 0 },
+		z_index = 10,
+		on_wheel = "carousel_wheel",
+		on_drag = "carousel_drag",
+	}, stage_children)
+
+	local stage_slot = if state.diffuse_backdrop ~= false
+		then ui.stack({
+			key = "bg-carousel-stage-wrap",
 			width = stage_w,
 			height = stage_h,
-			clip = true,
-			clip_fade = { 96, 0, 96, 0 },
-			on_wheel = "carousel_wheel",
-			on_drag = "carousel_drag",
-		}, stage_children),
+		}, {
+			render_diffuse_backdrop(hero_w, hero_h, stage_w, modal_ctx),
+			stage_el,
+		})
+		else stage_el
+
+	local column_children: { any } = {
+		stage_slot,
 	}
 
 	local dot_rail = render_dot_rail(total, selected, modal_ctx)

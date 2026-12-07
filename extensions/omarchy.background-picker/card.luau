@@ -22,6 +22,7 @@ export type BackgroundPickerState = {
 	query_opts: { [string]: any },
 	drag_start_index: number?,
 	last_hero_w: number,
+	diffuse_backdrop: boolean,
 }
 
 export type CardTransform = {
@@ -32,10 +33,13 @@ export type CardTransform = {
 	scale: number,
 	opacity: number,
 	z_index: number,
+	abs_delta: number,
 	is_active: boolean,
 }
 
 local Card = {}
+
+local LARGE_IMAGE_BYTES = 1048576
 
 local function resolve_radius(corner_radius: number, max_radius: number): number
 	if corner_radius <= 0 then
@@ -56,25 +60,50 @@ function Card.render(
 		then modal_ctx.corner_radius
 		else 12
 	local reduce_motion: boolean = modal_ctx.reduce_motion == true
+	local is_light: boolean = modal_ctx.is_light == true
 	local card_radius = resolve_radius(corner_radius, 14)
 	local badge_radius = if corner_radius <= 0 then 0 else 999
 
-	local img_source = if type(entry.thumbnail_path) == "string" and entry.thumbnail_path ~= ""
-		then entry.thumbnail_path
-		else entry.path
+	local decode_w = if transform.is_active then hero_w else math.floor(hero_w * 0.55)
+	local decode_h = if transform.is_active then hero_h else math.floor(hero_h * 0.55)
 
-	local children: { any } = {
-		ui.image({
-			key = "bg-img:" .. entry.path,
-			source = img_source,
-			width = hero_w,
-			height = hero_h,
-			fit = "cover",
-			decode_width = hero_w,
-			decode_height = hero_h,
-			placeholder_bg = "surface",
-		}),
-	}
+	local img_source: string? = nil
+	if type(entry.thumbnail_path) == "string" and entry.thumbnail_path ~= "" then
+		img_source = entry.thumbnail_path
+	elseif
+		entry.is_video ~= true
+		and (entry.file_size == nil or entry.file_size <= LARGE_IMAGE_BYTES)
+	then
+		img_source = entry.path
+	end
+
+	local children: { any } = {}
+	if img_source ~= nil then
+		table.insert(
+			children,
+			ui.image({
+				key = "bg-img:" .. entry.path,
+				source = img_source,
+				width = hero_w,
+				height = hero_h,
+				fit = "cover",
+				decode_width = decode_w,
+				decode_height = decode_h,
+				placeholder_bg = "surface",
+			})
+		)
+	else
+		table.insert(
+			children,
+			ui.box({
+				key = "bg-placeholder:" .. entry.path,
+				width = hero_w,
+				height = hero_h,
+				radius = card_radius,
+				bg = "surface",
+			})
+		)
+	end
 
 	if entry.is_video == true then
 		table.insert(
@@ -125,6 +154,32 @@ function Card.render(
 		)
 	end
 
+	local scrim_opacity = 0.0
+	if transform.abs_delta == 1 then
+		scrim_opacity = if is_light then 0.22 else 0.28
+	elseif transform.abs_delta == 2 then
+		scrim_opacity = if is_light then 0.38 else 0.48
+	elseif transform.abs_delta >= 3 then
+		scrim_opacity = if is_light then 0.50 else 0.62
+	end
+
+	local card_motion: any = if reduce_motion then "none" else { duration = 0.34, bounce = 0.10 }
+
+	table.insert(
+		children,
+		ui.box({
+			key = "bg-card-scrim:" .. entry.path,
+			x = 0,
+			y = 0,
+			width = hero_w,
+			height = hero_h,
+			radius = card_radius,
+			bg = "#000000",
+			opacity = scrim_opacity,
+			motion = card_motion,
+		})
+	)
+
 	local card_props: { [string]: any } = {
 		key = "bg-card:" .. entry.path,
 		x = transform.x,
@@ -132,6 +187,7 @@ function Card.render(
 		width = hero_w,
 		height = hero_h,
 		radius = card_radius,
+		bg = "surface",
 		clip = true,
 		translate_x = transform.translate_x,
 		translate_y = transform.translate_y,
@@ -139,7 +195,7 @@ function Card.render(
 		opacity = transform.opacity,
 		z_index = transform.z_index,
 		press_scale = 0.985,
-		motion = if reduce_motion then "none" else { duration = 0.34, bounce = 0.10 },
+		motion = card_motion,
 		surface_effects = if transform.is_active then "card" else "none",
 		on_press = ui.action("select_card", { index = index, path = entry.path }),
 	}
