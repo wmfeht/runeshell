@@ -321,10 +321,14 @@ fn validates_slugs_labels_and_rejects_unsafe_mutations_before_spawning() {
     assert!(validate_theme_slug("").is_err());
     assert!(validate_theme_slug("   ").is_err());
     assert!(validate_theme_slug(".hidden").is_err());
+    assert!(validate_theme_slug("-flag").is_err());
+    assert!(validate_theme_slug("--help").is_err());
     assert!(validate_theme_slug("../escape").is_err());
     assert!(validate_theme_slug("a/b").is_err());
     assert!(validate_theme_slug("a\\b").is_err());
     assert!(validate_theme_slug("bad\0slug").is_err());
+    assert!(validate_theme_slug("bad\nslug").is_err());
+    assert!(validate_theme_slug("bad\x1bslug").is_err());
 
     assert_eq!(theme_display_name("tokyo-night"), "Tokyo Night");
     assert_eq!(theme_display_name("catppuccin-latte"), "Catppuccin Latte");
@@ -341,7 +345,32 @@ fn validates_slugs_labels_and_rejects_unsafe_mutations_before_spawning() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = setup_paths(dir.path());
     fs::create_dir_all(paths.system_themes_dir.join("stock-only")).expect("mkdir stock");
-    let catalog = ThemeCatalogService::new(paths);
+    // Leading-`-` and hidden directories must be skipped by `list_themes()`.
+    fs::create_dir_all(paths.system_themes_dir.join("-flag-stock")).expect("mkdir -flag-stock");
+    fs::create_dir_all(paths.user_themes_dir.join("-flag-user")).expect("mkdir -flag-user");
+    // Malformed `current/theme.name` must not pollute `list_backgrounds(None, true)`.
+    fs::write(paths.current_dir.join("theme.name"), "-injected\n").expect("write bad active");
+    fs::write(
+        paths.current_dir.join("theme/backgrounds/01-bg.png"),
+        png_bytes(640, 480),
+    )
+    .expect("write bg");
+
+    let catalog = ThemeCatalogService::new(paths.clone());
+    let listed_slugs: Vec<String> = catalog.list_themes().into_iter().map(|t| t.slug).collect();
+    assert_eq!(listed_slugs, vec!["stock-only".to_owned()]);
+    assert!(catalog.list_backgrounds(None, false).is_empty());
+    assert!(catalog.list_backgrounds(None, true).is_empty());
+
+    // Relative leading-`-` background paths canonicalize to an absolute path starting with `/`,
+    // and directories/nonexistent leading-`-` paths are rejected.
+    let dash_bg = dir.path().join("-dash-wallpaper.png");
+    fs::write(&dash_bg, png_bytes(1920, 1080)).expect("write -dash-wallpaper");
+    let resolved = resolve_background_path(&dash_bg).expect("canonicalize -dash-wallpaper");
+    assert!(resolved.is_absolute());
+    assert!(!resolved.to_string_lossy().starts_with('-'));
+    assert!(resolve_background_path(Path::new("-nonexistent.png")).is_err());
+    assert!(resolve_background_path(dir.path()).is_err());
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -349,6 +378,14 @@ fn validates_slugs_labels_and_rejects_unsafe_mutations_before_spawning() {
         .expect("tokio rt");
     rt.block_on(async {
         assert!(catalog.apply_theme("../evil").await.is_err());
+        assert!(catalog.apply_theme("--help").await.is_err());
+        assert!(catalog.apply_theme("bad\nname").await.is_err());
+        assert!(
+            catalog
+                .set_background(Path::new("-nonexistent.png"))
+                .await
+                .is_err()
+        );
         assert!(
             catalog
                 .set_background(Path::new("/nonexistent/file.png"))
@@ -356,6 +393,7 @@ fn validates_slugs_labels_and_rejects_unsafe_mutations_before_spawning() {
                 .is_err()
         );
         assert!(catalog.remove_theme("stock-only").await.is_err());
+        assert!(catalog.remove_theme("-flag-user").await.is_err());
         assert!(catalog.remove_theme("does-not-exist").await.is_err());
     });
 }

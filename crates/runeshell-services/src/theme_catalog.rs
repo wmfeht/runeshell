@@ -7,6 +7,7 @@
 //! `omarchy-theme-remove`, `omarchy-launch-floating-terminal-with-presentation`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -346,7 +347,7 @@ impl ThemeCatalogService {
                 let Some(slug) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if slug.starts_with('.') || !path.is_dir() {
+                if validate_theme_slug(&slug).is_err() || !path.is_dir() {
                     continue;
                 }
                 if !self.stock_theme_hardware_allowed(&path) {
@@ -370,7 +371,7 @@ impl ThemeCatalogService {
                 let Some(slug) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if slug.starts_with('.') || !path.is_dir() {
+                if validate_theme_slug(&slug).is_err() || !path.is_dir() {
                     continue;
                 }
                 let is_symlink =
@@ -486,6 +487,7 @@ impl ThemeCatalogService {
             }
             // If current theme isn't in catalog (e.g. only `current/theme` exists), still include it.
             if let Some(ref cur) = active_slug
+                && validate_theme_slug(cur).is_ok()
                 && !results.iter().any(|bg| bg.theme_slug == *cur)
             {
                 self.collect_backgrounds_for_slug(
@@ -540,24 +542,18 @@ impl ThemeCatalogService {
     /// characters, or [`ServiceError::Io`] if spawning fails.
     pub async fn apply_theme(&self, slug: &str) -> Result<(), ServiceError> {
         let valid = validate_theme_slug(slug)?;
-        spawn_detached("omarchy-theme-set", &[valid]).await
+        spawn_detached("omarchy-theme-set", [valid]).await
     }
 
-    /// Validates that `path` is an existing file and spawns `omarchy-theme-bg-set <path>`
-    /// non-blockingly.
+    /// Validates and canonicalizes `path` as an existing file and spawns
+    /// `omarchy-theme-bg-set <canonical_path>` non-blockingly.
     ///
     /// # Errors
     /// Returns [`ServiceError::InvalidArgs`] if `path` does not exist or is not a file, or
     /// [`ServiceError::Io`] if spawning fails.
     pub async fn set_background(&self, path: &Path) -> Result<(), ServiceError> {
-        if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') || !path.is_file() {
-            return Err(ServiceError::InvalidArgs(format!(
-                "background file does not exist: {}",
-                path.display()
-            )));
-        }
-        let arg = path.to_string_lossy().into_owned();
-        spawn_detached("omarchy-theme-bg-set", &[arg.as_str()]).await
+        let canon = resolve_background_path(path)?;
+        spawn_detached("omarchy-theme-bg-set", [canon.as_os_str()]).await
     }
 
     /// Spawns `omarchy-theme-bg-next` non-blockingly.
@@ -565,7 +561,7 @@ impl ThemeCatalogService {
     /// # Errors
     /// Returns [`ServiceError::Io`] if spawning fails.
     pub async fn next_background(&self) -> Result<(), ServiceError> {
-        spawn_detached("omarchy-theme-bg-next", &[]).await
+        spawn_detached("omarchy-theme-bg-next", std::iter::empty::<&OsStr>()).await
     }
 
     /// Verifies `slug` is marked `deletable` in the catalog and spawns `omarchy-theme-remove <slug>`
@@ -586,7 +582,7 @@ impl ThemeCatalogService {
                 "theme `{valid}` is not a deletable user theme"
             )));
         }
-        spawn_detached("omarchy-theme-remove", &[valid]).await
+        spawn_detached("omarchy-theme-remove", [valid]).await
     }
 
     /// Spawns `omarchy-launch-floating-terminal-with-presentation omarchy-theme-install`
@@ -597,7 +593,7 @@ impl ThemeCatalogService {
     pub async fn install_theme_prompt(&self) -> Result<(), ServiceError> {
         spawn_detached(
             "omarchy-launch-floating-terminal-with-presentation",
-            &["omarchy-theme-install"],
+            ["omarchy-theme-install"],
         )
         .await
     }
@@ -753,7 +749,8 @@ impl ThemeCatalogService {
     }
 }
 
-/// Validates a theme slug to prevent empty names, hidden dotfiles, NUL bytes, or path traversal.
+/// Validates a theme slug to prevent empty names, hidden dotfiles, leading-`-` CLI flag
+/// injection, control characters, NUL bytes, or path traversal.
 ///
 /// # Errors
 /// Returns [`ServiceError::InvalidArgs`] if `slug` is invalid.
@@ -761,16 +758,42 @@ pub fn validate_theme_slug(slug: &str) -> Result<&str, ServiceError> {
     let trimmed = slug.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('.')
+        || trimmed.starts_with('-')
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains('\0')
         || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
     {
         return Err(ServiceError::InvalidArgs(format!(
             "invalid theme slug: {slug:?}"
         )));
     }
     Ok(trimmed)
+}
+
+/// Validates and canonicalizes a wallpaper file path so downstream CLI tools receive an absolute
+/// canonical [`PathBuf`] that cannot be parsed as a leading-`-` option flag.
+fn resolve_background_path(path: &Path) -> Result<PathBuf, ServiceError> {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid background path: {}",
+            path.display()
+        )));
+    }
+    let canon = fs::canonicalize(path).map_err(|_| {
+        ServiceError::InvalidArgs(format!(
+            "background file does not exist: {}",
+            path.display()
+        ))
+    })?;
+    if !canon.is_file() {
+        return Err(ServiceError::InvalidArgs(format!(
+            "background path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(canon)
 }
 
 /// Converts a theme slug like `"tokyo-night"` into Omarchy's display name `"Tokyo Night"`.
@@ -1013,7 +1036,11 @@ fn live_hardware_matches(wanted: &[String]) -> bool {
         .any(|w| host_ids.iter().any(|host| host.eq_ignore_ascii_case(w)))
 }
 
-async fn spawn_detached(program: &str, args: &[&str]) -> Result<(), ServiceError> {
+async fn spawn_detached<I, S>(program: &str, args: I) -> Result<(), ServiceError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())

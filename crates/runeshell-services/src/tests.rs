@@ -496,13 +496,16 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
     )
     .expect("write current colors");
 
-    let hub = ServiceHub::with_explicit_paths_and_catalog(
+    let hokum_cfg = dir.path().join("hokum-cfg");
+    let hokum_kdl = hokum_cfg.join("hokum/themes/runeshell.kdl");
+    let hub = ServiceHub::with_explicit_paths_catalog_and_hokum(
         ThemeSource::OmarchyLive,
         true,
         shell_json,
         shell_toml,
         None,
         catalog_paths.clone(),
+        Some(hokum_cfg),
     );
 
     assert_eq!(hub.snapshot().theme.id, "mirai");
@@ -533,13 +536,47 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
     assert!(preview_border.is_gradient());
     assert!((preview_border.angle_deg - 90.0).abs() < 0.001);
 
-    // Disk state MUST remain completely untouched during preview.
+    // Disk state (including Hokum's runeshell.kdl) MUST remain untouched during preview.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !hokum_kdl.exists(),
+        "set_theme_preview must never write Hokum's runeshell.kdl"
+    );
     assert_eq!(
         fs::read_to_string(catalog_paths.current_dir.join("theme.name"))
             .expect("read disk theme.name")
             .trim(),
         "mirai"
     );
+
+    // Toggling `set_hokum_theme_sync(true)` while a preview is active must sync the real active
+    // theme (`mirai`), never the transient preview (`everforest`).
+    hub.set_hokum_theme_sync(false);
+    hub.set_hokum_theme_sync(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let synced_kdl = loop {
+        if let Ok(content) = fs::read_to_string(&hokum_kdl)
+            && !content.is_empty()
+        {
+            break content;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Hokum sync on set_hokum_theme_sync(true)"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        synced_kdl.contains("`mirai`"),
+        "expected Hokum sync during preview to write real active theme `mirai`, got:\n{synced_kdl}"
+    );
+    assert!(
+        !synced_kdl.contains("`everforest`"),
+        "Hokum sync must never write transient preview theme `everforest`:\n{synced_kdl}"
+    );
+    // Active snapshot still displays the transient preview until cleared.
+    assert_eq!(hub.preview_theme_slug().as_deref(), Some("everforest"));
+    assert_eq!(hub.snapshot().theme.id, "everforest");
 
     // Query domain `theme.list` and `theme.current` work cleanly.
     let listed = hub
@@ -593,6 +630,40 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
             .iter()
             .any(|t| t.slug == "solar-dusk" && t.deletable)
     );
+
+    // A live theme reload while a preview is active must clear `preview_theme_slug` and apply the
+    // real active theme cleanly.
+    hub.set_theme_preview(Some("everforest"))
+        .expect("re-enter preview");
+    assert_eq!(hub.preview_theme_slug().as_deref(), Some("everforest"));
+    assert_eq!(hub.snapshot().theme.id, "everforest");
+
+    // Drain any prior Theme events before writing the new active theme on disk.
+    while theme_rx.try_recv().is_ok() {}
+    fs::write(catalog_paths.current_dir.join("theme.name"), "solar-dusk\n")
+        .expect("write live solar-dusk slug");
+    fs::write(
+        catalog_paths.current_dir.join("theme/colors.toml"),
+        "mode = \"dark\"\nbackground = \"#12121a\"\nforeground = \"#e0e0e0\"\naccent = \"#ffaa33\"\n",
+    )
+    .expect("write live solar-dusk colors");
+
+    let live_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_solar_dusk = false;
+    while std::time::Instant::now() < live_deadline {
+        if let Ok(id) = theme_rx.recv_timeout(Duration::from_millis(100))
+            && id == "solar-dusk"
+        {
+            saw_solar_dusk = true;
+            break;
+        }
+    }
+    assert!(
+        saw_solar_dusk,
+        "live theme reload must supersede active preview and publish `solar-dusk`"
+    );
+    assert_eq!(hub.preview_theme_slug(), None);
+    assert_eq!(hub.snapshot().theme.id, "solar-dusk");
 
     hub.stop();
 }

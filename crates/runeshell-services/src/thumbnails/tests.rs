@@ -332,3 +332,110 @@ fn thumbnail_manager_handles_cache_hits_dedup_atomic_write_and_failed_markers() 
 
     manager.shutdown();
 }
+
+#[test]
+fn dropping_thumbnail_manager_without_shutdown_exits_workers_and_breaks_arc_cycle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let img = dir.path().join("sample.png");
+    fs::write(&img, make_png_header(640, 480)).expect("write img");
+
+    // Track lifetime of the generator closure held inside ThumbnailManagerInner.
+    let sentinel = Arc::new(());
+    let weak_sentinel = Arc::downgrade(&sentinel);
+
+    let (tx, rx) = mpsc::channel();
+    let manager = ThumbnailManager::with_generator(
+        cache_dir,
+        Arc::new(move |_src, tmp, _max_px| {
+            let _keep = Arc::clone(&sentinel);
+            fs::write(tmp, make_jpeg_header(0xc0, 0, 320, 240)).expect("write tmp");
+            GenerationOutcome::Generated
+        }),
+    );
+
+    manager.prefetch(vec![img], 512, move |ready| {
+        let _ = tx.send(ready);
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("thumbnail ready");
+
+    // Drop without calling `.shutdown()` — Owner::drop must wake & join workers so no Arc cycle leaks.
+    drop(manager);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while weak_sentinel.strong_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        weak_sentinel.strong_count(),
+        0,
+        "worker threads and ThumbnailManagerInner must drop cleanly without explicit shutdown()"
+    );
+}
+
+#[test]
+fn prefetch_after_shutdown_is_noop_and_self_drop_in_callback_does_not_deadlock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let img1 = dir.path().join("one.png");
+    let img2 = dir.path().join("two.png");
+    fs::write(&img1, make_png_header(640, 480)).expect("write img1");
+    fs::write(&img2, make_png_header(640, 480)).expect("write img2");
+
+    // 1. prefetch() after shutdown() must not start workers or run generator.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let mgr_stopped = ThumbnailManager::with_generator(
+        cache_dir.clone(),
+        Arc::new(move |_src, tmp, _| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            fs::write(tmp, make_jpeg_header(0xc0, 0, 320, 240)).expect("write tmp");
+            GenerationOutcome::Generated
+        }),
+    );
+    mgr_stopped.shutdown();
+    mgr_stopped.prefetch(vec![img1], 512, |_| {});
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+
+    // 2. Dropping the last ThumbnailManager clone inside `on_ready` (on a worker thread) must not
+    //    panic or deadlock via self-join.
+    let (done_tx, done_rx) = mpsc::channel();
+    let mgr_self_drop = ThumbnailManager::with_generator(
+        cache_dir,
+        Arc::new(|_src, tmp, _| {
+            fs::write(tmp, make_jpeg_header(0xc0, 0, 320, 240)).expect("write tmp");
+            GenerationOutcome::Generated
+        }),
+    );
+    let holder = Arc::new(Mutex::new(Some(mgr_self_drop.clone())));
+    let holder_cb = Arc::clone(&holder);
+    mgr_self_drop.prefetch(vec![img2], 512, move |_| {
+        let dropped = holder_cb.lock().expect("lock holder").take();
+        drop(dropped);
+        let _ = done_tx.send(());
+    });
+    // Drop caller's handle so the callback holds the last clone.
+    drop(mgr_self_drop);
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("on_ready completed without self-join deadlock");
+}
+
+#[test]
+fn safe_cli_paths_prevent_leading_dash_option_injection() {
+    let rel = Path::new("-weird-name.png");
+    let safe_in = safe_cli_input_path(rel);
+    assert!(
+        !safe_in.to_string_lossy().starts_with('-'),
+        "safe_cli_input_path must never start with `-`: {}",
+        safe_in.display()
+    );
+    let safe_out = safe_cli_output_path(Path::new("-out.tmp.jpg"));
+    assert!(
+        !safe_out.to_string_lossy().starts_with('-'),
+        "safe_cli_output_path must never start with `-`: {}",
+        safe_out.display()
+    );
+}

@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 #[cfg(not(unix))]
@@ -523,6 +523,7 @@ struct ThumbnailJob {
 struct QueueState {
     pending: VecDeque<ThumbnailJob>,
     in_flight: HashSet<FileSignature>,
+    workers_started: bool,
     shutdown: bool,
 }
 
@@ -531,20 +532,39 @@ struct ThumbnailManagerInner {
     generator: ThumbnailGenerator,
     queue: Mutex<QueueState>,
     condvar: Condvar,
-    workers_started: AtomicBool,
     workers: Mutex<Vec<JoinHandle<()>>>,
     temp_seq: AtomicU64,
 }
 
+/// Owns the lifetime of the background worker pool; worker threads hold only
+/// `Arc<ThumbnailManagerInner>`, so dropping the last [`ThumbnailManager`] breaks any cycle and
+/// cleanly signals + joins all worker threads.
+struct ThumbnailManagerOwner {
+    inner: Arc<ThumbnailManagerInner>,
+}
+
+impl Drop for ThumbnailManagerOwner {
+    fn drop(&mut self) {
+        self.inner.shutdown();
+    }
+}
+
 impl ThumbnailManagerInner {
     fn ensure_workers_started(self: &Arc<Self>) {
-        if self.workers_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let mut handles = self
             .workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut state = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutdown || state.workers_started {
+                return;
+            }
+            state.workers_started = true;
+        }
         for idx in 0..WORKER_THREADS {
             let shared = Arc::clone(self);
             if let Ok(handle) = thread::Builder::new()
@@ -673,15 +693,12 @@ impl ThumbnailManagerInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
             .collect();
+        let current_id = thread::current().id();
         for handle in handles {
-            let _ = handle.join();
+            if handle.thread().id() != current_id {
+                let _ = handle.join();
+            }
         }
-    }
-}
-
-impl Drop for ThumbnailManagerInner {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 
@@ -689,6 +706,7 @@ impl Drop for ThumbnailManagerInner {
 #[derive(Clone)]
 pub struct ThumbnailManager {
     inner: Arc<ThumbnailManagerInner>,
+    _owner: Arc<ThumbnailManagerOwner>,
 }
 
 impl std::fmt::Debug for ThumbnailManager {
@@ -718,20 +736,25 @@ impl ThumbnailManager {
     /// isolated unit tests).
     #[must_use]
     pub fn with_generator(cache_dir: PathBuf, generator: ThumbnailGenerator) -> Self {
-        Self {
-            inner: Arc::new(ThumbnailManagerInner {
-                cache_dir,
-                generator,
-                queue: Mutex::new(QueueState {
-                    pending: VecDeque::new(),
-                    in_flight: HashSet::new(),
-                    shutdown: false,
-                }),
-                condvar: Condvar::new(),
-                workers_started: AtomicBool::new(false),
-                workers: Mutex::new(Vec::new()),
-                temp_seq: AtomicU64::new(0),
+        let inner = Arc::new(ThumbnailManagerInner {
+            cache_dir,
+            generator,
+            queue: Mutex::new(QueueState {
+                pending: VecDeque::new(),
+                in_flight: HashSet::new(),
+                workers_started: false,
+                shutdown: false,
             }),
+            condvar: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+            temp_seq: AtomicU64::new(0),
+        });
+        let owner = Arc::new(ThumbnailManagerOwner {
+            inner: Arc::clone(&inner),
+        });
+        Self {
+            inner,
+            _owner: owner,
         }
     }
 
@@ -811,9 +834,7 @@ impl ThumbnailManager {
             return;
         }
 
-        self.inner.ensure_workers_started();
-
-        {
+        let enqueued = {
             let mut state = self
                 .inner
                 .queue
@@ -822,20 +843,27 @@ impl ThumbnailManager {
             if state.shutdown {
                 return;
             }
+            let mut added = false;
             // Push in reverse so the first path in `paths` ends up at the front of the deque.
             for job in prepared.into_iter().rev() {
                 if !state.in_flight.insert(job.sig.clone()) {
                     continue;
                 }
                 state.pending.push_front(job);
+                added = true;
             }
             while state.pending.len() > MAX_QUEUE_LEN {
                 if let Some(evicted) = state.pending.pop_back() {
                     state.in_flight.remove(&evicted.sig);
                 }
             }
+            added
+        };
+
+        if enqueued {
+            self.inner.ensure_workers_started();
+            self.inner.condvar.notify_all();
         }
-        self.inner.condvar.notify_all();
     }
 
     /// Shuts down background thumbnail workers and clears pending jobs.
@@ -880,13 +908,34 @@ fn default_generate_thumbnail(
     GenerationOutcome::Skipped
 }
 
+fn safe_cli_input_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_relative() {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn safe_cli_output_path(path: &Path) -> PathBuf {
+    if path.is_relative() {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn generate_video_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) -> GenerationOutcome {
     let size_arg = max_px.to_string();
+    let safe_source = safe_cli_input_path(source_path);
+    let safe_tmp = safe_cli_output_path(tmp_path);
     let status = Command::new("timeout")
         .args(["-k", "5", "10", "ffmpegthumbnailer", "-i"])
-        .arg(source_path)
+        .arg(&safe_source)
         .arg("-o")
-        .arg(tmp_path)
+        .arg(&safe_tmp)
         .args(["-s", &size_arg, "-q", "8"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -904,9 +953,9 @@ fn generate_video_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
             // Fallback if `timeout` binary is unavailable: try `ffmpegthumbnailer` directly.
             match Command::new("ffmpegthumbnailer")
                 .arg("-i")
-                .arg(source_path)
+                .arg(&safe_source)
                 .arg("-o")
-                .arg(tmp_path)
+                .arg(&safe_tmp)
                 .args(["-s", &size_arg, "-q", "8"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -929,11 +978,15 @@ fn generate_image_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
     let width = max_px.max(1);
     let height = ((u64::from(width) * 9) / 16).max(1) as u32;
     let size_spec = format!("{width}x{height}");
-    let out_spec = format!("{}[Q=85,strip]", tmp_path.to_string_lossy());
+    // Note: libvips 8.18's `vipsthumbnail` does NOT strip `--` (it treats `--` as a filename),
+    // while bare `-foo.png` is parsed as GLib options. Canonicalizing (or prefixing `./`) ensures
+    // positional inputs never begin with `-`, and all flags precede the positional argument.
+    let safe_source = safe_cli_input_path(source_path);
+    let safe_tmp = safe_cli_output_path(tmp_path);
+    let out_spec = format!("{}[Q=85,strip]", safe_tmp.to_string_lossy());
 
     let status = Command::new("vipsthumbnail")
         .env("VIPS_CONCURRENCY", "1")
-        .arg(source_path)
         .args([
             "--size",
             &size_spec,
@@ -941,6 +994,7 @@ fn generate_image_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
             "--path",
             &out_spec,
         ])
+        .arg(&safe_source)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -847,6 +847,29 @@ impl ServiceHub {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_explicit_paths_catalog_and_hokum(
+        theme_source: ThemeSource,
+        demo_if_disconnected: bool,
+        shell_json: PathBuf,
+        shell_toml: PathBuf,
+        settings_path: Option<PathBuf>,
+        catalog_paths: ThemeCatalogPaths,
+        hokum_config_home: Option<PathBuf>,
+    ) -> Self {
+        let theme_dir = catalog_paths.current_dir.clone();
+        Self::with_explicit_paths_inner(
+            theme_source,
+            demo_if_disconnected,
+            shell_json,
+            shell_toml,
+            theme_dir,
+            settings_path,
+            hokum_config_home,
+            Some(catalog_paths),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_explicit_paths_and_hokum_config_home(
         theme_source: ThemeSource,
         demo_if_disconnected: bool,
@@ -1465,13 +1488,19 @@ impl ServiceHub {
     }
 
     /// Enables or disables live synchronization of RuneShell's theme into Hokum's
-    /// `themes/runeshell.kdl`. Enabling immediately writes the active theme.
+    /// `themes/runeshell.kdl`. Enabling immediately writes the real active theme (never a
+    /// transient in-memory preview theme).
     pub fn set_hokum_theme_sync(&self, enabled: bool) {
         self.inner
             .hokum_theme_sync
             .store(enabled, Ordering::Release);
         if enabled {
-            let theme = self.snapshot().theme;
+            let theme = if self.preview_theme_slug().is_some() {
+                let source = self.snapshot().theme_source;
+                self.inner.config_paths.load_theme(&source)
+            } else {
+                self.snapshot().theme
+            };
             self.inner.sync_hokum_theme_if_enabled(&theme, "enable");
         } else {
             self.inner.hokum_sync_gen.fetch_add(1, Ordering::AcqRel);
