@@ -1,6 +1,7 @@
 //! Core shell runtime, declarative surface specifications, and multi-overlay Wayland host
 //! built on top of `rune` (`wgpu` + `zwlr_layer_shell_v1`) and `strata-kit`.
 
+pub mod background_layer;
 pub mod cutout;
 pub mod exclusive_zone;
 pub mod fonts;
@@ -14,6 +15,12 @@ pub mod surface;
 #[cfg(test)]
 mod tests;
 
+pub use background_layer::{
+    BACKGROUND_LAYER_NAMESPACE, BackgroundCommand, BackgroundLayerManager, DEFAULT_FALLBACK_RGB,
+    MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIMENSION, MAX_TARGET_DIMENSION, blend_xrgb8888,
+    compute_cover_crop_rect, decode_image_bounded, decode_image_bytes_bounded,
+    render_cover_argb8888, render_path_or_fallback_xrgb8888, render_solid_xrgb8888,
+};
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
 pub use exclusive_zone::{
     ExclusiveZoneManager, OutputChangeEvent, OutputInfo, StrutLayerGeometry,
