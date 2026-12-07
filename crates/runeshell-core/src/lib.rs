@@ -3,7 +3,6 @@
 
 pub mod background_layer;
 pub mod cutout;
-pub mod exclusive_zone;
 pub mod fonts;
 pub mod host;
 pub mod luau_host;
@@ -20,14 +19,11 @@ mod tests;
 pub use background_layer::{
     BACKGROUND_LAYER_NAMESPACE, BackgroundCommand, BackgroundLayerManager, DEFAULT_FALLBACK_RGB,
     MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIMENSION, MAX_TARGET_DIMENSION, blend_xrgb8888,
-    compute_cover_crop_rect, decode_image_bounded, decode_image_bytes_bounded,
-    render_cover_argb8888, render_path_or_fallback_xrgb8888, render_solid_xrgb8888,
+    compute_cover_crop_rect, compute_output_logical_size, decode_image_bounded,
+    decode_image_bytes_bounded, is_rotated_90_or_270, render_cover_argb8888,
+    render_path_or_fallback_xrgb8888, render_solid_xrgb8888,
 };
 pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
-pub use exclusive_zone::{
-    ExclusiveZoneManager, OutputChangeEvent, OutputInfo, StrutLayerGeometry,
-    compute_output_logical_size, is_rotated_90_or_270, strut_layer_geometry,
-};
 pub use fonts::{
     DEFAULT_NERD_FONT_FAMILY, FontCandidate, OMARCHY_ICON_FONT_FAMILY, ShellFonts,
     active_nerd_font_family, build_shell_family_lists, is_nerd_family_name, is_nerd_font_candidate,
@@ -38,7 +34,7 @@ pub use host::{
     BarComponentFactory, LAUNCHER_SURFACE_ID, NOTIFICATION_CENTER_EXTENSION_ID,
     NOTIFICATION_TOAST_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
     convert_hyprland_clients_to_open_windows, effective_bar_input, effective_bar_input_with_bleed,
-    hyprland_border_from_geometry, is_bar_off_at, merge_configure_size, set_bar_off_at,
+    hyprland_border_from_geometry, is_bar_off_at, set_bar_off_at,
 };
 pub use luau_host::{
     EXTENSION_EVENT_SLICES, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
@@ -78,9 +74,11 @@ pub use settings_host::{
     load_monitor_workspace_blocks, parse_monitor_workspace_blocks,
 };
 pub use surface::{
-    ActiveModal, ActiveModalState, BarBleedInsets, BarEdge, ShellAction, ShellComponent,
-    ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
-    SurfaceSummary, compute_bar_bleed_insets, monitor_logical_size, monitor_logical_width,
+    ActiveModal, ActiveModalState, BarBleedInsets, BarEdge, OutputChangeEvent, OutputInfo,
+    ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
+    SurfacePlacement, SurfaceSpec, SurfaceSummary, compute_bar_bleed_insets, monitor_logical_size,
+    monitor_logical_width, output_event_from_rune_display_event, output_info_from_rune_display,
+    output_info_from_wayland_parts, wayland_layer_for_level,
 };
 
 /// Wayland `app_id` registered for the shell daemon and preview host.

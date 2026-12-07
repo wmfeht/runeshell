@@ -22,15 +22,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::{
-    AppHandle, Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
-    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, col, el, text,
+    AppHandle, Color, Cx, DisplayTarget, El, ExclusiveZone, KeyPolicy, NativeDisplayId,
+    OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec,
+    WaylandLayer, col, el, text,
 };
 use runeshell_services::BarZone;
 use serde::{Deserialize, Serialize};
 use strata_kit::look::Look;
 
-use crate::exclusive_zone::OutputInfo;
-use crate::surface::{BarEdge, compute_bar_bleed_insets};
+use crate::surface::{BarEdge, OutputInfo, compute_bar_bleed_insets, wayland_layer_for_level};
 
 /// Initial hover delay before a bar tooltip opens (Omarchy parity: 400ms).
 pub const TOOLTIP_INITIAL_DELAY: Duration = Duration::from_millis(400);
@@ -700,6 +700,8 @@ impl TooltipManager {
             };
             let spec = OverlaySpec::new("runeshell-tooltip", (120.0, 24.0), render_tooltip_overlay)
                 .options(options)
+                .wayland_layer(WaylandLayer::Overlay)
+                .exclusive_zone(ExclusiveZone::None)
                 .fit_content_height()
                 .max_size((360.0, 180.0));
             (spec, initial_state)
@@ -2193,7 +2195,9 @@ impl DismissBackdropHandle {
                     ..OverlayOptions::default()
                 };
                 let spec = OverlaySpec::new("runeshell-dismiss", size, render_dismiss_backdrop)
-                    .options(options);
+                    .options(options)
+                    .wayland_layer(WaylandLayer::Overlay)
+                    .exclusive_zone(ExclusiveZone::Ignore);
                 (spec, DismissBackdropState { on_dismiss: cb })
             });
             handle.show();
@@ -2271,8 +2275,12 @@ impl<T: Send + 'static> HudOverlayHandle<T> {
         let options = spec.overlay_options();
         let ns = spec.namespace;
         let size = spec.monitor_size;
+        let layer = wayland_layer_for_level(spec.level);
         let handle = app.overlay(move || {
-            let configured = OverlaySpec::new(ns, size, render).options(options);
+            let configured = OverlaySpec::new(ns, size, render)
+                .options(options)
+                .wayland_layer(layer)
+                .exclusive_zone(ExclusiveZone::Ignore);
             (configured, initial_state)
         });
         Self {

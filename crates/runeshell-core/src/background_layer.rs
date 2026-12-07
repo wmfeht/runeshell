@@ -41,7 +41,36 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
-use crate::exclusive_zone::{compute_output_logical_size, is_rotated_90_or_270};
+/// Computes logical `(width, height)` from a `wl_output` physical mode, integer scale factor, and
+/// whether the output's transform rotates it by 90° or 270°.
+#[must_use]
+pub fn compute_output_logical_size(
+    mode_width: i32,
+    mode_height: i32,
+    scale: i32,
+    rotated_90_or_270: bool,
+) -> (f32, f32) {
+    let eff_scale = scale.max(1) as f32;
+    let phys_w = mode_width.max(0) as f32;
+    let phys_h = mode_height.max(0) as f32;
+    if rotated_90_or_270 {
+        (phys_h / eff_scale, phys_w / eff_scale)
+    } else {
+        (phys_w / eff_scale, phys_h / eff_scale)
+    }
+}
+
+/// Returns `true` for 90° / 270° Wayland output transforms that swap width and height.
+#[must_use]
+pub const fn is_rotated_90_or_270(transform: wl_output::Transform) -> bool {
+    matches!(
+        transform,
+        wl_output::Transform::_90
+            | wl_output::Transform::_270
+            | wl_output::Transform::Flipped90
+            | wl_output::Transform::Flipped270
+    )
+}
 
 /// Exact Wayland layer-shell namespace expected by Omarchy / Hyprland rules for Layer 0 stills.
 pub const BACKGROUND_LAYER_NAMESPACE: &str = "omarchy-background";

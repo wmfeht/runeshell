@@ -2,21 +2,14 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, DisplayTarget, KeyPolicy, NativeDisplayId, OverlayInput, OverlayLevel, OverlayPlacement,
-    ScreenEdge,
+    Align, DisplayTarget, ExclusiveZone, KeyPolicy, NativeDisplayId, OverlayInput, OverlayLevel,
+    OverlayPlacement, ScreenEdge, WaylandLayer,
 };
 use wayland_client::protocol::wl_output;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
 
+use crate::background_layer::{compute_output_logical_size, is_rotated_90_or_270};
 use crate::cutout::{DisplayCutouts, NotchSpec};
-use crate::exclusive_zone::{
-    ExclusiveZoneManager, OutputInfo, compute_output_logical_size, is_rotated_90_or_270,
-    strut_layer_geometry,
-};
-use crate::host::{
-    effective_bar_input, is_bar_off_at, merge_configure_size, preferred_luau_panel_size,
-    set_bar_off_at,
-};
+use crate::host::{effective_bar_input, is_bar_off_at, preferred_luau_panel_size, set_bar_off_at};
 use crate::overlay_host::{
     BackdropClickOutcome, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, FocusPrimePhase,
     HudOverlaySpec, KeyboardPanelSpec, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
@@ -26,7 +19,10 @@ use crate::overlay_host::{
     compute_popup_rect, compute_request_tooltip_rect, compute_tooltip_rect,
     display_target_for_output, estimate_tooltip_size, tooltip_overlay_placement,
 };
-use crate::surface::{BarEdge, ShellPrefs, SurfacePlacement};
+use crate::surface::{
+    BarEdge, OutputChangeEvent, OutputInfo, ShellPrefs, SurfacePlacement, SurfaceSpec,
+    wayland_layer_for_level,
+};
 
 #[test]
 fn resolves_bar_placement_for_docked_and_floating_modes() {
@@ -42,7 +38,6 @@ fn resolves_bar_placement_for_docked_and_floating_modes() {
         &ShellPrefs {
             floating_bar: false,
         },
-        false,
     );
     assert_eq!(docked_size, (1440.0, 38.0));
     assert_eq!(
@@ -55,25 +50,7 @@ fn resolves_bar_placement_for_docked_and_floating_modes() {
         }
     );
 
-    // With an active exclusive-zone strut reserving 38px, pull the bar flush to y = 0.
-    let (_, docked_with_strut) = bar.resolve(
-        1440.0,
-        &ShellPrefs {
-            floating_bar: false,
-        },
-        true,
-    );
-    assert_eq!(
-        docked_with_strut,
-        OverlayPlacement::Edge {
-            edge: ScreenEdge::Top,
-            margin: -38.0,
-            align: Align::Center,
-            inset: 0.0,
-        }
-    );
-
-    let (float_size, float_place) = bar.resolve(1440.0, &ShellPrefs { floating_bar: true }, false);
+    let (float_size, float_place) = bar.resolve(1440.0, &ShellPrefs { floating_bar: true });
     assert_eq!(float_size, (1416.0, 38.0));
     assert_eq!(
         float_place,
@@ -81,20 +58,7 @@ fn resolves_bar_placement_for_docked_and_floating_modes() {
             edge: ScreenEdge::Top,
             margin: 8.0,
             align: Align::Center,
-            inset: 0.0,
-        }
-    );
-
-    // With floating exclusive-zone strut reserving 46px (38 + 8), margin 8 - 46 = -38 lands the
-    // floating island at y = 8..46 while tiled windows stay below y = 46.
-    let (_, float_with_strut) = bar.resolve(1440.0, &ShellPrefs { floating_bar: true }, true);
-    assert_eq!(
-        float_with_strut,
-        OverlayPlacement::Edge {
-            edge: ScreenEdge::Top,
-            margin: -38.0,
-            align: Align::Center,
-            inset: 0.0,
+            inset: 12.0,
         }
     );
 }
@@ -112,29 +76,25 @@ fn falls_back_to_default_width_for_invalid_monitor_width() {
         &ShellPrefs {
             floating_bar: false,
         },
-        false,
     );
     assert_eq!(size, (1440.0, 38.0));
 }
 
 #[test]
-fn computes_exclusive_zone_only_for_bars() {
+fn computes_exclusive_zone_only_for_docked_bars() {
+    let docked = ShellPrefs {
+        floating_bar: false,
+    };
+    let floating = ShellPrefs { floating_bar: true };
+
     let bar = SurfacePlacement::Bar {
         edge: ScreenEdge::Top,
         height: 38.0,
         floating_margin_x: 12.0,
         floating_margin_y: 8.0,
     };
-    assert_eq!(
-        bar.exclusive_zone(&ShellPrefs {
-            floating_bar: false,
-        }),
-        Some((ScreenEdge::Top, 38))
-    );
-    assert_eq!(
-        bar.exclusive_zone(&ShellPrefs { floating_bar: true }),
-        Some((ScreenEdge::Top, 46))
-    );
+    assert_eq!(bar.exclusive_zone(&docked), Some((ScreenEdge::Top, 38)));
+    assert_eq!(bar.exclusive_zone(&floating), None);
 
     let left_bar = SurfacePlacement::BarEdge {
         edge: BarEdge::Left,
@@ -143,30 +103,24 @@ fn computes_exclusive_zone_only_for_bars() {
         floating_margin_y: 12.0,
     };
     assert_eq!(
-        left_bar.exclusive_zone_edge(&ShellPrefs {
-            floating_bar: false,
-        }),
+        left_bar.exclusive_zone_edge(&docked),
         Some((BarEdge::Left, 28))
     );
     assert_eq!(
-        left_bar.exclusive_zone_edge(&ShellPrefs { floating_bar: true }),
-        Some((BarEdge::Left, 34))
+        left_bar.exclusive_zone(&docked),
+        Some((ScreenEdge::Left, 28))
     );
-    let (v_size, v_place) = left_bar.resolve_with_size(
-        (1920.0, 1080.0),
-        &ShellPrefs {
-            floating_bar: false,
-        },
-        false,
-    );
+    assert_eq!(left_bar.exclusive_zone_edge(&floating), None);
+
+    let (v_size, v_place) = left_bar.resolve_with_size((1920.0, 1080.0), &docked);
     assert_eq!(v_size, (28.0, 1080.0));
     assert_eq!(
         v_place,
-        OverlayPlacement::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 28.0,
-            height: 1080.0,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Left,
+            margin: 0.0,
+            align: Align::Center,
+            inset: 0.0,
         }
     );
 
@@ -177,55 +131,619 @@ fn computes_exclusive_zone_only_for_bars() {
         inset: 12.0,
         size: (340.0, 360.0),
     };
+    assert_eq!(drawer.exclusive_zone(&docked), None);
+    assert_eq!(SurfacePlacement::FullScreen.exclusive_zone(&docked), None);
+}
+
+#[test]
+fn surface_spec_resolves_native_wayland_layer_and_exclusive_zone() {
+    let docked = ShellPrefs {
+        floating_bar: false,
+    };
+    let floating = ShellPrefs { floating_bar: true };
+
+    // 1. All four bar edges reserve exact thickness on WaylandLayer::Top when docked & visible,
+    //    and drop to ExclusiveZone::None when floating or hidden.
+    for (edge, thickness, expected_px) in [
+        (BarEdge::Top, 30.0_f32, 30_u32),
+        (BarEdge::Bottom, 26.5_f32, 27_u32),
+        (BarEdge::Left, 32.0_f32, 32_u32),
+        (BarEdge::Right, 28.0_f32, 28_u32),
+    ] {
+        let spec = SurfaceSpec {
+            id: "status-bar",
+            namespace: "runeshell-bar",
+            placement: SurfacePlacement::BarEdge {
+                edge,
+                thickness,
+                floating_margin_x: 8.0,
+                floating_margin_y: 8.0,
+            },
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::All,
+            visible_on_start: true,
+            fit_height: false,
+        };
+        assert_eq!(spec.wayland_layer(), WaylandLayer::Top);
+        assert!(spec.span_edge());
+        assert_eq!(
+            spec.wayland_exclusive_zone(&docked, false),
+            ExclusiveZone::Reserve(expected_px)
+        );
+        assert_eq!(
+            spec.wayland_exclusive_zone(&floating, false),
+            ExclusiveZone::None
+        );
+        assert_eq!(
+            spec.wayland_exclusive_zone(&docked, true),
+            ExclusiveZone::None
+        );
+        assert_eq!(
+            spec.wayland_exclusive_zone_for(&spec.placement, &docked, false, false),
+            ExclusiveZone::None
+        );
+    }
+
+    // Degenerate / non-finite / zero bar thickness never produces a bogus reservation.
+    for bad in [0.0_f32, -10.0, f32::NAN, f32::INFINITY] {
+        let bad_bar = SurfacePlacement::Bar {
+            edge: ScreenEdge::Top,
+            height: bad,
+            floating_margin_x: 0.0,
+            floating_margin_y: 0.0,
+        };
+        assert_eq!(
+            bad_bar.wayland_exclusive_zone(&docked, false),
+            ExclusiveZone::None
+        );
+    }
+
+    // 2. Fullscreen modals, HUDs, and notification toasts sit on WaylandLayer::Overlay with
+    //    ExclusiveZone::Ignore so scrims & HUDs cover the bar cleanly.
+    for (id, level) in [
+        ("luau-modal", OverlayLevel::AboveStatus),
+        ("luau-hud", OverlayLevel::AboveStatus),
+        ("notifications-toast", OverlayLevel::AboveStatus),
+        ("system-overlay", OverlayLevel::AboveOverlays),
+    ] {
+        let fs_spec = SurfaceSpec {
+            id,
+            namespace: "runeshell-overlay",
+            placement: SurfacePlacement::FullScreen,
+            level,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        };
+        assert_eq!(fs_spec.wayland_layer(), WaylandLayer::Overlay);
+        assert!(!fs_spec.span_edge());
+        assert_eq!(
+            fs_spec.wayland_exclusive_zone(&docked, false),
+            ExclusiveZone::Ignore
+        );
+        assert_eq!(
+            fs_spec.wayland_exclusive_zone(&floating, true),
+            ExclusiveZone::Ignore
+        );
+    }
+
+    // 3. Popout panels (Edge / Rect) sit on WaylandLayer::Overlay with ExclusiveZone::None.
+    let edge_popout = SurfaceSpec {
+        id: "quick-panel",
+        namespace: "runeshell-panel",
+        placement: SurfacePlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: 8.0,
+            align: Align::End,
+            inset: 12.0,
+            size: (340.0, 360.0),
+        },
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::OnDemand,
+        input: OverlayInput::All,
+        visible_on_start: false,
+        fit_height: true,
+    };
+    assert_eq!(edge_popout.wayland_layer(), WaylandLayer::Overlay);
+    assert!(!edge_popout.span_edge());
     assert_eq!(
-        drawer.exclusive_zone(&ShellPrefs {
-            floating_bar: false,
-        }),
-        None
+        edge_popout.wayland_exclusive_zone(&docked, false),
+        ExclusiveZone::None
+    );
+
+    let rect_popout = SurfaceSpec {
+        id: "tooltip",
+        namespace: "runeshell-tooltip",
+        placement: SurfacePlacement::Rect {
+            x: 100.0,
+            y: 40.0,
+            width: 120.0,
+            height: 24.0,
+        },
+        level: OverlayLevel::AboveStatus,
+        keys: KeyPolicy::None,
+        input: OverlayInput::None,
+        visible_on_start: false,
+        fit_height: false,
+    };
+    assert_eq!(rect_popout.wayland_layer(), WaylandLayer::Overlay);
+    assert!(!rect_popout.span_edge());
+    assert_eq!(
+        rect_popout.wayland_exclusive_zone(&docked, false),
+        ExclusiveZone::None
+    );
+
+    assert_eq!(
+        wayland_layer_for_level(OverlayLevel::Status),
+        WaylandLayer::Top
     );
     assert_eq!(
-        SurfacePlacement::FullScreen.exclusive_zone(&ShellPrefs {
-            floating_bar: false,
-        }),
-        None
+        wayland_layer_for_level(OverlayLevel::AboveStatus),
+        WaylandLayer::Overlay
+    );
+    assert_eq!(
+        wayland_layer_for_level(OverlayLevel::AboveOverlays),
+        WaylandLayer::Overlay
     );
 }
 
 #[test]
-fn exclusive_zone_strut_geometry_supports_all_four_edges_and_hidden_mode() {
-    let top = strut_layer_geometry(BarEdge::Top, 26, false);
-    assert_eq!(top.anchor, Anchor::Top | Anchor::Left | Anchor::Right);
-    assert_eq!(top.size, (0, 26));
-    assert_eq!(top.exclusive_zone, 26);
-
-    let bottom = strut_layer_geometry(BarEdge::Bottom, 26, false);
-    assert_eq!(bottom.anchor, Anchor::Bottom | Anchor::Left | Anchor::Right);
-    assert_eq!(bottom.size, (0, 26));
-    assert_eq!(bottom.exclusive_zone, 26);
-
-    let left = strut_layer_geometry(BarEdge::Left, 28, false);
-    assert_eq!(left.anchor, Anchor::Left | Anchor::Top | Anchor::Bottom);
-    assert_eq!(left.size, (28, 0));
-    assert_eq!(left.exclusive_zone, 28);
-
-    let right = strut_layer_geometry(BarEdge::Right, 28, false);
-    assert_eq!(right.anchor, Anchor::Right | Anchor::Top | Anchor::Bottom);
-    assert_eq!(right.size, (28, 0));
-    assert_eq!(right.exclusive_zone, 28);
-
-    // `bar-off` forces exclusive_zone = 0 while preserving anchor geometry.
-    let hidden_top = strut_layer_geometry(BarEdge::Top, 26, true);
-    assert_eq!(
-        hidden_top.anchor,
-        Anchor::Top | Anchor::Left | Anchor::Right
+fn shell_controller_dynamically_updates_bar_exclusive_zone_on_hide_float_and_thickness_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
     );
-    assert_eq!(hidden_top.exclusive_zone, 0);
 
-    let mgr = ExclusiveZoneManager::noop();
-    assert!(!mgr.is_hidden());
-    mgr.set_hidden(true);
-    assert!(mgr.is_hidden());
-    assert!(mgr.outputs().is_empty());
+    let bar_component: Box<dyn crate::ShellComponent> = Box::new(StubComponent {
+        spec: SurfaceSpec {
+            id: "status-bar",
+            namespace: "runeshell-bar",
+            placement: SurfacePlacement::Bar {
+                edge: ScreenEdge::Top,
+                height: 30.0,
+                floating_margin_x: 12.0,
+                floating_margin_y: 8.0,
+            },
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::All,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+    let modal_component: Box<dyn crate::ShellComponent> = Box::new(StubComponent {
+        spec: SurfaceSpec {
+            id: "luau-modal",
+            namespace: "runeshell-luau-modal",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::Exclusive,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let drawer_component: Box<dyn crate::ShellComponent> = Box::new(StubComponent {
+        spec: SurfaceSpec {
+            id: "quick-panel",
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 8.0,
+                align: Align::End,
+                inset: 12.0,
+                size: (320.0, 280.0),
+            },
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+
+    let mut cutouts = DisplayCutouts::empty();
+    cutouts.insert(NotchSpec {
+        connector: "DP-1".to_owned(),
+        width: 240.0,
+        height: 38.0,
+        edge: BarEdge::Top,
+        notch_floor: None,
+    });
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_cutouts(
+        hub.clone(),
+        vec![bar_component, modal_component, drawer_component],
+        false,
+        cutouts,
+    );
+
+    // Initial docked bar on DP-1 (38px notch cutout active by default): WaylandLayer::Top,
+    // ExclusiveZone::Reserve(38), span_edge = true.
+    assert_eq!(
+        ctrl.surface_last_wayland_layer_for_test("status-bar"),
+        Some(WaylandLayer::Top)
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(38))
+    );
+    assert_eq!(
+        ctrl.surface_last_span_edge_for_test("status-bar"),
+        Some(true)
+    );
+
+    // Fullscreen modal & edge drawer layers/zones.
+    assert_eq!(
+        ctrl.surface_last_wayland_layer_for_test("luau-modal"),
+        Some(WaylandLayer::Overlay)
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("luau-modal"),
+        Some(ExclusiveZone::Ignore)
+    );
+    assert_eq!(
+        ctrl.surface_last_wayland_layer_for_test("quick-panel"),
+        Some(WaylandLayer::Overlay)
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("quick-panel"),
+        Some(ExclusiveZone::None)
+    );
+
+    // 1. Hiding bar (`bar-off`) drops exclusive zone to `ExclusiveZone::None`.
+    ctrl.set_bar_hidden(true, false);
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::None)
+    );
+
+    // 2. Showing bar restores `ExclusiveZone::Reserve(38)` (notch floor enabled by default on DP-1).
+    ctrl.set_bar_hidden(false, false);
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(38))
+    );
+
+    // 3. Disabling display cutout adaptation drops bar thickness back to 30px -> `Reserve(30)`.
+    ctrl.runtime_settings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .display_cutouts_enabled = false;
+    ctrl.sync_all_surfaces(&hub.snapshot());
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+
+    // 4. Switching to floating bar drops exclusive zone to `ExclusiveZone::None`.
+    ctrl.set_bar_floating(true);
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::None)
+    );
+
+    // 5. Switching back to docked restores `ExclusiveZone::Reserve(30)`.
+    ctrl.set_bar_floating(false);
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+
+    // 6. Re-enabling display cutout adaptation raises bar thickness to 38px -> `Reserve(38)`.
+    ctrl.runtime_settings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .display_cutouts_enabled = true;
+    ctrl.sync_all_surfaces(&hub.snapshot());
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(38))
+    );
+
+    hub.stop();
+}
+
+#[test]
+fn rune_display_conversion_handles_wayland_fractional_scale_and_non_wayland() {
+    // 1. Valid Wayland display parts with fractional scale and native_bounds.
+    let info = crate::output_info_from_wayland_parts(
+        42,
+        Some("DP-1"),
+        (3840, 2160),
+        1.5,
+        [0.0, 0.0, 2560.0, 1440.0],
+    );
+    assert_eq!(
+        info,
+        OutputInfo {
+            global_name: 42,
+            connector_name: "DP-1".to_owned(),
+            logical_width: 2560.0,
+            logical_height: 1440.0,
+            scale: 1.5,
+        }
+    );
+
+    // 2. Fallback to physical_size / scale when native_bounds width/height are 0 or NaN.
+    let fallback = crate::output_info_from_wayland_parts(
+        7,
+        Some("eDP-1"),
+        (3840, 2160),
+        2.0,
+        [0.0, 0.0, 0.0, f64::NAN],
+    );
+    assert_eq!(fallback.logical_size(), (1920.0, 1080.0));
+    assert_eq!(fallback.scale, 2.0);
+
+    // 3. Empty or None connector name falls back to `"wl-output-{gid}"`.
+    assert_eq!(
+        crate::output_info_from_wayland_parts(
+            9,
+            None,
+            (1920, 1080),
+            1.0,
+            [0.0, 0.0, 1920.0, 1080.0]
+        )
+        .connector_name,
+        "wl-output-9"
+    );
+    assert_eq!(
+        crate::output_info_from_wayland_parts(
+            10,
+            Some(""),
+            (1920, 1080),
+            1.0,
+            [0.0, 0.0, 1920.0, 1080.0]
+        )
+        .connector_name,
+        "wl-output-10"
+    );
+
+    // 4. Degenerate scale (<= 0, NaN, inf) clamps safely to 1.0.
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        let clamped = crate::output_info_from_wayland_parts(
+            11,
+            Some("HDMI-A-1"),
+            (1920, 1080),
+            bad_scale,
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        assert_eq!(clamped.scale, 1.0);
+        assert_eq!(clamped.logical_size(), (1920.0, 1080.0));
+    }
+
+    // 5. Headless / non-Wayland rune::Display without NativeDisplayId::Wayland returns None.
+    let headless_display = rune::Display {
+        id: None,
+        name: Some("DP-1".to_owned()),
+        position: (0, 0),
+        size: (3840, 2160),
+        scale: 1.5,
+        primary: true,
+    };
+    assert!(crate::output_info_from_rune_display(&headless_display).is_none());
+    assert!(
+        crate::output_event_from_rune_display_event(&rune::DisplayEvent::Added(headless_display))
+            .is_none()
+    );
+}
+
+#[test]
+fn shell_controller_live_syncs_bar_position_and_font_scale_onto_placement_size_and_exclusive_zone()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        dir.path().join("theme"),
+    );
+
+    let bar_component: Box<dyn crate::ShellComponent> = Box::new(StubComponent {
+        spec: SurfaceSpec {
+            id: "status-bar",
+            namespace: "runeshell-bar",
+            placement: SurfacePlacement::Bar {
+                edge: ScreenEdge::Top,
+                height: 30.0,
+                floating_margin_x: 12.0,
+                floating_margin_y: 8.0,
+            },
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::All,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![bar_component], false);
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 21,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+
+    // 1. Live `config.bar.position`: Top -> Bottom -> Left -> Right -> Top.
+    let cases = [
+        (
+            runeshell_services::BarPosition::Top,
+            ScreenEdge::Top,
+            (1920.0, 30.0),
+            ExclusiveZone::Reserve(30),
+        ),
+        (
+            runeshell_services::BarPosition::Bottom,
+            ScreenEdge::Bottom,
+            (1920.0, 30.0),
+            ExclusiveZone::Reserve(30),
+        ),
+        (
+            runeshell_services::BarPosition::Left,
+            ScreenEdge::Left,
+            (32.0, 1080.0),
+            ExclusiveZone::Reserve(32),
+        ),
+        (
+            runeshell_services::BarPosition::Right,
+            ScreenEdge::Right,
+            (32.0, 1080.0),
+            ExclusiveZone::Reserve(32),
+        ),
+    ];
+    for (pos, expected_edge, expected_size, expected_zone) in cases {
+        let mut snap = hub.snapshot();
+        snap.config.bar.position = pos;
+        ctrl.sync_all_surfaces(&snap);
+        assert_eq!(
+            ctrl.surface_last_placement_for_test("status-bar"),
+            Some(OverlayPlacement::Edge {
+                edge: expected_edge,
+                margin: 0.0,
+                align: Align::Center,
+                inset: 0.0,
+            }),
+            "bar placement must follow live config.bar.position = {pos:?}"
+        );
+        assert_eq!(
+            ctrl.surface_last_size_for_test("status-bar"),
+            Some(expected_size),
+            "bar size must follow live config.bar.position = {pos:?}"
+        );
+        assert_eq!(
+            ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+            Some(expected_zone),
+            "bar exclusive_zone must follow live config.bar.position = {pos:?}"
+        );
+    }
+
+    // 2. Live `style.font.base_size` scaling: 12 -> 18 (1.5x) -> 12 (1.0x) on Top and Left.
+    let mut snap_scaled_top = hub.snapshot();
+    snap_scaled_top.config.bar.position = runeshell_services::BarPosition::Top;
+    snap_scaled_top.style.font.base_size = 18.0; // font_scale = 1.5 -> (30 * 1.5).round() = 45
+    ctrl.sync_all_surfaces(&snap_scaled_top);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1920.0, 45.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(45))
+    );
+
+    let mut snap_scaled_left = snap_scaled_top.clone();
+    snap_scaled_left.config.bar.position = runeshell_services::BarPosition::Left; // (32 * 1.5).round() = 48
+    ctrl.sync_all_surfaces(&snap_scaled_left);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((48.0, 1080.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(48))
+    );
+
+    // Shrinking font_size back to default 12px restores 30px on Top cleanly.
+    let mut snap_restored = hub.snapshot();
+    snap_restored.config.bar.position = runeshell_services::BarPosition::Top;
+    snap_restored.style.font.base_size = 12.0;
+    ctrl.sync_all_surfaces(&snap_restored);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1920.0, 30.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+
+    hub.stop();
+}
+
+#[test]
+fn handle_output_event_deduplicates_added_without_reinvoking_bar_factory() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&factory_calls);
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test_with_bar_factory(hub.clone(), move |_out| {
+            calls_clone.fetch_add(1, Ordering::AcqRel);
+            Box::new(StubComponent {
+                spec: SurfaceSpec {
+                    id: "status-bar",
+                    namespace: "runeshell-bar",
+                    placement: SurfacePlacement::Bar {
+                        edge: ScreenEdge::Top,
+                        height: 30.0,
+                        floating_margin_x: 12.0,
+                        floating_margin_y: 8.0,
+                    },
+                    level: OverlayLevel::Status,
+                    keys: KeyPolicy::None,
+                    input: OverlayInput::All,
+                    visible_on_start: true,
+                    fit_height: false,
+                },
+            })
+        });
+
+    let out = OutputInfo {
+        global_name: 55,
+        connector_name: "DP-2".to_owned(),
+        logical_width: 2560.0,
+        logical_height: 1440.0,
+        scale: 1.0,
+    };
+    ctrl.handle_output_event(OutputChangeEvent::Added(out.clone()));
+    assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("bar:55"),
+        Some((2560.0, 30.0))
+    );
+
+    // Duplicate `Added` (e.g. startup seeding + `App::on_displays` race) must NOT re-invoke factory,
+    // while still refreshing output geometry on the mounted bar.
+    let updated_out = OutputInfo {
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        ..out
+    };
+    ctrl.handle_output_event(OutputChangeEvent::Added(updated_out));
+    assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("bar:55"),
+        Some((1920.0, 30.0))
+    );
+
+    hub.stop();
 }
 
 #[test]
@@ -863,39 +1381,6 @@ fn secondary_dismiss_monitors_returns_empty_when_active_monitor_global_id_is_non
     // Must NOT return any monitor when the active panel's output is unknown (`None`), otherwise
     // a fullscreen dismiss overlay would cover the active panel itself.
     assert!(coord.secondary_dismiss_monitors(&outputs).is_empty());
-}
-
-#[test]
-fn configure_size_preserves_orthogonal_monitor_dimension_for_horizontal_and_vertical_struts() {
-    // Horizontal top/bottom strut configures `(2560, 26)` -> updates width to 2560, keeps height 1440.
-    assert_eq!(
-        merge_configure_size((1920.0, 1440.0), BarEdge::Top, 2560.0, 26.0),
-        (2560.0, 1440.0)
-    );
-    assert_eq!(
-        merge_configure_size((1920.0, 1080.0), BarEdge::Bottom, 1920.0, 26.0),
-        (1920.0, 1080.0)
-    );
-
-    // Vertical left/right strut configures `(28, 1440)` -> updates height to 1440, keeps width 2560.
-    assert_eq!(
-        merge_configure_size((2560.0, 1080.0), BarEdge::Left, 28.0, 1440.0),
-        (2560.0, 1440.0)
-    );
-    assert_eq!(
-        merge_configure_size((1920.0, 900.0), BarEdge::Right, 28.0, 1080.0),
-        (1920.0, 1080.0)
-    );
-
-    // Degenerate/too-small stretched axis falls back to base_size cleanly.
-    assert_eq!(
-        merge_configure_size((1920.0, 1080.0), BarEdge::Top, 0.0, 26.0),
-        (1920.0, 1080.0)
-    );
-    assert_eq!(
-        merge_configure_size((1920.0, 1080.0), BarEdge::Left, 28.0, 0.0),
-        (1920.0, 1080.0)
-    );
 }
 
 struct StubComponent {
@@ -2059,7 +2544,6 @@ fn shell_controller_settings_host_resolves_shell_font_families_with_nerd_fallbac
 
 #[test]
 fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_captured_anchors() {
-    use crate::exclusive_zone::OutputChangeEvent;
     use crate::overlay_host::{BarWidgetAnchor, translate_bar_rect_to_monitor};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2274,8 +2758,6 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
 #[test]
 fn open_luau_popout_fallback_aligns_by_bar_layout_zone_and_real_monitor_size_without_captured_rects()
  {
-    use crate::exclusive_zone::OutputChangeEvent;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let shell_json = dir.path().join("shell.json");
     let shell_toml = dir.path().join("shell.toml");
@@ -2373,7 +2855,6 @@ fn open_luau_popout_fallback_aligns_by_bar_layout_zone_and_real_monitor_size_wit
 
 #[test]
 fn popout_alignment_and_bar_origin_translation_cover_bottom_left_right_and_floating_bars() {
-    use crate::exclusive_zone::OutputChangeEvent;
     use crate::overlay_host::{
         BarWidgetAnchor, fallback_anchor_for_section, translate_bar_rect_to_monitor,
     };
@@ -2645,7 +3126,6 @@ fn bar_anchor_registry_prefers_concrete_monitor_over_stale_primary_entries() {
 #[test]
 fn tab_panel_cycling_through_shell_controller_skips_panel_less_widgets_and_keeps_keyboard_panel_open()
  {
-    use crate::exclusive_zone::OutputChangeEvent;
     use crate::overlay_host::BarWidgetAnchor;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3137,8 +3617,6 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
 
 #[test]
 fn panel_tooltips_stay_anchored_to_panel_controls_on_top_and_left_bars_with_exclusive_zone() {
-    use crate::exclusive_zone::OutputChangeEvent;
-
     // 1. Top bar (30px exclusive zone): panel button at monitor-local (1480, 420, 28, 28)
     //    must anchor tooltip directly below the button (y = 454), compensated by -30px -> 424.
     let dir_top = tempfile::tempdir().expect("tempdir");
@@ -3160,7 +3638,6 @@ fn panel_tooltips_stay_anchored_to_panel_controls_on_top_and_left_bars_with_excl
         logical_height: 1080.0,
         scale: 1.0,
     }));
-    ctrl_top.set_strut_configured_for_test(true);
 
     ctrl_top.execute_action_for_test(crate::ShellAction::ShowPanelTooltip {
         owner_id: "omarchy.weather:refresh_btn".to_owned(),
@@ -3241,7 +3718,6 @@ fn panel_tooltips_stay_anchored_to_panel_controls_on_top_and_left_bars_with_excl
         logical_height: 1080.0,
         scale: 1.0,
     }));
-    ctrl_left.set_strut_configured_for_test(true);
 
     ctrl_left.execute_action_for_test(crate::ShellAction::ShowPanelTooltip {
         owner_id: "omarchy.network:scan_btn".to_owned(),
@@ -3280,7 +3756,6 @@ fn panel_tooltips_stay_anchored_to_panel_controls_on_top_and_left_bars_with_excl
 
 #[test]
 fn show_tooltip_pre_layout_fallback_resolves_composite_ext_node_owner_id() {
-    use crate::exclusive_zone::OutputChangeEvent;
     use crate::overlay_host::BarWidgetAnchor;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3752,7 +4227,7 @@ fn bar_shadow_bleed_preserves_exclusive_zone_switches_input_and_translates_all_e
     let bleed = 24.0;
     let small_bleed = 6.0;
 
-    // 1. Exclusive zone stays strictly at thickness (30px docked, 38px floating) even with bleed.
+    // 1. Exclusive zone stays strictly at thickness (30px docked, None floating) even with bleed.
     let top_bar = SurfacePlacement::Bar {
         edge: ScreenEdge::Top,
         height: 30.0,
@@ -3763,88 +4238,81 @@ fn bar_shadow_bleed_preserves_exclusive_zone_switches_input_and_translates_all_e
         top_bar.exclusive_zone_edge(&docked),
         Some((BarEdge::Top, 30))
     );
-    assert_eq!(
-        top_bar.exclusive_zone_edge(&floating),
-        Some((BarEdge::Top, 38))
-    );
+    assert_eq!(top_bar.exclusive_zone_edge(&floating), None);
 
-    // Docked Top with bleed: height expands to 30 + 24 = 54, strut pullback stays -30.
-    let (size_top_d, place_top_d) = top_bar.resolve_with_bleed(mon, &docked, true, bleed);
+    // Docked Top with bleed: height expands to 30 + 24 = 54, native margin stays 0.0.
+    let (size_top_d, place_top_d) = top_bar.resolve_with_bleed(mon, &docked, bleed);
     assert_eq!(size_top_d, (1920.0, 54.0));
     assert_eq!(
         place_top_d,
         OverlayPlacement::Edge {
             edge: ScreenEdge::Top,
-            margin: -30.0,
+            margin: 0.0,
             align: Align::Center,
             inset: 0.0,
         }
     );
 
     // Floating Top with large bleed (24 > margins 12/8): expands outer by 8, side by 12, inward by 24.
-    // Surface = (1896 + 24, 30 + 8 + 24) = (1920, 62), desired_margin = 8 - 8 = 0, strut = 38 -> margin = -38.
-    let (size_top_f, place_top_f) = top_bar.resolve_with_bleed(mon, &floating, true, bleed);
+    // Surface = (1896 + 24, 30 + 8 + 24) = (1920, 62), margin = 8 - 8 = 0, inset = 12 - 12 = 0.
+    let (size_top_f, place_top_f) = top_bar.resolve_with_bleed(mon, &floating, bleed);
     assert_eq!(size_top_f, (1920.0, 62.0));
     assert_eq!(
         place_top_f,
         OverlayPlacement::Edge {
             edge: ScreenEdge::Top,
-            margin: -38.0,
+            margin: 0.0,
             align: Align::Center,
             inset: 0.0,
         }
     );
 
     // Floating Top with small bleed (6 < margins 12/8): expands 6px on all 4 sides.
-    // Surface = (1896 + 12, 30 + 6 + 6) = (1908, 42), desired_margin = 8 - 6 = 2, strut = 38 -> margin = -36.
-    let (size_top_fs, place_top_fs) = top_bar.resolve_with_bleed(mon, &floating, true, small_bleed);
+    // Surface = (1896 + 12, 30 + 6 + 6) = (1908, 42), margin = 8 - 6 = 2, inset = 12 - 6 = 6.
+    let (size_top_fs, place_top_fs) = top_bar.resolve_with_bleed(mon, &floating, small_bleed);
     assert_eq!(size_top_fs, (1908.0, 42.0));
     assert_eq!(
         place_top_fs,
         OverlayPlacement::Edge {
             edge: ScreenEdge::Top,
-            margin: -36.0,
+            margin: 2.0,
             align: Align::Center,
-            inset: 0.0,
+            inset: 6.0,
         }
     );
 
-    // Bottom bar (docked & floating) with bleed: exclusive zone unchanged, 4-sided expansion when floating.
+    // Bottom bar (docked & floating) with bleed: exclusive zone docked-only, 4-sided expansion when floating.
     let bottom_bar = SurfacePlacement::Bar {
         edge: ScreenEdge::Bottom,
         height: 30.0,
         floating_margin_x: 12.0,
         floating_margin_y: 8.0,
     };
-    assert_eq!(
-        bottom_bar.exclusive_zone_edge(&floating),
-        Some((BarEdge::Bottom, 38))
-    );
-    let (size_bot_d, place_bot_d) = bottom_bar.resolve_with_bleed(mon, &docked, true, bleed);
+    assert_eq!(bottom_bar.exclusive_zone_edge(&floating), None);
+    let (size_bot_d, place_bot_d) = bottom_bar.resolve_with_bleed(mon, &docked, bleed);
     assert_eq!(size_bot_d, (1920.0, 54.0));
     assert_eq!(
         place_bot_d,
         OverlayPlacement::Edge {
             edge: ScreenEdge::Bottom,
-            margin: -30.0,
+            margin: 0.0,
             align: Align::Center,
             inset: 0.0,
         }
     );
-    let (size_bot_f, place_bot_f) =
-        bottom_bar.resolve_with_bleed(mon, &floating, true, small_bleed);
+    let (size_bot_f, place_bot_f) = bottom_bar.resolve_with_bleed(mon, &floating, small_bleed);
     assert_eq!(size_bot_f, (1908.0, 42.0));
     assert_eq!(
         place_bot_f,
         OverlayPlacement::Edge {
             edge: ScreenEdge::Bottom,
-            margin: -36.0,
+            margin: 2.0,
             align: Align::Center,
-            inset: 0.0,
+            inset: 6.0,
         }
     );
 
-    // Left / Right vertical bars (docked & floating) with bleed.
+    // Left / Right vertical bars (docked & floating) with bleed now use native `ScreenEdge::{Left, Right}`.
     let left_bar = SurfacePlacement::BarEdge {
         edge: BarEdge::Left,
         thickness: 32.0,
@@ -3852,30 +4320,31 @@ fn bar_shadow_bleed_preserves_exclusive_zone_switches_input_and_translates_all_e
         floating_margin_y: 12.0,
     };
     assert_eq!(
-        left_bar.exclusive_zone_edge(&floating),
-        Some((BarEdge::Left, 40))
+        left_bar.exclusive_zone_edge(&docked),
+        Some((BarEdge::Left, 32))
     );
-    let (size_l_d, place_l_d) = left_bar.resolve_with_bleed(mon, &docked, false, bleed);
+    assert_eq!(left_bar.exclusive_zone_edge(&floating), None);
+    let (size_l_d, place_l_d) = left_bar.resolve_with_bleed(mon, &docked, bleed);
     assert_eq!(size_l_d, (56.0, 1080.0));
     assert_eq!(
         place_l_d,
-        OverlayPlacement::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 56.0,
-            height: 1080.0,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Left,
+            margin: 0.0,
+            align: Align::Center,
+            inset: 0.0,
         }
     );
-    // Floating Left with small_bleed=6: outer=6, side=6, inward=6 -> w=44, h=1068, x=8-6=2, y=12-6=6.
-    let (size_l_f, place_l_f) = left_bar.resolve_with_bleed(mon, &floating, false, small_bleed);
+    // Floating Left with small_bleed=6: outer=6, side=6, inward=6 -> w=44, h=1068, margin=8-6=2, inset=12-6=6.
+    let (size_l_f, place_l_f) = left_bar.resolve_with_bleed(mon, &floating, small_bleed);
     assert_eq!(size_l_f, (44.0, 1068.0));
     assert_eq!(
         place_l_f,
-        OverlayPlacement::Rect {
-            x: 2.0,
-            y: 6.0,
-            width: 44.0,
-            height: 1068.0,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Left,
+            margin: 2.0,
+            align: Align::Center,
+            inset: 6.0,
         }
     );
 
@@ -3886,30 +4355,31 @@ fn bar_shadow_bleed_preserves_exclusive_zone_switches_input_and_translates_all_e
         floating_margin_y: 12.0,
     };
     assert_eq!(
-        right_bar.exclusive_zone_edge(&floating),
-        Some((BarEdge::Right, 40))
+        right_bar.exclusive_zone_edge(&docked),
+        Some((BarEdge::Right, 32))
     );
-    let (size_r_d, place_r_d) = right_bar.resolve_with_bleed(mon, &docked, false, bleed);
+    assert_eq!(right_bar.exclusive_zone_edge(&floating), None);
+    let (size_r_d, place_r_d) = right_bar.resolve_with_bleed(mon, &docked, bleed);
     assert_eq!(size_r_d, (56.0, 1080.0));
     assert_eq!(
         place_r_d,
-        OverlayPlacement::Rect {
-            x: 1920.0 - 56.0,
-            y: 0.0,
-            width: 56.0,
-            height: 1080.0,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Right,
+            margin: 0.0,
+            align: Align::Center,
+            inset: 0.0,
         }
     );
-    // Floating Right with bleed=24: outer=8, side=12, inward=24 -> w=64, h=1080, x=1920-32-24-8=1856, y=0.
-    let (size_r_f, place_r_f) = right_bar.resolve_with_bleed(mon, &floating, false, bleed);
+    // Floating Right with bleed=24: outer=8, side=12, inward=24 -> w=64, h=1080, margin=0, inset=0.
+    let (size_r_f, place_r_f) = right_bar.resolve_with_bleed(mon, &floating, bleed);
     assert_eq!(size_r_f, (64.0, 1080.0));
     assert_eq!(
         place_r_f,
-        OverlayPlacement::Rect {
-            x: 1856.0,
-            y: 0.0,
-            width: 64.0,
-            height: 1080.0,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Right,
+            margin: 0.0,
+            align: Align::Center,
+            inset: 0.0,
         }
     );
 
@@ -4192,6 +4662,10 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
         Some((1440.0, 30.0))
     );
     assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+    assert_eq!(
         ctrl.surface_last_input_for_test("status-bar"),
         Some(OverlayInput::All)
     );
@@ -4218,6 +4692,11 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
         ctrl.surface_last_size_for_test("status-bar"),
         Some((1440.0, 72.0)),
         "bar surface must expand by 42px shadow bleed"
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30)),
+        "42px shadow bleed must NOT inflate ExclusiveZone::Reserve past bar thickness"
     );
     assert_eq!(
         ctrl.surface_last_input_for_test("status-bar"),
@@ -4905,8 +5384,6 @@ fn modal_reentrant_actions_cancel_sync_and_monitor_removal() {
     use std::time::{Duration, Instant};
 
     use runeshell_luau::{ExtensionManager, ManifestSource};
-
-    use crate::exclusive_zone::OutputChangeEvent;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let hub = runeshell_services::ServiceHub::with_explicit_paths(
