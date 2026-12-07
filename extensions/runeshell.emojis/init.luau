@@ -117,21 +117,35 @@ local function parse_json_string(s: string, i: number): (string, number)
 			i = next_special + 2
 		elseif esc == "u" then
 			local hex = string.sub(s, next_special + 2, next_special + 5)
+			if #hex ~= 4 or string.match(hex, "^%x%x%x%x$") == nil then
+				error("invalid unicode escape")
+			end
 			local cp = tonumber(hex, 16)
 			if cp == nil then
 				error("invalid unicode escape")
 			end
-			if cp >= 0xD800 and cp <= 0xDBFF and string.sub(s, next_special + 6, next_special + 7) == "\\u" then
-				local low_hex = string.sub(s, next_special + 8, next_special + 11)
-				local low = tonumber(low_hex, 16)
-				if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
-					local combined = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
-					table.insert(parts, encode_utf8(combined))
-					i = next_special + 12
+			if cp >= 0xD800 and cp <= 0xDBFF then
+				if string.sub(s, next_special + 6, next_special + 7) == "\\u" then
+					local low_hex = string.sub(s, next_special + 8, next_special + 11)
+					if #low_hex ~= 4 or string.match(low_hex, "^%x%x%x%x$") == nil then
+						error("invalid unicode escape")
+					end
+					local low = tonumber(low_hex, 16)
+					if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
+						local combined = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+						table.insert(parts, encode_utf8(combined))
+						i = next_special + 12
+					else
+						table.insert(parts, "\xEF\xBF\xBD")
+						i = next_special + 6
+					end
 				else
-					table.insert(parts, encode_utf8(0xFFFD))
+					table.insert(parts, "\xEF\xBF\xBD")
 					i = next_special + 6
 				end
+			elseif cp >= 0xDC00 and cp <= 0xDFFF then
+				table.insert(parts, "\xEF\xBF\xBD")
+				i = next_special + 6
 			else
 				table.insert(parts, encode_utf8(cp))
 				i = next_special + 6

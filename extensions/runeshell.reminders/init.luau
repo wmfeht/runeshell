@@ -1,8 +1,10 @@
 --!strict
 -- runeshell.reminders/init.luau
--- Two-step desktop reminder modal matching Omarchy ReminderFlow:
--- Step 1: Quick duration presets (5m, 10m, 15m, 30m, 1h, 2h) or custom duration text.
--- Step 2: Optional reminder message text entry, then explicit-argv spawn of omarchy-reminder.
+-- Two-step desktop reminder modal matching Omarchy ReminderFlow and /usr/bin/omarchy-reminder:
+-- Step 1: Quick duration presets (5m, 10m, 15m, 30m, 1h, 2h) or custom duration text
+--         normalized to positive integer minutes.
+-- Step 2: Optional reminder message text entry, then explicit-argv spawn of
+--         `omarchy-reminder <minutes> [message]`.
 
 local MODAL_ID = "runeshell.reminders"
 local PRESETS: { string } = { "5m", "10m", "15m", "30m", "1h", "2h" }
@@ -19,6 +21,7 @@ export type ReminderState = {
 	preset_index: number,
 	when_input: string,
 	when: string,
+	minutes: number,
 	message_input: string,
 	error_text: string,
 	active_command: string,
@@ -101,6 +104,81 @@ local function normalize_config(raw: any, base: ReminderConfig?): ReminderConfig
 	}
 end
 
+local function parse_duration_minutes(raw: string): number?
+	local s = string.lower(trim(raw))
+	if s == "" then
+		return nil
+	end
+
+	-- Allow optional leading "in " (e.g. "in 20 minutes", "in 1h30m")
+	local without_in = string.match(s, "^in%s+(.+)$")
+	if without_in ~= nil then
+		s = trim(without_in)
+	end
+
+	-- Plain positive integer minutes: "15"
+	local plain = string.match(s, "^(%d+)$")
+	if plain ~= nil then
+		local n = tonumber(plain)
+		if n ~= nil and n > 0 and n == math.floor(n) then
+			return n
+		end
+		return nil
+	end
+
+	-- Combined hours + minutes: "1h30m", "1h 30m", "2h15min", "1 hour 30 minutes"
+	local h_str: string?, m_str: string? = string.match(s, "^(%d+)%s*h%s*(%d+)%s*m$")
+	if h_str == nil then
+		h_str, m_str = string.match(s, "^(%d+)%s*h%s*(%d+)%s*mins?$")
+	end
+	if h_str == nil then
+		h_str, m_str = string.match(s, "^(%d+)%s*hrs?%s*(%d+)%s*mins?$")
+	end
+	if h_str == nil then
+		h_str, m_str = string.match(s, "^(%d+)%s*hours?%s+(%d+)%s*minutes?$")
+	end
+	if h_str == nil then
+		h_str, m_str = string.match(s, "^(%d+)%s*hours?%s+(%d+)%s*m$")
+	end
+	if h_str ~= nil and m_str ~= nil then
+		local h = tonumber(h_str)
+		local m = tonumber(m_str)
+		if h ~= nil and m ~= nil then
+			local total = h * 60 + m
+			if total > 0 and total == math.floor(total) then
+				return total
+			end
+		end
+		return nil
+	end
+
+	-- Hours only: "1h", "2h", "2 hr", "2 hours"
+	local hours_only = string.match(s, "^(%d+)%s*h$")
+		or string.match(s, "^(%d+)%s*hrs?$")
+		or string.match(s, "^(%d+)%s*hours?$")
+	if hours_only ~= nil then
+		local h = tonumber(hours_only)
+		if h ~= nil and h > 0 and h == math.floor(h) then
+			return h * 60
+		end
+		return nil
+	end
+
+	-- Minutes only: "5m", "45m", "20 min", "20 minutes"
+	local mins_only = string.match(s, "^(%d+)%s*m$")
+		or string.match(s, "^(%d+)%s*mins?$")
+		or string.match(s, "^(%d+)%s*minutes?$")
+	if mins_only ~= nil then
+		local m = tonumber(mins_only)
+		if m ~= nil and m > 0 and m == math.floor(m) then
+			return m
+		end
+		return nil
+	end
+
+	return nil
+end
+
 local function find_preset_index(value: string): number?
 	local lower = string.lower(trim(value))
 	for i, preset in ipairs(PRESETS) do
@@ -122,28 +200,38 @@ end
 
 local function advance_to_message(state: ReminderState)
 	local when_val = resolve_when(state)
-	if when_val == "" then
-		state.error_text = "Enter a duration (e.g. 15m, 1h, 14:30)"
+	local mins = parse_duration_minutes(when_val)
+	if mins == nil then
+		state.error_text = "Enter positive minutes (e.g. 15, 45m, 1h, 1h30m)"
 		return
 	end
 	state.when = when_val
+	state.minutes = mins
 	state.error_text = ""
 	state.step = "message"
 end
 
 local function submit_reminder(state: ReminderState)
+	local mins = state.minutes
 	local when_val = trim(state.when)
-	if when_val == "" then
-		when_val = resolve_when(state)
-	end
-	if when_val == "" then
-		state.step = "when"
-		state.error_text = "Enter a duration (e.g. 15m, 1h, 14:30)"
-		return
+	if mins <= 0 then
+		if when_val == "" then
+			when_val = resolve_when(state)
+		end
+		local parsed = parse_duration_minutes(when_val)
+		if parsed == nil then
+			state.step = "when"
+			state.error_text = "Enter positive minutes (e.g. 15, 45m, 1h, 1h30m)"
+			return
+		end
+		mins = parsed
+		state.when = when_val
+		state.minutes = mins
 	end
 
+	local minutes_str = tostring(mins)
 	local msg = trim(state.message_input)
-	local argv: { string } = { "set", when_val }
+	local argv: { string } = { minutes_str }
 	if msg ~= "" then
 		table.insert(argv, msg)
 	end
@@ -151,7 +239,13 @@ local function submit_reminder(state: ReminderState)
 	pcall(shell.process.spawn_detached, state.active_command, argv)
 
 	if state.active_state_file ~= "" then
-		local payload = '{"when":' .. json_escape_string(when_val) .. ',"message":' .. json_escape_string(msg) .. "}\n"
+		local payload = '{"minutes":'
+			.. minutes_str
+			.. ',"when":'
+			.. json_escape_string(when_val)
+			.. ',"message":'
+			.. json_escape_string(msg)
+			.. "}\n"
 		pcall(shell.fs.write_atomic, state.active_state_file, payload)
 	end
 
@@ -173,6 +267,7 @@ function M.init(ctx: any): ReminderState
 		preset_index = 1,
 		when_input = "",
 		when = "",
+		minutes = 0,
 		message_input = "",
 		error_text = "",
 		active_command = cfg.command,
@@ -193,6 +288,7 @@ function M.on_open(state: ReminderState, args: any, _modal_ctx: any): any
 	state.preset_index = 1
 	state.when_input = ""
 	state.when = ""
+	state.minutes = 0
 	state.message_input = ""
 	state.error_text = ""
 	state.active_command = if type(tbl.command) == "string" and trim(tbl.command) ~= ""
@@ -205,18 +301,27 @@ function M.on_open(state: ReminderState, args: any, _modal_ctx: any): any
 	if type(tbl.when) == "string" and trim(tbl.when) ~= "" then
 		local pre_when = trim(tbl.when)
 		state.when_input = pre_when
-		state.when = pre_when
 		local matched_idx = find_preset_index(pre_when)
 		if matched_idx ~= nil then
 			state.preset_index = matched_idx
 		end
+		local parsed_mins = parse_duration_minutes(pre_when)
+		if parsed_mins ~= nil then
+			state.when = pre_when
+			state.minutes = parsed_mins
+		end
+	elseif type(tbl.minutes) == "number" and tbl.minutes > 0 and tbl.minutes == math.floor(tbl.minutes) then
+		local mins_str = tostring(tbl.minutes)
+		state.when_input = mins_str
+		state.when = mins_str
+		state.minutes = tbl.minutes
 	end
 
 	if type(tbl.message) == "string" then
 		state.message_input = tbl.message
 	end
 
-	if tbl.step == "message" and state.when ~= "" then
+	if tbl.step == "message" and state.minutes > 0 then
 		state.step = "message"
 	end
 
@@ -324,10 +429,14 @@ function M.on_action(state: ReminderState, action_id: string, payload: any)
 				state.preset_index = math.clamp(math.floor(payload.index), 1, #PRESETS)
 			end
 			if type(payload.preset) == "string" and payload.preset ~= "" then
-				state.when_input = ""
-				state.when = payload.preset
-				state.error_text = ""
-				state.step = "message"
+				local mins = parse_duration_minutes(payload.preset)
+				if mins ~= nil then
+					state.when_input = ""
+					state.when = payload.preset
+					state.minutes = mins
+					state.error_text = ""
+					state.step = "message"
+				end
 			end
 		end
 	elseif action_id == "next_step" then
@@ -354,6 +463,8 @@ function M.on_ipc(state: ReminderState, action: string, args: any): any
 			preset_index = state.preset_index,
 			when_input = state.when_input,
 			when = state.when,
+			minutes = state.minutes,
+			error_text = state.error_text,
 			message_input = state.message_input,
 		}
 	elseif action == "open" then
@@ -449,7 +560,7 @@ function M.render_modal(state: ReminderState, modal_ctx: any): any
 				padding = { v = 10, h = 12 },
 			}, {
 				ui.text(
-					if state.when_input ~= "" then state.when_input else "Custom duration (e.g. 45m, 14:30, in 20 minutes)",
+					if state.when_input ~= "" then state.when_input else "Custom minutes (e.g. 15, 45m, 1h30m)",
 					{
 						key = "reminder-when-input-text",
 						color = if state.when_input ~= "" then "text.strong" else "text.muted",

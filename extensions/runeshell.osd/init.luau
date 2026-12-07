@@ -20,6 +20,7 @@ export type OsdState = {
 	label: string,
 	has_progress: boolean,
 	percent: number,
+	progress_text: string,
 	muted: boolean,
 	timeout_ms: number,
 	timer_id: string?,
@@ -101,19 +102,35 @@ local function parse_json_string(s: string, i: number): (string, number)
 			table.insert(parts, "\t")
 			i = next_special + 2
 		elseif esc == "u" then
-			local cp = tonumber(string.sub(s, next_special + 2, next_special + 5), 16)
+			local hex = string.sub(s, next_special + 2, next_special + 5)
+			if #hex ~= 4 or string.match(hex, "^%x%x%x%x$") == nil then
+				error("invalid unicode escape")
+			end
+			local cp = tonumber(hex, 16)
 			if cp == nil then
 				error("invalid unicode escape")
 			end
-			if cp >= 0xD800 and cp <= 0xDBFF and string.sub(s, next_special + 6, next_special + 7) == "\\u" then
-				local low = tonumber(string.sub(s, next_special + 8, next_special + 11), 16)
-				if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
-					table.insert(parts, encode_utf8(0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)))
-					i = next_special + 12
+			if cp >= 0xD800 and cp <= 0xDBFF then
+				if string.sub(s, next_special + 6, next_special + 7) == "\\u" then
+					local low_hex = string.sub(s, next_special + 8, next_special + 11)
+					if #low_hex ~= 4 or string.match(low_hex, "^%x%x%x%x$") == nil then
+						error("invalid unicode escape")
+					end
+					local low = tonumber(low_hex, 16)
+					if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
+						table.insert(parts, encode_utf8(0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)))
+						i = next_special + 12
+					else
+						table.insert(parts, "\xEF\xBF\xBD")
+						i = next_special + 6
+					end
 				else
-					table.insert(parts, encode_utf8(0xFFFD))
+					table.insert(parts, "\xEF\xBF\xBD")
 					i = next_special + 6
 				end
+			elseif cp >= 0xDC00 and cp <= 0xDFFF then
+				table.insert(parts, "\xEF\xBF\xBD")
+				i = next_special + 6
 			else
 				table.insert(parts, encode_utf8(cp))
 				i = next_special + 6
@@ -252,6 +269,8 @@ local ICON_MAP: { [string]: string } = {
 	["download"] = "󰇚",
 	["media"] = "󰝚",
 	["player"] = "󰝚",
+	["media-source"] = "󰝚",
+	["player-source"] = "󰝚",
 	["media-play"] = "󰐊",
 	["player-play"] = "󰐊",
 	["media-pause"] = "󰏤",
@@ -266,6 +285,8 @@ local ICON_MAP: { [string]: string } = {
 	["power"] = "󰐥",
 	["poweroff"] = "󰐥",
 	["logout"] = "󰍃",
+	["sign-out"] = "󰍃",
+	["leave"] = "󰍃",
 }
 
 local function is_muted_icon_key(key: string): boolean
@@ -378,6 +399,8 @@ local function show_osd(state: OsdState, raw_payload: any)
 	local explicit_glyph = if type(payload.glyph) == "string" then payload.glyph else ""
 	local label_raw = payload.title or payload.label or payload.message
 	local label = if type(label_raw) == "string" then label_raw else ""
+	local progress_text_raw = payload.progressText or payload.progress_text
+	local progress_text = if type(progress_text_raw) == "string" then progress_text_raw else ""
 
 	local pct_num = parse_number(payload.percent)
 	local has_progress = false
@@ -420,6 +443,7 @@ local function show_osd(state: OsdState, raw_payload: any)
 	state.label = label
 	state.has_progress = has_progress
 	state.percent = percent
+	state.progress_text = progress_text
 	state.muted = muted
 	state.timeout_ms = timeout_ms
 	state.visible = true
@@ -457,6 +481,7 @@ function M.init(ctx: any): OsdState
 		label = "",
 		has_progress = false,
 		percent = 0,
+		progress_text = "",
 		muted = false,
 		timeout_ms = cfg.timeout_ms,
 		timer_id = nil,
@@ -467,15 +492,21 @@ function M.on_config_changed(state: OsdState, new_config: any)
 	state.config = normalize_config(new_config, state.config)
 end
 
-function M.on_event(state: OsdState, topic: string, payload: any)
+function M.on_event(state: OsdState, topic: string, payload: any): boolean?
 	if topic == TOPIC_SHOW then
 		show_osd(state, payload)
-	elseif topic == TOPIC_CLOSE or topic == TOPIC_HIDE then
-		if topic == TOPIC_HIDE then
+	elseif topic == TOPIC_CLOSE then
+		hide_osd(state)
+	elseif topic == TOPIC_HIDE then
+		if type(payload) == "table" and type(payload.timer_id) == "string" then
+			if payload.timer_id ~= state.timer_id then
+				return false
+			end
 			state.timer_id = nil
 		end
 		hide_osd(state)
 	end
+	return nil
 end
 
 function M.on_ipc(state: OsdState, action: string, args: any): any
@@ -497,6 +528,7 @@ function M.on_ipc(state: OsdState, action: string, args: any): any
 			label = state.label,
 			has_progress = state.has_progress,
 			percent = state.percent,
+			progress_text = state.progress_text,
 			muted = state.muted,
 			timeout_ms = state.timeout_ms,
 		}
@@ -557,14 +589,15 @@ function M.render_overlay(state: OsdState, overlay_ctx: any): any
 				radius = 3,
 			})
 		)
+		local readout = if state.progress_text ~= "" then state.progress_text else string.format("%d%%", state.percent)
 		table.insert(
 			pill_children,
-			ui.text(string.format("%d%%", state.percent), {
+			ui.text(readout, {
 				key = "osd-percent",
 				color = if state.muted then "muted" else "popup.fg",
 				font_size = 13,
 				font_weight = "semibold",
-				width = 40,
+				min_width = 40,
 				align = "right",
 			})
 		)

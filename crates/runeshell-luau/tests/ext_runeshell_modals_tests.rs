@@ -178,6 +178,10 @@ impl MockModalHost {
         self.lock().spawned.clone()
     }
 
+    fn run_requests(&self) -> Vec<(String, ProcessRunRequest)> {
+        self.lock().run_requests.clone()
+    }
+
     fn scheduled_timers(&self) -> Vec<(String, String, TimerSpec)> {
         self.lock().scheduled_timers.clone()
     }
@@ -525,6 +529,41 @@ fn emojis_grid_vertical_navigation_and_backspace() {
     assert_eq!(ipc_state(&mut mgr, "runeshell.emojis")["filtered"], 3);
 }
 
+#[test]
+fn emojis_json_strict_unicode_escapes_and_lone_surrogates() {
+    let host = MockModalHost::new();
+    // Unpaired high surrogate (\ud83d followed by \u0041) and lone low surrogate (\udc00)
+    host.seed_file(
+        "/mock/surrogates.json",
+        r#"[{"e":"\ud83d\u0041","k":"lone high"},{"e":"\udc00","k":"lone low"}]"#,
+    );
+    // Truncated/invalid \u escape must fail decoding cleanly (0 items, no crash)
+    host.seed_file("/mock/bad_escape.json", r#"[{"e":"\u12zz","k":"bad"}]"#);
+
+    let mut mgr = load_extension(host, "runeshell.emojis");
+    let ctx = default_modal_ctx();
+    mgr.on_modal_open(
+        "runeshell.emojis",
+        json!({ "emojis_path": "/mock/surrogates.json" }),
+        &ctx,
+    );
+    let st = ipc_state(&mut mgr, "runeshell.emojis");
+    assert_eq!(st["count"], 2);
+    assert_eq!(st["selected_glyph"], "\u{FFFD}A");
+    assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Right")));
+    assert_eq!(
+        ipc_state(&mut mgr, "runeshell.emojis")["selected_glyph"],
+        "\u{FFFD}"
+    );
+
+    mgr.on_modal_open(
+        "runeshell.emojis",
+        json!({ "emojis_path": "/mock/bad_escape.json" }),
+        &ctx,
+    );
+    assert_eq!(ipc_state(&mut mgr, "runeshell.emojis")["count"], 0);
+}
+
 // ============================================================================
 // 2. runeshell.reminders
 // ============================================================================
@@ -558,18 +597,38 @@ fn reminders_two_step_preset_custom_explicit_argv_and_step_back() {
     let st = ipc_state(&mut mgr, "runeshell.reminders");
     assert_eq!(st["step"], "message");
     assert_eq!(st["when"], "10m");
+    assert_eq!(st["minutes"], 10);
 
     // Step 2: Escape backs out to Step 1
     assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Escape")));
     assert_eq!(ipc_state(&mut mgr, "runeshell.reminders")["step"], "when");
 
-    // Type custom duration "45m" and advance to Step 2
+    // Invalid / zero durations stay on Step 1 with error_text
+    type_string(&mut mgr, "runeshell.reminders", "0m");
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Enter")));
+    let err_st = ipc_state(&mut mgr, "runeshell.reminders");
+    assert_eq!(err_st["step"], "when");
+    assert!(
+        !err_st["error_text"].as_str().unwrap_or("").is_empty(),
+        "zero duration must report validation error"
+    );
+
+    // Clear with Backspace x2, type invalid "abc"
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Backspace")));
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Backspace")));
+    type_string(&mut mgr, "runeshell.reminders", "abc");
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Enter")));
+    assert_eq!(ipc_state(&mut mgr, "runeshell.reminders")["step"], "when");
+
+    // Clear and type custom duration "45m" -> normalized to 45 minutes
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Backspace")));
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Backspace")));
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Backspace")));
     type_string(&mut mgr, "runeshell.reminders", "45m");
     assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Enter")));
-    assert_eq!(
-        ipc_state(&mut mgr, "runeshell.reminders")["step"],
-        "message"
-    );
+    let st45 = ipc_state(&mut mgr, "runeshell.reminders");
+    assert_eq!(st45["step"], "message");
+    assert_eq!(st45["minutes"], 45);
 
     // Left arrow when message is empty also backs out to Step 1
     assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Left")));
@@ -593,22 +652,20 @@ fn reminders_two_step_preset_custom_explicit_argv_and_step_back() {
     let spawned = host.spawned();
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].1.program, "omarchy-reminder");
-    assert_eq!(
-        spawned[0].1.args,
-        vec!["set", "45m", "Check oven; $(rm -rf /)"]
-    );
+    // Exact /usr/bin/omarchy-reminder CLI: `<minutes> [message]` (NO `set` subcommand!)
+    assert_eq!(spawned[0].1.args, vec!["45", "Check oven; $(rm -rf /)"]);
     assert!(spawned[0].1.detached);
     assert!(host.ui_commands().iter().any(|(id, cmd)| {
         id == "runeshell.reminders"
             && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "apply")
     }));
 
-    // Pre-filled on_open + optional state_file + Escape on Step 1 closes without spawning
+    // Duration normalization: 1h30m -> "90", plain "15" -> "15", preset 2h -> "120"
     host.clear_records();
     mgr.on_modal_open(
         "runeshell.reminders",
         json!({
-            "when": "14:30",
+            "when": "1h30m",
             "message": "Team sync",
             "step": "message",
             "state_file": "/mock/state/reminder.json"
@@ -616,12 +673,28 @@ fn reminders_two_step_preset_custom_explicit_argv_and_step_back() {
         &ctx,
     );
     assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Enter")));
+    let spawned_90 = host.spawned();
+    assert_eq!(spawned_90.len(), 1);
+    assert_eq!(spawned_90[0].1.program, "omarchy-reminder");
+    assert_eq!(spawned_90[0].1.args, vec!["90", "Team sync"]);
+
     let state_json = host
         .read_file_str("/mock/state/reminder.json")
         .expect("reminder state file written");
     let parsed: Value = serde_json::from_str(&state_json).expect("valid JSON");
-    assert_eq!(parsed["when"], "14:30");
+    assert_eq!(parsed["minutes"], 90);
+    assert_eq!(parsed["when"], "1h30m");
     assert_eq!(parsed["message"], "Team sync");
+
+    // Plain integer minutes with empty message -> single arg ["15"]
+    host.clear_records();
+    mgr.on_modal_open(
+        "runeshell.reminders",
+        json!({ "when": "15", "step": "message" }),
+        &ctx,
+    );
+    assert!(mgr.on_modal_key("runeshell.reminders", key_ev("Enter")));
+    assert_eq!(host.spawned()[0].1.args, vec!["15"]);
 
     // Step 1 Escape closes cleanly without spawning
     host.clear_records();
@@ -690,16 +763,11 @@ fn menu_dialog_select_single_tab_parsing_onchange_and_cancel_donefile() {
     assert!(texts.iter().any(|t| t == "Speakers"));
     assert!(texts.iter().any(|t| t == "alsa_output.pci"));
 
-    // Down arrow moves highlight to Headphones and invokes onChange via shell.process
+    // Down arrow moves highlight to Headphones — single-select NEVER invokes onChange
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Down")));
-    let spawned = host.spawned();
-    assert_eq!(spawned.len(), 1);
-    assert_eq!(spawned[0].1.program, "preview-sink");
-    assert_eq!(
-        spawned[0].1.args,
-        vec!["--id", "Headphones\tbluez_output.wh1000"]
-    );
+    assert!(host.spawned().is_empty());
+    assert!(host.run_requests().is_empty());
 
     // Enter writes "<label>\t<subtext>" (never the glyph!) to selectionFile + doneFile
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Enter")));
@@ -750,11 +818,12 @@ fn menu_dialog_select_single_tab_parsing_onchange_and_cancel_donefile() {
 }
 
 #[test]
-fn menu_dialog_select_multiple_space_tab_and_fuzzy_filter() {
+fn menu_dialog_select_multiple_json_array_empty_apply_and_onchange() {
     let host = MockModalHost::new();
     let mut mgr = load_extension(host.clone(), "runeshell.menu-dialog");
     let ctx = default_modal_ctx();
 
+    // Multiple without onChange: Apply button present, duplicate options deduplicated, JSON array output
     mgr.on_modal_open(
         "runeshell.menu-dialog",
         json!({
@@ -764,7 +833,8 @@ fn menu_dialog_select_multiple_space_tab_and_fuzzy_filter() {
             "options": [
                 "󰏗\tAlpha Tool",
                 "󰏗\tBeta Runner",
-                "󰏗\tGamma Suite"
+                "󰏗\tGamma Suite",
+                "󰏗\tAlpha Tool"
             ],
             "selected": ["Beta Runner"],
             "selectionFile": "/tmp/sel_multi",
@@ -772,6 +842,13 @@ fn menu_dialog_select_multiple_space_tab_and_fuzzy_filter() {
         }),
         &ctx,
     );
+
+    let multi_tree = mgr
+        .render_modal("runeshell.menu-dialog", &ctx)
+        .expect("multi select tree");
+    let mut multi_texts = Vec::new();
+    collect_texts(&multi_tree, &mut multi_texts);
+    assert!(multi_texts.iter().any(|t| t == "Apply"));
 
     // Row 1 (Alpha Tool) toggled on via Space
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Space")));
@@ -783,13 +860,109 @@ fn menu_dialog_select_multiple_space_tab_and_fuzzy_filter() {
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Up")));
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Space")));
 
-    // Commit with Enter -> newline-joined selections in option order
+    // Commit with Enter -> deduplicated JSON string array
     assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Enter")));
     assert_eq!(
         host.read_file_str("/tmp/sel_multi").as_deref(),
-        Some("Alpha Tool\nGamma Suite\n")
+        Some("[\"Alpha Tool\",\"Gamma Suite\"]\n")
     );
     assert!(host.file_exists("/tmp/done_multi"));
+
+    // Multiple Apply with 0 items checked writes "[]\n" (non-empty -> exit 0 in omarchy-menu-select)
+    mgr.on_modal_open(
+        "runeshell.menu-dialog",
+        json!({
+            "mode": "select",
+            "multiple": true,
+            "options": ["Alpha Tool", "Beta Runner"],
+            "selected": [],
+            "selectionFile": "/tmp/sel_empty_multi",
+            "doneFile": "/tmp/done_empty_multi"
+        }),
+        &ctx,
+    );
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Enter")));
+    assert_eq!(
+        host.read_file_str("/tmp/sel_empty_multi").as_deref(),
+        Some("[]\n")
+    );
+    assert!(host.file_exists("/tmp/done_empty_multi"));
+
+    // Multiple WITH onChange:
+    // - No Apply button rendered
+    // - Arrow keys NEVER invoke onChange
+    // - Enter/Space toggles and runs explicit argv (preserving empty arg "") + JSON array of selected values
+    // - Exit 0 with JSON array stdout syncs checkmarks; non-zero exit reverts to last confirmed selection
+    host.clear_records();
+    host.set_run_response(
+        "apply-toggle",
+        ProcessRunOutput {
+            exit_code: 0,
+            stdout: r#"["Alpha Tool","Gamma Suite"]"#.to_owned(),
+            stderr: String::new(),
+            timed_out: false,
+        },
+    );
+    mgr.on_modal_open(
+        "runeshell.menu-dialog",
+        json!({
+            "mode": "select",
+            "multiple": true,
+            "options": ["Alpha Tool", "Beta Runner", "Gamma Suite"],
+            "selected": ["Beta Runner"],
+            "onChange": ["apply-toggle", "", "--apply"],
+            "selectionFile": "/tmp/sel_oc",
+            "doneFile": "/tmp/done_oc"
+        }),
+        &ctx,
+    );
+
+    let oc_tree = mgr
+        .render_modal("runeshell.menu-dialog", &ctx)
+        .expect("onChange select tree");
+    let mut oc_texts = Vec::new();
+    collect_texts(&oc_tree, &mut oc_texts);
+    assert!(
+        !oc_texts.iter().any(|t| t == "Apply"),
+        "Apply button must be omitted when onChange is active"
+    );
+
+    // Arrow navigation must NOT invoke onChange
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Down")));
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Up")));
+    assert!(host.run_requests().is_empty());
+
+    // Enter toggles Alpha Tool, runs apply-toggle with ["", "--apply", "[\"Alpha Tool\",\"Beta Runner\"]"],
+    // stays open, and syncs checkmarks to stdout ["Alpha Tool", "Gamma Suite"]
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Enter")));
+    let reqs = host.run_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].1.program, "apply-toggle");
+    assert_eq!(
+        reqs[0].1.args,
+        vec!["", "--apply", r#"["Alpha Tool","Beta Runner"]"#]
+    );
+    let st_synced = ipc_state(&mut mgr, "runeshell.menu-dialog");
+    assert_eq!(st_synced["opened"], true);
+    assert_eq!(st_synced["checked"], json!(["Alpha Tool", "Gamma Suite"]));
+
+    // Next toggle fails (exit code 1) -> checkmarks revert to last confirmed ["Alpha Tool", "Gamma Suite"]
+    host.set_run_response(
+        "apply-toggle",
+        ProcessRunOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "denied".to_owned(),
+            timed_out: false,
+        },
+    );
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Space")));
+    let st_reverted = ipc_state(&mut mgr, "runeshell.menu-dialog");
+    assert_eq!(st_reverted["checked"], json!(["Alpha Tool", "Gamma Suite"]));
+
+    // Escape closes and writes doneFile
+    assert!(mgr.on_modal_key("runeshell.menu-dialog", key_ev("Escape")));
+    assert!(host.file_exists("/tmp/done_oc"));
 
     // Fuzzy subsequence filter test: "gms" matches "Gamma Suite"
     mgr.on_modal_open(
@@ -1050,7 +1223,7 @@ fn osd_idle_nil_show_rapid_update_timer_expiry_and_ipc() {
     );
     assert_eq!(
         host.cancelled_timers(),
-        vec![("runeshell.osd".to_owned(), first_timer_id)]
+        vec![("runeshell.osd".to_owned(), first_timer_id.clone())]
     );
     let timers2 = host.scheduled_timers();
     assert_eq!(timers2.len(), 1);
@@ -1075,9 +1248,18 @@ fn osd_idle_nil_show_rapid_update_timer_expiry_and_ipc() {
     let (_, muted_color) = find_progress(&muted_tree).expect("progress bar rendered");
     assert_eq!(muted_color.as_deref(), Some("muted"));
 
-    // Timer expiry clears overlay back to None
+    // Stale osd.hide from first_timer_id MUST be ignored (returns false -> empty notified list,
+    // stays visible, does NOT cancel second_timer_id!)
     host.clear_records();
-    mgr.on_event("osd.hide", json!({}));
+    let stale_notified = mgr.on_event("osd.hide", json!({ "timer_id": first_timer_id }));
+    assert!(stale_notified.is_empty());
+    assert!(mgr.render_overlay("runeshell.osd", &octx).is_some());
+    assert!(host.cancelled_timers().is_empty());
+
+    // Matching osd.hide for second_timer_id clears overlay back to None
+    host.clear_records();
+    let hide_notified = mgr.on_event("osd.hide", json!({ "timer_id": second_timer_id }));
+    assert!(hide_notified.contains(&"runeshell.osd".to_owned()));
     assert!(mgr.render_overlay("runeshell.osd", &octx).is_none());
     assert!(
         host.ui_commands()
@@ -1085,14 +1267,14 @@ fn osd_idle_nil_show_rapid_update_timer_expiry_and_ipc() {
             .any(|(_, cmd)| matches!(cmd, UiCommand::SetOverlay { visible: false, .. }))
     );
 
-    // IPC show with JSON string (omarchy-osd wire format) + icon mapping + osd.close
+    // IPC show with JSON string (omarchy-osd wire format including progressText) + osd.close
     host.clear_records();
     let show_res = mgr
         .on_ipc(
             "osd",
             "show",
             vec![json!(
-                r#"{"icon":"brightness","value":"50","max":"100","duration":"2000"}"#
+                r#"{"icon":"brightness","value":"50","max":"100","progressText":"50% (boost)","duration":"2000"}"#
             )],
         )
         .expect("osd ipc show");
@@ -1102,20 +1284,40 @@ fn osd_idle_nil_show_rapid_update_timer_expiry_and_ipc() {
     assert_eq!(st["visible"], true);
     assert_eq!(st["glyph"], "󰃠");
     assert_eq!(st["percent"], 50);
+    assert_eq!(st["progress_text"], "50% (boost)");
+
+    let boost_tree = mgr
+        .render_overlay("runeshell.osd", &octx)
+        .expect("osd progressText tree");
+    let mut boost_texts = Vec::new();
+    collect_texts(&boost_tree, &mut boost_texts);
+    assert!(boost_texts.iter().any(|t| t == "50% (boost)"));
 
     let active_timer = host.scheduled_timers()[0].1.clone();
     assert_ne!(active_timer, second_timer_id);
 
-    // osd.close clears immediately and cancels active timer
+    // osd.hide without timer_id cancels active timer and clears immediately
     host.clear_records();
-    mgr.on_event("osd.close", json!({}));
+    mgr.on_event("osd.hide", json!({}));
     assert!(mgr.render_overlay("runeshell.osd", &octx).is_none());
     assert_eq!(
         host.cancelled_timers(),
         vec![("runeshell.osd".to_owned(), active_timer)]
     );
 
-    // Verify remaining Nerd Font icon mappings and custom glyph
+    // osd.close clears immediately and cancels active timer
+    host.clear_records();
+    mgr.on_event("osd.show", json!({ "icon": "volume", "percent": 40 }));
+    let close_timer = host.scheduled_timers()[0].1.clone();
+    host.clear_records();
+    mgr.on_event("osd.close", json!({}));
+    assert!(mgr.render_overlay("runeshell.osd", &octx).is_none());
+    assert_eq!(
+        host.cancelled_timers(),
+        vec![("runeshell.osd".to_owned(), close_timer)]
+    );
+
+    // Verify remaining Nerd Font icon mappings (including OsdModel.js aliases) and custom glyph
     for (icon, expected_glyph) in [
         ("mic", "󰍬"),
         ("mic-muted", "󰍭"),
@@ -1123,12 +1325,25 @@ fn osd_idle_nil_show_rapid_update_timer_expiry_and_ipc() {
         ("touchpad", "󰟸"),
         ("audio-output", "󰓃"),
         ("download", "󰇚"),
+        ("sign-out", "󰍃"),
+        ("leave", "󰍃"),
+        ("media-source", "󰝚"),
+        ("player-source", "󰝚"),
     ] {
         mgr.on_ipc("osd", "show", vec![json!({ "icon": icon })])
             .expect("osd show icon");
         let s = ipc_state(&mut mgr, "osd");
         assert_eq!(s["glyph"], expected_glyph, "icon mapping for {icon}");
     }
+
+    // Strict JSON unicode escape & lone surrogate handling in OSD string payloads
+    mgr.on_ipc(
+        "osd",
+        "show",
+        vec![json!(r#"{"icon":"volume","label":"\ud83d\ude00 \udc00"}"#)],
+    )
+    .expect("osd show surrogate json");
+    assert_eq!(ipc_state(&mut mgr, "osd")["label"], "😀 \u{FFFD}");
 
     mgr.on_ipc(
         "osd",

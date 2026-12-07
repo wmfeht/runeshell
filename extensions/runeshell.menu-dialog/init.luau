@@ -45,8 +45,8 @@ export type DialogState = {
 	selected_index: number,
 	multiple: boolean,
 	checked: { [string]: boolean },
+	saved_checked: { [string]: boolean },
 	on_change_cmd: { string },
-	last_notified_value: string?,
 
 	-- Input & search text
 	query: string,
@@ -63,6 +63,282 @@ export type DialogState = {
 }
 
 local M = {}
+
+--------------------------------------------------------------------------------
+-- Pure-Luau RFC 8259 JSON Codec (strict 4-hex \uXXXX + U+FFFD lone surrogates)
+--------------------------------------------------------------------------------
+
+local function skip_ws(s: string, i: number): number
+	local n = #s
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 32 or b == 9 or b == 10 or b == 13 then
+			i += 1
+		else
+			break
+		end
+	end
+	return i
+end
+
+local function encode_utf8(cp: number): string
+	if cp < 0x80 then
+		return string.char(cp)
+	elseif cp < 0x800 then
+		return string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+	elseif cp < 0x10000 then
+		return string.char(
+			0xE0 + math.floor(cp / 4096),
+			0x80 + (math.floor(cp / 64) % 64),
+			0x80 + (cp % 64)
+		)
+	end
+	return string.char(
+		0xF0 + math.floor(cp / 262144),
+		0x80 + (math.floor(cp / 4096) % 64),
+		0x80 + (math.floor(cp / 64) % 64),
+		0x80 + (cp % 64)
+	)
+end
+
+local parse_json_value: (s: string, i: number) -> (any, number)
+
+local function parse_json_string(s: string, i: number): (string, number)
+	i += 1
+	local parts: { string } = {}
+	local n = #s
+	while i <= n do
+		local next_special = string.find(s, '[\\"]', i)
+		if next_special == nil then
+			error("unterminated string")
+		end
+		if next_special > i then
+			table.insert(parts, string.sub(s, i, next_special - 1))
+		end
+		if string.sub(s, next_special, next_special) == '"' then
+			return table.concat(parts), next_special + 1
+		end
+		local esc = string.sub(s, next_special + 1, next_special + 1)
+		if esc == '"' or esc == "\\" or esc == "/" then
+			table.insert(parts, esc)
+			i = next_special + 2
+		elseif esc == "b" then
+			table.insert(parts, "\b")
+			i = next_special + 2
+		elseif esc == "f" then
+			table.insert(parts, "\f")
+			i = next_special + 2
+		elseif esc == "n" then
+			table.insert(parts, "\n")
+			i = next_special + 2
+		elseif esc == "r" then
+			table.insert(parts, "\r")
+			i = next_special + 2
+		elseif esc == "t" then
+			table.insert(parts, "\t")
+			i = next_special + 2
+		elseif esc == "u" then
+			local hex = string.sub(s, next_special + 2, next_special + 5)
+			if #hex ~= 4 or string.match(hex, "^%x%x%x%x$") == nil then
+				error("invalid unicode escape")
+			end
+			local cp = tonumber(hex, 16)
+			if cp == nil then
+				error("invalid unicode escape")
+			end
+			if cp >= 0xD800 and cp <= 0xDBFF then
+				if string.sub(s, next_special + 6, next_special + 7) == "\\u" then
+					local low_hex = string.sub(s, next_special + 8, next_special + 11)
+					if #low_hex ~= 4 or string.match(low_hex, "^%x%x%x%x$") == nil then
+						error("invalid unicode escape")
+					end
+					local low = tonumber(low_hex, 16)
+					if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
+						table.insert(parts, encode_utf8(0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)))
+						i = next_special + 12
+					else
+						table.insert(parts, "\xEF\xBF\xBD")
+						i = next_special + 6
+					end
+				else
+					table.insert(parts, "\xEF\xBF\xBD")
+					i = next_special + 6
+				end
+			elseif cp >= 0xDC00 and cp <= 0xDFFF then
+				table.insert(parts, "\xEF\xBF\xBD")
+				i = next_special + 6
+			else
+				table.insert(parts, encode_utf8(cp))
+				i = next_special + 6
+			end
+		else
+			error("invalid escape")
+		end
+	end
+	error("unterminated string")
+end
+
+local function parse_json_array(s: string, i: number): ({ any }, number)
+	i = skip_ws(s, i + 1)
+	local out: { any } = {}
+	if string.sub(s, i, i) == "]" then
+		return out, i + 1
+	end
+	while true do
+		local val
+		val, i = parse_json_value(s, i)
+		table.insert(out, val)
+		i = skip_ws(s, i)
+		local ch = string.sub(s, i, i)
+		if ch == "]" then
+			return out, i + 1
+		elseif ch == "," then
+			i = skip_ws(s, i + 1)
+		else
+			error("expected ',' or ']'")
+		end
+	end
+end
+
+local function parse_json_object(s: string, i: number): ({ [string]: any }, number)
+	i = skip_ws(s, i + 1)
+	local out: { [string]: any } = {}
+	if string.sub(s, i, i) == "}" then
+		return out, i + 1
+	end
+	while true do
+		if string.sub(s, i, i) ~= '"' then
+			error("expected key")
+		end
+		local key
+		key, i = parse_json_string(s, i)
+		i = skip_ws(s, i)
+		if string.sub(s, i, i) ~= ":" then
+			error("expected ':'")
+		end
+		i = skip_ws(s, i + 1)
+		local val
+		val, i = parse_json_value(s, i)
+		out[key] = val
+		i = skip_ws(s, i)
+		local ch = string.sub(s, i, i)
+		if ch == "}" then
+			return out, i + 1
+		elseif ch == "," then
+			i = skip_ws(s, i + 1)
+		else
+			error("expected ',' or '}'")
+		end
+	end
+end
+
+parse_json_value = function(s: string, i: number): (any, number)
+	i = skip_ws(s, i)
+	local ch = string.sub(s, i, i)
+	if ch == '"' then
+		return parse_json_string(s, i)
+	elseif ch == "[" then
+		return parse_json_array(s, i)
+	elseif ch == "{" then
+		return parse_json_object(s, i)
+	elseif string.sub(s, i, i + 3) == "true" then
+		return true, i + 4
+	elseif string.sub(s, i, i + 4) == "false" then
+		return false, i + 5
+	elseif string.sub(s, i, i + 3) == "null" then
+		return nil, i + 4
+	else
+		local num_str = string.match(s, "^%-?%d+%.?%d*[eE]?[%+%-]?%d*", i)
+		if num_str == nil or num_str == "" then
+			error("unexpected token")
+		end
+		local num = tonumber(num_str)
+		if num == nil then
+			error("invalid number")
+		end
+		return num, i + #num_str
+	end
+end
+
+local function json_decode(raw: string): any
+	local ok, val = pcall(function()
+		local parsed, next_i = parse_json_value(raw, 1)
+		local trailing = skip_ws(raw, next_i)
+		if trailing <= #raw then
+			error("trailing characters")
+		end
+		return parsed
+	end)
+	if not ok then
+		return nil
+	end
+	return val
+end
+
+local function json_escape_string(s: string): string
+	local escaped = string.gsub(s, '[\\"\b\f\n\r\t%z\1-\31]', function(c: string): string
+		if c == "\\" then
+			return "\\\\"
+		elseif c == '"' then
+			return '\\"'
+		elseif c == "\b" then
+			return "\\b"
+		elseif c == "\f" then
+			return "\\f"
+		elseif c == "\n" then
+			return "\\n"
+		elseif c == "\r" then
+			return "\\r"
+		elseif c == "\t" then
+			return "\\t"
+		end
+		return string.format("\\u%04x", string.byte(c) or 0)
+	end)
+	return '"' .. escaped .. '"'
+end
+
+local function json_encode_string_array(items: { string }): string
+	local parts: { string } = {}
+	for i, v in ipairs(items) do
+		parts[i] = json_escape_string(v)
+	end
+	return "[" .. table.concat(parts, ",") .. "]"
+end
+
+local function copy_bool_map(src: { [string]: boolean }): { [string]: boolean }
+	local out: { [string]: boolean } = {}
+	for k, v in pairs(src) do
+		if v then
+			out[k] = true
+		end
+	end
+	return out
+end
+
+local function build_checked_map(options: { SelectOption }, raw_selected: any): { [string]: boolean }
+	local out: { [string]: boolean } = {}
+	if type(raw_selected) ~= "table" then
+		return out
+	end
+	local by_label: { [string]: string } = {}
+	local valid_values: { [string]: boolean } = {}
+	for _, opt in ipairs(options) do
+		valid_values[opt.value] = true
+		if by_label[opt.label] == nil then
+			by_label[opt.label] = opt.value
+		end
+	end
+	for _, sel in ipairs(raw_selected) do
+		if type(sel) == "string" then
+			if valid_values[sel] then
+				out[sel] = true
+			elseif by_label[sel] ~= nil then
+				out[by_label[sel]] = true
+			end
+		end
+	end
+	return out
+end
 
 --------------------------------------------------------------------------------
 -- Helpers
@@ -451,41 +727,34 @@ end
 
 local function parse_on_change(raw: any): { string }
 	local cmd: { string } = {}
-	if type(raw) == "string" and trim(raw) ~= "" then
-		table.insert(cmd, trim(raw))
-	elseif type(raw) == "table" then
-		for _, part in ipairs(raw) do
-			if type(part) == "string" and part ~= "" then
-				table.insert(cmd, part)
+	if type(raw) == "string" then
+		local prog = trim(raw)
+		if prog ~= "" then
+			table.insert(cmd, prog)
+		end
+		return cmd
+	end
+	if type(raw) == "table" then
+		local n = #raw
+		if n == 0 then
+			return cmd
+		end
+		local first = raw[1]
+		if type(first) ~= "string" or trim(first) == "" then
+			return cmd
+		end
+		for i = 1, n do
+			local part = raw[i]
+			if type(part) ~= "string" then
+				return {}
 			end
+			table.insert(cmd, part)
 		end
 	end
 	return cmd
 end
 
-local function notify_highlight_change(state: DialogState)
-	if state.mode ~= "select" or #state.on_change_cmd == 0 then
-		return
-	end
-	if state.selected_index < 1 or state.selected_index > #state.filtered_options then
-		return
-	end
-	local opt = state.filtered_options[state.selected_index]
-	if opt == nil or state.last_notified_value == opt.value then
-		return
-	end
-	state.last_notified_value = opt.value
-
-	local program = state.on_change_cmd[1]
-	local argv: { string } = {}
-	for i = 2, #state.on_change_cmd do
-		table.insert(argv, state.on_change_cmd[i])
-	end
-	table.insert(argv, opt.value)
-	pcall(shell.process.spawn_detached, program, argv)
-end
-
-local function rebuild_filtered(state: DialogState, notify_change: boolean)
+local function rebuild_filtered(state: DialogState)
 	local q = string.lower(trim(state.query))
 
 	if state.mode == "select" then
@@ -513,9 +782,6 @@ local function rebuild_filtered(state: DialogState, notify_change: boolean)
 			state.selected_index = 0
 		elseif state.selected_index < 1 or state.selected_index > #out then
 			state.selected_index = 1
-		end
-		if notify_change then
-			notify_highlight_change(state)
 		end
 	elseif state.mode == "keybindings" then
 		local ranked_kb: { { row: KeybindingRow, score: number } } = {}
@@ -546,6 +812,53 @@ local function rebuild_filtered(state: DialogState, notify_change: boolean)
 	end
 end
 
+local function collect_multiple_selections(state: DialogState): { string }
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for _, opt in ipairs(state.options) do
+		if state.checked[opt.value] and not seen[opt.value] then
+			seen[opt.value] = true
+			table.insert(out, opt.value)
+		end
+	end
+	return out
+end
+
+local function run_on_change(state: DialogState)
+	if not state.multiple or #state.on_change_cmd == 0 then
+		return
+	end
+	local selected_json = json_encode_string_array(collect_multiple_selections(state))
+	local program = state.on_change_cmd[1]
+	local argv: { string } = {}
+	for i = 2, #state.on_change_cmd do
+		table.insert(argv, state.on_change_cmd[i])
+	end
+	table.insert(argv, selected_json)
+
+	local ok, res = pcall(shell.process.run, program, argv, { timeout_ms = 5000 })
+	if ok and type(res) == "table" and res.exit_code == 0 then
+		if type(res.stdout) == "string" and trim(res.stdout) ~= "" then
+			local decoded = json_decode(res.stdout)
+			if type(decoded) == "table" then
+				local is_array = true
+				for k, v in pairs(decoded) do
+					if type(k) ~= "number" or k < 1 or k ~= math.floor(k) or type(v) ~= "string" then
+						is_array = false
+						break
+					end
+				end
+				if is_array then
+					state.checked = build_checked_map(state.options, decoded)
+				end
+			end
+		end
+		state.saved_checked = copy_bool_map(state.checked)
+	else
+		state.checked = copy_bool_map(state.saved_checked)
+	end
+end
+
 local function toggle_checked_at(state: DialogState, idx: number)
 	if idx < 1 or idx > #state.filtered_options then
 		return
@@ -559,16 +872,9 @@ local function toggle_checked_at(state: DialogState, idx: number)
 	else
 		state.checked[opt.value] = true
 	end
-end
-
-local function collect_multiple_selections(state: DialogState): { string }
-	local out: { string } = {}
-	for _, opt in ipairs(state.options) do
-		if state.checked[opt.value] then
-			table.insert(out, opt.value)
-		end
+	if #state.on_change_cmd > 0 then
+		run_on_change(state)
 	end
-	return out
 end
 
 local function submit_current(state: DialogState)
@@ -581,11 +887,15 @@ local function submit_current(state: DialogState)
 
 	if state.mode == "select" then
 		if state.multiple then
-			local picked = collect_multiple_selections(state)
-			local joined = table.concat(picked, "\n")
-			settle_request(state, joined)
-			state.opened = false
-			pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			if #state.on_change_cmd > 0 then
+				toggle_checked_at(state, state.selected_index)
+			else
+				local picked = collect_multiple_selections(state)
+				local encoded = json_encode_string_array(picked)
+				settle_request(state, encoded)
+				state.opened = false
+				pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			end
 		else
 			if state.selected_index >= 1 and state.selected_index <= #state.filtered_options then
 				local opt = state.filtered_options[state.selected_index]
@@ -619,9 +929,6 @@ local function move_selection(state: DialogState, delta: number)
 	local prev = state.selected_index
 	local next_idx = ((prev - 1 + delta) % count) + 1
 	state.selected_index = next_idx
-	if next_idx ~= prev and state.mode == "select" then
-		notify_highlight_change(state)
-	end
 end
 
 local function infer_mode(tbl: { [string]: any }): string
@@ -659,8 +966,8 @@ function M.init(_ctx: any): DialogState
 		selected_index = 0,
 		multiple = false,
 		checked = {},
+		saved_checked = {},
 		on_change_cmd = {},
-		last_notified_value = nil,
 		query = "",
 		input_text = "",
 		keybindings = {},
@@ -684,7 +991,6 @@ function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
 	state.mode = mode
 	state.query = ""
 	state.selected_index = 1
-	state.last_notified_value = nil
 
 	local default_prompt = if mode == "input"
 		then "Input"
@@ -713,6 +1019,7 @@ function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
 	state.filtered_options = {}
 	state.multiple = false
 	state.checked = {}
+	state.saved_checked = {}
 	state.on_change_cmd = {}
 	state.keybindings = {}
 	state.filtered_keybindings = {}
@@ -721,39 +1028,21 @@ function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
 	if mode == "select" then
 		state.options = parse_options(tbl.options)
 		state.multiple = tbl.multiple == true
-		state.on_change_cmd = parse_on_change(tbl.onChange or tbl.on_change)
+		state.on_change_cmd = if state.multiple then parse_on_change(tbl.onChange or tbl.on_change) else {}
 
-		if state.multiple and type(tbl.selected) == "table" then
-			local by_label: { [string]: string } = {}
-			local valid_values: { [string]: boolean } = {}
-			for _, opt in ipairs(state.options) do
-				valid_values[opt.value] = true
-				if by_label[opt.label] == nil then
-					by_label[opt.label] = opt.value
-				end
-			end
-			for _, sel in ipairs(tbl.selected) do
-				if type(sel) == "string" then
-					if valid_values[sel] then
-						state.checked[sel] = true
-					elseif by_label[sel] ~= nil then
-						state.checked[by_label[sel]] = true
-					end
-				end
-			end
+		if state.multiple then
+			state.checked = build_checked_map(state.options, tbl.selected)
+			state.saved_checked = copy_bool_map(state.checked)
 		end
 
-		rebuild_filtered(state, false)
-		if state.selected_index >= 1 and state.selected_index <= #state.filtered_options then
-			state.last_notified_value = state.filtered_options[state.selected_index].value
-		end
+		rebuild_filtered(state)
 	elseif mode == "input" then
 		local initial = tbl.initial or tbl.default or tbl.value
 		state.input_text = if type(initial) == "string" then initial else ""
 		state.selected_index = 0
 	elseif mode == "keybindings" then
 		state.keybindings = parse_keybindings(tbl)
-		rebuild_filtered(state, false)
+		rebuild_filtered(state)
 	end
 
 	return { cancel = false }
@@ -820,18 +1109,12 @@ function M.on_key(state: DialogState, ev: any): boolean
 		local count = if state.mode == "keybindings" then #state.filtered_keybindings else #state.filtered_options
 		if count > 0 and state.selected_index ~= 1 then
 			state.selected_index = 1
-			if state.mode == "select" then
-				notify_highlight_change(state)
-			end
 		end
 		return true
 	elseif key == "End" then
 		local count = if state.mode == "keybindings" then #state.filtered_keybindings else #state.filtered_options
 		if count > 0 and state.selected_index ~= count then
 			state.selected_index = count
-			if state.mode == "select" then
-				notify_highlight_change(state)
-			end
 		end
 		return true
 	elseif key == "Enter" or key == "Return" then
@@ -841,14 +1124,14 @@ function M.on_key(state: DialogState, ev: any): boolean
 		if state.query ~= "" then
 			state.query = pop_utf8_char(state.query)
 			state.selected_index = 1
-			rebuild_filtered(state, true)
+			rebuild_filtered(state)
 		end
 		return true
 	elseif ctrl and (key == "u" or key == "U") then
 		if state.query ~= "" then
 			state.query = ""
 			state.selected_index = 1
-			rebuild_filtered(state, true)
+			rebuild_filtered(state)
 		end
 		return true
 	end
@@ -863,7 +1146,7 @@ function M.on_key(state: DialogState, ev: any): boolean
 	if text ~= nil and not ctrl and not alt and not super_mod and is_printable_text(text) then
 		state.query = state.query .. text
 		state.selected_index = 1
-		rebuild_filtered(state, true)
+		rebuild_filtered(state)
 		return true
 	end
 
@@ -880,7 +1163,6 @@ function M.on_action(state: DialogState, action_id: string, payload: any)
 			local idx = math.floor(payload.index)
 			if state.mode == "select" and idx >= 1 and idx <= #state.filtered_options then
 				state.selected_index = idx
-				notify_highlight_change(state)
 				if state.multiple then
 					toggle_checked_at(state, idx)
 				else
@@ -1151,10 +1433,12 @@ local function render_select_mode(state: DialogState, radius: number): any
 		})
 	end
 
+	local has_on_change = state.multiple and #state.on_change_cmd > 0
 	local footer_children: { any } = {
 		ui.text(
-			if state.multiple
-				then "Space/Tab toggle · Enter apply · Esc cancel"
+			if has_on_change
+				then "Space/Enter toggle · Esc close"
+				elseif state.multiple then "Space/Tab toggle · Enter apply · Esc cancel"
 				else "↑/↓ move · Enter select · Esc cancel",
 			{
 				key = "menu-select-hint",
@@ -1164,7 +1448,7 @@ local function render_select_mode(state: DialogState, radius: number): any
 			}
 		),
 	}
-	if state.multiple then
+	if state.multiple and not has_on_change then
 		table.insert(
 			footer_children,
 			ui.button({

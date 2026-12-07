@@ -26,7 +26,7 @@ state_file = ""
 [[settings_schema]]
 key = "command"
 label = "Reminder command"
-description = "Executable invoked with explicit argv (`set <when> [message]`) when scheduling a reminder."
+description = "Executable invoked with explicit argv (`<minutes> [message]`) when scheduling a reminder."
 section = "Behavior"
 type = "string"
 placeholder = "omarchy-reminder"
