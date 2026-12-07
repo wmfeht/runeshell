@@ -389,27 +389,32 @@ function M.on_action(state: State, action_id: string, payload: any)
 			end
 		end
 	elseif action_id == "toggle_layout" then
-		local ws_id = if type(payload) == "table" and type(payload.id) == "number" then payload.id else nil
-		if ws_id ~= nil and ws_id >= 1 then
-			local ws_num = math.floor(ws_id)
-			local current = query_layout(state, ws_num)
+		local ws_id: number? = if type(payload) == "table" and type(payload.id) == "number" then payload.id else nil
+		local ws_num: number? = nil
+		if ws_id ~= nil then
+			if not (ws_id == ws_id and ws_id >= 1 and ws_id < math.huge) then
+				return
+			end
+			local normalized = math.floor(ws_id)
+			ws_num = normalized
+			local current = query_layout(state, normalized)
 			local next_layout = NEXT_LAYOUT[current] or "master"
 			local apply_expr = 'o.workspace_mode({ workspace = "'
-				.. tostring(ws_num)
+				.. tostring(normalized)
 				.. '", mode = "'
 				.. next_layout
 				.. '" })'
 			local ok, res = pcall(shell.hyprland.eval, apply_expr)
 			if eval_succeeded(ok, res) then
-				pcall(shell.fs.write_atomic, resolve_layout_file(ws_num), apply_expr .. "\n")
-				state.layout_cache[ws_num] = next_layout
+				pcall(shell.fs.write_atomic, resolve_layout_file(normalized), apply_expr .. "\n")
+				state.layout_cache[normalized] = next_layout
 				return
 			end
 		end
 		pcall(shell.process.run, "omarchy-hyprland-workspace-layout-toggle", {})
-		invalidate_layout_cache(state, ws_id)
-		if ws_id ~= nil then
-			query_layout(state, ws_id)
+		invalidate_layout_cache(state, nil)
+		if ws_num ~= nil then
+			query_layout(state, ws_num)
 		end
 	elseif action_id == "wheel_step" then
 		local monitor_name = if type(payload) == "table" and type(payload.monitor) == "string"

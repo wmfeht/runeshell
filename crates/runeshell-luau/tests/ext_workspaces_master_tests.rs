@@ -593,3 +593,261 @@ fn toggle_layout_falls_back_when_eval_returns_error_string() {
         other => panic!("expected scrolling glyph after error-string fallback, got {other:?}"),
     }
 }
+
+#[test]
+fn multi_monitor_toggle_layout_eval_and_fallback_cache_invalidation() {
+    let host = MasterMockHost::new();
+    host.with_state(|s| {
+        s.files.insert(
+            "/home/tester/.local/state/omarchy/monitors/workspaces".to_owned(),
+            b"0\tDP-1\n1\tHDMI-A-1\n".to_vec(),
+        );
+        s.hyprland_workspaces = vec![
+            json!({ "id": 1, "name": "1", "windows": 2, "monitor": "DP-1" }),
+            json!({ "id": 11, "name": "11", "windows": 1, "monitor": "HDMI-A-1" }),
+        ];
+        s.hyprland_monitors = vec![
+            json!({
+                "id": 0,
+                "name": "DP-1",
+                "width": 2560,
+                "height": 1440,
+                "scale": 1.0,
+                "active_workspace_id": 1,
+                "focused": true
+            }),
+            json!({
+                "id": 1,
+                "name": "HDMI-A-1",
+                "width": 1920,
+                "height": 1080,
+                "scale": 1.0,
+                "active_workspace_id": 11,
+                "focused": false
+            }),
+        ];
+        s.workspace_layouts.insert(1, "dwindle".to_owned());
+        s.workspace_layouts.insert(11, "master".to_owned());
+        s.active_workspace_for_legacy_toggle = 1;
+    });
+
+    let mut mgr = load_workspaces_ext(host.clone());
+    let dp1_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+    let hdmi_ctx = MonitorCtx {
+        monitor_name: "HDMI-A-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+
+    // Prime caches on both monitors: DP-1 ws-1 = dwindle, HDMI-A-1 ws-11 = master
+    let dp1_initial = mgr
+        .render_bar("omarchy.workspaces", &dp1_ctx)
+        .expect("initial DP-1 render");
+    match find_by_key(&dp1_initial, "ws-1") {
+        Some(ViewNode::BarIconButton { glyph, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(DWINDLE_GLYPH));
+        }
+        other => panic!("expected initial DP-1 ws-1 dwindle glyph, got {other:?}"),
+    }
+    let hdmi_initial = mgr
+        .render_bar("omarchy.workspaces", &hdmi_ctx)
+        .expect("initial HDMI-A-1 render");
+    match find_by_key(&hdmi_initial, "ws-11") {
+        Some(ViewNode::BarIconButton { glyph, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(MASTER_GLYPH));
+        }
+        other => panic!("expected initial HDMI-A-1 ws-11 master glyph, got {other:?}"),
+    }
+
+    let dp1_queries_before = host.with_state(|s| {
+        s.process_runs
+            .iter()
+            .filter(|r| {
+                r.program == "omarchy-hyprland-workspace-layout-current"
+                    && r.args.first().map(String::as_str) == Some("1")
+            })
+            .count()
+    });
+
+    // (a) Eval path on non-focused monitor HDMI-A-1 ws-11: targets ws-11, persists 11.lua,
+    // and leaves DP-1's ws-1 cache untouched.
+    mgr.on_action(
+        "omarchy.workspaces",
+        "toggle_layout",
+        json!({ "id": 11, "monitor": "HDMI-A-1" }),
+    )
+    .expect("HDMI-A-1 toggle_layout eval failed");
+
+    let expected_expr = "o.workspace_mode({ workspace = \"11\", mode = \"dwindle\" })";
+    host.with_state(|s| {
+        assert_eq!(s.eval_calls, vec![expected_expr.to_owned()]);
+        assert_eq!(
+            s.written_files,
+            vec![(
+                "/home/tester/.local/state/omarchy/workspace-layouts/11.lua".to_owned(),
+                format!("{expected_expr}\n"),
+            )]
+        );
+    });
+
+    let hdmi_after_eval = mgr
+        .render_bar("omarchy.workspaces", &hdmi_ctx)
+        .expect("HDMI-A-1 render after eval");
+    match find_by_key(&hdmi_after_eval, "ws-11") {
+        Some(ViewNode::BarIconButton { glyph, props, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(DWINDLE_GLYPH));
+            assert_eq!(
+                props.events.tooltip.as_deref(),
+                Some("Workspace 11 (dwindle)")
+            );
+        }
+        other => panic!("expected HDMI-A-1 ws-11 dwindle glyph after eval, got {other:?}"),
+    }
+
+    // Re-rendering DP-1 should still hit ws-1's cache (no extra query for ws-1).
+    mgr.invalidate_render_cache("omarchy.workspaces");
+    let dp1_after_eval = mgr
+        .render_bar("omarchy.workspaces", &dp1_ctx)
+        .expect("DP-1 render after HDMI-A-1 eval");
+    match find_by_key(&dp1_after_eval, "ws-1") {
+        Some(ViewNode::BarIconButton { glyph, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(DWINDLE_GLYPH));
+        }
+        other => panic!("expected DP-1 ws-1 still dwindle, got {other:?}"),
+    }
+    let dp1_queries_after_eval = host.with_state(|s| {
+        s.process_runs
+            .iter()
+            .filter(|r| {
+                r.program == "omarchy-hyprland-workspace-layout-current"
+                    && r.args.first().map(String::as_str) == Some("1")
+            })
+            .count()
+    });
+    assert_eq!(
+        dp1_queries_before, dp1_queries_after_eval,
+        "successful eval on ws-11 must not disturb DP-1 ws-1 cache"
+    );
+
+    // (b) Fallback path when eval fails on non-focused HDMI-A-1 ws-11:
+    // the legacy toggle script mutates globally focused ws-1 on DP-1 (dwindle -> scrolling),
+    // so full cache invalidation ensures DP-1 re-queries and renders scrolling.
+    host.with_state(|s| {
+        s.eval_behavior = EvalBehavior::HostErr("hyprland eval unavailable".to_owned());
+    });
+
+    mgr.on_action(
+        "omarchy.workspaces",
+        "toggle_layout",
+        json!({ "id": 11, "monitor": "HDMI-A-1" }),
+    )
+    .expect("HDMI-A-1 toggle_layout fallback failed");
+
+    let dp1_after_fallback = mgr
+        .render_bar("omarchy.workspaces", &dp1_ctx)
+        .expect("DP-1 render after fallback");
+    match find_by_key(&dp1_after_fallback, "ws-1") {
+        Some(ViewNode::BarIconButton { glyph, props, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(SCROLLING_GLYPH));
+            assert_eq!(
+                props.events.tooltip.as_deref(),
+                Some("Workspace 1 (scrolling)")
+            );
+        }
+        other => panic!(
+            "expected DP-1 ws-1 cache to be invalidated and updated to scrolling, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn toggle_layout_ignores_non_positive_ids_and_handles_missing_id_via_fallback() {
+    let host = MasterMockHost::new();
+    host.with_state(|s| {
+        s.hyprland_monitors[0]
+            .as_object_mut()
+            .expect("monitor object")
+            .insert("active_workspace_id".to_owned(), json!(1));
+        s.workspace_layouts.insert(1, "dwindle".to_owned());
+        s.active_workspace_for_legacy_toggle = 1;
+    });
+
+    let mut mgr = load_workspaces_ext(host.clone());
+    let dp1_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+    let _ = mgr
+        .render_bar("omarchy.workspaces", &dp1_ctx)
+        .expect("initial DP-1 render");
+
+    // Non-positive numeric IDs return early: no eval, no file write, no fallback script.
+    for invalid_payload in [
+        json!({ "id": 0 }),
+        json!({ "id": -1 }),
+        json!({ "id": -42, "monitor": "DP-1" }),
+        json!({ "id": 0.5 }),
+    ] {
+        mgr.on_action("omarchy.workspaces", "toggle_layout", invalid_payload)
+            .expect("non-positive toggle_layout should not error");
+    }
+
+    host.with_state(|s| {
+        assert!(
+            s.eval_calls.is_empty(),
+            "eval must not be invoked for non-positive workspace IDs: {:?}",
+            s.eval_calls
+        );
+        assert!(
+            s.written_files.is_empty(),
+            "no state files may be written for non-positive workspace IDs: {:?}",
+            s.written_files
+        );
+        assert!(
+            !s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-hyprland-workspace-layout-toggle"),
+            "legacy toggle script must not run for explicit non-positive workspace IDs"
+        );
+    });
+
+    // Missing `id` (`{}`) skips eval and state writes, falling back to legacy script
+    // and invalidating the cache so ws-1 picks up its toggled layout.
+    mgr.on_action("omarchy.workspaces", "toggle_layout", json!({}))
+        .expect("missing-id toggle_layout should fall back cleanly");
+
+    host.with_state(|s| {
+        assert!(
+            s.eval_calls.is_empty(),
+            "eval must not be invoked when id is omitted"
+        );
+        assert!(
+            s.written_files.is_empty(),
+            "no state files may be written when id is omitted"
+        );
+        assert!(
+            s.process_runs
+                .iter()
+                .any(|r| r.program == "omarchy-hyprland-workspace-layout-toggle"),
+            "missing-id toggle_layout should invoke legacy fallback script"
+        );
+    });
+
+    let after_missing_id = mgr
+        .render_bar("omarchy.workspaces", &dp1_ctx)
+        .expect("DP-1 render after missing-id fallback");
+    match find_by_key(&after_missing_id, "ws-1") {
+        Some(ViewNode::BarIconButton { glyph, props, .. }) => {
+            assert_eq!(glyph.as_deref(), Some(SCROLLING_GLYPH));
+            assert_eq!(
+                props.events.tooltip.as_deref(),
+                Some("Workspace 1 (scrolling)")
+            );
+        }
+        other => {
+            panic!("expected ws-1 updated to scrolling after missing-id fallback, got {other:?}")
+        }
+    }
+}
