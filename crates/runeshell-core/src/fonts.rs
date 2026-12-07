@@ -251,8 +251,8 @@ pub fn rank_nerd_font_candidates(
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct NerdRankKey {
-    variant_penalty: u8,
     style_penalty: u8,
+    variant_penalty: u8,
     family_tier: u8,
     family_lower: String,
     path: PathBuf,
@@ -383,8 +383,8 @@ fn nerd_rank_key(candidate: &FontCandidate) -> NerdRankKey {
     let style_penalty = style_rank_penalty(&candidate.style, &stem_lower);
 
     NerdRankKey {
-        variant_penalty,
         style_penalty,
+        variant_penalty,
         family_tier,
         family_lower,
         path: candidate.path.clone(),
@@ -932,6 +932,90 @@ malformed-line-without-tabs
     }
 
     #[test]
+    fn preserves_already_proportional_preferred_mono_ahead_of_other_propo() {
+        let jb_propo = cand(
+            "JetBrainsMono Nerd Font Propo,JetBrainsMono NFP",
+            "Regular",
+            "/fonts/JetBrainsMonoNerdFontPropo-Regular.ttf",
+        );
+        let fira_propo = cand(
+            "FiraCode Nerd Font Propo",
+            "Regular",
+            "/fonts/FiraCodeNerdFontPropo-Regular.ttf",
+        );
+        let meslo_nfp = cand("MesloLGS NFP", "Regular", "/fonts/MesloLGSNFP-Regular.ttf");
+        let symbols_reg = cand(
+            "Symbols Nerd Font",
+            "Regular",
+            "/fonts/SymbolsNerdFont-Regular.ttf",
+        );
+        let candidates = vec![jb_propo, fira_propo.clone(), meslo_nfp.clone(), symbols_reg];
+
+        let chosen_fira =
+            select_best_nerd_font(Some(&fira_propo), &candidates).expect("fira propo preserved");
+        assert_eq!(chosen_fira.path, fira_propo.path);
+
+        let chosen_nfp =
+            select_best_nerd_font(Some(&meslo_nfp), &candidates).expect("nfp preserved");
+        assert_eq!(chosen_nfp.path, meslo_nfp.path);
+    }
+
+    #[test]
+    fn regular_standard_nerd_font_outranks_non_regular_propo_without_preferred_mono() {
+        let non_nerd_mono = cand(
+            "Liberation Mono",
+            "Regular",
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        );
+        let fira_std_reg = cand(
+            "FiraCode Nerd Font",
+            "Regular",
+            "/fonts/FiraCodeNerdFont-Regular.ttf",
+        );
+        let fira_mono_reg = cand(
+            "FiraCode Nerd Font Mono",
+            "Regular",
+            "/fonts/FiraCodeNerdFontMono-Regular.ttf",
+        );
+        let jb_propo_bold = cand(
+            "JetBrainsMono Nerd Font Propo",
+            "Bold",
+            "/fonts/JetBrainsMonoNerdFontPropo-Bold.ttf",
+        );
+        let jb_propo_italic = cand(
+            "JetBrainsMono Nerd Font Propo",
+            "Italic",
+            "/fonts/JetBrainsMonoNerdFontPropo-Italic.ttf",
+        );
+
+        let std_vs_non_regular_propo = vec![
+            jb_propo_bold.clone(),
+            jb_propo_italic.clone(),
+            fira_std_reg.clone(),
+        ];
+        assert_eq!(
+            select_best_nerd_font(None, &std_vs_non_regular_propo)
+                .expect("regular std over bold/italic propo")
+                .path,
+            fira_std_reg.path
+        );
+        assert_eq!(
+            select_best_nerd_font(Some(&non_nerd_mono), &std_vs_non_regular_propo)
+                .expect("regular std over bold/italic propo with non-nerd mono")
+                .path,
+            fira_std_reg.path
+        );
+
+        let mono_vs_non_regular_propo = vec![jb_propo_bold, jb_propo_italic, fira_mono_reg.clone()];
+        assert_eq!(
+            select_best_nerd_font(None, &mono_vs_non_regular_propo)
+                .expect("regular mono over bold/italic propo")
+                .path,
+            fira_mono_reg.path
+        );
+    }
+
+    #[test]
     fn falls_back_deterministically_when_monospace_is_not_a_nerd_font() {
         let non_nerd_mono = cand(
             "Liberation Mono",
@@ -1365,12 +1449,11 @@ malformed-line-without-tabs
         // Process-wide shell font discovery should select a proportional Nerd Font when Propo is
         // installed on the host.
         let fonts = shell_fonts();
+        let nerd_lower = primary_family_lower(fonts.nerd_family);
         assert!(
-            fonts.nerd_family.to_ascii_lowercase().contains("propo")
-                || fonts
-                    .nerd_family
-                    .to_ascii_lowercase()
-                    .starts_with("symbols nerd"),
+            is_propo_nerd_variant(fonts.nerd_family, "")
+                || (is_symbols_nerd_family(&nerd_lower, "")
+                    && !is_mono_nerd_variant(fonts.nerd_family, "")),
             "expected shell_fonts() to select a proportional Nerd Font when FiraCode Propo is installed, got {:?}",
             fonts.nerd_family
         );
