@@ -34,13 +34,38 @@ const DEFAULT_TROUGH_OPACITY: f32 = 0.25;
 /// Default hovered/dragged trough opacity multiplier.
 const DEFAULT_TROUGH_HOVER_OPACITY: f32 = 0.45;
 
+#[inline]
+const fn finite_non_neg(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 /// Computes the thumb's `(start, length)` along a track of length `track`.
 #[must_use]
 pub fn thumb(offset: f32, max: f32, shown: f32, track: f32, min: f32) -> (f32, f32) {
-    let track = track.max(0.0);
-    let len = (track * shown / (shown + max).max(1.0)).max(min).min(track);
-    let start = if max > 0.0 {
-        (track - len) * (offset / max).clamp(0.0, 1.0)
+    let track = finite_non_neg(track);
+    if track <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let max = finite_non_neg(max);
+    let shown = finite_non_neg(shown);
+    let min = finite_non_neg(min);
+    let denom = shown + max;
+    let raw_len = if denom.is_finite() && denom > 0.0 {
+        track * shown / denom.max(1.0)
+    } else {
+        0.0
+    };
+    let len = if raw_len.is_finite() {
+        raw_len.max(min).min(track)
+    } else {
+        min.min(track)
+    };
+    let start = if max > 0.0 && offset.is_finite() {
+        (track - len).max(0.0) * (offset / max).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -51,12 +76,24 @@ pub fn thumb(offset: f32, max: f32, shown: f32, track: f32, min: f32) -> (f32, f
 /// `0.0..=max`.
 #[must_use]
 pub fn offset_at(start: f32, max: f32, shown: f32, track: f32, min: f32) -> f32 {
-    let (_, len) = thumb(0.0, max, shown, track, min);
-    let travel = track - len;
-    if travel <= 0.0 || max <= 0.0 {
+    let max = finite_non_neg(max);
+    let track = finite_non_neg(track);
+    if !start.is_finite() || max <= 0.0 || track <= 0.0 {
         return 0.0;
     }
-    (start / travel * max).clamp(0.0, max)
+    let (_, len) = thumb(0.0, max, shown, track, min);
+    let travel = track - len;
+    if !travel.is_finite() || travel <= 0.0 {
+        return 0.0;
+    }
+    let offset = start / travel * max;
+    if offset.is_finite() {
+        offset.clamp(0.0, max)
+    } else if offset.is_sign_positive() {
+        max
+    } else {
+        0.0
+    }
 }
 
 /// Visual tokens controlling a [`ScrollBar`]'s geometry, colors, and motion.
@@ -509,9 +546,13 @@ impl Inner {
         };
         let p = self.pos.get();
         let a = look.along();
-        let trough = (p.viewport[a] - look.start).max(0.0);
-        let track = look.track(trough);
-        (trough, track, p.max[a] > 0.5 && track >= look.min_length)
+        let vp = finite_non_neg(p.viewport[a]);
+        let max = finite_non_neg(p.max[a]);
+        let start = finite_non_neg(look.start);
+        let min_len = finite_non_neg(look.min_length);
+        let trough = (vp - start).max(0.0);
+        let track = finite_non_neg(look.track(trough));
+        (trough, track, max > 0.5 && track > 0.0 && track >= min_len)
     }
 
     fn shows(&self) -> bool {
@@ -527,19 +568,34 @@ impl Inner {
         let a = look.along();
         let (trough, track, shows) = self.track();
         let (trough, track) = if shows { (trough, track) } else { (0.0, 0.0) };
-        let hit_thickness = look.expanded_thickness();
-        let hit_band = hit_thickness + 2.0 * look.margin;
+        let hit_thickness = finite_non_neg(look.expanded_thickness());
+        let margin = finite_non_neg(look.margin);
+        let hit_band = hit_thickness + 2.0 * margin;
         let (vis_thickness, vis_thumb_width) = look.active_widths(self.held());
-        let vis_band = vis_thickness + 2.0 * look.margin;
-        let across = self.width_across(a, p) - look.edge - hit_band;
-        let vis_offset = hit_band - vis_band;
-        let (start, len) = thumb(p.offset[a], p.max[a], p.viewport[a], track, look.min_length);
-        let inset = (vis_thickness - vis_thumb_width) / 2.0;
+        let vis_thickness = finite_non_neg(vis_thickness);
+        let vis_thumb_width = finite_non_neg(vis_thumb_width);
+        let vis_band = vis_thickness + 2.0 * margin;
+        let edge = finite_non_neg(look.edge);
+        let start_gap = finite_non_neg(look.start);
+        let ends = finite_non_neg(look.ends);
+        let across = (self.width_across(a, p) - edge - hit_band).max(0.0);
+        let vis_offset = (hit_band - vis_band).max(0.0);
+        let (start, len) = if shows {
+            thumb(p.offset[a], p.max[a], p.viewport[a], track, look.min_length)
+        } else {
+            (0.0, 0.0)
+        };
+        let inset = ((vis_thickness - vis_thumb_width) / 2.0).max(0.0);
         BarRects {
-            band: look.turned([across, look.start, hit_band, trough]),
+            band: look.turned([across, start_gap, hit_band, trough]),
             backdrop: look.turned([vis_offset, 0.0, vis_band, trough]),
-            trough: look.turned([vis_offset + look.margin, 0.0, vis_thickness, trough]),
-            thumb: look.turned([inset, look.ends + start, vis_thumb_width, len]),
+            trough: look.turned([vis_offset + margin, 0.0, vis_thickness, trough]),
+            thumb: look.turned([
+                inset,
+                if shows { ends + start } else { 0.0 },
+                vis_thumb_width,
+                len,
+            ]),
         }
     }
 
@@ -575,9 +631,16 @@ impl Inner {
     }
 
     fn width_across(&self, a: usize, p: ScrollPos) -> f32 {
-        let own = p.viewport[1 - a];
+        let own = finite_non_neg(p.viewport[1 - a]);
         match self.outer.get() {
-            Some(o) => (o.offset[1 - a] + o.drawn[1 - a]).min(own),
+            Some(o) => {
+                let outer_end = finite_non_neg(o.offset[1 - a]) + finite_non_neg(o.drawn[1 - a]);
+                if outer_end.is_finite() {
+                    outer_end.min(own)
+                } else {
+                    own
+                }
+            }
             None => own,
         }
     }
@@ -935,5 +998,69 @@ mod tests {
         assert_eq!(rt.state.bar.0.band.get()[0], 290.0);
         assert_eq!(rt.state.bar.0.band.get()[2], 8.0);
         assert_eq!(rt.state.bar.0.trough.get()[2], 4.0);
+    }
+
+    #[test]
+    fn geometry_and_rects_guard_zero_and_non_finite_inputs() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 0.0] {
+            let (s1, l1) = thumb(bad, 1000.0, 500.0, 500.0, 32.0);
+            assert!(s1.is_finite() && l1.is_finite() && s1 >= 0.0 && l1 >= 0.0);
+            let (s2, l2) = thumb(100.0, bad, 500.0, 500.0, 32.0);
+            assert!(s2.is_finite() && l2.is_finite() && s2 >= 0.0 && l2 >= 0.0);
+            let (s3, l3) = thumb(100.0, 1000.0, bad, 500.0, 32.0);
+            assert!(s3.is_finite() && l3.is_finite() && s3 >= 0.0 && l3 >= 0.0);
+            let (s4, l4) = thumb(100.0, 1000.0, 500.0, bad, 32.0);
+            assert_eq!((s4, l4), (0.0, 0.0));
+            let (s5, l5) = thumb(100.0, 1000.0, 500.0, 500.0, bad);
+            assert!(s5.is_finite() && l5.is_finite() && s5 >= 0.0 && l5 >= 0.0);
+
+            assert!(offset_at(bad, 1000.0, 500.0, 500.0, 32.0).is_finite());
+            assert_eq!(offset_at(100.0, bad, 500.0, 500.0, 32.0), 0.0);
+            assert!(offset_at(100.0, 1000.0, bad, 500.0, 32.0).is_finite());
+            assert_eq!(offset_at(100.0, 1000.0, 500.0, bad, 32.0), 0.0);
+        }
+
+        let mut look = StrataLook::fallback(false);
+        look.slots.scroll.hover_width = Some(12.0);
+        let bar = ScrollBar::always();
+        let _ = bar.build::<()>(
+            "guard-bar",
+            "vp",
+            ScrollBarLook::from_strata_look(&look).with_insets(2.0, 4.0),
+        );
+
+        let assert_all_finite_hidden = |bar: &ScrollBar| {
+            assert!(!bar.overflows());
+            assert_eq!(bar.0.opacity.get(), 0.0);
+            for rect in [
+                bar.0.band.get(),
+                bar.0.backdrop.get(),
+                bar.0.trough.get(),
+                bar.0.thumb.get(),
+            ] {
+                assert!(
+                    rect.iter().all(|v| v.is_finite()),
+                    "non-finite rect: {rect:?}"
+                );
+            }
+            assert_eq!(bar.0.band.get()[3], 0.0);
+            assert_eq!(bar.0.trough.get()[3], 0.0);
+            assert_eq!(bar.0.thumb.get()[1], 0.0);
+            assert_eq!(bar.0.thumb.get()[3], 0.0);
+        };
+
+        // 0x0 viewport
+        bar.follow(pos(0.0, 0.0, 500.0, 0.0));
+        assert_all_finite_hidden(&bar);
+
+        // Non-finite viewport, max, offset, and outer scroll pos
+        let mut nan_pos = ScrollPos::default();
+        nan_pos.offset = [f32::NAN, f32::INFINITY];
+        nan_pos.max = [f32::NEG_INFINITY, f32::NAN];
+        nan_pos.viewport = [f32::NAN, f32::INFINITY];
+        nan_pos.drawn = nan_pos.viewport;
+        bar.follow_across(nan_pos);
+        bar.follow(nan_pos);
+        assert_all_finite_hidden(&bar);
     }
 }

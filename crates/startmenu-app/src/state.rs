@@ -623,6 +623,7 @@ impl MenuState {
     /// Opens (or focuses) the separate Strata-modeled launcher Settings window, or routes to the
     /// embedding shell's Unified Settings window when [`EmbeddedCallbacks::on_open_settings`] is set.
     pub fn open_settings(&mut self, _tx: &mut Tx) {
+        self.release_scrollbars();
         self.clear_launch_feedback();
         let hook: SettingsChangedHook = match &self.host {
             Some(HostKind::Daemon { overlay, visible }) => {
@@ -883,6 +884,7 @@ impl MenuState {
         self.status_hint = None;
         self.context_menu = None;
         self.last_pointer_pos = None;
+        self.release_scrollbars();
         self.clear_launch_feedback();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
@@ -1769,13 +1771,17 @@ impl MenuState {
         self.launch_flash = None;
     }
 
+    fn release_scrollbars(&self) {
+        self.menu_bar.release();
+        self.pinned_bar.release();
+        self.list_bar.release();
+    }
+
     /// Hides the daemon or embedded overlay (or quits in preview mode).
     pub fn dismiss(&mut self, tx: &mut Tx) {
         self.context_menu = None;
         self.last_pointer_pos = None;
-        self.menu_bar.release();
-        self.pinned_bar.release();
-        self.list_bar.release();
+        self.release_scrollbars();
         self.clear_launch_feedback();
         match &self.host {
             Some(HostKind::Daemon { overlay, visible }) => {
@@ -1830,6 +1836,7 @@ impl MenuState {
     ) {
         match mode {
             LaunchMode::Dismiss => {
+                self.release_scrollbars();
                 self.clear_launch_feedback();
                 match &self.host {
                     Some(HostKind::Daemon { overlay, visible }) => {
@@ -4057,5 +4064,79 @@ mod tests {
                 .and_then(|s| s.settings_toml.as_deref())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn hide_and_reset_transitions_release_active_scrollbar_drag_state() {
+        let (_dir, mut state) = fixture_state();
+        for idx in 0..24 {
+            let id = format!("extra-{idx}");
+            state.tree.items.insert(
+                id.clone(),
+                MenuItem {
+                    id: id.clone(),
+                    parent: "root".to_owned(),
+                    kind: MenuKind::App,
+                    app_id: id.clone(),
+                    label: format!("Extra App {idx}"),
+                    action: "true".to_owned(),
+                    ..MenuItem::default()
+                },
+            );
+            state.tree.order.push(id);
+        }
+        state.rebuild_all();
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (
+                crate::view::PANEL_WIDTH + 32.0,
+                crate::view::PANEL_HEIGHT + 32.0,
+            ),
+            rune::Env::new(false, 1.0),
+        );
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.menu_bar.overflows());
+
+        let start_drag = |rt: &mut rune::Runtime<MenuState>| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("startmenu-menu-scrollbar"))
+                .map(|e| e.rect)
+                .expect("startmenu-menu-scrollbar rect");
+            rt.pointer_down(rect[0] + rect[2] * 0.5, rect[1] + 20.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.menu_bar.is_dragging());
+        };
+
+        // 1. open_route releases scrollbar drag state.
+        start_drag(&mut rt);
+        rt.update(|s, tx| s.open_route("root", tx));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.menu_bar.is_dragging());
+
+        // 2. dismiss releases scrollbar drag state.
+        start_drag(&mut rt);
+        rt.update(|s, tx| s.dismiss(tx));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.menu_bar.is_dragging());
+
+        // 3. launch_action(LaunchMode::Dismiss) releases scrollbar drag state.
+        start_drag(&mut rt);
+        rt.update(|s, tx| {
+            s.launch_action(
+                "extra-0".to_owned(),
+                String::new(),
+                Some("Extra App 0"),
+                LaunchMode::Dismiss,
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.menu_bar.is_dragging());
     }
 }
