@@ -8,15 +8,30 @@ use rune::{
     WheelEvent, col, el, row, text, text_input,
 };
 use rune_kit::{Placement, popover};
-use startmenu_style::{IconName, Look, hinted};
+use startmenu_style::{IconName, Look, ScrollBar, ScrollBarLook, hinted};
 
 use super::SettingsState;
 
 pub const DISABLED_OPACITY: f32 = 0.45;
+pub const SCROLLBAR_EDGE_INSET: f32 = 2.0;
+pub const SCROLLBAR_END_INSET: f32 = 4.0;
 const SLIDER_WIDTH: f32 = 176.0;
 const FIELD_SLOT_WIDTH: f32 = 72.0;
 const WHEEL_PITCH: f32 = 40.0;
 const EPSILON: f64 = 1e-9;
+
+/// Creates a Settings scrollbar shown whenever its viewport overflows and hidden when it fits.
+#[must_use]
+pub fn settings_bar() -> ScrollBar {
+    ScrollBar::always()
+}
+
+/// Builds a Strata-styled [`ScrollBarLook`] for Settings scroll viewports with explicit edge/end
+/// insets.
+#[must_use]
+pub fn settings_bar_look(look: &Look, edge: f32, ends: f32) -> ScrollBarLook {
+    ScrollBarLook::from_startmenu_look(look).with_insets(edge, ends)
+}
 
 /// Bounded numeric range with step and display precision, matching Strata's slider/number-field `Range`.
 #[derive(Clone, Copy, Debug, PartialEq)]

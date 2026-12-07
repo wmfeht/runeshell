@@ -9,9 +9,9 @@ use startmenu_style::{
     BundledTheme, CornerRoundness, DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X, DEFAULT_GLOW_OFFSET_Y,
     DEFAULT_GLOW_SPREAD, DEFAULT_SHADOW_BLUR, DEFAULT_SHADOW_OFFSET_X, DEFAULT_SHADOW_OFFSET_Y,
     DEFAULT_SHADOW_SPREAD, FileIconColors, IconName, LauncherLayout, Look, OmarchyVariant,
-    PaletteColors, PinnedLayout, ThemeMode, bundled_themes, normalized_effect_blur,
-    normalized_effect_offset, normalized_effect_spread, normalized_surface_transparency,
-    normalized_unfocused_multiplier,
+    PaletteColors, PinnedLayout, ScrollbarHoverWidth, ThemeMode, bounded_scroll_with_bar,
+    bundled_themes, normalized_effect_blur, normalized_effect_offset, normalized_effect_spread,
+    normalized_menu_backdrop_dim, normalized_surface_transparency, normalized_unfocused_multiplier,
 };
 
 use super::bridge::{BASE_FONT_SIZE_STOPS, BorderSurface};
@@ -19,7 +19,7 @@ use super::controls::{
     ChoiceOption, ChoiceSpec, Range, RowSpec, body_font, card_surface, choice_menu, group_card,
     keyed_number_stepper, number_field_el, option_row, panel_border, row_title_font, search_field,
     section_heading, section_heading_font, segmented_toggles, segmented_toggles_owned,
-    slider_field_el, switch_row,
+    settings_bar_look, slider_field_el, switch_row,
 };
 use super::{SettingsState, ThemeFilter};
 
@@ -27,7 +27,7 @@ const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow animations reduce motion";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding panel border menu border popups tooltip launcher menu notifications scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow backdrop dim darken scrim animations reduce motion";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]
@@ -81,6 +81,14 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let shape_card = shape_section(state, look, &matches);
     if let Some(card) = shape_card {
         out.push(section_heading(look, "SHAPE", first));
+        first = false;
+        out.push(card);
+    }
+
+    // ── SCROLLBARS ────────────────────────────────────────────────────────────
+    let scrollbars_card = scrollbars_section(state, look, &matches);
+    if let Some(card) = scrollbars_card {
+        out.push(section_heading(look, "SCROLLBARS", first));
         first = false;
         out.push(card);
     }
@@ -322,7 +330,7 @@ fn theme_library_section(state: &SettingsState, look: &Look) -> El {
     };
 
     let radius = look.round(10.0);
-    let scroller = col()
+    let viewport = col()
         .key("settings-theme-catalog-scroll")
         .w_full()
         .max_h(296.0)
@@ -331,11 +339,19 @@ fn theme_library_section(state: &SettingsState, look: &Look) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .radius(radius)
-        .clip_soft(radius)
-        .fill(card_surface(look))
-        .border(1.0, panel_border(look))
+        .on_scroll_offset(state.theme_bar.watch())
         .child(list_body);
+    let scroller = bounded_scroll_with_bar::<SettingsState>(
+        viewport,
+        &state.theme_bar,
+        "settings-theme-catalog-scrollbar",
+        "settings-theme-catalog-scroll",
+        settings_bar_look(look, 3.0, 6.0),
+    )
+    .radius(radius)
+    .clip_soft(radius)
+    .fill(card_surface(look))
+    .border(1.0, panel_border(look));
 
     let mut section = col()
         .w_full()
@@ -641,14 +657,33 @@ fn shape_section(
         )));
     }
 
-    if matches("shape hyprland border active gradient frame outline width") {
+    let border_disabled = !state.settings.panel_border;
+    if matches("shape panel border menu border popout frame outline") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "panel-border",
+                "Panel & menu border",
+                "Show a border around the Start Menu and bar popout panels.",
+            ),
+            state.settings.panel_border,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.panel_border = on);
+            },
+        )));
+    }
+
+    if matches("shape panel border menu border hyprland border active gradient frame outline width")
+    {
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
                 "hyprland-border",
                 "Hyprland border",
-                "Apply Hyprland's active border colors and width around the launcher panel.",
-            ),
+                "Match Hyprland's active border color and width on the Start Menu and bar popout panels.",
+            )
+            .indented()
+            .disabled(border_disabled),
             state.settings.hyprland_border,
             |s, on, _| {
                 s.update_settings(|cfg| cfg.hyprland_border = on);
@@ -684,6 +719,57 @@ fn shape_section(
                 control,
             )));
         }
+    }
+
+    group_card(look, rows)
+}
+
+fn scrollbars_section(
+    state: &SettingsState,
+    look: &Look,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    let sub_disabled = !state.settings.scrollbar_expand_on_hover;
+    let mut rows = Vec::new();
+
+    if matches("scrollbar scrollbars expand on hover widen grab") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "scrollbar-expand-on-hover",
+                "Expand scrollbars on hover",
+                "Widen scrollbars when hovering over them so they are easier to grab.",
+            ),
+            state.settings.scrollbar_expand_on_hover,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.scrollbar_expand_on_hover = on);
+            },
+        )));
+    }
+
+    if matches("scrollbar scrollbars expanded hover width thickness pixels") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-scrollbar-hover-width",
+            "Expanded scrollbar width",
+            |s| &s.scrollbar_hover_width,
+            |s| &mut s.scrollbar_hover_width,
+            &[],
+            sub_disabled,
+            apply_scrollbar_hover_width,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "scrollbar-hover-width",
+                "Expanded scrollbar width",
+                "Width in pixels when hovering over a scrollbar.",
+            )
+            .indented()
+            .disabled(sub_disabled),
+            control,
+        )));
     }
 
     group_card(look, rows)
@@ -952,6 +1038,29 @@ fn effects_section(
         )));
     }
 
+    if matches("effects menu backdrop dim dimming darken scrim background desktop opacity") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-menu-backdrop-dim",
+            "Menu backdrop dimming",
+            |s| &s.menu_backdrop_dim,
+            |s| &mut s.menu_backdrop_dim,
+            &[],
+            false,
+            apply_menu_backdrop_dim,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "menu-backdrop-dim",
+                "Menu backdrop dimming",
+                "How much to darken the desktop behind the Start Menu (0% disables dimming).",
+            ),
+            control,
+        )));
+    }
+
     if matches("effects animations motion hyprland mirror reduce motion") {
         let hypr_state = if state.diagnostics.hyprland_animations_enabled {
             "enabled"
@@ -1171,6 +1280,22 @@ pub(super) fn apply_unfocused_multiplier(state: &mut SettingsState, value: f64, 
         return;
     }
     state.update_settings(|cfg| cfg.transparency.unfocused_multiplier = mult);
+}
+
+pub(super) fn apply_menu_backdrop_dim(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let pct = normalized_menu_backdrop_dim(value.round().clamp(0.0, 100.0) as u8);
+    if state.settings.menu_backdrop_dim == pct {
+        return;
+    }
+    state.update_settings(|cfg| cfg.menu_backdrop_dim = pct);
+}
+
+pub(super) fn apply_scrollbar_hover_width(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = ScrollbarHoverWidth::new(value.round().max(0.0) as u32);
+    if state.settings.scrollbar_hover_width == next {
+        return;
+    }
+    state.update_settings(|cfg| cfg.scrollbar_hover_width = next);
 }
 
 pub(super) fn apply_glow_blur(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
