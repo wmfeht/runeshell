@@ -1,13 +1,14 @@
 //! Declarative shell surface specs, reactive view context, and the [`ShellComponent`] trait.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use rune::{
     Align, Cx, El, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions,
     OverlayPlacement, ScreenEdge, Tx,
 };
+use runeshell_luau::ModalSpec;
 use runeshell_services::{HokumSection, HyprlandSnapshot, ShellSnapshot, ThemeSource};
 use serde::{Deserialize, Serialize};
 
@@ -603,6 +604,21 @@ pub struct SurfaceSummary {
     pub visible: bool,
 }
 
+/// Shared runtime state of the currently active standalone Luau modal surface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveModal {
+    pub ext_id: String,
+    pub spec: ModalSpec,
+    pub open_generation: u64,
+    pub args: serde_json::Value,
+    pub monitor_name: Option<String>,
+    pub monitor_global_id: Option<u32>,
+}
+
+/// Thread-safe handle coordinating the active standalone Luau modal between
+/// [`crate::ShellController`] and `LuauModalSurface`.
+pub type ActiveModalState = Arc<Mutex<Option<ActiveModal>>>;
+
 /// Typed actions emitted by shell components to drive compositor or shell-host behavior.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellAction {
@@ -624,6 +640,20 @@ pub enum ShellAction {
     OpenLauncherSettings,
     OpenSettings {
         page: Option<String>,
+    },
+    OpenModal {
+        modal_id: String,
+        args: serde_json::Value,
+        monitor: Option<String>,
+    },
+    ToggleModal {
+        modal_id: String,
+        args: serde_json::Value,
+        monitor: Option<String>,
+    },
+    CloseModal {
+        modal_id: Option<String>,
+        reason: Option<String>,
     },
     ToggleDnd,
     DismissNotification {

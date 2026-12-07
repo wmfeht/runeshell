@@ -133,6 +133,9 @@ pub fn run_preview(
             ShellAction::OpenSettings { .. } => {
                 let _ = hub_c.open_launcher_settings();
             }
+            ShellAction::OpenModal { .. }
+            | ShellAction::ToggleModal { .. }
+            | ShellAction::CloseModal { .. } => {}
             ShellAction::ToggleDnd => {
                 let _ = hub_c.toggle_dnd();
             }

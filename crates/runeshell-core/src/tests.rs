@@ -4440,3 +4440,799 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
         "steady-state frames after re-arm must not re-fire animation_waker"
     );
 }
+
+#[test]
+fn shell_controller_modal_lifecycle_mutual_exclusion_ipc_and_theme_service() {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{ExtensionManager, ManifestSource, ServiceDomain};
+    use runeshell_services::{ServiceHub, ThemeCatalogPaths, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let catalog_paths = ThemeCatalogPaths::isolated(tmp.path(), tmp.path().join("current"));
+    let nord_dir = catalog_paths.system_themes_dir.join("nord");
+    let nord_bgs = nord_dir.join("backgrounds");
+    fs::create_dir_all(&nord_bgs).expect("mkdir nord backgrounds");
+    fs::create_dir_all(catalog_paths.current_dir.join("theme")).expect("mkdir current theme");
+    let colors_toml = r##"
+accent = "#88c0d0"
+cursor = "#d8dee9"
+foreground = "#d8dee9"
+background = "#2e3440"
+selection_foreground = "#2e3440"
+selection_background = "#d8dee9"
+color0 = "#3b4252"
+color1 = "#bf616a"
+color2 = "#a3be8c"
+color3 = "#ebcb8b"
+color4 = "#81a1c1"
+color5 = "#b48ead"
+color6 = "#88c0d0"
+color7 = "#e5e9f0"
+"##;
+    fs::write(nord_dir.join("colors.toml"), colors_toml).expect("write nord colors");
+    fs::write(catalog_paths.current_dir.join("theme.name"), "nord\n").expect("write theme.name");
+    fs::write(
+        catalog_paths.current_dir.join("theme/colors.toml"),
+        colors_toml,
+    )
+    .expect("write current colors");
+    let bg_file = nord_bgs.join("01-aurora.png");
+    // Minimal 1x1 PNG bytes.
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(&bg_file, TINY_PNG).expect("write bg png");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&bg_file, catalog_paths.current_dir.join("background"))
+        .expect("symlink bg");
+
+    let hub = ServiceHub::with_explicit_paths_and_catalog(
+        ThemeSource::OmarchyLive,
+        false,
+        tmp.path().join("shell.json"),
+        tmp.path().join("shell.toml"),
+        None,
+        catalog_paths.clone(),
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+    crate::wire_service_events_to_bridge(&hub, Arc::clone(&bridge));
+
+    // Create two Luau modal extensions:
+    // 1) `test.theme-picker` with command alias `picker.theme`, listening to theme/catalog events.
+    // 2) `test.bg-picker` with optional `cancel = true` on_open and re-entrant `shell.ui.close_modal()`.
+    let ext_root = tmp.path().join("extensions");
+    let ext_a = ext_root.join("test.theme-picker");
+    let ext_b = ext_root.join("test.bg-picker");
+    fs::create_dir_all(&ext_a).expect("mkdir ext_a");
+    fs::create_dir_all(&ext_b).expect("mkdir ext_b");
+    fs::write(
+        ext_a.join("manifest.toml"),
+        r#"
+id = "test.theme-picker"
+name = "Test Theme Picker"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["theme", "ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 800
+height = 420
+commands = ["picker.theme"]
+"#,
+    )
+    .expect("write ext_a manifest");
+    fs::write(
+        ext_a.join("init.luau"),
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    local s = {
+        opens = 0,
+        last_args = nil,
+        last_gen = 0,
+        closes = {},
+        events = {},
+    }
+    shell.on("theme.changed", function(_payload)
+        table.insert(s.events, "theme.changed")
+    end)
+    shell.on("theme.catalog_changed", function(_payload)
+        table.insert(s.events, "theme.catalog_changed")
+    end)
+    shell.on("theme.thumbnail_ready", function(payload)
+        table.insert(s.events, "thumb:" .. tostring(payload.thumbnail_path))
+    end)
+    return s
+end
+
+function M.on_open(state, args, modal_ctx)
+    state.opens = state.opens + 1
+    state.last_args = args
+    state.last_gen = modal_ctx.open_generation
+    return { cancel = false }
+end
+
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+
+function M.on_action(_state, action_id, _payload)
+    if action_id == "self_close" then
+        shell.ui.close_modal("test.theme-picker", "apply")
+    end
+end
+
+function M.render_modal(_state, _modal_ctx)
+    return ui.text({ text = "Theme Picker" })
+end
+
+function M.on_ipc(state, action, _args)
+    if action == "inspect" then
+        return {
+            opens = state.opens,
+            last_args = state.last_args,
+            last_gen = state.last_gen,
+            closes = state.closes,
+            events = state.events,
+        }
+    end
+    return nil
+end
+
+return M
+"#,
+    )
+    .expect("write ext_a init.luau");
+
+    fs::write(
+        ext_b.join("manifest.toml"),
+        r#"
+id = "test.bg-picker"
+name = "Test Background Picker"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["theme", "ui"]
+
+[modal]
+placement = "center"
+commands = ["picker.bg"]
+"#,
+    )
+    .expect("write ext_b manifest");
+    fs::write(
+        ext_b.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return { closes = {} } end
+function M.on_open(_state, args, _ctx)
+    if type(args) == "table" and args.reject == true then
+        return { cancel = true, notify = "no backgrounds" }
+    end
+    return { cancel = false }
+end
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+function M.render_modal(_state, _ctx)
+    return ui.text({ text = "Background Picker" })
+end
+function M.on_ipc(state, action, _args)
+    if action == "closes" then return state.closes end
+    return nil
+end
+return M
+"#,
+    )
+    .expect("write ext_b init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>);
+    mgr.load_extension_dir(&ext_a, ManifestSource::Bundled)
+        .expect("load ext_a");
+    mgr.load_extension_dir(&ext_b, ManifestSource::Bundled)
+        .expect("load ext_b");
+    let extensions = Arc::new(Mutex::new(mgr));
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+
+    let modal_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_MODAL_SURFACE_ID,
+            namespace: "runeshell-modal",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::Exclusive,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: "quick-panel",
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 34.0,
+                align: Align::End,
+                inset: 12.0,
+                size: (320.0, 360.0),
+            },
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: true,
+        },
+    });
+    let active_modal = Arc::new(Mutex::new(None));
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        vec![modal_stub, panel_stub],
+        true,
+        Arc::clone(&extensions),
+        Arc::clone(&active_modal),
+    );
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    // 1. Verify `RealHostBridge` `ServiceDomain::Theme` queries & live preview/catalog events.
+    let listed = runeshell_luau::HostBridge::service_call(
+        bridge.as_ref(),
+        "test.theme-picker",
+        ServiceDomain::Theme,
+        "list",
+        serde_json::Value::Null,
+    )
+    .expect("theme.list");
+    assert_eq!(listed.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed[0]["slug"], "nord");
+
+    let bgs = runeshell_luau::HostBridge::service_call(
+        bridge.as_ref(),
+        "test.theme-picker",
+        ServiceDomain::Theme,
+        "backgrounds",
+        serde_json::json!({ "theme": "nord" }),
+    )
+    .expect("theme.backgrounds");
+    assert_eq!(bgs.as_array().map(Vec::len), Some(1));
+
+    let cur_bg = runeshell_luau::HostBridge::service_call(
+        bridge.as_ref(),
+        "test.theme-picker",
+        ServiceDomain::Theme,
+        "current_background",
+        serde_json::Value::Null,
+    )
+    .expect("theme.current_background");
+    assert!(cur_bg.as_str().is_some());
+
+    let preview_ok = runeshell_luau::HostBridge::service_call(
+        bridge.as_ref(),
+        "test.theme-picker",
+        ServiceDomain::Theme,
+        "preview_colors",
+        serde_json::json!("nord"),
+    )
+    .expect("theme.preview_colors");
+    assert_eq!(preview_ok, serde_json::Value::Bool(true));
+    assert_eq!(hub.preview_theme_slug().as_deref(), Some("nord"));
+
+    // Revert preview and invalidate catalog -> verify events fan out to subscribed extension.
+    let _ = runeshell_luau::HostBridge::service_call(
+        bridge.as_ref(),
+        "test.theme-picker",
+        ServiceDomain::Theme,
+        "preview_colors",
+        serde_json::Value::Null,
+    )
+    .expect("revert preview");
+    let _ = hub.theme_catalog().invalidate_cache();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let info = extensions
+            .lock()
+            .expect("lock")
+            .on_ipc("test.theme-picker", "inspect", vec![])
+            .expect("inspect");
+        let events = info["events"].as_array().cloned().unwrap_or_default();
+        if events.iter().any(|e| e == "theme.changed")
+            && events.iter().any(|e| e == "theme.catalog_changed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for theme.changed + theme.catalog_changed events: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Mutual exclusion: open Start Menu + quick-panel + popout, then IPC `shell open-modal picker.theme`.
+    assert!(ctrl.show_launcher_route("root"));
+    assert!(ctrl.is_launcher_visible());
+    assert!(
+        ctrl.set_surface_visible("quick-panel", true)
+            .expect("show qp")
+    );
+    ctrl.execute_action_for_test(crate::ShellAction::RequestPopout {
+        owner_id: "omarchy.clock".to_owned(),
+        anchor_rect: [900.0, 0.0, 80.0, 26.0],
+        monitor_global_id: None,
+    });
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+
+    let open_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "open-modal".to_owned(),
+        args: vec!["picker.theme".to_owned(), r#"{"filter":"ever"}"#.to_owned()],
+    });
+    assert!(
+        matches!(open_resp, runeshell_ipc::Response::Ok { .. }),
+        "open-modal should succeed: {open_resp:?}"
+    );
+    assert!(
+        !ctrl.is_launcher_visible(),
+        "open-modal must hide Start Menu"
+    );
+    assert!(
+        !ctrl.visible_set().contains("quick-panel"),
+        "open-modal must dismiss quick-panel"
+    );
+    assert_eq!(
+        ctrl.active_popout_owner(),
+        None,
+        "open-modal must dismiss active bar popout"
+    );
+    assert!(
+        ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID),
+        "luau-modal must be visible"
+    );
+    let active = ctrl.active_modal().expect("active modal");
+    assert_eq!(active.ext_id, "test.theme-picker");
+    assert_eq!(active.open_generation, 1);
+    assert_eq!(active.args["filter"], "ever");
+
+    // 3. Opening a second modal replaces the first with `on_close("replaced")`.
+    let open_b = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "open-modal".to_owned(),
+        args: vec!["picker.bg".to_owned()],
+    });
+    assert!(matches!(open_b, runeshell_ipc::Response::Ok { .. }));
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id),
+        Some("test.bg-picker".to_owned())
+    );
+    let info_a = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.theme-picker", "inspect", vec![])
+        .expect("inspect a");
+    assert_eq!(info_a["closes"], serde_json::json!(["replaced"]));
+
+    // 4. Showing Start Menu closes the active modal with `"replaced"`.
+    assert!(ctrl.show_launcher_route("root"));
+    assert!(ctrl.is_launcher_visible());
+    assert!(ctrl.active_modal().is_none());
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+    let closes_b = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.bg-picker", "closes", vec![])
+        .expect("closes b");
+    assert_eq!(closes_b, serde_json::json!(["replaced"]));
+
+    // 5. `on_open` returning `{ cancel = true }` aborts without showing `luau-modal`.
+    let cancel_resp = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "open-modal".to_owned(),
+        args: vec!["picker.bg".to_owned(), r#"{"reject":true}"#.to_owned()],
+    });
+    assert!(matches!(
+        cancel_resp,
+        runeshell_ipc::Response::Ok {
+            data: Some(ref d),
+            ..
+        } if d["open"] == false
+    ));
+    assert!(ctrl.active_modal().is_none());
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    // 6. `toggle-modal` opens on first call and closes with `"ipc"` on second call.
+    let t1 = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "toggle-modal".to_owned(),
+        args: vec!["picker.theme".to_owned()],
+    });
+    assert!(matches!(
+        t1,
+        runeshell_ipc::Response::Ok {
+            data: Some(ref d),
+            ..
+        } if d["open"] == true
+    ));
+    assert!(ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    let t2 = ctrl.dispatch_ipc_for_test(runeshell_ipc::Request::Dispatch {
+        target: "shell".to_owned(),
+        action: "toggle-modal".to_owned(),
+        args: vec!["picker.theme".to_owned()],
+    });
+    assert!(matches!(
+        t2,
+        runeshell_ipc::Response::Ok {
+            data: Some(ref d),
+            ..
+        } if d["open"] == false
+    ));
+    assert!(ctrl.active_modal().is_none());
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    // 7. Re-entrant `shell.ui.close_modal()` called from inside Luau `on_action` never deadlocks.
+    assert_eq!(
+        ctrl.open_modal("test.theme-picker", serde_json::json!({}), None),
+        Ok(true)
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("test.theme-picker", "self_close", serde_json::Value::Null)
+        .expect("re-entrant self_close action");
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some() {
+        assert!(
+            Instant::now() < close_deadline,
+            "re-entrant shell.ui.close_modal() must complete cleanly without deadlock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    bridge.shutdown();
+}
+
+#[test]
+fn modal_reentrant_actions_cancel_sync_and_monitor_removal() {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{ExtensionManager, ManifestSource};
+
+    use crate::exclusive_zone::OutputChangeEvent;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        tmp.path().join("shell.json"),
+        tmp.path().join("shell.toml"),
+        tmp.path().join("theme"),
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+
+    let ext_root = tmp.path().join("extensions");
+    let ext_a = ext_root.join("test.reentrant-a");
+    let ext_b = ext_root.join("test.reentrant-b");
+    fs::create_dir_all(&ext_a).expect("mkdir ext_a");
+    fs::create_dir_all(&ext_b).expect("mkdir ext_b");
+
+    fs::write(
+        ext_a.join("manifest.toml"),
+        r#"
+id = "test.reentrant-a"
+name = "Reentrant Modal A"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui", "launcher", "ipc"]
+
+[modal]
+placement = "center"
+width = 600
+height = 360
+commands = ["picker.reentrant-a"]
+"#,
+    )
+    .expect("write ext_a manifest");
+    fs::write(
+        ext_a.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return { closes = {} } end
+function M.on_open(_state, _args, _ctx) return { cancel = false } end
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+function M.on_action(_state, action_id, _payload)
+    if action_id == "reentrant_toggle_panel" then
+        shell.ui.toggle_panel("omarchy.clock")
+    elseif action_id == "reentrant_launcher_toggle" then
+        shell.launcher.toggle()
+    elseif action_id == "reentrant_ipc_open_modal" then
+        shell.ipc.call("shell", "open-modal", { "picker.reentrant-b" })
+    end
+end
+function M.render_modal(_state, _ctx)
+    return ui.text({ text = "Modal A" })
+end
+function M.on_ipc(state, action, _args)
+    if action == "closes" then return state.closes end
+    return nil
+end
+return M
+"#,
+    )
+    .expect("write ext_a init.luau");
+
+    fs::write(
+        ext_b.join("manifest.toml"),
+        r#"
+id = "test.reentrant-b"
+name = "Reentrant Modal B"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui"]
+
+[modal]
+placement = "center"
+commands = ["picker.reentrant-b"]
+"#,
+    )
+    .expect("write ext_b manifest");
+    fs::write(
+        ext_b.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return { closes = {} } end
+function M.on_open(_state, args, _ctx)
+    if type(args) == "table" and args.cancel == true then
+        return { cancel = true }
+    end
+    return { cancel = false }
+end
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+function M.render_modal(_state, _ctx)
+    return ui.text({ text = "Modal B" })
+end
+return M
+"#,
+    )
+    .expect("write ext_b init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>);
+    mgr.load_extension_dir(&ext_a, ManifestSource::Bundled)
+        .expect("load ext_a");
+    mgr.load_extension_dir(&ext_b, ManifestSource::Bundled)
+        .expect("load ext_b");
+    let extensions = Arc::new(Mutex::new(mgr));
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+
+    // Spy bar surface recording the latest synced `active_popout_owner`.
+    let synced_popout_owner: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    struct BarSpy {
+        synced_popout_owner: Arc<Mutex<Option<String>>>,
+    }
+    impl crate::ShellComponent for BarSpy {
+        fn spec(&self) -> crate::SurfaceSpec {
+            crate::SurfaceSpec {
+                id: "status-bar",
+                namespace: "runeshell-bar",
+                placement: SurfacePlacement::Bar {
+                    edge: ScreenEdge::Top,
+                    height: 30.0,
+                    floating_margin_x: 0.0,
+                    floating_margin_y: 0.0,
+                },
+                level: OverlayLevel::Status,
+                keys: KeyPolicy::None,
+                input: OverlayInput::All,
+                visible_on_start: true,
+                fit_height: false,
+            }
+        }
+        fn view(
+            &self,
+            ctx: &crate::SurfaceContext,
+            _cx: &mut rune::Cx<crate::SurfaceHost>,
+        ) -> rune::El {
+            *self.synced_popout_owner.lock().expect("lock") = ctx.active_popout_owner.clone();
+            rune::el()
+        }
+    }
+
+    let modal_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_MODAL_SURFACE_ID,
+            namespace: "runeshell-modal",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::Exclusive,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let active_modal = Arc::new(Mutex::new(None));
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        vec![
+            Box::new(BarSpy {
+                synced_popout_owner: Arc::clone(&synced_popout_owner),
+            }),
+            modal_stub,
+            panel_stub,
+        ],
+        true,
+        Arc::clone(&extensions),
+        Arc::clone(&active_modal),
+    );
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 101,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 202,
+        connector_name: "HDMI-A-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+
+    // 1. Re-entrant `shell.ui.toggle_panel("omarchy.clock")` from inside `on_action` while
+    //    `ExtensionManager` is locked and modal is active must offload without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_toggle_panel",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant toggle_panel");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some()
+        || ctrl.active_popout_owner().as_deref() != Some("test.reentrant-a")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.ui.toggle_panel timed out (modal={:?}, popout={:?})",
+            ctrl.active_modal().map(|m| m.ext_id),
+            ctrl.active_popout_owner()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    ctrl.close_luau_popout(None);
+
+    // 2. Re-entrant `shell.launcher.toggle()` from inside `on_action` opens Start Menu and
+    //    closes the active modal without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    assert!(!ctrl.is_launcher_visible());
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_launcher_toggle",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant launcher.toggle");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some() || !ctrl.is_launcher_visible() {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.launcher.toggle timed out (modal={:?}, launcher={})",
+            ctrl.active_modal().map(|m| m.ext_id),
+            ctrl.is_launcher_visible()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 3. Re-entrant `shell.ipc.call("shell", "open-modal", {"picker.reentrant-b"})` replaces
+    //    modal A with modal B cleanly without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_ipc_open_modal",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant ipc.call open-modal");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().map(|m| m.ext_id).as_deref() != Some("test.reentrant-b") {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.ipc.call open-modal timed out (modal={:?})",
+            ctrl.active_modal().map(|m| m.ext_id)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ctrl.close_active_modal(None, "test"));
+
+    // 4. Cancelled `open_modal` still syncs surfaces so a dismissed bar popout clears cleanly.
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+    assert_eq!(
+        ctrl.open_modal(
+            "test.reentrant-b",
+            serde_json::json!({ "cancel": true }),
+            Some("DP-1"),
+        ),
+        Ok(false)
+    );
+    assert_eq!(ctrl.active_popout_owner(), None);
+    assert!(ctrl.active_modal().is_none());
+    assert!(!ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    // 5. Removing an unrelated monitor preserves the active modal; removing the modal's target
+    //    monitor closes it cleanly.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.active_modal().and_then(|m| m.monitor_global_id),
+        Some(101)
+    );
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 202,
+        connector_name: "HDMI-A-1".to_owned(),
+    });
+    assert!(
+        ctrl.active_modal().is_some(),
+        "removing unrelated HDMI-A-1 must not close DP-1 modal"
+    );
+
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 101,
+        connector_name: "DP-1".to_owned(),
+    });
+    assert!(
+        ctrl.active_modal().is_none(),
+        "removing DP-1 must close active modal targeted at DP-1"
+    );
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    bridge.shutdown();
+}

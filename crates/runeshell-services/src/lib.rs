@@ -58,7 +58,8 @@ pub use power::{
 };
 pub use startmenu_style::{
     CornerRoundness, HyprlandBorder, LauncherSettings, ScrollBar, ScrollBarLook, ScrollBarMode,
-    ScrollbarHoverWidth, SurfaceEffects, TransparencySettings, bounded_scroll_with_bar, scrollbar,
+    ScrollbarHoverWidth, SurfaceEffects, TransparencySettings, bounded_scroll_with_bar,
+    hyprland_border_overlay, scrollbar,
 };
 pub use theme::{LiveOmarchyDisk, ShellTheme, ThemeSource};
 pub use theme_catalog::{

@@ -27,7 +27,8 @@ use crate::bar_chrome::BarMetrics;
 use crate::luau_bar::{TooltipSyncCallback, bar_position_to_edge, collect_view_node_tooltips};
 use crate::luau_renderer::{
     LuauActionSink, RenderViewCtx, WheelAccumulator, alloc_scrollbar_pool_id, default_image_cache,
-    drop_scrollbar_pool, key_event_to_json, render_view_node, sync_scrollbar_pool_owner,
+    drop_scrollbar_pool, key_event_to_json_with_repeat, render_view_node,
+    sync_scrollbar_pool_owner,
 };
 use crate::panel_ui::{panel_card_frame_with_effects, resolve_panel_card_border};
 
@@ -444,14 +445,28 @@ impl LuauPanelSurface {
         key: &KeyEvent,
         dispatcher: &ShellDispatcher,
     ) -> bool {
+        self.handle_key_event_with_repeat(ctx, key, false, dispatcher)
+    }
+
+    /// Processes keyboard input for the active panel with an explicit key-repeat flag.
+    pub fn handle_key_event_with_repeat(
+        &mut self,
+        ctx: &SurfaceContext,
+        key: &KeyEvent,
+        repeat: bool,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
         let Some((owner_id, _, _, active_popout)) = self.resolve_active_target(ctx) else {
             return false;
         };
 
         match &key.key {
             Key::Escape => {
-                self.sink
-                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                self.sink.dispatch_action(
+                    &owner_id,
+                    "key",
+                    key_event_to_json_with_repeat(key, repeat),
+                );
                 self.popups
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -518,8 +533,11 @@ impl LuauPanelSurface {
                         monitor_global_id: peer.monitor_global_id,
                     });
                 } else {
-                    self.sink
-                        .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                    self.sink.dispatch_action(
+                        &owner_id,
+                        "key",
+                        key_event_to_json_with_repeat(key, repeat),
+                    );
                 }
                 true
             }
@@ -535,8 +553,11 @@ impl LuauPanelSurface {
             | Key::Backspace
             | Key::Delete
             | Key::Text(_) => {
-                self.sink
-                    .dispatch_action(&owner_id, "key", key_event_to_json(key));
+                self.sink.dispatch_action(
+                    &owner_id,
+                    "key",
+                    key_event_to_json_with_repeat(key, repeat),
+                );
                 true
             }
             _ => false,
@@ -566,10 +587,10 @@ impl ShellComponent for LuauPanelSurface {
         &mut self,
         ctx: &SurfaceContext,
         key: &KeyEvent,
-        _tx: &mut Tx,
+        tx: &mut Tx,
         dispatcher: &ShellDispatcher,
     ) -> bool {
-        self.handle_key_event(ctx, key, dispatcher)
+        self.handle_key_event_with_repeat(ctx, key, tx.key_repeat(), dispatcher)
     }
 
     fn on_ipc(
