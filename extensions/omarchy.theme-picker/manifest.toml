@@ -3,7 +3,7 @@ name = "Theme Picker"
 version = "1.0.0"
 description = "Minimal animated coverflow theme picker with live color preview and on-demand filter"
 entry = "init.luau"
-kinds = ["modal"]
+kinds = ["bar-widget", "modal"]
 capabilities = ["theme", "ui", "ipc", "timer"]
 
 [modal]

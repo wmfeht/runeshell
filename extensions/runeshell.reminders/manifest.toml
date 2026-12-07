@@ -3,7 +3,7 @@ name = "Reminders"
 version = "1.0.0"
 description = "Two-step desktop reminder modal with quick duration presets and custom timing"
 entry = "init.luau"
-kinds = ["modal"]
+kinds = ["bar-widget", "modal"]
 capabilities = ["fs", "process", "ui", "ipc"]
 
 [modal]

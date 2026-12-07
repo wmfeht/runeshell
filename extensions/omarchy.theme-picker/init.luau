@@ -491,7 +491,10 @@ function M.on_key(state: ThemePickerState, ev: any): boolean
 end
 
 function M.on_action(state: ThemePickerState, action_id: string, payload: any)
-	if action_id == "confirm_delete_cancel" then
+	if action_id == "toggle_modal" then
+		pcall(shell.ui.toggle_modal, MODAL_ID)
+		return
+	elseif action_id == "confirm_delete_cancel" then
 		state.confirm_delete = nil
 		state.confirm_choice = "cancel"
 		return
@@ -603,6 +606,23 @@ function M.on_event(state: ThemePickerState, topic: string, payload: any)
 		state.fallback_timer_id = nil
 		mark_visible_direct_fallback(state)
 	end
+end
+
+function M.render_bar(_state: ThemePickerState, _monitor_ctx: any): any
+	return ui.row({
+		key = "theme-picker-bar-widget",
+		align = "center",
+		padding = { h = 6 },
+		tooltip = "Theme Picker",
+		on_press = ui.action("toggle_modal"),
+	}, {
+		ui.icon({
+			key = "theme-picker-bar-icon",
+			glyph = "󰏘",
+			size = 14,
+			color = "bar.fg",
+		}),
+	})
 end
 
 return M

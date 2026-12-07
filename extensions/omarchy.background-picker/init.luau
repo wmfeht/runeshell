@@ -294,7 +294,10 @@ function M.on_key(state: BackgroundPickerState, ev: any): boolean
 end
 
 function M.on_action(state: BackgroundPickerState, action_id: string, payload: any)
-	if action_id == "close_picker" then
+	if action_id == "toggle_modal" then
+		pcall(shell.ui.toggle_modal, MODAL_ID)
+		return
+	elseif action_id == "close_picker" then
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
 		return
 	elseif action_id == "select_card" then
@@ -401,6 +404,23 @@ function M.on_event(state: BackgroundPickerState, topic: string, payload: any)
 		state.fallback_timer_id = nil
 		mark_visible_direct_fallback(state)
 	end
+end
+
+function M.render_bar(_state: BackgroundPickerState, _monitor_ctx: any): any
+	return ui.row({
+		key = "background-picker-bar-widget",
+		align = "center",
+		padding = { h = 6 },
+		tooltip = "Background Picker",
+		on_press = ui.action("toggle_modal"),
+	}, {
+		ui.icon({
+			key = "background-picker-bar-icon",
+			glyph = "󰸉",
+			size = 14,
+			color = "bar.fg",
+		}),
+	})
 end
 
 return M

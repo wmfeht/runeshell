@@ -3,7 +3,7 @@ name = "Clipboard History"
 version = "1.0.0"
 description = "Searchable clipboard history modal with text & image previews, per-item delete, and auto-paste"
 entry = "init.luau"
-kinds = ["modal"]
+kinds = ["bar-widget", "modal"]
 capabilities = ["clipboard", "process", "timer", "ui", "ipc"]
 
 [modal]

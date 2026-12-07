@@ -189,11 +189,17 @@ pub struct ExtensionSettingsDescriptor {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(default = "default_true")]
+    pub is_bar_widget: bool,
     pub enabled: bool,
     pub status: ExtensionHealth,
     pub error_traceback: Option<String>,
     pub schema: Vec<SettingFieldDescriptor>,
     pub values: Map<String, Value>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Summary of a pinned Start Menu entry shown on the Launcher settings page.
@@ -870,6 +876,7 @@ pub fn default_sample_extensions() -> Vec<ExtensionSettingsDescriptor> {
             version: "1.0.0".to_owned(),
             description: "Localized clock chip with Memento Mori & ISO week calendar panel."
                 .to_owned(),
+            is_bar_widget: true,
             enabled: true,
             status: ExtensionHealth::Active,
             error_traceback: None,
@@ -916,6 +923,7 @@ pub fn default_sample_extensions() -> Vec<ExtensionSettingsDescriptor> {
             name: "System Tray".to_owned(),
             version: "1.0.0".to_owned(),
             description: "Collapsible SNI tray drawer with pinned icons & DBusMenu.".to_owned(),
+            is_bar_widget: true,
             enabled: true,
             status: ExtensionHealth::Active,
             error_traceback: None,
@@ -948,6 +956,7 @@ pub fn default_sample_extensions() -> Vec<ExtensionSettingsDescriptor> {
             version: "1.0.0".to_owned(),
             description: "World clock panel with interactive 3D globe and timezone cities."
                 .to_owned(),
+            is_bar_widget: true,
             enabled: true,
             status: ExtensionHealth::Active,
             error_traceback: None,

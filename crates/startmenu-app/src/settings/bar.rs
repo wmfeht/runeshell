@@ -333,6 +333,7 @@ fn zone_builder_sections(
     let installed_ids: Vec<(String, String)> = state
         .extensions
         .iter()
+        .filter(|ext| ext.is_bar_widget)
         .map(|ext| (ext.id.clone(), ext.name.clone()))
         .collect();
 

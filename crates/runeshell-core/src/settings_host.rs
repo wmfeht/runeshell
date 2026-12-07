@@ -625,6 +625,9 @@ pub fn convert_luau_extension_summary(
         name: summary.manifest.name.clone(),
         version: summary.manifest.version.clone(),
         description: summary.manifest.description.clone(),
+        is_bar_widget: summary
+            .manifest
+            .has_kind(runeshell_luau::ExtensionKind::BarWidget),
         enabled,
         status,
         error_traceback,

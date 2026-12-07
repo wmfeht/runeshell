@@ -3,7 +3,7 @@ name = "Background Picker"
 version = "1.0.0"
 description = "Minimal animated widescreen 16:9 background carousel picker"
 entry = "init.luau"
-kinds = ["modal"]
+kinds = ["bar-widget", "modal"]
 capabilities = ["theme", "ui", "ipc", "timer"]
 
 [modal]

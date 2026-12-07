@@ -449,7 +449,26 @@ function M.on_action(state: ReminderState, action_id: string, payload: any)
 	elseif action_id == "cancel" then
 		state.opened = false
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
+	elseif action_id == "toggle_modal" then
+		pcall(shell.ui.toggle_modal, MODAL_ID)
 	end
+end
+
+function M.render_bar(state: ReminderState, _monitor_ctx: any): any
+	return ui.row({
+		key = "reminders-bar-widget",
+		align = "center",
+		padding = { h = 6 },
+		tooltip = "Reminders",
+		on_press = ui.action("toggle_modal"),
+	}, {
+		ui.icon({
+			key = "reminders-bar-icon",
+			glyph = "󰃰",
+			size = 14,
+			color = if state.opened then "accent" else "bar.fg",
+		}),
+	})
 end
 
 function M.on_ipc(state: ReminderState, action: string, args: any): any

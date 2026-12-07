@@ -947,7 +947,26 @@ function M.on_action(state: EmojiState, action_id: string, payload: any)
 	elseif action_id == "close" then
 		state.opened = false
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
+	elseif action_id == "toggle_modal" then
+		pcall(shell.ui.toggle_modal, MODAL_ID)
 	end
+end
+
+function M.render_bar(state: EmojiState, _monitor_ctx: any): any
+	return ui.row({
+		key = "emojis-bar-widget",
+		align = "center",
+		padding = { h = 6 },
+		tooltip = "Emoji Picker",
+		on_press = ui.action("toggle_modal"),
+	}, {
+		ui.icon({
+			key = "emojis-bar-icon",
+			glyph = "󰞅",
+			size = 14,
+			color = if state.opened then "accent" else "bar.fg",
+		}),
+	})
 end
 
 function M.on_ipc(state: EmojiState, action: string, args: any): any

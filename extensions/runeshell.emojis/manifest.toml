@@ -3,7 +3,7 @@ name = "Emoji Picker"
 version = "1.0.0"
 description = "Keyboard-first emoji picker with live search, category tabs, and recent tracking"
 entry = "init.luau"
-kinds = ["modal"]
+kinds = ["bar-widget", "modal"]
 capabilities = ["fs", "process", "timer", "ui", "ipc", "clipboard"]
 
 [modal]
