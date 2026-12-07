@@ -297,3 +297,182 @@ fn parses_hyprland_geometry_from_getoption_json_responses() {
     assert_eq!(partial.active_border, None);
     assert_eq!(partial.active_border_size, None);
 }
+
+#[test]
+fn runeshell_owned_plugins_overrides_disabled_plugins_and_round_trips() {
+    let raw = r#"{
+  "disabledPlugins": [
+    "omarchy.notifications",
+    "felixzsh.key-visualizer",
+    "io.github.ilkaydnc.omargb"
+  ],
+  "runeshellOwnedPlugins": [
+    "felixzsh.key-visualizer",
+    "io.github.ilkaydnc.omargb"
+  ]
+}"#;
+
+    let mut cfg = ShellConfig::from_json_str(raw).expect("parse shell.json");
+    assert!(cfg.is_plugin_disabled("omarchy.notifications"));
+    assert!(
+        !cfg.is_plugin_disabled("felixzsh.key-visualizer"),
+        "owned plugin must remain enabled in RuneShell even when listed in disabledPlugins"
+    );
+    assert!(
+        !cfg.is_plugin_disabled("io.github.ilkaydnc.omargb"),
+        "owned plugin must remain enabled in RuneShell even when listed in disabledPlugins"
+    );
+    assert!(!cfg.is_plugin_disabled("omarchy.clock"));
+
+    // Round-trip preserves `runeshellOwnedPlugins` camelCase key.
+    let serialized = cfg.to_json_string_pretty().expect("serialize");
+    assert!(serialized.contains("\"runeshellOwnedPlugins\""));
+    let reparsed = ShellConfig::from_json_str(&serialized).expect("reparse");
+    assert_eq!(cfg, reparsed);
+
+    // Calling set_plugin_disabled(owned, false) keeps Quickshell suppression intact.
+    cfg.set_plugin_disabled("felixzsh.key-visualizer", false);
+    assert!(!cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        cfg.disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+    assert!(
+        cfg.runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+
+    // Explicitly disabling an owned plugin removes ownership so RuneShell disables it too.
+    cfg.set_plugin_disabled("felixzsh.key-visualizer", true);
+    assert!(cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        !cfg.runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+    assert_eq!(
+        cfg.disabled_plugins
+            .iter()
+            .filter(|id| id.as_str() == "felixzsh.key-visualizer")
+            .count(),
+        1
+    );
+
+    // Re-enabling a non-owned disabled plugin removes it from disabledPlugins.
+    cfg.set_plugin_disabled("omarchy.notifications", false);
+    assert!(!cfg.is_plugin_disabled("omarchy.notifications"));
+    assert!(
+        !cfg.disabled_plugins
+            .iter()
+            .any(|id| id == "omarchy.notifications")
+    );
+
+    // When `runeshellOwnedPlugins` is empty, it is omitted from serialized JSON.
+    cfg.set_plugin_disabled("io.github.ilkaydnc.omargb", true);
+    assert!(cfg.runeshell_owned_plugins.is_empty());
+    let serialized_empty = cfg.to_json_string_pretty().expect("serialize empty owned");
+    assert!(!serialized_empty.contains("runeshellOwnedPlugins"));
+}
+
+#[test]
+fn set_plugin_disabled_re_enables_quickshell_deduped_plugins_with_or_without_runeshell_bar() {
+    // 1. With `bar.id == "local.runeshell-bar"`, disabling then re-enabling a Quickshell-deduped
+    //    plugin re-records it in `runeshellOwnedPlugins` and keeps it in `disabledPlugins`.
+    let mut owned_bar_cfg = ShellConfig::from_json_str(
+        r#"{
+  "bar": { "id": "local.runeshell-bar" },
+  "disabledPlugins": ["omarchy.notifications", "felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"],
+  "runeshellOwnedPlugins": ["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"]
+}"#,
+    )
+    .expect("parse runeshell-bar config");
+
+    assert_eq!(owned_bar_cfg.bar.id(), Some("local.runeshell-bar"));
+    owned_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", true);
+    assert!(owned_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        !owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+    assert!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+
+    owned_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", false);
+    assert!(!owned_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under local.runeshell-bar must restore ownership"
+    );
+    assert!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under local.runeshell-bar must keep Quickshell duplicate suppressed"
+    );
+    assert_eq!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .filter(|id| id.as_str() == "felixzsh.key-visualizer")
+            .count(),
+        1
+    );
+
+    // Non-deduped plugins are simply removed from disabledPlugins when re-enabled.
+    owned_bar_cfg.set_plugin_disabled("omarchy.notifications", false);
+    assert!(!owned_bar_cfg.is_plugin_disabled("omarchy.notifications"));
+    assert!(
+        !owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "omarchy.notifications")
+    );
+    assert!(
+        !owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "omarchy.notifications")
+    );
+
+    // 2. With stock `bar.id == "omarchy.bar"`, disabling then re-enabling removes the plugin from
+    //    `disabledPlugins` without re-adding `runeshellOwnedPlugins`.
+    let mut stock_bar_cfg = ShellConfig::from_json_str(
+        r#"{
+  "bar": { "id": "omarchy.bar" },
+  "disabledPlugins": ["felixzsh.key-visualizer"],
+  "runeshellOwnedPlugins": ["felixzsh.key-visualizer"]
+}"#,
+    )
+    .expect("parse omarchy.bar config");
+
+    assert_eq!(stock_bar_cfg.bar.id(), Some("omarchy.bar"));
+    stock_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", true);
+    assert!(stock_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(stock_bar_cfg.runeshell_owned_plugins.is_empty());
+
+    stock_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", false);
+    assert!(!stock_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        !stock_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under stock omarchy.bar must remove from disabledPlugins"
+    );
+    assert!(
+        stock_bar_cfg.runeshell_owned_plugins.is_empty(),
+        "re-enabling under stock omarchy.bar must not add to runeshellOwnedPlugins"
+    );
+}
