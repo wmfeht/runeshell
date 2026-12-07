@@ -46,7 +46,6 @@ export type NetworkState = {
 	copied_field: string?,
 	scanning: boolean,
 	panel_open: boolean,
-	open_monitor: string?,
 	focused_ap_index: number,
 	prompt_ssid: string?,
 	prompt_bssid: string?,

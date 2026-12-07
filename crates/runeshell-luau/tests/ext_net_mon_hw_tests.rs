@@ -1737,8 +1737,11 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
         );
     });
 
-    // Multi-monitor panel_open guard: opening on DP-1 and rendering DP-2 (panel_open=false)
-    // must NOT cancel stats_timer_id; re-copying cancels prior copied_timer_id cleanly.
+    // Global panel_open sync & cross-monitor dismiss/toggle:
+    // 1) Opening on DP-1 and receiving global panel_open=true on DP-2 keeps stats_timer_id active.
+    // 2) Backdrop dismiss (panel_open=false on any monitor, e.g. DP-2 after DP-1 unplug) closes
+    //    and cancels stats_timer_id unconditionally.
+    // 3) Re-copying cancels prior copied_timer_id cleanly.
     let cancel_count_before = host.with_state(|s| s.timers_cancelled.len());
     mgr.on_action(
         "omarchy.network",
@@ -1746,6 +1749,18 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
         json!({ "monitor": "DP-1" }),
     )
     .expect("toggle open on DP-1");
+    let dp2_open = MonitorCtx {
+        monitor_name: "DP-2".to_owned(),
+        panel_open: true,
+        ..MonitorCtx::default()
+    };
+    mgr.render_bar("omarchy.network", &dp2_open);
+    assert_eq!(
+        host.with_state(|s| s.timers_cancelled.len()),
+        cancel_count_before,
+        "global panel_open=true on secondary monitor must keep stats timer active"
+    );
+
     let dp2_closed = MonitorCtx {
         monitor_name: "DP-2".to_owned(),
         panel_open: false,
@@ -1754,8 +1769,28 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
     mgr.render_bar("omarchy.network", &dp2_closed);
     assert_eq!(
         host.with_state(|s| s.timers_cancelled.len()),
-        cancel_count_before,
-        "secondary monitor render_bar(panel_open=false) must not cancel active DP-1 stats timer"
+        cancel_count_before + 1,
+        "panel_open=false on any monitor must close and cancel stats_timer_id unconditionally"
+    );
+
+    // Cross-monitor toggle_panel closes cleanly without desync.
+    mgr.on_action(
+        "omarchy.network",
+        "toggle_panel",
+        json!({ "monitor": "DP-1" }),
+    )
+    .expect("re-open on DP-1");
+    let cancel_before_cross_toggle = host.with_state(|s| s.timers_cancelled.len());
+    mgr.on_action(
+        "omarchy.network",
+        "toggle_panel",
+        json!({ "monitor": "DP-2" }),
+    )
+    .expect("close from DP-2");
+    assert_eq!(
+        host.with_state(|s| s.timers_cancelled.len()),
+        cancel_before_cross_toggle + 1,
+        "toggle_panel from another monitor must close and cancel stats_timer_id"
     );
 
     mgr.on_action(
@@ -1776,8 +1811,6 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
         cancel_after_first_copy + 1,
         "re-copying must cancel prior copied_timer_id"
     );
-    mgr.on_action("omarchy.network", "key", json!({ "key": "Escape" }))
-        .expect("close panel");
 
     // Disconnect clears stale ping / loss / stats so panel does not display old rates
     mgr.on_event(

@@ -156,7 +156,6 @@ end
 
 local function close_panel_state(state: NetworkState)
 	state.panel_open = false
-	state.open_monitor = nil
 	stop_stats_timer(state)
 end
 
@@ -249,7 +248,6 @@ function M.init(ctx: any): NetworkState
 		copied_field = nil,
 		scanning = false,
 		panel_open = false,
-		open_monitor = nil,
 		focused_ap_index = 1,
 		prompt_ssid = nil,
 		prompt_bssid = nil,
@@ -269,21 +267,17 @@ function M.init(ctx: any): NetworkState
 end
 
 function M.render_bar(state: NetworkState, monitor_ctx: any): any
-	-- Track the single active popout monitor so secondary monitor renders never thrash
-	-- `stats_timer_id` and hot-unplugged monitors can never leak an open entry.
+	-- `active_popout_owner` is broadcast globally across all monitors, so `panel_open` is
+	-- consistent on every monitor bar and directly reflects whether the popout is open.
 	local mon_open = false
 	if type(monitor_ctx) == "table" and type(monitor_ctx.panel_open) == "boolean" then
 		mon_open = monitor_ctx.panel_open
-		local mon_key = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
-			then monitor_ctx.monitor_name
-			else "default"
 		if mon_open then
-			state.open_monitor = mon_key
 			if not state.panel_open then
 				state.panel_open = true
 				start_stats_timer(state)
 			end
-		elseif state.panel_open and (state.open_monitor == nil or state.open_monitor == mon_key) then
+		elseif state.panel_open then
 			close_panel_state(state)
 		end
 	end
@@ -310,12 +304,11 @@ function M.on_action(state: NetworkState, action_id: string, payload: any)
 		local monitor = if type(payload) == "table" and type(payload.monitor) == "string" and payload.monitor ~= ""
 			then payload.monitor
 			else nil
-		if state.panel_open and (monitor == nil or state.open_monitor == nil or state.open_monitor == monitor) then
+		if state.panel_open then
 			close_panel_state(state)
 			shell.ui.toggle_panel("omarchy.network", monitor)
 		else
 			state.panel_open = true
-			state.open_monitor = monitor
 			shell.ui.toggle_panel("omarchy.network", monitor)
 			trigger_scan(state)
 			refresh_stats(state)

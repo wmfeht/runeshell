@@ -763,7 +763,7 @@ fn build_ipc_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
 fn sanitize_luau_timer_ms(raw: f64) -> u64 {
     if raw.is_nan() || raw <= 0.0 {
         0
-    } else if !raw.is_finite() || raw >= crate::host_bridge::MAX_TIMER_MS as f64 {
+    } else if !raw.is_finite() || raw > crate::host_bridge::MAX_TIMER_MS as f64 {
         u64::MAX
     } else {
         raw.floor() as u64
