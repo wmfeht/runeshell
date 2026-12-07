@@ -398,7 +398,7 @@ fn emojis_manifest_and_search_navigate_copy_recents_escape() {
     assert!(texts.iter().any(|t| t == "🍕"));
     assert!(texts.iter().any(|t| t == "pizza"));
 
-    // Select via Enter -> clipboard copy, writes recents, closes modal
+    // Select via Enter -> clipboard copy, writes recents, closes modal, and schedules 150ms auto-paste by default
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Enter")));
 
@@ -410,31 +410,6 @@ fn emojis_manifest_and_search_navigate_copy_recents_escape() {
         id == "runeshell.emojis"
             && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "apply")
     }));
-    assert!(
-        host.spawned().is_empty(),
-        "auto_paste defaults to false, should not spawn hyprctl"
-    );
-
-    let recents_raw = host
-        .read_file_str("/mock/state/omarchy/emoji-recents.json")
-        .expect("recents persisted");
-    assert_eq!(recents_raw, r#"["🍕"]"#);
-
-    // Reopen with auto_paste=true: recents loaded and Tab cycles to Recent category
-    host.clear_records();
-    mgr.on_modal_open(
-        "runeshell.emojis",
-        json!({ "emojis_path": "/mock/emojis.json", "auto_paste": true }),
-        &ctx,
-    );
-    assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Tab")));
-    let recent_state = ipc_state(&mut mgr, "runeshell.emojis");
-    assert_eq!(recent_state["category"], "Recent");
-    assert_eq!(recent_state["filtered"], 1);
-    assert_eq!(recent_state["selected_glyph"], "🍕");
-
-    // Selecting with auto_paste=true schedules the 150ms post-close timer, which then dispatches hyprctl
-    assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Enter")));
     let timers = host.scheduled_timers();
     assert_eq!(timers.len(), 1);
     assert_eq!(
@@ -450,6 +425,34 @@ fn emojis_manifest_and_search_navigate_copy_recents_escape() {
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].1.program, "hyprctl");
     assert_eq!(spawned[0].1.args, vec!["dispatch", "o.universal_paste"]);
+
+    let recents_raw = host
+        .read_file_str("/mock/state/omarchy/emoji-recents.json")
+        .expect("recents persisted");
+    assert_eq!(recents_raw, r#"["🍕"]"#);
+
+    // Reopen with auto_paste=false: recents loaded, Tab cycles to Recent category, and Enter skips auto-paste
+    host.clear_records();
+    mgr.on_modal_open(
+        "runeshell.emojis",
+        json!({ "emojis_path": "/mock/emojis.json", "auto_paste": false }),
+        &ctx,
+    );
+    assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Tab")));
+    let recent_state = ipc_state(&mut mgr, "runeshell.emojis");
+    assert_eq!(recent_state["category"], "Recent");
+    assert_eq!(recent_state["filtered"], 1);
+    assert_eq!(recent_state["selected_glyph"], "🍕");
+
+    assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Enter")));
+    assert!(
+        host.scheduled_timers().is_empty(),
+        "auto_paste=false should not schedule auto-paste timer"
+    );
+    assert!(
+        host.spawned().is_empty(),
+        "auto_paste=false should not spawn hyprctl"
+    );
 
     // Escape clears active query first, then closes on second Escape
     host.clear_records();

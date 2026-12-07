@@ -22,7 +22,7 @@ commands = ["emojis", "emoji-picker"]
 [defaults]
 emojis_path = "/usr/share/omarchy/shell/plugins/emojis/emojis.json"
 recents_path = ""
-auto_paste = false
+auto_paste = true
 max_recents = 32
 columns = 8
 

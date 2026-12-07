@@ -327,7 +327,7 @@ local function normalize_config(raw: any, base: EmojiConfig?): EmojiConfig
 	local b: EmojiConfig = base or {
 		emojis_path = DEFAULT_EMOJIS_PATH,
 		recents_path = "",
-		auto_paste = false,
+		auto_paste = true,
 		max_recents = 32,
 		columns = 8,
 	}
@@ -1201,11 +1201,16 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 				ellipsize = true,
 			}),
 		}),
-		ui.text("Enter copy · Tab category · Esc close", {
-			key = "emoji-footer-hint",
-			color = "text.muted",
-			font_size = 11,
-		}),
+		ui.text(
+			if state.active_auto_paste
+				then "Enter insert · Tab category · Esc close"
+				else "Enter copy · Tab category · Esc close",
+			{
+				key = "emoji-footer-hint",
+				color = "text.muted",
+				font_size = 11,
+			}
+		),
 	})
 
 	return ui.col({
