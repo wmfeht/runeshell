@@ -298,3 +298,127 @@ fn required_arg(args: &[String], index: usize, name: &str) -> Result<String> {
         .cloned()
         .ok_or_else(|| anyhow!("missing required <{name}> argument"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_picker_args_handles_theme_background_flags_and_socket_positions() {
+        let theme_plain = parse_picker_args(&s(&["theme"])).expect("theme plain");
+        assert_eq!(theme_plain.socket, None);
+        assert_eq!(
+            theme_plain.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec!["omarchy.theme-picker".to_owned(), "{}".to_owned()],
+            }
+        );
+
+        let theme_filtered =
+            parse_picker_args(&s(&["theme", "--filter", "nord"])).expect("theme --filter");
+        assert_eq!(theme_filtered.socket, None);
+        assert_eq!(
+            theme_filtered.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec![
+                    "omarchy.theme-picker".to_owned(),
+                    r#"{"filter":"nord"}"#.to_owned(),
+                ],
+            }
+        );
+
+        let bg_plain = parse_picker_args(&s(&["background"])).expect("background plain");
+        assert_eq!(
+            bg_plain.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec!["omarchy.background-picker".to_owned(), "{}".to_owned()],
+            }
+        );
+
+        let bg_alias_theme =
+            parse_picker_args(&s(&["bg", "--theme", "tokyo-night"])).expect("bg --theme");
+        assert_eq!(
+            bg_alias_theme.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec![
+                    "omarchy.background-picker".to_owned(),
+                    r#"{"theme":"tokyo-night"}"#.to_owned(),
+                ],
+            }
+        );
+
+        let leading_socket =
+            parse_picker_args(&s(&["--socket", "/tmp/a.sock", "theme", "--filter", "cat"]))
+                .expect("leading --socket");
+        assert_eq!(leading_socket.socket, Some(PathBuf::from("/tmp/a.sock")));
+        assert_eq!(
+            leading_socket.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec![
+                    "omarchy.theme-picker".to_owned(),
+                    r#"{"filter":"cat"}"#.to_owned(),
+                ],
+            }
+        );
+
+        let trailing_socket = parse_picker_args(&s(&[
+            "bg",
+            "--theme",
+            "everforest",
+            "--socket",
+            "/tmp/b.sock",
+        ]))
+        .expect("trailing --socket");
+        assert_eq!(trailing_socket.socket, Some(PathBuf::from("/tmp/b.sock")));
+        assert_eq!(
+            trailing_socket.request,
+            Request::Dispatch {
+                target: "shell".to_owned(),
+                action: "open-modal".to_owned(),
+                args: vec![
+                    "omarchy.background-picker".to_owned(),
+                    r#"{"theme":"everforest"}"#.to_owned(),
+                ],
+            }
+        );
+
+        let middle_socket = parse_picker_args(&s(&[
+            "background",
+            "--socket",
+            "/tmp/c.sock",
+            "--theme",
+            "gruvbox",
+        ]))
+        .expect("middle --socket");
+        assert_eq!(middle_socket.socket, Some(PathBuf::from("/tmp/c.sock")));
+    }
+
+    #[test]
+    fn parse_picker_args_rejects_invalid_targets_flags_and_missing_values() {
+        assert!(parse_picker_args(&s(&[])).is_err());
+        assert!(parse_picker_args(&s(&["wallpaper"])).is_err());
+        assert!(parse_picker_args(&s(&["--socket"])).is_err());
+        assert!(parse_picker_args(&s(&["--socket", "/tmp/a.sock"])).is_err());
+        assert!(parse_picker_args(&s(&["theme", "--socket"])).is_err());
+        assert!(parse_picker_args(&s(&["theme", "--filter"])).is_err());
+        assert!(parse_picker_args(&s(&["bg", "--theme"])).is_err());
+        // Cross-target flags and unknown flags must fail cleanly.
+        assert!(parse_picker_args(&s(&["theme", "--theme", "nord"])).is_err());
+        assert!(parse_picker_args(&s(&["background", "--filter", "nord"])).is_err());
+        assert!(parse_picker_args(&s(&["theme", "--bogus"])).is_err());
+    }
+}

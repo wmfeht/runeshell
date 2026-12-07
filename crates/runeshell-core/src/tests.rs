@@ -4897,3 +4897,342 @@ return M
 
     bridge.shutdown();
 }
+
+#[test]
+fn modal_reentrant_actions_cancel_sync_and_monitor_removal() {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use runeshell_luau::{ExtensionManager, ManifestSource};
+
+    use crate::exclusive_zone::OutputChangeEvent;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        tmp.path().join("shell.json"),
+        tmp.path().join("shell.toml"),
+        tmp.path().join("theme"),
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+
+    let ext_root = tmp.path().join("extensions");
+    let ext_a = ext_root.join("test.reentrant-a");
+    let ext_b = ext_root.join("test.reentrant-b");
+    fs::create_dir_all(&ext_a).expect("mkdir ext_a");
+    fs::create_dir_all(&ext_b).expect("mkdir ext_b");
+
+    fs::write(
+        ext_a.join("manifest.toml"),
+        r#"
+id = "test.reentrant-a"
+name = "Reentrant Modal A"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui", "launcher", "ipc"]
+
+[modal]
+placement = "center"
+width = 600
+height = 360
+commands = ["picker.reentrant-a"]
+"#,
+    )
+    .expect("write ext_a manifest");
+    fs::write(
+        ext_a.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return { closes = {} } end
+function M.on_open(_state, _args, _ctx) return { cancel = false } end
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+function M.on_action(_state, action_id, _payload)
+    if action_id == "reentrant_toggle_panel" then
+        shell.ui.toggle_panel("omarchy.clock")
+    elseif action_id == "reentrant_launcher_toggle" then
+        shell.launcher.toggle()
+    elseif action_id == "reentrant_ipc_open_modal" then
+        shell.ipc.call("shell", "open-modal", { "picker.reentrant-b" })
+    end
+end
+function M.render_modal(_state, _ctx)
+    return ui.text({ text = "Modal A" })
+end
+function M.on_ipc(state, action, _args)
+    if action == "closes" then return state.closes end
+    return nil
+end
+return M
+"#,
+    )
+    .expect("write ext_a init.luau");
+
+    fs::write(
+        ext_b.join("manifest.toml"),
+        r#"
+id = "test.reentrant-b"
+name = "Reentrant Modal B"
+version = "1.0.0"
+kinds = ["modal"]
+capabilities = ["ui"]
+
+[modal]
+placement = "center"
+commands = ["picker.reentrant-b"]
+"#,
+    )
+    .expect("write ext_b manifest");
+    fs::write(
+        ext_b.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx) return { closes = {} } end
+function M.on_open(_state, args, _ctx)
+    if type(args) == "table" and args.cancel == true then
+        return { cancel = true }
+    end
+    return { cancel = false }
+end
+function M.on_close(state, reason)
+    table.insert(state.closes, reason)
+end
+function M.render_modal(_state, _ctx)
+    return ui.text({ text = "Modal B" })
+end
+return M
+"#,
+    )
+    .expect("write ext_b init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::clone(&bridge) as Arc<dyn runeshell_luau::HostBridge>);
+    mgr.load_extension_dir(&ext_a, ManifestSource::Bundled)
+        .expect("load ext_a");
+    mgr.load_extension_dir(&ext_b, ManifestSource::Bundled)
+        .expect("load ext_b");
+    let extensions = Arc::new(Mutex::new(mgr));
+    bridge.attach_extensions(Arc::downgrade(&extensions));
+
+    // Spy bar surface recording the latest synced `active_popout_owner`.
+    let synced_popout_owner: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    struct BarSpy {
+        synced_popout_owner: Arc<Mutex<Option<String>>>,
+    }
+    impl crate::ShellComponent for BarSpy {
+        fn spec(&self) -> crate::SurfaceSpec {
+            crate::SurfaceSpec {
+                id: "status-bar",
+                namespace: "runeshell-bar",
+                placement: SurfacePlacement::Bar {
+                    edge: ScreenEdge::Top,
+                    height: 30.0,
+                    floating_margin_x: 0.0,
+                    floating_margin_y: 0.0,
+                },
+                level: OverlayLevel::Status,
+                keys: KeyPolicy::None,
+                input: OverlayInput::All,
+                visible_on_start: true,
+                fit_height: false,
+            }
+        }
+        fn view(
+            &self,
+            ctx: &crate::SurfaceContext,
+            _cx: &mut rune::Cx<crate::SurfaceHost>,
+        ) -> rune::El {
+            *self.synced_popout_owner.lock().expect("lock") = ctx.active_popout_owner.clone();
+            rune::el()
+        }
+    }
+
+    let modal_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_MODAL_SURFACE_ID,
+            namespace: "runeshell-modal",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::Exclusive,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let active_modal = Arc::new(Mutex::new(None));
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        vec![
+            Box::new(BarSpy {
+                synced_popout_owner: Arc::clone(&synced_popout_owner),
+            }),
+            modal_stub,
+            panel_stub,
+        ],
+        true,
+        Arc::clone(&extensions),
+        Arc::clone(&active_modal),
+    );
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 101,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 202,
+        connector_name: "HDMI-A-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+
+    // 1. Re-entrant `shell.ui.toggle_panel("omarchy.clock")` from inside `on_action` while
+    //    `ExtensionManager` is locked and modal is active must offload without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_toggle_panel",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant toggle_panel");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some()
+        || ctrl.active_popout_owner().as_deref() != Some("test.reentrant-a")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.ui.toggle_panel timed out (modal={:?}, popout={:?})",
+            ctrl.active_modal().map(|m| m.ext_id),
+            ctrl.active_popout_owner()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    ctrl.close_luau_popout(None);
+
+    // 2. Re-entrant `shell.launcher.toggle()` from inside `on_action` opens Start Menu and
+    //    closes the active modal without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    assert!(!ctrl.is_launcher_visible());
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_launcher_toggle",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant launcher.toggle");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some() || !ctrl.is_launcher_visible() {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.launcher.toggle timed out (modal={:?}, launcher={})",
+            ctrl.active_modal().map(|m| m.ext_id),
+            ctrl.is_launcher_visible()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 3. Re-entrant `shell.ipc.call("shell", "open-modal", {"picker.reentrant-b"})` replaces
+    //    modal A with modal B cleanly without deadlocking.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action(
+            "test.reentrant-a",
+            "reentrant_ipc_open_modal",
+            serde_json::Value::Null,
+        )
+        .expect("reentrant ipc.call open-modal");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().map(|m| m.ext_id).as_deref() != Some("test.reentrant-b") {
+        assert!(
+            Instant::now() < deadline,
+            "reentrant shell.ipc.call open-modal timed out (modal={:?})",
+            ctrl.active_modal().map(|m| m.ext_id)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ctrl.close_active_modal(None, "test"));
+
+    // 4. Cancelled `open_modal` still syncs surfaces so a dismissed bar popout clears cleanly.
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+    assert_eq!(
+        ctrl.open_modal(
+            "test.reentrant-b",
+            serde_json::json!({ "cancel": true }),
+            Some("DP-1"),
+        ),
+        Ok(false)
+    );
+    assert_eq!(ctrl.active_popout_owner(), None);
+    assert!(ctrl.active_modal().is_none());
+    assert!(!ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    // 5. Removing an unrelated monitor preserves the active modal; removing the modal's target
+    //    monitor closes it cleanly.
+    assert_eq!(
+        ctrl.open_modal("test.reentrant-a", serde_json::json!({}), Some("DP-1")),
+        Ok(true)
+    );
+    assert_eq!(
+        ctrl.active_modal().and_then(|m| m.monitor_global_id),
+        Some(101)
+    );
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 202,
+        connector_name: "HDMI-A-1".to_owned(),
+    });
+    assert!(
+        ctrl.active_modal().is_some(),
+        "removing unrelated HDMI-A-1 must not close DP-1 modal"
+    );
+
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 101,
+        connector_name: "DP-1".to_owned(),
+    });
+    assert!(
+        ctrl.active_modal().is_none(),
+        "removing DP-1 must close active modal targeted at DP-1"
+    );
+    assert!(!ctrl.visible_set().contains(crate::LUAU_MODAL_SURFACE_ID));
+
+    bridge.shutdown();
+}

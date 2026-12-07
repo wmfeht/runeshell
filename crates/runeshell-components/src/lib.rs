@@ -32,9 +32,10 @@ pub use luau_renderer::{
     CanvasLayerKind, DEFAULT_SCALED_IMAGE_LRU_CAP, DEFAULT_WHEEL_STEP_THRESHOLD,
     ExtensionActionSink, LuauActionSink, MAX_SCALED_DECODE_PT, NoopActionSink, RenderViewCtx,
     ScaledImagePool, ScaledImageStatus, WheelAccumulator, build_canvas_shape,
-    compute_marquee_offset, describe_key, key_event_to_json, merge_event_payload, parse_hex_color,
-    partition_canvas_layers, render_view_node, resolve_color, resolve_font_family,
-    resolve_named_icon, resolve_spring_spec, scaled_image_pool_for_cache, snap_slider_value,
+    compute_marquee_offset, describe_key, key_event_to_json, key_event_to_json_with_repeat,
+    merge_event_payload, parse_hex_color, partition_canvas_layers, render_view_node, resolve_color,
+    resolve_font_family, resolve_named_icon, resolve_spring_spec, scaled_image_pool_for_cache,
+    snap_slider_value,
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelSliderSpec, SegmentOption, menu_row, normalize_slider_position,

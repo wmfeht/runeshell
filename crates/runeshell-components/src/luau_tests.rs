@@ -5655,6 +5655,7 @@ function M.on_key(state, ev)
         shift = ev.shift,
         ctrl = ev.ctrl,
         super_key = ev.super,
+        repeat_flag = ev["repeat"],
     })
     if ev.key == "Escape" then
         return state.consume_escape
@@ -5790,6 +5791,19 @@ return M
         card_info.rect
     );
 
+    // Click a non-interactive area inside the modal card (bottom-right padding corner, away from
+    // `inner-btn`) -> must NOT dismiss modal and must NOT trigger button click.
+    let card_blank_x = card_info.rect[0] + card_info.rect[2] - 10.0;
+    let card_blank_y = card_info.rect[1] + card_info.rect[3] - 10.0;
+    rt.pointer_down(card_blank_x, card_blank_y);
+    rt.pointer_up(card_blank_x, card_blank_y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        active_modal.lock().expect("lock").is_some(),
+        "clicking non-interactive area inside modal card must not dismiss modal"
+    );
+    assert!(dispatched.lock().expect("lock").is_empty());
+
     // Click inside button -> runs `card_click`, does NOT dismiss modal!
     let btn_info = rt
         .elements()
@@ -5923,4 +5937,265 @@ return M
         .on_ipc("test.modal", "status", vec![])
         .expect("status");
     assert_eq!(st_esc["closed_reason"], "escape");
+
+    // 3. Verify key repeat forwarding (`repeat = true`) through `handle_key_event_with_repeat`.
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: spec.clone(),
+        open_generation: 5,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    let key_right = rune::KeyEvent {
+        key: rune::Key::Right,
+        mods: rune::Mods::default(),
+    };
+    assert_eq!(
+        crate::key_event_to_json(&key_right)["repeat"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        crate::key_event_to_json_with_repeat(&key_right, true)["repeat"],
+        serde_json::json!(true)
+    );
+    assert!(key_surface.handle_key_event_with_repeat(&key_right, true, &dispatcher));
+    let st_rep = extensions
+        .lock()
+        .expect("lock")
+        .on_ipc("test.modal", "status", vec![])
+        .expect("status");
+    assert_eq!(st_rep["last_key"]["key"], "Right");
+    assert_eq!(st_rep["last_key"]["repeat_flag"], true);
+
+    // 4. Verify `BottomDock` and `TopDock` placements.
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: ModalSpec {
+            placement: ModalPlacement::BottomDock,
+            width: Some(480.0),
+            height: Some(220.0),
+            chrome: ModalChrome::Card,
+            ..spec.clone()
+        },
+        open_generation: 6,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    let bottom_card = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-card-test.modal"))
+        .expect("bottom dock card");
+    assert!(
+        (bottom_card.rect[0] - 360.0).abs() < 4.0
+            && ((bottom_card.rect[1] + bottom_card.rect[3]) - (800.0 - 24.0)).abs() < 4.0,
+        "BottomDock must center horizontally and dock 24px above bottom edge, got {:?}",
+        bottom_card.rect
+    );
+
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: ModalSpec {
+            placement: ModalPlacement::TopDock,
+            width: Some(480.0),
+            height: Some(220.0),
+            chrome: ModalChrome::Card,
+            ..spec.clone()
+        },
+        open_generation: 7,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    let top_card = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-card-test.modal"))
+        .expect("top dock card");
+    assert!(
+        (top_card.rect[0] - 360.0).abs() < 4.0 && (top_card.rect[1] - 24.0).abs() < 4.0,
+        "TopDock must center horizontally and dock 24px below top edge, got {:?}",
+        top_card.rect
+    );
+
+    // 5. Verify `Fullscreen` + `ModalChrome::Card` fills full `(1200, 800)` without clamping to
+    //    `max_width_fraction`/`max_height_fraction`, and gradient `HyprlandBorder` emits the
+    //    gradient overlay without double-drawing a solid `.border(...)` underneath.
+    let mut grad_ctx = sctx.clone();
+    grad_ctx.snapshot.geometry.corner_radius = 12.0;
+    grad_ctx.snapshot.theme.effects = runeshell_services::SurfaceEffects::from_settings(
+        &runeshell_services::LauncherSettings {
+            panel_border: true,
+            ..runeshell_services::LauncherSettings::default()
+        },
+        grad_ctx.snapshot.theme.look.glow.color,
+        grad_ctx.snapshot.theme.look.glow.opacity,
+        false,
+    );
+    grad_ctx.snapshot.theme.hyprland_border =
+        runeshell_services::HyprlandBorder::parse_gradient("#7aa2f7 #bb9af7 45deg", 2.0);
+    *active_modal.lock().expect("lock") = Some(ActiveModal {
+        ext_id: "test.modal".to_owned(),
+        spec: ModalSpec {
+            placement: ModalPlacement::Fullscreen,
+            chrome: ModalChrome::Card,
+            max_width_fraction: 0.6,
+            max_height_fraction: 0.6,
+            ..spec
+        },
+        open_generation: 8,
+        args: serde_json::Value::Null,
+        monitor_name: Some("DP-1".to_owned()),
+        monitor_global_id: Some(1),
+    });
+    let grad_surface = LuauModalSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&active_modal),
+    );
+    let grad_els = layout_elements(grad_surface.compose_modal_el(&grad_ctx), (1200.0, 800.0));
+    let fs_card = grad_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("luau-modal-card-test.modal"))
+        .expect("fullscreen card");
+    assert!(
+        (fs_card.rect[2] - 1200.0).abs() < 1.0 && (fs_card.rect[3] - 800.0).abs() < 1.0,
+        "Fullscreen + Card must fill 1200x800 without clamping to 60%, got {:?}",
+        fs_card.rect
+    );
+    assert!(
+        fs_card.border_color.is_none(),
+        "gradient HyprlandBorder must not double-draw a solid border underneath: {:?}",
+        fs_card.border_color
+    );
+    assert!(
+        grad_els
+            .iter()
+            .any(|e| e.key.as_deref() == Some("luau-modal-card-test.modal-hypr-border")),
+        "gradient HyprlandBorder must emit luau-modal-card-test.modal-hypr-border overlay"
+    );
+}
+
+#[test]
+fn scaled_image_pool_wakes_on_duplicate_bytes_eviction_re_request_and_read_error() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crate::luau_renderer::{
+        DEFAULT_SCALED_IMAGE_LRU_CAP, ScaledImagePool, ScaledImageStatus, create_image_cache,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bytes = encode_synthetic_png(128, 72, [0x22, 0x66, 0xaa, 0xff]);
+    let dup_a = tmp.path().join("dup-a.png");
+    let dup_b = tmp.path().join("dup-b.png");
+    fs::write(&dup_a, &bytes).expect("write dup-a");
+    fs::write(&dup_b, &bytes).expect("write dup-b");
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let pool = Arc::new(ScaledImagePool::new());
+
+    // 1. Decode `dup-a.png` and keep its `Image` handle alive externally.
+    assert!(matches!(
+        pool.request(&cache, &dup_a, 128.0, 1.0),
+        ScaledImageStatus::Pending
+    ));
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial decode wake");
+    let kept_img = match pool.request(&cache, &dup_a, 128.0, 1.0) {
+        ScaledImageStatus::Ready(img) => img,
+        other => panic!(
+            "expected Ready for dup-a, got {}",
+            matches!(other, ScaledImageStatus::Failed)
+        ),
+    };
+    assert_eq!(kept_img.wait().expect("size"), [128, 72]);
+    // Drain any stray wake notifications before testing the content-addressed cache hit.
+    while wake_rx.try_recv().is_ok() {}
+
+    // 2. Request `dup-b.png` (distinct path, identical bytes -> immediate `ImageCache` hit with
+    //    `img.size().is_some()`). Waker MUST still fire so caller does not stall on `Pending`!
+    assert!(matches!(
+        pool.request(&cache, &dup_b, 128.0, 1.0),
+        ScaledImageStatus::Pending
+    ));
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("duplicate-bytes cache hit must still fire redraw waker");
+    assert!(matches!(
+        pool.request(&cache, &dup_b, 128.0, 1.0),
+        ScaledImageStatus::Ready(_)
+    ));
+
+    // 3. Evict `dup-a.png` from the 24-entry LRU by loading 26 distinct images while `kept_img`
+    //    is still alive in memory, then re-request `dup-a.png` -> must wake and become `Ready`.
+    for idx in 0..(DEFAULT_SCALED_IMAGE_LRU_CAP + 2) {
+        let p = tmp.path().join(format!("evict-{idx:02}.png"));
+        fs::write(
+            &p,
+            encode_synthetic_png(48, 27, [idx as u8, 0x55, 0x99, 0xff]),
+        )
+        .expect("write evict png");
+        let _ = pool.request(&cache, &p, 48.0, 1.0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if wake_rx.recv_timeout(Duration::from_millis(80)).is_err()
+            && pool.len() == DEFAULT_SCALED_IMAGE_LRU_CAP
+        {
+            break;
+        }
+    }
+    while wake_rx.try_recv().is_ok() {}
+
+    assert!(matches!(
+        pool.request(&cache, &dup_a, 128.0, 1.0),
+        ScaledImageStatus::Pending
+    ));
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("re-requesting LRU-evicted entry with live Image handle must still fire waker");
+    assert!(matches!(
+        pool.request(&cache, &dup_a, 128.0, 1.0),
+        ScaledImageStatus::Ready(_)
+    ));
+    drop(kept_img);
+
+    // 4. Request an unreadable regular file (mode 0o000) -> metadata succeeds, background
+    //    `std::fs::read` fails with EACCES and MUST still fire the redraw waker so callers
+    //    transition cleanly from `Pending` to `Failed`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        while wake_rx.try_recv().is_ok() {}
+        let unreadable = tmp.path().join("unreadable.png");
+        fs::write(&unreadable, &bytes).expect("write unreadable");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        // Only assert if the current user cannot bypass 0o000 (non-root).
+        if fs::read(&unreadable).is_err() {
+            assert!(matches!(
+                pool.request(&cache, &unreadable, 128.0, 1.0),
+                ScaledImageStatus::Pending
+            ));
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("read error must fire redraw waker");
+            assert!(matches!(
+                pool.request(&cache, &unreadable, 128.0, 1.0),
+                ScaledImageStatus::Failed
+            ));
+        }
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+    }
 }

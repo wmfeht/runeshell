@@ -72,11 +72,16 @@ pub fn default_image_cache() -> Arc<ImageCache> {
     Arc::clone(FALLBACK_CACHE.get_or_init(|| Arc::new(ImageCache::new(Arc::new(|| {})))))
 }
 
+type RedrawWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Creates a shared [`ImageCache`] whose waker invokes `on_ready` whenever an image decode
 /// finishes (succeeding or failing).
 #[must_use]
 pub fn create_image_cache(on_ready: impl Fn() + Send + Sync + 'static) -> Arc<ImageCache> {
-    Arc::new(ImageCache::new(Arc::new(on_ready)))
+    let waker: RedrawWaker = Arc::new(on_ready);
+    let cache = Arc::new(ImageCache::new(Arc::clone(&waker)));
+    register_image_cache_waker(&cache, waker);
+    cache
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +168,7 @@ pub enum ScaledImageStatus {
 struct ScaledIoJob {
     pool: Weak<Mutex<ScaledImagePoolInner>>,
     cache: Arc<ImageCache>,
+    waker: Option<RedrawWaker>,
     path: PathBuf,
     canonical_key: PathBuf,
     fp: FailedImageFingerprint,
@@ -232,6 +238,9 @@ fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
                     state.in_flight.remove(&job.key);
                 }
                 record_failed_image(job.canonical_key, job.fp);
+                if let Some(waker) = &job.waker {
+                    waker();
+                }
                 continue;
             }
         };
@@ -240,23 +249,36 @@ fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
         // `load_scaled_with_limits` only hashes bytes and enqueues onto Rune's decoder thread,
         // never invoking the waker synchronously) so a wakeup on fast decode failure can never
         // observe `Pending` before the handle is stored in the LRU.
-        let mut state = pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let img =
-            job.cache
-                .load_scaled_with_limits(bytes, job.decode_max_pt, job.scale, PREVIEW_LIMITS);
-        state.seq = state.seq.wrapping_add(1);
-        let seq = state.seq;
-        state.entries.insert(
-            job.key.clone(),
-            ScaledLruEntry {
-                image: img,
-                last_used_seq: seq,
-            },
-        );
-        state.in_flight.remove(&job.key);
-        evict_lru_to_capacity(&mut state);
+        let already_resolved = {
+            let mut state = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let img = job.cache.load_scaled_with_limits(
+                bytes,
+                job.decode_max_pt,
+                job.scale,
+                PREVIEW_LIMITS,
+            );
+            let resolved = img.size().is_some() || img.error().is_some();
+            state.seq = state.seq.wrapping_add(1);
+            let seq = state.seq;
+            state.entries.insert(
+                job.key.clone(),
+                ScaledLruEntry {
+                    image: img,
+                    last_used_seq: seq,
+                },
+            );
+            state.in_flight.remove(&job.key);
+            evict_lru_to_capacity(&mut state);
+            resolved
+        };
+        // If `ImageCache` returned an already-resolved handle (e.g. duplicate bytes at another
+        // path, or an LRU-evicted entry whose `Image` handle is still alive elsewhere), Rune's
+        // decoder does not re-fire its waker, so wake the UI after releasing the pool mutex.
+        if already_resolved && let Some(waker) = &job.waker {
+            waker();
+        }
     }
 }
 
@@ -405,6 +427,7 @@ impl ScaledImagePool {
                 let job = ScaledIoJob {
                     pool: Arc::downgrade(&self.inner),
                     cache: Arc::clone(cache),
+                    waker: waker_for_image_cache(cache),
                     path: path.to_path_buf(),
                     canonical_key: canonical_key.clone(),
                     fp,
@@ -444,26 +467,72 @@ impl ScaledImagePool {
     }
 }
 
-type CachePoolEntry = (Weak<ImageCache>, Arc<ScaledImagePool>);
+struct CachePoolEntry {
+    cache: Weak<ImageCache>,
+    pool: Arc<ScaledImagePool>,
+    waker: Option<RedrawWaker>,
+}
+
+fn cache_pool_registry() -> &'static Mutex<Vec<CachePoolEntry>> {
+    static POOLS: OnceLock<Mutex<Vec<CachePoolEntry>>> = OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_image_cache_waker(cache: &Arc<ImageCache>, waker: RedrawWaker) {
+    let mut guard = cache_pool_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|entry| entry.cache.strong_count() > 0);
+    for entry in guard.iter_mut() {
+        if let Some(existing) = entry.cache.upgrade()
+            && Arc::ptr_eq(&existing, cache)
+        {
+            entry.waker = Some(waker);
+            return;
+        }
+    }
+    guard.push(CachePoolEntry {
+        cache: Arc::downgrade(cache),
+        pool: Arc::new(ScaledImagePool::new()),
+        waker: Some(waker),
+    });
+}
+
+fn waker_for_image_cache(cache: &Arc<ImageCache>) -> Option<RedrawWaker> {
+    let mut guard = cache_pool_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|entry| entry.cache.strong_count() > 0);
+    for entry in guard.iter() {
+        if let Some(existing) = entry.cache.upgrade()
+            && Arc::ptr_eq(&existing, cache)
+        {
+            return entry.waker.clone();
+        }
+    }
+    None
+}
 
 /// Returns the persistent [`ScaledImagePool`] associated with `cache`, pruning dropped caches.
 #[must_use]
 pub fn scaled_image_pool_for_cache(cache: &Arc<ImageCache>) -> Arc<ScaledImagePool> {
-    static POOLS: OnceLock<Mutex<Vec<CachePoolEntry>>> = OnceLock::new();
-    let registry = POOLS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = registry
+    let mut guard = cache_pool_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.retain(|(weak, _)| weak.strong_count() > 0);
-    for (weak, pool) in guard.iter() {
-        if let Some(existing) = weak.upgrade()
+    guard.retain(|entry| entry.cache.strong_count() > 0);
+    for entry in guard.iter() {
+        if let Some(existing) = entry.cache.upgrade()
             && Arc::ptr_eq(&existing, cache)
         {
-            return Arc::clone(pool);
+            return Arc::clone(&entry.pool);
         }
     }
     let pool = Arc::new(ScaledImagePool::new());
-    guard.push((Arc::downgrade(cache), Arc::clone(&pool)));
+    guard.push(CachePoolEntry {
+        cache: Arc::downgrade(cache),
+        pool: Arc::clone(&pool),
+        waker: None,
+    });
     pool
 }
 
@@ -3755,7 +3824,7 @@ fn render_text_field_node(
         let ext = ext_id.to_owned();
 
         field = field.cursor(Cursor::Text).on_key(
-            move |_host: &mut SurfaceHost, ev: &KeyEvent, _tx: &mut Tx| -> bool {
+            move |_host: &mut SurfaceHost, ev: &KeyEvent, tx: &mut Tx| -> bool {
                 let mut handled = match &ev.key {
                     Key::Enter => {
                         if let Some(act) = &submit_act {
@@ -3796,7 +3865,10 @@ fn render_text_field_node(
                     _ => false,
                 };
                 if let Some(act) = &key_act {
-                    let merged = merge_event_payload(act.payload.as_ref(), key_event_to_json(ev));
+                    let merged = merge_event_payload(
+                        act.payload.as_ref(),
+                        key_event_to_json_with_repeat(ev, tx.key_repeat()),
+                    );
                     sink.dispatch_action(&ext, &act.handler, merged);
                     handled = true;
                 }
@@ -5175,8 +5247,11 @@ fn apply_action_binding(
         let handler = act.handler.clone();
         let base_payload = act.payload.clone();
         element = element.on_key(
-            move |_host: &mut SurfaceHost, ev: &KeyEvent, _tx: &mut Tx| -> bool {
-                let merged = merge_event_payload(base_payload.as_ref(), key_event_to_json(ev));
+            move |_host: &mut SurfaceHost, ev: &KeyEvent, tx: &mut Tx| -> bool {
+                let merged = merge_event_payload(
+                    base_payload.as_ref(),
+                    key_event_to_json_with_repeat(ev, tx.key_repeat()),
+                );
                 sink.dispatch_action(&ext, &handler, merged);
                 true
             },
@@ -5257,9 +5332,18 @@ const fn drag_phase_str(phase: Phase) -> &'static str {
     }
 }
 
-/// Converts a Rune [`KeyEvent`] into a structured JSON payload forwarded to Luau extensions.
+/// Converts a Rune [`KeyEvent`] into a structured JSON payload forwarded to Luau extensions
+/// (`repeat` defaults to `false`; prefer [`key_event_to_json_with_repeat`] when a Rune [`Tx`] is
+/// available).
 #[must_use]
 pub fn key_event_to_json(ev: &KeyEvent) -> serde_json::Value {
+    key_event_to_json_with_repeat(ev, false)
+}
+
+/// Converts a Rune [`KeyEvent`] and key-repeat flag (`tx.key_repeat()`) into a structured JSON
+/// payload forwarded to Luau extensions.
+#[must_use]
+pub fn key_event_to_json_with_repeat(ev: &KeyEvent, repeat: bool) -> serde_json::Value {
     let (key_name, nav_hint, text_val) = describe_key(&ev.key);
     json!({
         "key": key_name,
@@ -5270,7 +5354,7 @@ pub fn key_event_to_json(ev: &KeyEvent) -> serde_json::Value {
         "alt": ev.mods.alt,
         "meta": ev.mods.logo,
         "super": ev.mods.logo,
-        "repeat": false,
+        "repeat": repeat,
     })
 }
 

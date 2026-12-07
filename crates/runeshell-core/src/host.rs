@@ -1108,6 +1108,22 @@ impl ShellController {
                         let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
                     }
                 }
+                let modal_on_removed_output = self.active_modal().is_some_and(|m| {
+                    m.monitor_global_id == Some(global_name)
+                        || m.monitor_name.as_deref() == Some(connector_name.as_str())
+                });
+                if let Some(modal) = self.component_surface(LUAU_MODAL_SURFACE_ID) {
+                    let mut gid_guard = modal
+                        .monitor_global_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gid_guard == Some(global_name) {
+                        *gid_guard = None;
+                    }
+                }
+                if modal_on_removed_output {
+                    self.close_active_modal(None, "replaced");
+                }
                 let bar_id = format!("bar:{global_name}");
                 let _ = self.unmount_surface(&bar_id);
                 let snap = self.hub.snapshot();
@@ -1635,9 +1651,10 @@ impl ShellController {
             args: args.clone(),
         };
 
-        // Strict mutual exclusion before invoking `on_open`: dismiss Start Menu, bar popouts,
-        // QuickPanel, tooltips, and any previously open modal (`"replaced"`).
+        // Strict mutual exclusion before invoking `on_open`: dismiss Start Menu, Unified Settings,
+        // bar popouts, QuickPanel, tooltips, and any previously open modal (`"replaced"`).
         self.hide_embedded_launcher_only();
+        self.close_settings_window_if_open();
         self.dismiss_non_modal_popouts_and_panels();
         self.close_active_modal(None, "replaced");
 
@@ -1648,12 +1665,14 @@ impl ShellController {
             mgr.on_modal_open(&ext_id, args.clone(), &modal_ctx)
         };
         let Some(outcome) = outcome else {
+            self.sync_all_surfaces(&snap);
             return Err(format!("modal `{ext_id}` failed to open"));
         };
         if outcome.cancel {
             if let Some(msg) = outcome.notify {
                 tracing::info!(modal = %ext_id, notify = %msg, "modal open cancelled by extension");
             }
+            self.sync_all_surfaces(&snap);
             return Ok(false);
         }
 
@@ -1728,21 +1747,31 @@ impl ShellController {
         }
     }
 
+    fn close_settings_window_if_open(&self) {
+        let handle = self
+            .settings_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(win) = handle
+            && win.is_ready()
+        {
+            win.close();
+        }
+    }
+
     /// Closes the currently active standalone modal (optionally filtered to `expected_modal_id` or
     /// its command alias), invoking `on_close(state, reason)` once and hiding `"luau-modal"`.
     pub fn close_active_modal(&self, expected_modal_id: Option<&str>, reason: &str) -> bool {
-        let resolved_expected = expected_modal_id.and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
+        let trimmed_expected = expected_modal_id.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_expected = trimmed_expected.and_then(|trimmed| {
             self.extensions
                 .as_ref()
                 .and_then(|ext_mgr| {
                     ext_mgr
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .resolve_modal_id(trimmed)
+                        .try_lock()
+                        .ok()
+                        .and_then(|m| m.resolve_modal_id(trimmed))
                 })
                 .or_else(|| Some(trimmed.to_owned()))
         });
@@ -1753,7 +1782,12 @@ impl ShellController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match (&*guard, resolved_expected.as_deref()) {
-                (Some(active), Some(expected)) if active.ext_id != expected => return false,
+                (Some(active), Some(expected))
+                    if active.ext_id != expected
+                        && !active.spec.commands.iter().any(|cmd| cmd == expected) =>
+                {
+                    return false;
+                }
                 (Some(_), _) => guard.take(),
                 (None, _) => None,
             }
@@ -1763,10 +1797,19 @@ impl ShellController {
         if let Some(active) = taken
             && let Some(ext_mgr) = &self.extensions
         {
-            let mut mgr = ext_mgr
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.on_modal_close(&active.ext_id, reason);
+            if let Ok(mut mgr) = ext_mgr.try_lock() {
+                mgr.on_modal_close(&active.ext_id, reason);
+            } else {
+                let ext_mgr_owned = Arc::clone(ext_mgr);
+                let ext_id_owned = active.ext_id;
+                let reason_owned = reason.to_owned();
+                self.hub.spawn_blocking(move || {
+                    let mut mgr = ext_mgr_owned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.on_modal_close(&ext_id_owned, &reason_owned);
+                });
+            }
         }
 
         let snap = self.hub.snapshot();
@@ -2092,12 +2135,14 @@ impl ShellController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let requested_name =
-                if pinned_gid.is_some() || (surface.id == LUAU_PANEL_SURFACE_ID && is_visible) {
-                    stored_name.as_deref()
-                } else {
-                    None
-                };
+            let requested_name = if pinned_gid.is_some()
+                || ((surface.id == LUAU_PANEL_SURFACE_ID || surface.id == LUAU_MODAL_SURFACE_ID)
+                    && is_visible)
+            {
+                stored_name.as_deref()
+            } else {
+                None
+            };
             let resolved = self.resolve_target_monitor(snapshot, requested_name, pinned_gid, None);
             let monitor_name = resolved.name.or(stored_name);
             let monitor_size = resolved.size;

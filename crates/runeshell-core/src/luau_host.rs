@@ -450,8 +450,40 @@ impl RealHostBridge {
         }
     }
 
+    fn is_extensions_locked(&self) -> bool {
+        self.extensions().is_some_and(|ext| ext.try_lock().is_err())
+    }
+
     fn dispatch_launcher_service(&self, method: &str, params: &Value) -> HostResult<Value> {
         if let Some(ctrl) = self.controller() {
+            // Mutual-exclusion launcher/settings transitions call `close_active_modal`, which
+            // acquires `ExtensionManager`'s mutex. Offload when already inside a Luau turn.
+            if matches!(method, "toggle" | "summon" | "show" | "settings")
+                && self.is_extensions_locked()
+            {
+                let method_owned = method.to_owned();
+                let params_owned = params.clone();
+                self.hub
+                    .spawn_blocking(move || match method_owned.as_str() {
+                        "toggle" => {
+                            let route = param_str(&params_owned, 0, "route")
+                                .unwrap_or_else(|| "root".to_owned());
+                            let _ = ctrl.toggle_launcher_route(&route);
+                        }
+                        "summon" | "show" => {
+                            let route = param_str(&params_owned, 0, "route")
+                                .unwrap_or_else(|| "root".to_owned());
+                            let _ = ctrl.show_launcher_route(&route);
+                        }
+                        "settings" => {
+                            let page = param_str(&params_owned, 0, "page");
+                            ctrl.open_unified_settings(page.as_deref());
+                        }
+                        _ => {}
+                    });
+                return Ok(json!({ "queued": true }));
+            }
+
             return match method {
                 "is_visible" => Ok(Value::Bool(ctrl.is_launcher_visible())),
                 "toggle" => {
@@ -542,8 +574,7 @@ impl RealHostBridge {
         // Avoid re-entrant deadlock when a Luau modal invokes `shell.ui.{open,toggle,close}_modal`
         // from inside `on_key` / `on_action` / `on_open` while `ExtensionManager`'s mutex is held
         // on the current thread.
-        let extensions_locked = self.extensions().is_some_and(|ext| ext.try_lock().is_err());
-        if extensions_locked {
+        if self.is_extensions_locked() {
             self.hub.spawn_blocking(move || {
                 ctrl.dispatch_shell_action(action);
             });
@@ -638,6 +669,18 @@ impl HostBridge for RealHostBridge {
                 let Some(ctrl) = self.controller() else {
                     return Ok(json!({ "open": false, "attached": false }));
                 };
+                if self.is_extensions_locked() {
+                    let ext = ext_id.to_owned();
+                    self.hub.spawn_blocking(move || {
+                        let _ = ctrl.toggle_luau_popout(
+                            &ext,
+                            panel_id.as_deref(),
+                            false,
+                            monitor.as_deref(),
+                        );
+                    });
+                    return Ok(json!({ "queued": true }));
+                }
                 let open =
                     ctrl.toggle_luau_popout(ext_id, panel_id.as_deref(), false, monitor.as_deref());
                 Ok(json!({ "open": open }))
@@ -646,6 +689,13 @@ impl HostBridge for RealHostBridge {
                 let Some(ctrl) = self.controller() else {
                     return Ok(json!({ "open": false, "attached": false }));
                 };
+                if self.is_extensions_locked() {
+                    let ext = ext_id.to_owned();
+                    self.hub.spawn_blocking(move || {
+                        ctrl.open_luau_popout(&ext, panel_id.as_deref(), false, monitor.as_deref());
+                    });
+                    return Ok(json!({ "queued": true }));
+                }
                 ctrl.open_luau_popout(ext_id, panel_id.as_deref(), false, monitor.as_deref());
                 Ok(json!({ "open": true }))
             }
@@ -659,6 +709,18 @@ impl HostBridge for RealHostBridge {
                 let Some(ctrl) = self.controller() else {
                     return Ok(json!({ "open": false, "attached": false }));
                 };
+                if self.is_extensions_locked() {
+                    let ext = ext_id.to_owned();
+                    self.hub.spawn_blocking(move || {
+                        let _ = ctrl.toggle_luau_popout(
+                            &ext,
+                            popup_id.as_deref(),
+                            true,
+                            monitor.as_deref(),
+                        );
+                    });
+                    return Ok(json!({ "queued": true }));
+                }
                 let open =
                     ctrl.toggle_luau_popout(ext_id, popup_id.as_deref(), true, monitor.as_deref());
                 Ok(json!({ "open": open }))
@@ -667,6 +729,13 @@ impl HostBridge for RealHostBridge {
                 let Some(ctrl) = self.controller() else {
                     return Ok(json!({ "open": false, "attached": false }));
                 };
+                if self.is_extensions_locked() {
+                    let ext = ext_id.to_owned();
+                    self.hub.spawn_blocking(move || {
+                        ctrl.open_luau_popout(&ext, popup_id.as_deref(), true, monitor.as_deref());
+                    });
+                    return Ok(json!({ "queued": true }));
+                }
                 ctrl.open_luau_popout(ext_id, popup_id.as_deref(), true, monitor.as_deref());
                 Ok(json!({ "open": true }))
             }
@@ -790,9 +859,27 @@ impl HostBridge for RealHostBridge {
             .collect();
 
         if let Some(ctrl) = self.controller() {
-            // Core Rust targets never lock `ExtensionManager` and never wait on the Rune UI
-            // event loop, so synchronous dispatch is deadlock-free.
+            // Core Rust targets can invoke modal/launcher mutual exclusion (which acquires
+            // `ExtensionManager`'s mutex). Offload when already inside a Luau turn to avoid
+            // same-thread re-entrant deadlocks; otherwise dispatch synchronously.
             if matches!(target, "shell" | "launcher" | "omarchy.bar" | "settings") {
+                if self.is_extensions_locked() {
+                    let target_owned = target.to_owned();
+                    let action_owned = action.to_owned();
+                    self.hub.spawn_blocking(move || {
+                        if let Response::Err { message } =
+                            ctrl.dispatch_target(&target_owned, &action_owned, &str_args)
+                        {
+                            tracing::debug!(
+                                target = %target_owned,
+                                action = %action_owned,
+                                error = %message,
+                                "queued core IPC call failed"
+                            );
+                        }
+                    });
+                    return Ok(json!({ "queued": true }));
+                }
                 return match ctrl.dispatch_target(target, action, &str_args) {
                     Response::Ok { message, data } => {
                         Ok(data.unwrap_or_else(|| json!({ "ok": true, "message": message })))

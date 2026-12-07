@@ -15,13 +15,13 @@ use runeshell_core::{
     ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
 };
 use runeshell_luau::{ExtensionManager, ModalChrome, ModalCtx, ModalPlacement, ViewNode};
-use runeshell_services::hyprland_border_overlay;
+use runeshell_services::{HyprlandBorder, hyprland_border_overlay};
 
 use crate::bar_chrome::BarMetrics;
 use crate::luau_bar::{TooltipSyncCallback, bar_position_to_edge, collect_view_node_tooltips};
 use crate::luau_renderer::{
     LuauActionSink, RenderViewCtx, ScaledImagePool, WheelAccumulator, alloc_scrollbar_pool_id,
-    default_image_cache, drop_scrollbar_pool, key_event_to_json, render_view_node,
+    default_image_cache, drop_scrollbar_pool, key_event_to_json_with_repeat, render_view_node,
     scaled_image_pool_for_cache, sync_scrollbar_pool_owner,
 };
 use crate::panel_ui::panel_card_frame_with_effects;
@@ -259,36 +259,49 @@ impl LuauModalSurface {
 
         let content = match active.spec.chrome {
             ModalChrome::Card => {
-                let card_w = match active.spec.placement {
-                    ModalPlacement::Fullscreen => mon_w,
-                    _ => target_w.unwrap_or_else(|| (mon_w * 0.6).min(max_w)),
+                let is_fullscreen = active.spec.placement == ModalPlacement::Fullscreen;
+                let card_w = if is_fullscreen {
+                    mon_w
+                } else {
+                    target_w.unwrap_or_else(|| (mon_w * 0.6).min(max_w))
                 };
+                let card_h_opt = if is_fullscreen { Some(mon_h) } else { target_h };
+                let use_gradient_overlay = ctx.snapshot.theme.effects.panel_border
+                    && card_h_opt.is_some()
+                    && ctx
+                        .snapshot
+                        .theme
+                        .hyprland_border
+                        .as_ref()
+                        .is_some_and(HyprlandBorder::is_gradient);
+                let mut card_effects = ctx.snapshot.theme.effects;
+                if use_gradient_overlay {
+                    // Avoid double-drawing a solid border beneath the gradient overlay while
+                    // preserving `glow` and `shadow` effects identically to `luau_renderer.rs`.
+                    card_effects.panel_border = false;
+                }
                 let mut card = panel_card_frame_with_effects(
                     &format!("luau-modal-card-{}", active.ext_id),
                     &active.ext_id,
                     card_w,
                     corner_radius,
-                    1.0,
+                    if use_gradient_overlay { 0.0 } else { 1.0 },
                     look,
-                    Some(&ctx.snapshot.theme.effects),
+                    Some(&card_effects),
                     [body_el],
                 )
-                .max_w(max_w)
-                .max_h(max_h);
-                if active.spec.placement == ModalPlacement::Fullscreen {
+                .on_background_press(|_: &mut SurfaceHost| {});
+                if is_fullscreen {
                     card = card.size(mon_w, mon_h);
-                } else if let Some(h) = target_h {
-                    card = card.h(h);
-                }
-                let card_h_opt = if active.spec.placement == ModalPlacement::Fullscreen {
-                    Some(mon_h)
                 } else {
-                    target_h
-                };
-                if ctx.snapshot.theme.effects.panel_border
+                    card = card.max_w(max_w).max_h(max_h);
+                    if let Some(h) = target_h {
+                        card = card.h(h);
+                    }
+                }
+                if use_gradient_overlay
                     && let (Some(hb), Some(ch)) =
                         (ctx.snapshot.theme.hyprland_border.as_ref(), card_h_opt)
-                    && hb.is_gradient()
                 {
                     card = card.child(hyprland_border_overlay(
                         &format!("luau-modal-card-{}-hypr-border", active.ext_id),
@@ -373,8 +386,21 @@ impl LuauModalSurface {
         scrim.child(content)
     }
 
-    /// Processes a keyboard event for the currently active modal without requiring a Rune `Tx`.
+    /// Processes a keyboard event for the currently active modal without requiring a Rune `Tx`
+    /// (`repeat` defaults to `false`; prefer [`Self::handle_key_event_with_repeat`] when a Rune
+    /// [`Tx`] is available).
     pub fn handle_key_event(&mut self, key: &KeyEvent, dispatcher: &ShellDispatcher) -> bool {
+        self.handle_key_event_with_repeat(key, false, dispatcher)
+    }
+
+    /// Processes a keyboard event and `repeat` flag (`tx.key_repeat()`) for the currently active
+    /// modal.
+    pub fn handle_key_event_with_repeat(
+        &mut self,
+        key: &KeyEvent,
+        repeat: bool,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
         let Some(active) = self
             .active_modal
             .lock()
@@ -384,7 +410,7 @@ impl LuauModalSurface {
             return false;
         };
 
-        let event_json = key_event_to_json(key);
+        let event_json = key_event_to_json_with_repeat(key, repeat);
         let consumed = {
             let mut mgr = self
                 .extensions
@@ -450,9 +476,9 @@ impl ShellComponent for LuauModalSurface {
         &mut self,
         _ctx: &SurfaceContext,
         key: &KeyEvent,
-        _tx: &mut Tx,
+        tx: &mut Tx,
         dispatcher: &ShellDispatcher,
     ) -> bool {
-        self.handle_key_event(key, dispatcher)
+        self.handle_key_event_with_repeat(key, tx.key_repeat(), dispatcher)
     }
 }
