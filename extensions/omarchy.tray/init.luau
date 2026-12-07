@@ -116,13 +116,13 @@ local function item_target_id(item: TrayItem): string
 end
 
 local function item_tooltip(item: TrayItem): string
-	if type(item.tooltip_title) == "string" and item.tooltip_title ~= "" then
-		return item.tooltip_title
+	if type(item.tooltip_title) == "string" then
+		local trimmed = (string.gsub(item.tooltip_title, "^%s*(.-)%s*$", "%1"))
+		if trimmed ~= "" and not Menu.is_raw_status_icon_id(trimmed) then
+			return trimmed
+		end
 	end
-	if type(item.title) == "string" and item.title ~= "" then
-		return item.title
-	end
-	return item.id
+	return Menu.display_name(item)
 end
 
 local function item_has_menu(item: TrayItem): boolean
@@ -204,7 +204,7 @@ local function render_tray_item_slot(item: TrayItem, bar_thickness: number, is_v
 	local target_id = item_target_id(item)
 	local has_menu = item_has_menu(item)
 	local only_menu = item_only_menu(item)
-	local display_title = if type(item.title) == "string" and item.title ~= "" then item.title else item.id
+	local display_title = Menu.display_name(item)
 	local icon_size = tray_icon_size(bar_thickness)
 	local slot_extent = math.max(27, icon_size + 8)
 	local slot_w = if is_vertical then bar_thickness else slot_extent
@@ -426,11 +426,11 @@ function M.render_panel(state: TrayState, panel_ctx: PanelCtx): ViewNode?
 
 	if mode == "manage" then
 		local managed = filter_managed_items(state.items, state.hide_omarchy_owned)
-		return Menu.render_manage(managed, state.pinned, state.hidden)
+		return Menu.render_manage(managed, state.pinned, state.hidden, panel_ctx)
 	end
 
 	if mode == "dbusmenu" and state.menu_root ~= nil then
-		return Menu.render_dbusmenu(state.menu_item_title, state.menu_root, state.menu_stack)
+		return Menu.render_dbusmenu(state.menu_item_title, state.menu_root, state.menu_stack, panel_ctx)
 	end
 
 	return nil
