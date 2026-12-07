@@ -188,7 +188,9 @@ function Menu.render_dbusmenu(
 	item_title: string?,
 	root: any,
 	stack: { MenuStackFrame },
-	panel_ctx: PanelCtx?
+	panel_ctx: PanelCtx?,
+	item_config_id: string?,
+	is_pinned: boolean?
 ): ViewNode
 	local inner_width = resolve_panel_width(panel_ctx, DEFAULT_DBUSMENU_INNER_WIDTH)
 	local inner_max_height = resolve_panel_max_height(panel_ctx, DEFAULT_PANEL_MAX_HEIGHT)
@@ -294,6 +296,19 @@ function Menu.render_dbusmenu(
 		for _, r in ipairs(item_rows) do
 			table.insert(rows, r)
 		end
+	end
+
+	if #stack == 0 and type(item_config_id) == "string" and item_config_id ~= "" then
+		table.insert(rows, ui.separator({ key = "tray-menu-pin-sep" }))
+		table.insert(
+			rows,
+			ui.menu_row({
+				key = "tray-menu-toggle-pin",
+				label = if is_pinned == true then "Unpin from bar" else "Pin to bar",
+				icon = "󰐃",
+				on_press = ui.action("menu_toggle_pin", { id = item_config_id }),
+			})
+		)
 	end
 
 	return ui.col({

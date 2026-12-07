@@ -15,6 +15,7 @@ type TrayState = {
 	popup_mode: ("manage" | "dbusmenu")?,
 	saw_host_panel_open: boolean,
 	menu_item_id: string?,
+	menu_config_id: string?,
 	menu_item_title: string?,
 	menu_root: any,
 	menu_stack: { MenuStackFrame },
@@ -249,11 +250,30 @@ local function render_tray_item_slot(item: TrayItem, bar_thickness: number, is_v
 	})
 end
 
-local function open_item_menu(state: TrayState, target_id: string, title: string?, has_menu: boolean)
+local function resolve_config_id(state: TrayState, target_id: string, explicit_item_id: any): string?
+	if type(explicit_item_id) == "string" and explicit_item_id ~= "" then
+		return explicit_item_id
+	end
+	for _, item in ipairs(state.items) do
+		if item_target_id(item) == target_id or item.id == target_id then
+			return item.id
+		end
+	end
+	return nil
+end
+
+local function open_item_menu(
+	state: TrayState,
+	target_id: string,
+	item_config_id: string?,
+	title: string?,
+	has_menu: boolean
+)
 	if not has_menu then
 		state.popup_mode = nil
 		state.saw_host_panel_open = false
 		state.menu_item_id = nil
+		state.menu_config_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
 		pcall(shell.tray.context_menu_fallback, target_id, 0, 0)
@@ -264,6 +284,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 		state.popup_mode = nil
 		state.saw_host_panel_open = false
 		state.menu_item_id = nil
+		state.menu_config_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
 		pcall(shell.ui.close_popup, "dbusmenu")
@@ -275,6 +296,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 		state.popup_mode = "dbusmenu"
 		state.saw_host_panel_open = false
 		state.menu_item_id = target_id
+		state.menu_config_id = item_config_id
 		state.menu_item_title = title
 		state.menu_root = tree
 		state.menu_stack = {}
@@ -283,6 +305,7 @@ local function open_item_menu(state: TrayState, target_id: string, title: string
 		state.popup_mode = nil
 		state.saw_host_panel_open = false
 		state.menu_item_id = nil
+		state.menu_config_id = nil
 		state.menu_root = nil
 		state.menu_stack = {}
 		pcall(shell.tray.context_menu_fallback, target_id, 0, 0)
@@ -303,6 +326,7 @@ function M.init(ctx: InitCtx): TrayState
 		popup_mode = nil,
 		saw_host_panel_open = false,
 		menu_item_id = nil,
+		menu_config_id = nil,
 		menu_item_title = nil,
 		menu_root = nil,
 		menu_stack = {},
@@ -333,6 +357,7 @@ function M.on_event(state: TrayState, topic: string, payload: JsonValue)
 				state.popup_mode = nil
 				state.saw_host_panel_open = false
 				state.menu_item_id = nil
+				state.menu_config_id = nil
 				state.menu_item_title = nil
 				state.menu_root = nil
 				state.menu_stack = {}
@@ -353,6 +378,7 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode?
 		state.saw_host_panel_open = false
 		state.popup_mode = nil
 		state.menu_item_id = nil
+		state.menu_config_id = nil
 		state.menu_item_title = nil
 		state.menu_root = nil
 		state.menu_stack = {}
@@ -438,7 +464,17 @@ function M.render_panel(state: TrayState, panel_ctx: PanelCtx): ViewNode?
 	end
 
 	if mode == "dbusmenu" and state.menu_root ~= nil then
-		return Menu.render_dbusmenu(state.menu_item_title, state.menu_root, state.menu_stack, panel_ctx)
+		local is_pinned = type(state.menu_config_id) == "string"
+			and state.menu_config_id ~= ""
+			and list_contains(state.pinned, state.menu_config_id)
+		return Menu.render_dbusmenu(
+			state.menu_item_title,
+			state.menu_root,
+			state.menu_stack,
+			panel_ctx,
+			state.menu_config_id,
+			is_pinned
+		)
 	end
 
 	return nil
@@ -458,6 +494,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 			state.popup_mode = "manage"
 			state.saw_host_panel_open = false
 			state.menu_item_id = nil
+			state.menu_config_id = nil
 			state.menu_root = nil
 			state.menu_stack = {}
 			pcall(shell.ui.open_popup, "manage")
@@ -468,7 +505,13 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 			return
 		end
 		if p.only_menu == true then
-			open_item_menu(state, target_id, p.title, p.has_menu == true)
+			open_item_menu(
+				state,
+				target_id,
+				resolve_config_id(state, target_id, p.item_id),
+				p.title,
+				p.has_menu == true
+			)
 		else
 			pcall(shell.tray.activate, target_id, 0, 0)
 		end
@@ -482,7 +525,13 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		if target_id == "" then
 			return
 		end
-		open_item_menu(state, target_id, p.title, p.has_menu == true)
+		open_item_menu(
+			state,
+			target_id,
+			resolve_config_id(state, target_id, p.item_id),
+			p.title,
+			p.has_menu == true
+		)
 	elseif action_id == "item_secondary_activate" then
 		local target_id = tostring(p.id or "")
 		if target_id ~= "" then
@@ -542,6 +591,28 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 			state.popup_mode = nil
 			state.saw_host_panel_open = false
 			state.menu_item_id = nil
+			state.menu_config_id = nil
+			state.menu_root = nil
+			state.menu_stack = {}
+			pcall(shell.ui.close_popup, "dbusmenu")
+		end
+	elseif action_id == "menu_toggle_pin" then
+		local item_id = p.id
+		if type(item_id) == "string" and item_id ~= "" then
+			if list_contains(state.pinned, item_id) then
+				state.pinned = list_remove(state.pinned, item_id)
+			else
+				state.pinned = list_add_unique(state.pinned, item_id)
+				state.hidden = list_remove(state.hidden, item_id)
+			end
+			pcall(shell.config.update_self, {
+				pinned = state.pinned,
+				hidden = state.hidden,
+			})
+			state.popup_mode = nil
+			state.saw_host_panel_open = false
+			state.menu_item_id = nil
+			state.menu_config_id = nil
 			state.menu_root = nil
 			state.menu_stack = {}
 			pcall(shell.ui.close_popup, "dbusmenu")
