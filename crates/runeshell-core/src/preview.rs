@@ -33,9 +33,10 @@ pub fn run_preview(
 ) -> Result<()> {
     rune::set_app_id(APP_ID);
 
+    let shell_fonts = crate::fonts::shell_fonts();
     let app = App::new(AppSpec {
         fonts: strata_kit::fonts::FONTS,
-        families: strata_kit::fonts::FAMILIES,
+        families: shell_fonts.app_families(),
         on_key: Some(on_preview_key),
         ..AppSpec::new(
             "RuneShell (Component Preview)",
@@ -115,12 +116,26 @@ pub fn run_preview(
                 }
                 sync_preview(&app_h, &hub_c, &prefs_c, &vis_c);
             }
+            ShellAction::ToggleBarHidden
+            | ShellAction::SetBarHidden(_)
+            | ShellAction::SyncBarHidden
+            | ShellAction::RequestPopout { .. }
+            | ShellAction::DismissPopout
+            | ShellAction::ShowTooltip { .. }
+            | ShellAction::ShowPanelTooltip { .. }
+            | ShellAction::HideTooltip { .. } => {}
             ShellAction::ToggleLauncher { route } => {
                 let _ = hub_c.toggle_launcher(&route);
             }
             ShellAction::OpenLauncherSettings => {
                 let _ = hub_c.open_launcher_settings();
             }
+            ShellAction::OpenSettings { .. } => {
+                let _ = hub_c.open_launcher_settings();
+            }
+            ShellAction::OpenModal { .. }
+            | ShellAction::ToggleModal { .. }
+            | ShellAction::CloseModal { .. } => {}
             ShellAction::ToggleDnd => {
                 let _ = hub_c.toggle_dnd();
             }

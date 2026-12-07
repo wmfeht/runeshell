@@ -1,0 +1,143 @@
+id = "omarchy.elsewhen"
+name = "Elsewhen"
+version = "1.1.0"
+description = "World clock for tracked cities with astronomical daylight strips, GitHub people avatars, localized greetings, and interactive 3D orthographic globe"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["tz", "http", "fs", "process", "timer", "ipc", "ui"]
+
+[defaults]
+hour24 = true
+offsetMode = "home"
+units = "C"
+globeEnabled = true
+smoothMotion = true
+
+[[defaults.cities]]
+name = "Chicago"
+zone = "America/Chicago"
+lat = 41.85
+lon = -87.65
+region = "Illinois, United States"
+people = []
+
+[[defaults.cities]]
+name = "Sao Paulo"
+zone = "America/Sao_Paulo"
+lat = -23.55
+lon = -46.64
+region = "Sao Paulo, Brazil"
+people = []
+
+[[defaults.cities]]
+name = "London"
+zone = "Europe/London"
+lat = 51.51
+lon = -0.13
+region = "England, United Kingdom"
+people = []
+
+[[defaults.cities]]
+name = "Dubai"
+zone = "Asia/Dubai"
+lat = 25.08
+lon = 55.31
+region = "Dubai, United Arab Emirates"
+people = []
+
+[[defaults.cities]]
+name = "Tokyo"
+zone = "Asia/Tokyo"
+lat = 35.69
+lon = 139.69
+region = "Tokyo, Japan"
+people = []
+
+[[settings_schema]]
+key = "cities"
+label = "Tracked Cities"
+description = "World clock cities, coordinates, and associated people (@github handles or names)"
+section = "Cities"
+type = "object_list"
+
+[[settings_schema.item_fields]]
+key = "name"
+label = "City Name"
+type = "string"
+placeholder = "Tokyo"
+
+[[settings_schema.item_fields]]
+key = "zone"
+label = "IANA Timezone"
+type = "string"
+placeholder = "Asia/Tokyo"
+
+[[settings_schema.item_fields]]
+key = "lat"
+label = "Latitude"
+type = "float"
+min = -90.0
+max = 90.0
+step = 0.01
+
+[[settings_schema.item_fields]]
+key = "lon"
+label = "Longitude"
+type = "float"
+min = -180.0
+max = 180.0
+step = 0.01
+
+[[settings_schema.item_fields]]
+key = "region"
+label = "Region"
+type = "string"
+placeholder = "Tokyo, Japan"
+
+[[settings_schema.item_fields]]
+key = "people"
+label = "People"
+type = "string_list"
+
+[[settings_schema]]
+key = "hour24"
+label = "24-Hour Time"
+description = "Display times in 24-hour clock format"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "offsetMode"
+label = "Offset Reference"
+description = "Show offsets relative to your local timezone or UTC"
+section = "Display"
+type = "enum"
+options = [
+  { value = "home", label = "Relative to Home" },
+  { value = "utc", label = "UTC Offset" },
+]
+
+[[settings_schema]]
+key = "units"
+label = "Temperature Units"
+description = "Unit used for city weather badges"
+section = "Display"
+type = "enum"
+options = [
+  { value = "C", label = "Celsius (°C)" },
+  { value = "F", label = "Fahrenheit (°F)" },
+]
+
+[[settings_schema]]
+key = "globeEnabled"
+label = "3D Globe Mode"
+description = "Enable interactive 3D orthographic globe view from the header mini-globe"
+section = "Globe"
+type = "bool"
+
+[[settings_schema]]
+key = "smoothMotion"
+label = "Smooth Globe Motion"
+description = "Decimate coastlines and simplify labels while actively spinning the globe"
+section = "Globe"
+type = "bool"

@@ -1,0 +1,104 @@
+id = "felixzsh.key-visualizer"
+name = "Key Visualizer"
+version = "1.0.0"
+description = "Fullscreen on-screen keystroke HUD with arcade Combo mode and bar settings panel"
+entry = "init.luau"
+kinds = ["bar-widget", "panel", "overlay"]
+capabilities = ["fs", "ui", "hyprland", "ipc", "timer"]
+
+[defaults]
+comboMode = false
+mode = "all"
+position = "bottom-center"
+margin = 67
+lingerMs = 1000
+historyCount = 1
+offsetX = 0
+offsetY = 0
+
+[[settings_schema]]
+key = "comboMode"
+label = "Combo mode"
+description = "Enable arcade combo counter, multiplier, score banner, and escalation effects"
+section = "Display"
+type = "bool"
+
+[[settings_schema]]
+key = "mode"
+label = "Filter"
+description = "Show all pressed keys or only modifier keybindings"
+section = "Display"
+type = "enum"
+options = [
+    { value = "all", label = "All keys" },
+    { value = "bindings", label = "Bindings" },
+]
+
+[[settings_schema]]
+key = "position"
+label = "Position"
+description = "Screen anchor preset for the floating keycap stack"
+section = "Placement"
+type = "enum"
+options = [
+    { value = "top-left", label = "Top left" },
+    { value = "top-center", label = "Top center" },
+    { value = "top-right", label = "Top right" },
+    { value = "bottom-left", label = "Bottom left" },
+    { value = "bottom-center", label = "Bottom center" },
+    { value = "bottom-right", label = "Bottom right" },
+]
+
+[[settings_schema]]
+key = "margin"
+label = "Margin"
+description = "Distance from the screen edge"
+section = "Placement"
+type = "int"
+min = 0
+max = 300
+step = 1
+unit = "px"
+
+[[settings_schema]]
+key = "lingerMs"
+label = "Linger"
+description = "Duration released key chords remain visible (0 = never hide)"
+section = "Behavior"
+type = "int"
+min = 0
+max = 10000
+step = 1000
+unit = "ms"
+
+[[settings_schema]]
+key = "historyCount"
+label = "History"
+description = "Maximum number of key chords stacked on screen"
+section = "Behavior"
+type = "int"
+min = 1
+max = 5
+step = 1
+
+[[settings_schema]]
+key = "offsetX"
+label = "Horizontal offset"
+description = "Fine-tune X offset from the selected anchor"
+section = "Placement"
+type = "int"
+min = -2000
+max = 2000
+step = 4
+unit = "px"
+
+[[settings_schema]]
+key = "offsetY"
+label = "Vertical offset"
+description = "Fine-tune Y offset from the selected anchor"
+section = "Placement"
+type = "int"
+min = -2000
+max = 2000
+step = 4
+unit = "px"

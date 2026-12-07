@@ -1,0 +1,34 @@
+id = "omarchy.weather"
+name = "Weather"
+version = "1.0.0"
+description = "Weather status glyph with current conditions, location search, and 3-day forecast panel"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["http", "fs", "network", "timer", "process", "ipc", "ui"]
+
+[defaults]
+unit = "auto"
+refreshMinutes = 15
+
+[[settings_schema]]
+key = "unit"
+label = "Temperature Units"
+description = "Auto follows location country and system locale; metric uses °C and km/h; imperial uses °F and mph"
+section = "Display"
+type = "enum"
+options = [
+  { value = "auto", label = "Auto", description = "Follow location country and locale" },
+  { value = "metric", label = "Metric (°C, km/h)" },
+  { value = "imperial", label = "Imperial (°F, mph)" },
+]
+
+[[settings_schema]]
+key = "refreshMinutes"
+label = "Refresh Interval"
+description = "How often to poll weather conditions in the background"
+section = "Sync"
+type = "int"
+min = 5
+max = 180
+step = 5
+unit = "min"

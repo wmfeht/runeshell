@@ -9,8 +9,7 @@ do_build=1
 floating=0
 theme_arg=""
 resolution="${RUNESHELL_DEV_RES:-1440x900@60}"
-launcher_bin="${RUNESHELL_LAUNCHER_BIN:-}"
-disable_launcher=0
+extensions_dir="${RUNESHELL_EXTENSIONS_DIR:-$repo_root/extensions}"
 hokum_bin="${RUNESHELL_HOKUM_BIN:-}"
 disable_hokum=0
 
@@ -18,21 +17,21 @@ usage() {
   cat <<'EOF'
 Usage: scripts/hyprland-dev.sh [options]
 
-Launches an isolated, windowed development instance of Hyprland (Aquamarine WL-1)
-with its own private D-Bus session hosting runeshell, ../startmenu-concept
-(omarchy-startmenu), and Anomalyco's Hokum (notifications, sound, Bluetooth).
+Launches an isolated, windowed development instance of Hyprland (Aquamarine WAYLAND-1)
+with its own private D-Bus session hosting the single unified `runeshell daemon`
+(Luau bar, panels, HUD, in-process Start Menu, Unified Settings) and Anomalyco's
+Hokum (notifications, sound, Bluetooth).
 
 Options:
-  --release              Build and run the release binary instead of debug
-  --no-build             Skip `cargo build` and use the existing binary
-  --floating             Start the status bar in floating island mode
-  --theme <id|omarchy>   Override the initial theme source
-  --res <WxH@Hz>         Nested Hyprland window mode (default: 1440x900@60)
-  --launcher-bin <path>  Explicit path to the omarchy-startmenu binary
-  --no-launcher          Do not launch the co-hosted startmenu-concept daemon
-  --hokum-bin <path>     Explicit path to the hokum binary
-  --no-hokum             Do not launch Hokum notification/control center service
-  -h, --help             Show this help text
+  --release                  Build and run the release binary instead of debug
+  --no-build                 Skip `cargo build` and use the existing binary
+  --floating                 Start the status bar in floating island mode
+  --theme <id|omarchy>       Override the initial theme source
+  --res <WxH@Hz>             Nested Hyprland window mode (default: 1440x900@60)
+  --extensions-dir <path>    Bundled .luau extensions dir (default: ./extensions)
+  --hokum-bin <path>         Explicit path to the hokum binary
+  --no-hokum                 Do not launch Hokum notification/control center service
+  -h, --help                 Show this help text
 EOF
 }
 
@@ -57,15 +56,14 @@ while (( $# > 0 )); do
       fi
       resolution="$1"
       ;;
-    --launcher-bin)
+    --extensions-dir)
       shift
       if (( $# == 0 )); then
-        echo "--launcher-bin requires a binary path" >&2
+        echo "--extensions-dir requires a directory path" >&2
         exit 2
       fi
-      launcher_bin="$1"
+      extensions_dir="$1"
       ;;
-    --no-launcher) disable_launcher=1 ;;
     --hokum-bin)
       shift
       if (( $# == 0 )); then
@@ -112,6 +110,11 @@ if [[ ! -x "$runeshell_bin" ]]; then
   exit 1
 fi
 
+if [[ ! -d "$extensions_dir" ]]; then
+  echo "Bundled extensions directory not found: $extensions_dir" >&2
+  exit 1
+fi
+
 terminal_bin="${RUNESHELL_TERMINAL:-}"
 if [[ -z "$terminal_bin" ]]; then
   for candidate in foot kitty ghostty alacritty; do
@@ -126,30 +129,7 @@ terminal_bin="${terminal_bin:-foot}"
 runtime_base="${XDG_RUNTIME_DIR:-/tmp}"
 dev_dir="$(mktemp -d "$runtime_base/runeshell-hypr-dev.XXXXXX")"
 dev_socket="$dev_dir/runeshell.sock"
-launcher_socket="$dev_dir/startmenu.sock"
 pointer_file="$runtime_base/runeshell-dev.socket"
-
-if (( disable_launcher )); then
-  launcher_bin=""
-elif [[ -z "$launcher_bin" ]]; then
-  for candidate in \
-    "$repo_root/../startmenu-concept/target/release/omarchy-startmenu" \
-    "$repo_root/../startmenu-concept/target/debug/omarchy-startmenu"
-  do
-    if [[ -x "$candidate" ]]; then
-      launcher_bin="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$launcher_bin" ]] && command -v omarchy-startmenu >/dev/null 2>&1; then
-    launcher_bin="$(command -v omarchy-startmenu)"
-  fi
-fi
-
-if [[ -n "$launcher_bin" && ! -x "$launcher_bin" ]]; then
-  echo "Specified launcher binary is not executable: $launcher_bin" >&2
-  exit 1
-fi
 
 hokum_config_home=""
 if (( disable_hokum )); then
@@ -193,28 +173,22 @@ printf '%s\n' "$dev_socket" > "$pointer_file"
 
 launch_cfg="$base_config"
 
-extra_flags=""
-if (( floating )); then
-  extra_flags+=" --floating"
-fi
-if [[ -n "$theme_arg" ]]; then
-  extra_flags+=" --theme $theme_arg"
-fi
-
 cat <<EOF
 Starting isolated nested Hyprland dev instance:
   Config:     $launch_cfg
-  Binary:     $runeshell_bin
+  Resolution: $resolution
+  Binary:     $runeshell_bin (unified daemon + embedded Start Menu)
+  Extensions: $extensions_dir
   IPC socket: $dev_socket
-  Launcher:   ${launcher_bin:-"(disabled/not found — build ../startmenu-concept)"}
-  L-Socket:   ${launcher_bin:+$launcher_socket}
   Hokum:      ${hokum_bin:-"(disabled/not found — run mise run fetch-hokum)"}
   Terminal:   $terminal_bin
-  Keybinds:   Alt+Space Start Menu | Alt+Shift+Space All Apps | Alt+D Quick Panel
+  Keybinds:   Alt+Space Start Menu | Alt+Shift+Space All Apps | Alt+S Unified Settings
+              Alt+D Quick Panel    | Alt+T Theme | Alt+F Float | Alt+R Reload
               Alt+N Hokum Notif    | Alt+V Sound | Alt+B BT   | Alt+Shift+N Test Card
               Alt+, Dismiss | Alt+Ctrl+, DND | Alt+1..5 WS    | Alt+Shift+E quit
   Host IPC:   mise run hypr-ipc -- status
-              mise run hypr-ipc -- call shell test-notification
+              mise run hypr-ipc -- call shell settings
+              mise run hypr-ipc -- call omarchy.clock toggle
 EOF
 
 hypr_cmd=(Hyprland --config "$launch_cfg")
@@ -230,14 +204,14 @@ env \
   -u HYPRLAND_CMD \
   -u SWAYSOCK \
   -u I3SOCK \
-  RUNESHELL_BIN="$runeshell_bin" \
   RUNESHELL_DEV_RES="$resolution" \
+  RUNESHELL_BIN="$runeshell_bin" \
   RUNESHELL_SOCKET="$dev_socket" \
-  RUNESHELL_LAUNCHER_BIN="$launcher_bin" \
-  RUNESHELL_LAUNCHER_SOCKET="${launcher_bin:+$launcher_socket}" \
+  RUNESHELL_EXTENSIONS_DIR="$extensions_dir" \
+  RUNESHELL_FLOATING="$floating" \
+  RUNESHELL_THEME="$theme_arg" \
   RUNESHELL_HOKUM_BIN="$hokum_bin" \
   RUNESHELL_HOKUM_CONFIG_HOME="$hokum_config_home" \
-  RUNESHELL_FLAGS="$extra_flags" \
   RUNESHELL_TERMINAL="$terminal_bin" \
-  RUST_LOG="${RUST_LOG:-runeshell=info,runeshell_core=info,runeshell_services=info}" \
+  RUST_LOG="${RUST_LOG:-runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info}" \
   "${hypr_cmd[@]}"

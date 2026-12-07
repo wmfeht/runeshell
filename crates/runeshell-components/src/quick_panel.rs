@@ -12,6 +12,8 @@ use runeshell_core::{
 use runeshell_services::HokumSection;
 use strata_kit::look::Look;
 
+use crate::panel_ui::resolve_panel_card_border;
+
 /// Stable surface & IPC id for the Quick Panel drawer.
 pub const QUICK_PANEL_ID: &str = "quick-panel";
 
@@ -105,6 +107,8 @@ impl ShellComponent for QuickPanel {
         };
         let terminal_cmd = self.terminal_cmd.clone();
 
+        let (border_w, border_color) =
+            resolve_panel_card_border(1.0, kit.c.border_base, Some(&ctx.snapshot.theme.effects));
         let mut card = col()
             .key("quick-panel-root")
             .role("dialog")
@@ -113,8 +117,11 @@ impl ShellComponent for QuickPanel {
             .padding(14.0)
             .gap(10.0)
             .radius(look.round(10.0))
-            .fill(kit.alpha(kit.c.bg_base, 0.96))
-            .border(1.0, kit.c.border_base)
+            .fill(kit.alpha(kit.c.bg_base, 0.96));
+        if border_w > 0.0 {
+            card = card.border(border_w, border_color);
+        }
+        let card = card
             .child(header_row(look))
             .child(divider(look))
             .child(telemetry_block(
@@ -265,15 +272,7 @@ impl ShellComponent for QuickPanel {
                     .color(kit.c.text_muted),
             );
 
-        if look.glow.on {
-            card = card.shadow(
-                4.0,
-                look.glow.radius,
-                look.glow.color.alpha(look.glow.opacity),
-            );
-        }
-
-        card
+        ctx.snapshot.theme.effects.apply_to(card)
     }
 
     fn on_key(

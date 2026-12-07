@@ -1,0 +1,22 @@
+[package]
+name = "startmenu-style"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Strata-inspired Rune design tokens and live Omarchy Quattro theme mapping"
+
+[lints]
+workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-kit.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

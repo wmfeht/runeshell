@@ -1,0 +1,551 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{HostError, HostResult};
+use crate::manifest::Capability;
+
+/// Overlay input capture mode requested by fullscreen HUD extensions (e.g. `key-visualizer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayInputMode {
+    /// Click-through (`OverlayInput::None`).
+    None,
+    /// Only nodes marked `hit_region = true` capture pointer input (`OverlayInput::Regions`).
+    Regions,
+    /// Full surface captures pointer input (`OverlayInput::All`).
+    All,
+}
+
+/// UI and clipboard commands issued by extensions via `shell.ui.*` or `shell.clipboard.*`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiCommand {
+    TogglePanel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    OpenPanel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    ClosePanel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_id: Option<String>,
+    },
+    TogglePopup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popup_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    OpenPopup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popup_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    ClosePopup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popup_id: Option<String>,
+    },
+    OpenModal {
+        modal_id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    ToggleModal {
+        modal_id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    CloseModal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    SetOverlay {
+        visible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    SetInputMode {
+        mode: OverlayInputMode,
+    },
+    ClipboardCopy {
+        text: String,
+    },
+    ClipboardRead,
+    RequestRedraw,
+    ShowTooltip {
+        text: String,
+    },
+    HideTooltip,
+    Custom {
+        name: String,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
+}
+
+/// Timer scheduling specification for `shell.timer.*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimerSpec {
+    /// Fires once after `delay_ms` milliseconds.
+    AfterMs { delay_ms: u64, topic: String },
+    /// Fires repeatedly every `interval_ms` milliseconds.
+    EveryMs { interval_ms: u64, topic: String },
+    /// Fires aligned to wall-clock boundaries (e.g. `60_000` for top-of-minute, `1_000` for seconds).
+    WallClock { step_ms: u64, topic: String },
+}
+
+/// Standard XDG directories exposed to extensions via `shell.fs.xdg_paths()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdgPaths {
+    pub home: String,
+    pub config_home: String,
+    pub state_home: String,
+    pub cache_home: String,
+    pub data_home: String,
+    pub runtime_dir: Option<String>,
+}
+
+/// Request payload for `shell.process.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRunRequest {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub stdin: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Output payload returned by `shell.process.run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRunOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Request payload for `shell.process.spawn` / `spawn_detached` / `watch_lines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessSpawnRequest {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional event topic receiving stdout lines when streaming.
+    #[serde(default)]
+    pub line_topic: Option<String>,
+}
+
+/// Request payload for `shell.http.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Response payload returned by `shell.http.get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Desktop/system host service domain invoked through `shell.<service>.*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceDomain {
+    Hyprland,
+    Launcher,
+    Hokum,
+    Tray,
+    Mpris,
+    Network,
+    UPower,
+    PowerProfiles,
+    PipeWire,
+    Idle,
+    Fcitx5,
+    Theme,
+}
+
+impl ServiceDomain {
+    /// Returns the manifest [`Capability`] required to access this service domain.
+    #[must_use]
+    pub const fn required_capability(self) -> Capability {
+        match self {
+            Self::Hyprland => Capability::Hyprland,
+            Self::Launcher => Capability::Launcher,
+            Self::Hokum => Capability::Hokum,
+            Self::Tray => Capability::Tray,
+            Self::Mpris => Capability::Mpris,
+            Self::Network => Capability::Network,
+            Self::UPower => Capability::UPower,
+            Self::PowerProfiles => Capability::PowerProfiles,
+            Self::PipeWire => Capability::PipeWire,
+            Self::Idle => Capability::Idle,
+            Self::Fcitx5 => Capability::Fcitx5,
+            Self::Theme => Capability::Theme,
+        }
+    }
+
+    /// Canonical name for logs and error messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.required_capability().as_str()
+    }
+}
+
+/// Host abstraction implemented by `runeshell-core` + `runeshell-services` (or mocks in tests).
+///
+/// Keeping this trait inside `runeshell-luau` avoids circular crate dependencies while giving
+/// extensions typed, capability-checked access to every desktop and OS service.
+pub trait HostBridge: Send + Sync + 'static {
+    /// Returns the extension's merged configuration object (manifest defaults + `shell.json` inline settings).
+    fn config_get(&self, _ext_id: &str) -> HostResult<serde_json::Value> {
+        Ok(serde_json::Value::Object(serde_json::Map::new()))
+    }
+
+    /// Atomically patches the extension's inline configuration in `shell.json` and returns the updated config.
+    fn config_update_self(
+        &self,
+        _ext_id: &str,
+        _patch: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported("config_update_self".to_owned()))
+    }
+
+    /// Returns current theme tokens (colors, typography, border widths, corner radius, reduceMotion).
+    fn theme_tokens(&self) -> HostResult<serde_json::Value> {
+        Ok(serde_json::Value::Object(serde_json::Map::new()))
+    }
+
+    /// Executes a shell UI or clipboard command.
+    fn ui_command(&self, _ext_id: &str, _command: UiCommand) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported("ui_command".to_owned()))
+    }
+
+    /// Registers an IPC target owned by `ext_id`.
+    fn ipc_register(&self, _ext_id: &str, _target: &str) -> HostResult<()> {
+        Ok(())
+    }
+
+    /// Invokes an IPC command on `target`.
+    fn ipc_call(
+        &self,
+        _ext_id: &str,
+        target: &str,
+        action: &str,
+        _args: Vec<serde_json::Value>,
+    ) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported(format!(
+            "ipc_call({target}, {action})"
+        )))
+    }
+
+    /// Schedules a timer and returns a timer handle ID.
+    fn timer_schedule(&self, _ext_id: &str, _spec: TimerSpec) -> HostResult<String> {
+        Err(HostError::Unsupported("timer_schedule".to_owned()))
+    }
+
+    /// Cancels a previously scheduled timer.
+    fn timer_cancel(&self, _ext_id: &str, _timer_id: &str) -> HostResult<bool> {
+        Err(HostError::Unsupported("timer_cancel".to_owned()))
+    }
+
+    /// Reads a UTF-8 file from disk.
+    fn fs_read(&self, _ext_id: &str, _path: &str) -> HostResult<String> {
+        Err(HostError::Unsupported("fs_read".to_owned()))
+    }
+
+    /// Reads raw bytes from disk.
+    fn fs_read_bytes(&self, ext_id: &str, path: &str) -> HostResult<Vec<u8>> {
+        self.fs_read(ext_id, path).map(String::into_bytes)
+    }
+
+    /// Atomically writes bytes to `path` (temp file + rename).
+    fn fs_write_atomic(&self, _ext_id: &str, _path: &str, _data: &[u8]) -> HostResult<()> {
+        Err(HostError::Unsupported("fs_write_atomic".to_owned()))
+    }
+
+    /// Checks whether `path` exists.
+    fn fs_exists(&self, _ext_id: &str, _path: &str) -> HostResult<bool> {
+        Err(HostError::Unsupported("fs_exists".to_owned()))
+    }
+
+    /// Watches `path` for filesystem modifications and emits `topic` events.
+    fn fs_watch(&self, _ext_id: &str, _path: &str, _topic: &str) -> HostResult<String> {
+        Err(HostError::Unsupported("fs_watch".to_owned()))
+    }
+
+    /// Returns standard XDG directory paths.
+    fn xdg_paths(&self) -> HostResult<XdgPaths> {
+        Ok(XdgPaths::default())
+    }
+
+    /// Runs a child process to completion (with optional stdin and timeout).
+    fn process_run(
+        &self,
+        _ext_id: &str,
+        _request: ProcessRunRequest,
+    ) -> HostResult<ProcessRunOutput> {
+        Err(HostError::Unsupported("process_run".to_owned()))
+    }
+
+    /// Spawns a detached or line-streaming child process and returns its PID.
+    fn process_spawn(&self, _ext_id: &str, _request: ProcessSpawnRequest) -> HostResult<u32> {
+        Err(HostError::Unsupported("process_spawn".to_owned()))
+    }
+
+    /// Performs an HTTP GET request.
+    fn http_get(&self, _ext_id: &str, _request: HttpRequest) -> HostResult<HttpResponse> {
+        Err(HostError::Unsupported("http_get".to_owned()))
+    }
+
+    /// Downloads a URL to a disk cache with TTL and returns the local cached file path/handle.
+    fn http_download_cached(
+        &self,
+        _ext_id: &str,
+        _url: &str,
+        _ttl_secs: u64,
+    ) -> HostResult<String> {
+        Err(HostError::Unsupported("http_download_cached".to_owned()))
+    }
+
+    /// Opens a TCP socket connection and returns an opaque handle ID.
+    fn socket_tcp_connect(
+        &self,
+        _ext_id: &str,
+        _host: &str,
+        _port: u16,
+        _nodelay: bool,
+    ) -> HostResult<String> {
+        Err(HostError::Unsupported("socket_tcp_connect".to_owned()))
+    }
+
+    /// Writes raw bytes (from a Luau `buffer` or `string`) to a TCP socket handle.
+    fn socket_tcp_send_bytes(
+        &self,
+        _ext_id: &str,
+        _handle: &str,
+        _bytes: &[u8],
+    ) -> HostResult<usize> {
+        Err(HostError::Unsupported("socket_tcp_send_bytes".to_owned()))
+    }
+
+    /// Reads raw bytes from a TCP socket handle (returned to Luau as a native `buffer`).
+    fn socket_tcp_recv_bytes(
+        &self,
+        _ext_id: &str,
+        _handle: &str,
+        _max_bytes: usize,
+        _timeout_ms: Option<u64>,
+    ) -> HostResult<Vec<u8>> {
+        Err(HostError::Unsupported("socket_tcp_recv_bytes".to_owned()))
+    }
+
+    /// Closes a TCP socket handle.
+    fn socket_tcp_close(&self, _ext_id: &str, _handle: &str) -> HostResult<()> {
+        Err(HostError::Unsupported("socket_tcp_close".to_owned()))
+    }
+
+    /// Opens a Unix domain socket connection and returns an opaque handle ID.
+    fn socket_unix_connect(&self, _ext_id: &str, _path: &str) -> HostResult<String> {
+        Err(HostError::Unsupported("socket_unix_connect".to_owned()))
+    }
+
+    /// Writes raw bytes to a Unix socket handle.
+    fn socket_unix_send_bytes(
+        &self,
+        _ext_id: &str,
+        _handle: &str,
+        _bytes: &[u8],
+    ) -> HostResult<usize> {
+        Err(HostError::Unsupported("socket_unix_send_bytes".to_owned()))
+    }
+
+    /// Reads raw bytes from a Unix socket handle.
+    fn socket_unix_recv_bytes(
+        &self,
+        _ext_id: &str,
+        _handle: &str,
+        _max_bytes: usize,
+        _timeout_ms: Option<u64>,
+    ) -> HostResult<Vec<u8>> {
+        Err(HostError::Unsupported("socket_unix_recv_bytes".to_owned()))
+    }
+
+    /// Closes a Unix socket handle.
+    fn socket_unix_close(&self, _ext_id: &str, _handle: &str) -> HostResult<()> {
+        Err(HostError::Unsupported("socket_unix_close".to_owned()))
+    }
+
+    /// Queries native IANA timezone / offset / coordinate data.
+    fn tz_query(
+        &self,
+        _ext_id: &str,
+        action: &str,
+        _params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported(format!("tz_query({action})")))
+    }
+
+    /// Generic dispatcher for desktop/system service queries and actions.
+    fn service_call(
+        &self,
+        _ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported(format!(
+            "service.{}.{}",
+            domain.as_str(),
+            method
+        )))
+    }
+
+    fn hyprland_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Hyprland, method, params)
+    }
+
+    fn launcher_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Launcher, method, params)
+    }
+
+    fn hokum_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Hokum, method, params)
+    }
+
+    fn tray_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Tray, method, params)
+    }
+
+    fn mpris_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Mpris, method, params)
+    }
+
+    fn network_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Network, method, params)
+    }
+
+    fn upower_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::UPower, method, params)
+    }
+
+    fn power_profiles_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::PowerProfiles, method, params)
+    }
+
+    fn pipewire_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::PipeWire, method, params)
+    }
+
+    fn idle_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Idle, method, params)
+    }
+
+    fn fcitx5_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Fcitx5, method, params)
+    }
+
+    fn theme_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Theme, method, params)
+    }
+}
+
+/// Minimal no-op [`HostBridge`] useful for headless tests and dry-run validation.
+#[derive(Debug, Default)]
+pub struct NoopHostBridge;
+
+impl HostBridge for NoopHostBridge {}

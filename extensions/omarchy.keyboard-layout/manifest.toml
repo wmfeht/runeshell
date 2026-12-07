@@ -1,0 +1,9 @@
+id = "omarchy.keyboard-layout"
+name = "Keyboard Layout"
+version = "0.1.0"
+description = "Compact XKB keyboard layout and Fcitx5 input method indicator with click cycling"
+entry = "init.luau"
+kinds = ["bar-widget"]
+capabilities = ["hyprland", "fcitx5", "process"]
+
+[defaults]

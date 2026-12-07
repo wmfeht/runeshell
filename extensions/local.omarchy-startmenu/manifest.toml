@@ -1,0 +1,7 @@
+id = "local.omarchy-startmenu"
+name = "Start Menu"
+version = "1.0.0"
+description = "Omarchy Start Menu trigger button (left-click toggles launcher, right-click opens terminal)"
+entry = "init.luau"
+kinds = ["bar-widget"]
+capabilities = ["launcher", "process"]

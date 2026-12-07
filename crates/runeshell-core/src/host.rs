@@ -1,58 +1,288 @@
 //! Multi-surface Wayland layer-shell daemon host built on a single warm Rune `App`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use rune::{App, AppHandle, AppSpec, KeyEvent, OverlayHandle, OverlaySpec, Tx, el};
+use rune::{
+    App, AppHandle, AppSpec, DisplayTarget, KeyEvent, NativeDisplayId, OverlayHandle, OverlayInput,
+    OverlayPlacement, OverlaySpec, Tx, el,
+};
 use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
     sd_notify_stopping, write_response,
 };
-use runeshell_services::{HokumSection, ServiceHub, ShellSnapshot};
+use runeshell_luau::{ExtensionManager, LuauError, ModalCtx, ModalKeyPolicy};
+use runeshell_services::{
+    BarPosition, BarZone, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub,
+    ServiceSlice, ShellSnapshot, SliceRevisions,
+};
+use startmenu_app::{
+    EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
+    settings::{
+        SettingsChangedHook, SettingsPage, SettingsWindowHandle, ShellSettingsHost,
+        open_settings_window_with_host,
+    },
+    state::EmbeddedCallbacks,
+};
+use startmenu_omarchy::OpenWindow;
+use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 
 use crate::APP_ID;
-use crate::exclusive_zone::ExclusiveZoneManager;
+use crate::cutout::DisplayCutouts;
+use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
+use crate::luau_host::{
+    ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID,
+    LUAU_PANEL_SURFACE_ID, RealHostBridge, spawn_extension_hot_reload,
+    wire_service_events_to_bridge, wire_service_events_to_extensions,
+};
+use crate::overlay_host::{
+    BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
+    LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TOOLTIP_BORDER_WIDTH, TooltipManager,
+    TooltipRequest, bar_surface_origin, bar_zone_to_section, display_target_for_output,
+    fallback_anchor_for_section, translate_bar_rect_to_monitor_with_bleed,
+};
+use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
-    ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
-    SurfacePlacement, SurfaceSpec, SurfaceSummary, monitor_logical_width,
+    ActiveModal, ActiveModalState, BarEdge, ShellAction, ShellComponent, ShellDispatcher,
+    ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec, SurfaceSummary,
+    monitor_logical_size,
 };
 
+/// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
+pub const LAUNCHER_SURFACE_ID: &str = "launcher";
+
+/// Reactive [`ServiceSlice`]s that require pushing updates into the embedded Start Menu overlay
+/// (explicitly excluding 1s [`ServiceSlice::Clock`] ticks so the launcher never wakes on clock ticks).
+const LAUNCHER_SYNC_SLICES: &[ServiceSlice] = &[
+    ServiceSlice::Theme,
+    ServiceSlice::Geometry,
+    ServiceSlice::Config,
+    ServiceSlice::Hyprland,
+];
+
+/// Factory producing a per-monitor bar [`ShellComponent`] for each connected Wayland output.
+pub type BarComponentFactory = Arc<dyn Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync>;
+
+/// Monitor-aware callback syncing rendered `(owner_id, tooltip_text)` entries into
+/// [`TooltipManager`].
+pub type TooltipSyncHook = Arc<dyn Fn(Option<u32>, &[(String, String)]) + Send + Sync>;
+
+/// Returns the Omarchy `bar-off` toggle file path (`$XDG_STATE_HOME/omarchy/toggles/bar-off` or
+/// `$HOME/.local/state/omarchy/toggles/bar-off`).
+#[must_use]
+pub fn bar_off_state_path() -> PathBuf {
+    let base = env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("omarchy/toggles/bar-off")
+}
+
+/// Returns `true` if the `bar-off` state toggle file exists at `path`.
+#[must_use]
+pub fn is_bar_off_at(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Creates or removes the `bar-off` toggle file at `path`.
+///
+/// # Errors
+/// Returns an I/O error if parent directories or the toggle file cannot be updated.
+pub fn set_bar_off_at(path: &Path, hidden: bool) -> std::io::Result<()> {
+    if hidden {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, b"")
+    } else if path.exists() {
+        fs::remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+/// Computes the effective pointer input policy for a bar surface given fullscreen coverage and
+/// whether a bar drag gesture is currently active.
+#[must_use]
+pub const fn effective_bar_input(
+    base_input: OverlayInput,
+    under_fullscreen: bool,
+    bar_drag_active: bool,
+) -> OverlayInput {
+    if under_fullscreen && !bar_drag_active {
+        OverlayInput::None
+    } else {
+        base_input
+    }
+}
+
+/// Computes the effective pointer input policy for a bar surface given fullscreen coverage,
+/// active bar drag state, and transparent shadow/glow bleed (`shadow_bleed` in logical pixels).
+///
+/// When `shadow_bleed > 0.0` and the bar is not in fullscreen passthrough (`OverlayInput::None`),
+/// switches `OverlayInput::All` to `OverlayInput::Regions` so pointer input hits only the bar
+/// strip while clicks and hover pass straight through the transparent shadow bleed zone.
+#[must_use]
+pub fn effective_bar_input_with_bleed(
+    base_input: OverlayInput,
+    under_fullscreen: bool,
+    bar_drag_active: bool,
+    shadow_bleed: f32,
+) -> OverlayInput {
+    let effective = effective_bar_input(base_input, under_fullscreen, bar_drag_active);
+    if shadow_bleed.is_finite() && shadow_bleed > 0.0 && effective == OverlayInput::All {
+        OverlayInput::Regions
+    } else {
+        effective
+    }
+}
+
+/// Merges a strut's `zwlr_layer_surface_v1::Configure` dimensions into `base_size`, updating ONLY
+/// the axis stretched across the monitor (`width` for horizontal edges, `height` for vertical
+/// edges) and preserving the orthogonal monitor dimension so a 26px/28px bar thickness never
+/// overwrites the screen size.
+#[must_use]
+pub fn merge_configure_size(
+    base_size: (f32, f32),
+    edge: BarEdge,
+    configured_width: f32,
+    configured_height: f32,
+) -> (f32, f32) {
+    if edge.is_horizontal() {
+        let w = if configured_width.is_finite() && configured_width >= 320.0 {
+            configured_width
+        } else {
+            base_size.0
+        };
+        (w, base_size.1)
+    } else {
+        let h = if configured_height.is_finite() && configured_height >= 240.0 {
+            configured_height
+        } else {
+            base_size.1
+        };
+        (base_size.0, h)
+    }
+}
+
 struct MountedSurface {
+    id: String,
     spec: SurfaceSpec,
     handle: OverlayHandle<SurfaceHost>,
     visible: Arc<AtomicBool>,
+    monitor_global_id: Mutex<Option<u32>>,
+    monitor_name: Mutex<Option<String>>,
+    last_display: Mutex<DisplayTarget>,
     last_size: Mutex<(f32, f32)>,
+    last_input: Mutex<OverlayInput>,
 }
 
-struct ShellController {
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedMonitor {
+    name: Option<String>,
+    global_id: Option<u32>,
+    size: (f32, f32),
+}
+
+fn is_valid_monitor_size(width: f32, height: f32) -> bool {
+    width.is_finite() && height.is_finite() && width >= 320.0 && height >= 240.0
+}
+
+/// Heterogeneous surface kinds managed uniformly by [`ShellController`] (`WI-07`).
+#[derive(Clone)]
+enum MountedSurfaceKind {
+    Component(Arc<MountedSurface>),
+    Launcher(LauncherOverlayHandle),
+}
+
+impl MountedSurfaceKind {
+    fn id(&self) -> &str {
+        match self {
+            Self::Component(s) => &s.id,
+            Self::Launcher(_) => LAUNCHER_SURFACE_ID,
+        }
+    }
+
+    fn namespace(&self) -> &'static str {
+        match self {
+            Self::Component(s) => s.spec.namespace,
+            Self::Launcher(_) => LAUNCHER_OVERLAY_NAMESPACE,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        match self {
+            Self::Component(s) => s.visible.load(Ordering::Acquire),
+            Self::Launcher(h) => h.is_visible(),
+        }
+    }
+}
+
+/// Runtime controller coordinating mounted Wayland overlays, embedded Start Menu launcher,
+/// Unified Interactive Shell Settings window, multi-monitor `wl_output` hotplug, per-output
+/// exclusive-zone struts, `bar-off`, fullscreen passthrough, tooltips, and popups.
+pub struct ShellController {
     app: AppHandle<()>,
     hub: ServiceHub,
     prefs: Mutex<ShellPrefs>,
-    surfaces: Mutex<BTreeMap<String, Arc<MountedSurface>>>,
+    surfaces: Mutex<BTreeMap<String, MountedSurfaceKind>>,
     struts: Mutex<Option<ExclusiveZoneManager>>,
     strut_configured: AtomicBool,
-    output_width: Mutex<Option<f32>>,
+    outputs: Mutex<BTreeMap<u32, OutputInfo>>,
+    fallback_output_axes: Mutex<(Option<f32>, Option<f32>)>,
+    bar_factory: Option<BarComponentFactory>,
+    bar_hidden: AtomicBool,
+    bar_off_path: PathBuf,
+    fullscreen_monitors: Mutex<BTreeSet<String>>,
+    bar_drag_active: AtomicBool,
+    cutouts: DisplayCutouts,
+    socket_label: String,
+    socket_path_display: String,
+    tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
+    popups: Arc<Mutex<PopupCoordinator>>,
+    active_modal: ActiveModalState,
+    modal_open_gen: AtomicU64,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    dispatcher: Mutex<Option<ShellDispatcher>>,
+    settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
+    runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
+    last_launcher_slices: Mutex<Option<SliceRevisions>>,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    luau_bridge: Option<Arc<RealHostBridge>>,
+    hot_reload: Mutex<Option<ExtensionHotReloadGuard>>,
+    service_events: Mutex<Option<ExtensionEventGuard>>,
 }
 
 impl ShellController {
-    fn visible_set(&self) -> BTreeSet<String> {
+    /// Returns the set of currently visible surface IDs (including `"launcher"` when visible).
+    #[must_use]
+    pub fn visible_set(&self) -> BTreeSet<String> {
         let guard = self
             .surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .iter()
-            .filter(|(_, surface)| surface.visible.load(Ordering::Acquire))
+            .filter(|(_, surface)| surface.is_visible())
             .map(|(id, _)| id.clone())
             .collect()
     }
 
-    fn summaries(&self) -> Vec<SurfaceSummary> {
+    /// Returns serializable summaries of all mounted surfaces (including embedded `"launcher"`).
+    #[must_use]
+    pub fn summaries(&self) -> Vec<SurfaceSummary> {
         let guard = self
             .surfaces
             .lock()
@@ -60,33 +290,1828 @@ impl ShellController {
         guard
             .values()
             .map(|surface| SurfaceSummary {
-                id: surface.spec.id.to_owned(),
-                namespace: surface.spec.namespace.to_owned(),
-                visible: surface.visible.load(Ordering::Acquire),
+                id: surface.id().to_owned(),
+                namespace: surface.namespace().to_owned(),
+                visible: surface.is_visible(),
             })
             .collect()
     }
 
-    fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
+    /// Returns a cloned handle to the embedded Start Menu launcher if mounted in-process.
+    #[must_use]
+    pub fn launcher_handle(&self) -> Option<LauncherOverlayHandle> {
+        let guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(LAUNCHER_SURFACE_ID) {
+            Some(MountedSurfaceKind::Launcher(handle)) => Some(handle.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns a snapshot of all currently tracked Wayland outputs.
+    #[must_use]
+    pub fn outputs(&self) -> BTreeMap<u32, OutputInfo> {
+        self.outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns `true` if `bar-off` hiding is currently active.
+    #[must_use]
+    pub fn is_bar_hidden(&self) -> bool {
+        self.bar_hidden.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if floating bar mode is currently active.
+    #[must_use]
+    pub fn is_bar_floating(&self) -> bool {
+        self.prefs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .floating_bar
+    }
+
+    /// Updates floating bar mode and refreshes mounted bar surfaces and struts.
+    pub fn set_bar_floating(&self, floating: bool) {
+        {
+            let mut prefs = self
+                .prefs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prefs.floating_bar = floating;
+        }
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+    }
+
+    /// Returns the bar widget ID currently owning an active popup or panel, if any.
+    #[must_use]
+    pub fn active_popout_owner(&self) -> Option<String> {
+        self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_popout_owner()
+            .map(str::to_owned)
+    }
+
+    /// Returns the effective active popout owner rendered by `StatusBar`, highlighting the
+    /// launcher trigger button whenever the in-process embedded Start Menu is open.
+    #[must_use]
+    pub fn effective_active_popout_owner(&self) -> Option<String> {
+        self.active_popout_owner().or_else(|| {
+            self.is_launcher_visible()
+                .then(|| LAUNCHER_SURFACE_ID.to_owned())
+        })
+    }
+
+    /// Returns the shared [`RuntimeShellSettings`] handle for inspection or live updates.
+    #[must_use]
+    pub fn runtime_settings(&self) -> Arc<Mutex<RuntimeShellSettings>> {
+        Arc::clone(&self.runtime_settings)
+    }
+
+    /// Returns `true` if the embedded Start Menu launcher is currently visible.
+    #[must_use]
+    pub fn is_launcher_visible(&self) -> bool {
+        self.launcher_handle()
+            .is_some_and(|handle| handle.is_visible())
+    }
+
+    /// Computes the effective top inset for `LauncherLayout::StartMenu` from the mounted top bar
+    /// height + Hyprland `gaps_out` (or the custom pixel override when `top_inset_auto` is false).
+    #[must_use]
+    pub fn compute_launcher_top_inset(&self, snapshot: &ShellSnapshot) -> f32 {
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !rt.top_inset_auto {
+            return rt.top_inset_px.max(0.0);
+        }
+        let bar_height = self.active_top_bar_height(snapshot);
+        let gaps_out = if snapshot.geometry.gaps_out.is_finite() {
+            snapshot.geometry.gaps_out.max(0.0)
+        } else {
+            5.0
+        };
+        (bar_height + gaps_out).max(0.0)
+    }
+
+    fn active_top_bar_height(&self, snapshot: &ShellSnapshot) -> f32 {
+        let guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for kind in guard.values() {
+            if let MountedSurfaceKind::Component(surface) = kind
+                && surface.spec.placement.is_bar()
+            {
+                let mon_name = surface
+                    .monitor_name
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let adjusted = self.adjusted_placement(surface.spec.placement, mon_name.as_deref());
+                match adjusted {
+                    SurfacePlacement::Bar { height, .. }
+                        if height.is_finite() && height > 0.0 && height < 200.0 =>
+                    {
+                        return height;
+                    }
+                    SurfacePlacement::BarEdge {
+                        edge, thickness, ..
+                    } if edge.is_horizontal()
+                        && thickness.is_finite()
+                        && thickness > 0.0
+                        && thickness < 200.0 =>
+                    {
+                        return thickness;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (30.0 * snapshot.style.font_scale()).round()
+    }
+
+    /// Synchronizes all surfaces, tooltips, and the embedded launcher after a Unified Settings
+    /// mutation.
+    pub(crate) fn sync_after_settings_change(&self, snapshot: &ShellSnapshot) {
+        if let Some(tt) = self.tooltip_manager() {
+            tt.set_style(
+                snapshot.theme.look.clone(),
+                TOOLTIP_BORDER_WIDTH,
+                snapshot.geometry.corner_radius.max(0.0),
+            );
+        }
+        self.sync_all_surfaces(snapshot);
+        self.sync_launcher_from_snapshot_inner(snapshot, true);
+    }
+
+    /// Triggers an in-process menu refresh on the embedded Start Menu overlay.
+    pub(crate) fn refresh_embedded_launcher(&self) {
+        if let Some(launcher) = self.launcher_handle() {
+            launcher.refresh();
+        }
+    }
+
+    /// Unpins `id` on the embedded Start Menu overlay if mounted.
+    pub(crate) fn unpin_embedded_launcher_item(&self, id: &str) -> bool {
+        if let Some(launcher) = self.launcher_handle() {
+            launcher.unpin(id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pushes live theme, Hyprland active border, `top_inset`, and open windows into the embedded
+    /// [`LauncherOverlayHandle`], gated by [`SliceRevisions`] so unrelated ticks (such as 1s
+    /// [`ServiceSlice::Clock`] updates) do zero disk I/O or IPC work.
+    pub fn sync_launcher_from_snapshot(&self, snapshot: &ShellSnapshot) {
+        self.sync_launcher_from_snapshot_inner(snapshot, false);
+    }
+
+    fn sync_launcher_from_snapshot_inner(&self, snapshot: &ShellSnapshot, force: bool) {
+        let Some(launcher) = self.launcher_handle() else {
+            return;
+        };
+
+        let (theme_or_geom_changed, inset_changed, hyprland_changed) = {
+            let mut guard = self
+                .last_launcher_slices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = *guard;
+            *guard = Some(snapshot.slices);
+            if force {
+                (true, true, true)
+            } else if let Some(prev_slices) = prev {
+                (
+                    snapshot
+                        .slices
+                        .any_changed(&prev_slices, &[ServiceSlice::Theme, ServiceSlice::Geometry]),
+                    snapshot.slices.any_changed(
+                        &prev_slices,
+                        &[ServiceSlice::Config, ServiceSlice::Geometry],
+                    ),
+                    snapshot
+                        .slices
+                        .any_changed(&prev_slices, &[ServiceSlice::Hyprland]),
+                )
+            } else {
+                (true, true, true)
+            }
+        };
+
+        if inset_changed {
+            let top_inset = self.compute_launcher_top_inset(snapshot);
+            launcher.set_top_inset(top_inset);
+        }
+
+        if theme_or_geom_changed {
+            let border = hyprland_border_from_geometry(&snapshot.geometry);
+            let launcher_for_theme = launcher.clone();
+            self.hub.spawn_blocking(move || {
+                let disk = LiveOmarchyDisk::read_live();
+                let (omarchy_slug, omarchy_colors_toml) = match disk {
+                    Some(d) => (d.slug, d.colors_toml),
+                    None => (None, None),
+                };
+                launcher_for_theme.apply_shell_theme(
+                    omarchy_slug,
+                    omarchy_colors_toml,
+                    border,
+                    None,
+                );
+            });
+        }
+
+        if hyprland_changed && let Some(client) = self.hub.hyprland_client().cloned() {
+            let launcher_for_wins = launcher;
+            self.hub.spawn_blocking(move || {
+                if let Ok(clients) = client.clients() {
+                    let open_windows = convert_hyprland_clients_to_open_windows(&clients);
+                    launcher_for_wins.apply_open_windows(open_windows);
+                }
+            });
+        }
+    }
+
+    /// Builds the live [`SettingsChangedHook`] wired to Appearance settings edits so launcher
+    /// preferences, `ServiceHub` theme tokens, tooltips, and all mounted bar/panel surfaces
+    /// refresh immediately on change.
+    pub(crate) fn appearance_settings_changed_hook(self: &Arc<Self>) -> SettingsChangedHook {
+        let launcher_opt = self.launcher_handle();
+        let hub_for_settings = self.hub.clone();
+        let ctrl_for_settings = Arc::downgrade(self);
+        Arc::new(move |next: &LauncherSettings| {
+            if let Some(launcher) = &launcher_opt {
+                launcher.apply_settings(next.clone());
+            }
+            hub_for_settings.reload_theme();
+            if let Some(ctrl) = ctrl_for_settings.upgrade() {
+                let snap = hub_for_settings.snapshot();
+                ctrl.sync_after_settings_change(&snap);
+            }
+        })
+    }
+
+    /// Opens (or focuses) the Unified Interactive Shell Settings window (`WI-08`) on the Rune UI
+    /// thread, dismissing launcher and popouts first for clean focus handoff.
+    pub fn open_unified_settings(self: &Arc<Self>, page_arg: Option<&str>) {
+        self.dismiss_overlays_for_settings();
+        let page = page_arg
+            .and_then(SettingsPage::parse)
+            .unwrap_or(SettingsPage::Appearance);
+
+        let slot = Arc::clone(&self.settings_window);
+        let on_changed = self.appearance_settings_changed_hook();
+        let settings_host: Arc<dyn ShellSettingsHost> = Arc::new(ShellControllerSettingsHost::new(
+            Arc::downgrade(self),
+            self.hub.clone(),
+            self.extensions.clone(),
+            Arc::clone(&self.runtime_settings),
+            self.socket_path_display.clone(),
+        ));
+
+        self.app.update(move |_, _| {
+            open_settings_window_with_host(&slot, on_changed, settings_host, page);
+        });
+    }
+
+    fn dismiss_overlays_for_settings(&self) {
+        self.hide_embedded_launcher_only();
+        self.dismiss_popouts_and_panels();
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+    }
+
+    /// Dismisses any open `QuickPanel`, `PopupCoordinator` popout, active Luau modal, and floating
+    /// tooltip so the embedded launcher or Settings opens cleanly without overlapping chrome.
+    fn dismiss_popouts_and_panels(&self) {
+        self.close_active_modal(None, "replaced");
+        self.dismiss_non_modal_popouts_and_panels();
+    }
+
+    /// Dismisses bar popouts, `QuickPanel`, and floating tooltips without touching the active modal
+    /// (used internally by `open_modal` before closing any previous modal).
+    fn dismiss_non_modal_popouts_and_panels(&self) {
+        let now = Instant::now();
+        if let Some(tt) = self.tooltip_manager() {
+            let _ = tt.dismiss(now, false);
+        }
+        self.popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dismiss();
+        let non_bar_components: Vec<Arc<MountedSurface>> = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|kind| match kind {
+                MountedSurfaceKind::Component(s)
+                    if !s.spec.placement.is_bar()
+                        && s.id != LUAU_HUD_SURFACE_ID
+                        && s.id != LUAU_MODAL_SURFACE_ID =>
+                {
+                    Some(Arc::clone(s))
+                }
+                _ => None,
+            })
+            .collect();
+        for surface in non_bar_components {
+            if surface.visible.swap(false, Ordering::AcqRel) {
+                if surface.spec.keys.takes_keys() {
+                    surface.handle.release_keys();
+                }
+                surface.handle.hide();
+            }
+        }
+    }
+
+    /// Hides the embedded launcher (releasing exclusive keys) when another panel or popout opens.
+    fn hide_embedded_launcher_only(&self) -> bool {
+        if let Some(launcher) = self.launcher_handle() {
+            return launcher.hide();
+        }
+        false
+    }
+
+    /// Shows the embedded Start Menu launcher on `route`, enforcing mutual exclusion against open
+    /// panels and popouts first.
+    pub fn show_launcher_route(&self, route: &str) -> bool {
+        let Some(launcher) = self.launcher_handle() else {
+            return false;
+        };
+        self.dismiss_popouts_and_panels();
+        launcher.show_route(route.to_owned());
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
+        true
+    }
+
+    /// Toggles the embedded Start Menu launcher on `route`, enforcing mutual exclusion when opening.
+    /// Returns `Some(now_visible)` when mounted in-process, or `None` if embedded launcher is absent.
+    pub fn toggle_launcher_route(&self, route: &str) -> Option<bool> {
+        let launcher = self.launcher_handle()?;
+        if launcher.is_visible() {
+            launcher.hide();
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+            Some(false)
+        } else {
+            self.dismiss_popouts_and_panels();
+            launcher.show_route(route.to_owned());
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+            Some(true)
+        }
+    }
+
+    fn component_surfaces(&self) -> Vec<Arc<MountedSurface>> {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|kind| match kind {
+                MountedSurfaceKind::Component(s) => Some(Arc::clone(s)),
+                MountedSurfaceKind::Launcher(_) => None,
+            })
+            .collect()
+    }
+
+    /// Returns the shared floating [`TooltipManager`] if mounted.
+    #[must_use]
+    pub fn tooltip_manager(&self) -> Option<Arc<TooltipManager>> {
+        self.tooltips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Dynamically mounts a [`ShellComponent`] onto the warm Rune `App` at runtime, targeting
+    /// `display` (e.g. `DisplayTarget::Native(NativeDisplayId::Wayland(global_name))`).
+    ///
+    /// # Errors
+    /// Returns an error if a surface with `id` is already mounted.
+    pub fn mount_component(
+        &self,
+        id: String,
+        component: Box<dyn ShellComponent>,
+        display: DisplayTarget,
+        monitor: Option<&OutputInfo>,
+    ) -> Result<(), String> {
+        {
+            let guard = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.contains_key(&id) {
+                return Err(format!("surface `{id}` is already mounted"));
+            }
+        }
+
+        let spec = component.spec();
+        let snap = self.hub.snapshot();
         let prefs = self
             .prefs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let visible_surfaces = self.visible_set();
-        let live_output_w = *self
-            .output_width
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let monitor_w = live_output_w.unwrap_or_else(|| monitor_logical_width(&snapshot.hyprland));
+        let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
+        let active_popout_owner = self.effective_active_popout_owner();
+        let (passthrough_enabled, floating_margins) = {
+            let rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                rt.fullscreen_passthrough,
+                (rt.floating_margin_x, rt.floating_margin_y),
+            )
+        };
 
-        let mounted: Vec<Arc<MountedSurface>> = self
+        let monitor_name = monitor
+            .map(|m| m.connector_name.clone())
+            .or_else(|| snap.hyprland.focused_monitor().map(|m| m.name.clone()));
+        let monitor_global_id = monitor.map(|m| m.global_name);
+        let monitor_size = monitor
+            .map(OutputInfo::logical_size)
+            .unwrap_or_else(|| monitor_logical_size(&snap.hyprland));
+
+        let under_fullscreen = monitor_name
+            .as_deref()
+            .is_some_and(|name| self.is_monitor_fullscreen(name));
+        let drag_active = self.bar_drag_active.load(Ordering::Acquire);
+        let bar_bleed = snap.theme.effects.for_bar().max_bleed_px();
+        let effective_input = if spec.placement.is_bar() {
+            effective_bar_input_with_bleed(
+                spec.input,
+                under_fullscreen && passthrough_enabled,
+                drag_active,
+                bar_bleed,
+            )
+        } else {
+            spec.input
+        };
+
+        let placement = self.adjusted_placement(spec.placement, monitor_name.as_deref());
+        let (size, mut options) = spec.overlay_options_for_size(monitor_size, &prefs);
+        let bleed = if placement.is_bar() { bar_bleed } else { 0.0 };
+        let (adj_size, adj_place) =
+            placement.resolve_with_bleed(monitor_size, &prefs, false, bleed);
+        options.display = display.clone();
+        options.placement = Some(adj_place);
+        options.input = effective_input;
+
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(ShellDispatcher::noop);
+
+        let namespace = spec.namespace;
+        let fit_height = spec.fit_height;
+        let host_state = SurfaceHost {
+            component,
+            ctx: SurfaceContext {
+                surface_id: spec.id,
+                snapshot: snap.clone(),
+                prefs: prefs.clone(),
+                visible_surfaces,
+                preview_mode: false,
+                socket_label: self.socket_label.clone(),
+                monitor_name: monitor_name.clone(),
+                monitor_global_id,
+                monitor_size,
+                floating_margins,
+                bar_hidden,
+                under_fullscreen,
+                active_popout_owner,
+                elapsed_secs: 0.0,
+            },
+            dispatcher,
+            animation_waker: None,
+            animation_armed: AtomicBool::new(false),
+        };
+
+        let handle = self.app.overlay(move || {
+            let mut configured = OverlaySpec::new(namespace, adj_size, render_surface)
+                .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface)
+                .on_key(handle_surface_key);
+            if fit_height {
+                configured = configured.fit_content_height();
+            }
+            (configured, host_state)
+        });
+
+        let should_show = spec.visible_on_start && !(spec.placement.is_bar() && bar_hidden);
+        let visible = Arc::new(AtomicBool::new(should_show));
+        if should_show {
+            handle.show();
+            if spec.keys.takes_keys() {
+                handle.request_keys();
+            }
+        }
+
+        let mounted = Arc::new(MountedSurface {
+            id: id.clone(),
+            spec,
+            handle,
+            visible,
+            monitor_global_id: Mutex::new(monitor_global_id),
+            monitor_name: Mutex::new(monitor_name),
+            last_display: Mutex::new(display),
+            last_size: Mutex::new(if adj_size.0 > 0.0 { adj_size } else { size }),
+            last_input: Mutex::new(effective_input),
+        });
+
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, MountedSurfaceKind::Component(mounted));
+
+        self.sync_all_surfaces(&snap);
+        Ok(())
+    }
+
+    /// Unmounts and closes a dynamically mounted surface by `id`, releasing any associated
+    /// per-output exclusive-zone strut.
+    pub fn unmount_surface(&self, id: &str) -> bool {
+        let removed = self
             .surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
+            .remove(id);
+        let Some(kind) = removed else {
+            return false;
+        };
+
+        match kind {
+            MountedSurfaceKind::Component(surface) => {
+                surface.visible.store(false, Ordering::Release);
+                let strut_mgr = self
+                    .struts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(mgr) = strut_mgr {
+                    mgr.remove_zone(&surface.id);
+                }
+                surface.handle.close();
+            }
+            MountedSurfaceKind::Launcher(launcher) => {
+                launcher.close();
+            }
+        }
+        true
+    }
+
+    /// Dynamically updates [`OverlayInput`] (`None` / `Regions` / `All`) on a mounted surface or
+    /// HUD overlay.
+    ///
+    /// # Errors
+    /// Returns an error if `id` is not mounted or is not a component overlay.
+    pub fn set_surface_input(&self, id: &str, input: OverlayInput) -> Result<(), String> {
+        let surface = {
+            let guard = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.get(id) {
+                Some(MountedSurfaceKind::Component(s)) => Arc::clone(s),
+                Some(MountedSurfaceKind::Launcher(_)) => {
+                    return Err(format!(
+                        "surface `{id}` does not support dynamic input overrides"
+                    ));
+                }
+                None => return Err(format!("unknown surface `{id}`")),
+            }
+        };
+
+        let changed = {
+            let mut guard = surface
+                .last_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard != input {
+                *guard = input;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            surface.handle.set_input(input);
+        }
+        Ok(())
+    }
+
+    /// Sets fullscreen coverage for `monitor_name`, switching that monitor's bar overlay to
+    /// `OverlayInput::None` (passthrough) when covered and no bar drag is active.
+    pub fn set_monitor_fullscreen(&self, monitor_name: &str, fullscreen: bool) {
+        let changed = {
+            let mut guard = self
+                .fullscreen_monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fullscreen {
+                guard.insert(monitor_name.to_owned())
+            } else {
+                guard.remove(monitor_name)
+            }
+        };
+        if changed {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Replaces the set of monitors currently covered by fullscreen windows (ready for
+    /// `HyprlandSnapshot` fullscreen telemetry).
+    pub fn sync_fullscreen_monitors(&self, fullscreen_connectors: BTreeSet<String>) {
+        let changed = {
+            let mut guard = self
+                .fullscreen_monitors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == fullscreen_connectors {
+                false
+            } else {
+                *guard = fullscreen_connectors;
+                true
+            }
+        };
+        if changed {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Marks whether an interactive bar drag gesture is currently active (suppressing fullscreen
+    /// click passthrough until the drag finishes).
+    pub fn set_bar_drag_active(&self, active: bool) {
+        let prev = self.bar_drag_active.swap(active, Ordering::AcqRel);
+        if prev != active {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Sets global `bar-off` hidden state, optionally persisting the toggle file, setting
+    /// `exclusive_zone = 0` on all struts, and hiding/showing bar surfaces.
+    pub fn set_bar_hidden(&self, hidden: bool, persist: bool) {
+        self.bar_hidden.store(hidden, Ordering::Release);
+        if persist && let Err(err) = set_bar_off_at(&self.bar_off_path, hidden) {
+            tracing::warn!(
+                path = %self.bar_off_path.display(),
+                error = %err,
+                "failed to persist bar-off toggle state"
+            );
+        }
+
+        let strut_mgr = self
+            .struts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(mgr) = strut_mgr {
+            mgr.set_hidden(hidden);
+        }
+
+        let bars: Vec<Arc<MountedSurface>> = self
+            .component_surfaces()
+            .into_iter()
+            .filter(|s| s.spec.placement.is_bar())
             .collect();
+
+        for bar in bars {
+            let show = !hidden;
+            bar.visible.store(show, Ordering::Release);
+            if show {
+                bar.handle.show();
+            } else {
+                bar.handle.hide();
+            }
+        }
+
+        let snap = self.hub.snapshot();
+        self.emit_extension_event(
+            "bar.visibility",
+            serde_json::json!({ "visible": !hidden, "hidden": hidden }),
+        );
+        self.sync_all_surfaces(&snap);
+    }
+
+    /// Enqueues a reactive topic event to `.luau` extensions via the serialized FIFO bridge
+    /// worker (or a blocking task fallback when no [`RealHostBridge`] is attached) so events are
+    /// never dropped on `try_lock()` contention and never deadlock on the caller's thread.
+    fn emit_extension_event(&self, topic: &'static str, payload: serde_json::Value) {
+        if let Some(bridge) = &self.luau_bridge {
+            bridge.enqueue_event(topic, payload);
+            return;
+        }
+        if let Some(ext_mgr) = &self.extensions {
+            let ext_clone = Arc::clone(ext_mgr);
+            self.hub.spawn_blocking(move || {
+                let mut mgr = ext_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = mgr.on_event(topic, payload);
+            });
+        }
+    }
+
+    /// Toggles global `bar-off` state and persists it to disk. Returns the new hidden state.
+    pub fn toggle_bar_hidden(&self) -> bool {
+        let next = !self.bar_hidden.load(Ordering::Acquire);
+        self.set_bar_hidden(next, true);
+        next
+    }
+
+    /// Synchronizes `bar-off` hidden state from disk (`~/.local/state/omarchy/toggles/bar-off`).
+    pub fn sync_bar_hidden_from_disk(&self) -> bool {
+        let hidden = is_bar_off_at(&self.bar_off_path);
+        self.set_bar_hidden(hidden, false);
+        hidden
+    }
+
+    /// Handles `wl_output` hotplug and strut configure events from [`ExclusiveZoneManager`].
+    pub fn handle_output_event(&self, event: OutputChangeEvent) {
+        match event {
+            OutputChangeEvent::Added(info) => {
+                let gid = info.global_name;
+                self.outputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(gid, info.clone());
+
+                if let Some(factory) = &self.bar_factory {
+                    let bar_id = format!("bar:{gid}");
+                    let component = factory(&info);
+                    let display = DisplayTarget::Native(NativeDisplayId::Wayland(gid));
+                    if let Err(err) = self.mount_component(bar_id, component, display, Some(&info))
+                    {
+                        tracing::debug!(output = %info.connector_name, error = %err, "per-monitor bar already mounted");
+                    }
+                } else {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                }
+            }
+            OutputChangeEvent::Updated(info) => {
+                self.outputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(info.global_name, info);
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+            }
+            OutputChangeEvent::Removed {
+                global_name,
+                connector_name,
+            } => {
+                self.outputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&global_name);
+                self.bar_anchors.clear_monitor_global_id(global_name);
+                self.bar_anchors.clear_monitor(&connector_name);
+                let dismissed_active = {
+                    let mut popups = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    popups.clear_bar_targets_for_monitor(Some(global_name));
+                    popups.dismiss_for_monitor(global_name).is_some()
+                };
+                if let Some(panel) = self.component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let mut gid_guard = panel
+                        .monitor_global_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gid_guard == Some(global_name) {
+                        *gid_guard = None;
+                    }
+                    drop(gid_guard);
+                    if dismissed_active {
+                        let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+                    }
+                }
+                let modal_on_removed_output = self.active_modal().is_some_and(|m| {
+                    m.monitor_global_id == Some(global_name)
+                        || m.monitor_name.as_deref() == Some(connector_name.as_str())
+                });
+                if let Some(modal) = self.component_surface(LUAU_MODAL_SURFACE_ID) {
+                    let mut gid_guard = modal
+                        .monitor_global_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gid_guard == Some(global_name) {
+                        *gid_guard = None;
+                    }
+                }
+                if modal_on_removed_output {
+                    self.close_active_modal(None, "replaced");
+                }
+                let bar_id = format!("bar:{global_name}");
+                let _ = self.unmount_surface(&bar_id);
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+            }
+            OutputChangeEvent::ConfigureSize {
+                output_global_id,
+                edge,
+                width,
+                height,
+            } => {
+                self.strut_configured.store(true, Ordering::Release);
+                if let Some(gid) = output_global_id {
+                    let mut outputs = self
+                        .outputs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(info) = outputs.get_mut(&gid) {
+                        let merged = merge_configure_size(info.logical_size(), edge, width, height);
+                        info.logical_width = merged.0;
+                        info.logical_height = merged.1;
+                    }
+                } else {
+                    let mut axes = self
+                        .fallback_output_axes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if edge.is_horizontal() && width.is_finite() && width >= 320.0 {
+                        axes.0 = Some(width);
+                    } else if edge.is_vertical() && height.is_finite() && height >= 240.0 {
+                        axes.1 = Some(height);
+                    }
+                }
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+            }
+        }
+    }
+
+    fn is_monitor_fullscreen(&self, connector: &str) -> bool {
+        self.fullscreen_monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(connector)
+    }
+
+    /// Applies live [`RuntimeShellSettings`] floating margins and (when enabled) display cutout
+    /// notch height adaptation to a [`SurfacePlacement`].
+    #[must_use]
+    pub fn adjusted_placement(
+        &self,
+        placement: SurfacePlacement,
+        monitor_name: Option<&str>,
+    ) -> SurfacePlacement {
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let placement = placement.with_floating_margins(rt.floating_margin_x, rt.floating_margin_y);
+        if !rt.display_cutouts_enabled {
+            return placement;
+        }
+        let Some(connector) = monitor_name else {
+            return placement;
+        };
+        match placement {
+            SurfacePlacement::Bar { edge, height, .. } => {
+                let raised =
+                    self.cutouts
+                        .effective_bar_size(connector, BarEdge::from(edge), height);
+                placement.with_bar_thickness(raised)
+            }
+            SurfacePlacement::BarEdge {
+                edge, thickness, ..
+            } => {
+                let raised = self.cutouts.effective_bar_size(connector, edge, thickness);
+                placement.with_bar_thickness(raised)
+            }
+            other => other,
+        }
+    }
+
+    /// Computes the effective pointer input policy for a bar surface given live
+    /// [`RuntimeShellSettings::fullscreen_passthrough`], fullscreen state, and bar shadow bleed.
+    #[must_use]
+    pub fn effective_bar_input_for_monitor(
+        &self,
+        base_input: OverlayInput,
+        monitor_name: Option<&str>,
+    ) -> OverlayInput {
+        let passthrough = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fullscreen_passthrough;
+        let under_fullscreen = monitor_name.is_some_and(|name| self.is_monitor_fullscreen(name));
+        let drag_active = self.bar_drag_active.load(Ordering::Acquire);
+        let bar_bleed = self.hub.snapshot().theme.effects.for_bar().max_bleed_px();
+        effective_bar_input_with_bleed(
+            base_input,
+            under_fullscreen && passthrough,
+            drag_active,
+            bar_bleed,
+        )
+    }
+
+    /// Returns the shared [`PopupCoordinator`] synchronized with [`ShellController`] and
+    /// `LuauPanelSurface`.
+    #[must_use]
+    pub fn popup_coordinator(&self) -> Arc<Mutex<PopupCoordinator>> {
+        Arc::clone(&self.popups)
+    }
+
+    /// Returns the shared [`BarAnchorRegistry`] populated by rendered bar widgets and consumed
+    /// when positioning anchored popouts and tooltips.
+    #[must_use]
+    pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
+        Arc::clone(&self.bar_anchors)
+    }
+
+    /// Returns `true` if a Rust component surface with `id` is currently mounted.
+    #[must_use]
+    pub fn has_component_surface(&self, id: &str) -> bool {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|k| matches!(k, MountedSurfaceKind::Component(_)))
+    }
+
+    fn component_surface(&self, id: &str) -> Option<Arc<MountedSurface>> {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .and_then(|kind| match kind {
+                MountedSurfaceKind::Component(s) => Some(Arc::clone(s)),
+                MountedSurfaceKind::Launcher(_) => None,
+            })
+    }
+
+    fn resolve_target_monitor(
+        &self,
+        snap: &ShellSnapshot,
+        requested_monitor: Option<&str>,
+        pinned_global_id: Option<u32>,
+        fallback_owner_id: Option<&str>,
+    ) -> ResolvedMonitor {
+        let outputs = self.outputs();
+        let fallback_axes = *self
+            .fallback_output_axes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requested_name = requested_monitor
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "primary");
+
+        let owner_anchor_hint = if pinned_global_id.is_none()
+            && requested_name.is_none()
+            && snap.hyprland.focused_monitor().is_none()
+        {
+            fallback_owner_id.and_then(|owner| self.bar_anchors.any_for_owner(owner))
+        } else {
+            None
+        };
+
+        let matched_output = if let Some(gid) = pinned_global_id {
+            outputs.get(&gid).cloned()
+        } else if let Some(name) = requested_name {
+            outputs
+                .values()
+                .find(|info| info.connector_name == name)
+                .cloned()
+        } else if let Some(focused) = snap.hyprland.focused_monitor() {
+            outputs
+                .values()
+                .find(|info| info.connector_name == focused.name)
+                .cloned()
+                .or_else(|| {
+                    (outputs.len() == 1)
+                        .then(|| outputs.values().next().cloned())
+                        .flatten()
+                })
+        } else if let Some(hint) = &owner_anchor_hint {
+            hint.monitor_global_id
+                .and_then(|gid| outputs.get(&gid).cloned())
+                .or_else(|| {
+                    outputs
+                        .values()
+                        .find(|info| info.connector_name == hint.monitor_name)
+                        .cloned()
+                })
+                .or_else(|| outputs.values().next().cloned())
+        } else {
+            outputs.values().next().cloned()
+        };
+
+        let resolved_name = matched_output
+            .as_ref()
+            .map(|o| o.connector_name.clone())
+            .or_else(|| requested_name.map(str::to_owned))
+            .or_else(|| snap.hyprland.focused_monitor().map(|m| m.name.clone()))
+            .or_else(|| {
+                owner_anchor_hint
+                    .as_ref()
+                    .filter(|h| h.monitor_name != "primary")
+                    .map(|h| h.monitor_name.clone())
+            });
+
+        let resolved_global_id = matched_output
+            .as_ref()
+            .map(|o| o.global_name)
+            .or(pinned_global_id)
+            .or_else(|| owner_anchor_hint.as_ref().and_then(|h| h.monitor_global_id));
+
+        let matched_hypr = resolved_name
+            .as_deref()
+            .and_then(|name| snap.hyprland.monitors.iter().find(|m| m.name == name))
+            .or_else(|| {
+                if requested_name.is_none() && pinned_global_id.is_none() {
+                    snap.hyprland.focused_monitor()
+                } else {
+                    None
+                }
+            });
+
+        let out_size = matched_output
+            .as_ref()
+            .map(OutputInfo::logical_size)
+            .filter(|&(w, h)| is_valid_monitor_size(w, h));
+        let hypr_size = matched_hypr
+            .map(runeshell_services::HyprlandMonitor::logical_size)
+            .filter(|&(w, h)| is_valid_monitor_size(w, h));
+
+        let size = match (out_size, hypr_size, matched_hypr) {
+            (Some(out), Some(hypr), Some(hm))
+                if hm.scale.is_finite()
+                    && hm.scale > 0.0
+                    && hm.scale.fract().abs() > 0.01
+                    && (out.0 >= out.1) == (hypr.0 >= hypr.1) =>
+            {
+                hypr
+            }
+            (Some(out), _, _) => out,
+            (None, Some(hypr), _) => hypr,
+            (None, None, _) => {
+                let base = monitor_logical_size(&snap.hyprland);
+                (
+                    fallback_axes.0.unwrap_or(base.0),
+                    fallback_axes.1.unwrap_or(base.1),
+                )
+            }
+        };
+
+        ResolvedMonitor {
+            name: resolved_name,
+            global_id: resolved_global_id,
+            size,
+        }
+    }
+
+    /// Computes `(bar_edge, effective_bar_thickness, bar_clearance, floating, floating_margin_x,
+    /// floating_margin_y, gaps_out)` for `monitor_name`.
+    fn effective_bar_geometry(
+        &self,
+        snap: &ShellSnapshot,
+        monitor_name: Option<&str>,
+    ) -> (BarEdge, f32, f32, bool, f32, f32, f32) {
+        let bar_edge = match snap.config.bar.position {
+            BarPosition::Top => BarEdge::Top,
+            BarPosition::Bottom => BarEdge::Bottom,
+            BarPosition::Left => BarEdge::Left,
+            BarPosition::Right => BarEdge::Right,
+        };
+        let font_scale = snap.style.font_scale();
+        let base_thickness = if bar_edge.is_horizontal() {
+            (30.0 * font_scale).round()
+        } else {
+            (32.0 * font_scale).round()
+        };
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let effective_thickness = if rt.display_cutouts_enabled {
+            monitor_name.map_or(base_thickness, |connector| {
+                self.cutouts
+                    .effective_bar_size(connector, bar_edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let floating = self.is_bar_floating();
+        let outer_margin = if floating {
+            if bar_edge.is_horizontal() {
+                rt.floating_margin_y.max(0.0)
+            } else {
+                rt.floating_margin_x.max(0.0)
+            }
+        } else {
+            0.0
+        };
+        let bar_clearance = effective_thickness + outer_margin;
+        let gaps_out = if snap.geometry.gaps_out.is_finite() {
+            snap.geometry.gaps_out.max(0.0)
+        } else {
+            8.0
+        };
+        (
+            bar_edge,
+            effective_thickness,
+            bar_clearance,
+            floating,
+            rt.floating_margin_x,
+            rt.floating_margin_y,
+            gaps_out,
+        )
+    }
+
+    fn sync_bar_anchors_to_popups(
+        &self,
+        popups: &mut PopupCoordinator,
+        resolved: &ResolvedMonitor,
+    ) {
+        for anchor in self
+            .bar_anchors
+            .anchors_for_monitor(resolved.name.as_deref(), resolved.global_id)
+        {
+            popups.register_bar_target(BarHitTarget {
+                owner_id: anchor.owner_id,
+                section: anchor.section,
+                order: anchor.order,
+                rect: anchor.rect,
+                monitor_global_id: anchor.monitor_global_id.or(resolved.global_id),
+                has_panel: anchor.has_panel,
+            });
+        }
+    }
+
+    fn update_luau_panel_target(&self, resolved: &ResolvedMonitor) {
+        let Some(surface) = self.component_surface(LUAU_PANEL_SURFACE_ID) else {
+            return;
+        };
+        *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.global_id;
+        *surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.name.clone();
+
+        let target_display = display_target_for_output(resolved.global_id);
+        let display_changed = {
+            let mut last = surface
+                .last_display
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != target_display {
+                *last = target_display.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if display_changed {
+            surface.handle.set_display(target_display);
+        }
+
+        surface
+            .handle
+            .set_placement(Some(OverlayPlacement::FullScreen));
+
+        let resized = {
+            let mut last = surface
+                .last_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if (last.0 - resolved.size.0).abs() > 0.5 || (last.1 - resolved.size.1).abs() > 0.5 {
+                *last = resolved.size;
+                true
+            } else {
+                false
+            }
+        };
+        if resized {
+            surface.handle.resize(resolved.size);
+        }
+    }
+
+    fn update_luau_modal_target(&self, resolved: &ResolvedMonitor) {
+        let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID) else {
+            return;
+        };
+        *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.global_id;
+        *surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.name.clone();
+
+        let target_display = display_target_for_output(resolved.global_id);
+        let display_changed = {
+            let mut last = surface
+                .last_display
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != target_display {
+                *last = target_display.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if display_changed {
+            surface.handle.set_display(target_display);
+        }
+
+        surface
+            .handle
+            .set_placement(Some(OverlayPlacement::FullScreen));
+
+        let resized = {
+            let mut last = surface
+                .last_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if (last.0 - resolved.size.0).abs() > 0.5 || (last.1 - resolved.size.1).abs() > 0.5 {
+                *last = resolved.size;
+                true
+            } else {
+                false
+            }
+        };
+        if resized {
+            surface.handle.resize(resolved.size);
+        }
+    }
+
+    /// Returns a cloned copy of the currently active standalone Luau modal, if any.
+    #[must_use]
+    pub fn active_modal(&self) -> Option<ActiveModal> {
+        self.active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the shared [`ActiveModalState`] handle coordinated with `LuauModalSurface`.
+    #[must_use]
+    pub fn active_modal_state(&self) -> ActiveModalState {
+        Arc::clone(&self.active_modal)
+    }
+
+    /// Opens a standalone [`runeshell_luau::ExtensionKind::Modal`] extension by ID or command
+    /// alias, enforcing strict mutual exclusion against the Start Menu, bar popouts/panels,
+    /// `QuickPanel`, tooltips, and any previously open modal.
+    ///
+    /// Returns `Ok(true)` if the modal opened, `Ok(false)` if cancelled by `on_open`, or
+    /// `Err(msg)` if no matching modal extension is loaded.
+    pub fn open_modal(
+        &self,
+        modal_id_or_alias: &str,
+        args: serde_json::Value,
+        monitor: Option<&str>,
+    ) -> Result<bool, String> {
+        let ext_mgr = self
+            .extensions
+            .as_ref()
+            .ok_or_else(|| "extension manager is not attached".to_owned())?;
+
+        let (ext_id, spec) = {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let resolved = mgr
+                .resolve_modal_id(modal_id_or_alias)
+                .ok_or_else(|| format!("unknown modal extension `{modal_id_or_alias}`"))?;
+            let spec = mgr
+                .modal_spec(&resolved)
+                .ok_or_else(|| format!("extension `{resolved}` is not a modal extension"))?;
+            (resolved, spec)
+        };
+
+        let snap = self.hub.snapshot();
+        let resolved = self.resolve_target_monitor(&snap, monitor, None, None);
+        let scale = resolved
+            .name
+            .as_deref()
+            .and_then(|name| {
+                snap.hyprland
+                    .monitors
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.scale)
+            })
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let corner_radius = if snap.geometry.corner_radius.is_finite() {
+            snap.geometry.corner_radius.max(0.0)
+        } else {
+            0.0
+        };
+        let open_generation = self
+            .modal_open_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let modal_ctx = ModalCtx {
+            monitor_name: resolved
+                .name
+                .clone()
+                .unwrap_or_else(|| "primary".to_owned()),
+            monitor_width: resolved.size.0.round().max(1.0) as u32,
+            monitor_height: resolved.size.1.round().max(1.0) as u32,
+            scale: f64::from(scale),
+            font_scale: snap.style.font_scale(),
+            corner_radius,
+            reduce_motion: !snap.geometry.animations_enabled,
+            is_light: snap.theme.is_light,
+            open_generation,
+            args: args.clone(),
+        };
+
+        // Strict mutual exclusion before invoking `on_open`: dismiss Start Menu, Unified Settings,
+        // bar popouts, QuickPanel, tooltips, and any previously open modal (`"replaced"`).
+        self.hide_embedded_launcher_only();
+        self.close_settings_window_if_open();
+        self.dismiss_non_modal_popouts_and_panels();
+        self.close_active_modal(None, "replaced");
+
+        let outcome = {
+            let mut mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.on_modal_open(&ext_id, args.clone(), &modal_ctx)
+        };
+        let Some(outcome) = outcome else {
+            self.sync_all_surfaces(&snap);
+            return Err(format!("modal `{ext_id}` failed to open"));
+        };
+        if outcome.cancel {
+            if let Some(msg) = outcome.notify {
+                tracing::info!(modal = %ext_id, notify = %msg, "modal open cancelled by extension");
+            }
+            self.sync_all_surfaces(&snap);
+            return Ok(false);
+        }
+
+        let active = ActiveModal {
+            ext_id,
+            spec: spec.clone(),
+            open_generation,
+            args,
+            monitor_name: resolved.name.clone(),
+            monitor_global_id: resolved.global_id,
+        };
+        *self
+            .active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active);
+
+        self.update_luau_modal_target(&resolved);
+        if let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID) {
+            surface.visible.store(true, Ordering::Release);
+            let animated = snap.geometry.animations_enabled;
+            let mon_name = resolved.name.clone();
+            let mon_gid = resolved.global_id;
+            let mon_size = resolved.size;
+            let snap_clone = snap.clone();
+            surface.handle.update(move |host, tx| {
+                host.ctx.snapshot = snap_clone;
+                host.ctx.monitor_name = mon_name;
+                host.ctx.monitor_global_id = mon_gid;
+                host.ctx.monitor_size = mon_size;
+                if animated {
+                    tx.animated();
+                }
+            });
+            surface.handle.show();
+            if spec.keys != ModalKeyPolicy::None {
+                surface.handle.request_keys();
+            } else {
+                surface.handle.release_keys();
+            }
+        }
+        self.sync_all_surfaces(&snap);
+        Ok(true)
+    }
+
+    /// Toggles a standalone modal extension by ID or command alias. Returns `Ok(true)` if opened,
+    /// `Ok(false)` if closed (or cancelled).
+    pub fn toggle_modal(
+        &self,
+        modal_id_or_alias: &str,
+        args: serde_json::Value,
+        monitor: Option<&str>,
+    ) -> Result<bool, String> {
+        let ext_mgr = self
+            .extensions
+            .as_ref()
+            .ok_or_else(|| "extension manager is not attached".to_owned())?;
+        let canonical_id = {
+            let mgr = ext_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.resolve_modal_id(modal_id_or_alias)
+                .ok_or_else(|| format!("unknown modal extension `{modal_id_or_alias}`"))?
+        };
+        let is_same_open = self
+            .active_modal()
+            .is_some_and(|active| active.ext_id == canonical_id);
+        if is_same_open {
+            self.close_active_modal(Some(&canonical_id), "ipc");
+            Ok(false)
+        } else {
+            self.open_modal(&canonical_id, args, monitor)
+        }
+    }
+
+    fn close_settings_window_if_open(&self) {
+        let handle = self
+            .settings_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(win) = handle
+            && win.is_ready()
+        {
+            win.close();
+        }
+    }
+
+    /// Closes the currently active standalone modal (optionally filtered to `expected_modal_id` or
+    /// its command alias), invoking `on_close(state, reason)` once and hiding `"luau-modal"`.
+    pub fn close_active_modal(&self, expected_modal_id: Option<&str>, reason: &str) -> bool {
+        let trimmed_expected = expected_modal_id.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_expected = trimmed_expected.and_then(|trimmed| {
+            self.extensions
+                .as_ref()
+                .and_then(|ext_mgr| {
+                    ext_mgr
+                        .try_lock()
+                        .ok()
+                        .and_then(|m| m.resolve_modal_id(trimmed))
+                })
+                .or_else(|| Some(trimmed.to_owned()))
+        });
+
+        let taken = {
+            let mut guard = self
+                .active_modal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match (&*guard, resolved_expected.as_deref()) {
+                (Some(active), Some(expected))
+                    if active.ext_id != expected
+                        && !active.spec.commands.iter().any(|cmd| cmd == expected) =>
+                {
+                    return false;
+                }
+                (Some(_), _) => guard.take(),
+                (None, _) => None,
+            }
+        };
+
+        let had_active = taken.is_some();
+        if let Some(active) = taken
+            && let Some(ext_mgr) = &self.extensions
+        {
+            if let Ok(mut mgr) = ext_mgr.try_lock() {
+                mgr.on_modal_close(&active.ext_id, reason);
+            } else {
+                let ext_mgr_owned = Arc::clone(ext_mgr);
+                let ext_id_owned = active.ext_id;
+                let reason_owned = reason.to_owned();
+                self.hub.spawn_blocking(move || {
+                    let mut mgr = ext_mgr_owned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    mgr.on_modal_close(&ext_id_owned, &reason_owned);
+                });
+            }
+        }
+
+        let snap = self.hub.snapshot();
+        let mut hid_surface = false;
+        if let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID)
+            && surface.visible.swap(false, Ordering::AcqRel)
+        {
+            hid_surface = true;
+            let animated = snap.geometry.animations_enabled;
+            surface.handle.release_keys();
+            surface.handle.update(move |_host, tx| {
+                if animated {
+                    tx.animated();
+                }
+            });
+            surface.handle.hide();
+        }
+        if had_active || hid_surface {
+            self.sync_all_surfaces(&snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatches a [`ShellAction`] through this controller (used by `RealHostBridge`).
+    pub fn dispatch_shell_action(self: &Arc<Self>, action: ShellAction) {
+        self.execute_action(action);
+    }
+
+    /// Opens an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`, closing the
+    /// embedded Start Menu launcher and any active modal first for mutual exclusion.
+    pub fn open_luau_popout(
+        &self,
+        owner_id: &str,
+        panel_id: Option<&str>,
+        is_card: bool,
+        monitor: Option<&str>,
+    ) {
+        self.hide_embedded_launcher_only();
+        self.close_active_modal(None, "replaced");
+        let now = Instant::now();
+        if let Some(tt) = self.tooltip_manager() {
+            let _ = tt.dismiss(now, false);
+        }
+
+        let snap = self.hub.snapshot();
+        let resolved = self.resolve_target_monitor(&snap, monitor, None, Some(owner_id));
+        let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+            self.effective_bar_geometry(&snap, resolved.name.as_deref());
+
+        let layout_zone = snap
+            .config
+            .bar
+            .layout
+            .find_entry(owner_id)
+            .map(|(zone, _)| zone);
+        let captured_anchor = self
+            .bar_anchors
+            .get(resolved.name.as_deref(), resolved.global_id, owner_id)
+            .or_else(|| {
+                (layout_zone == Some(BarZone::Tray))
+                    .then(|| {
+                        self.bar_anchors.get(
+                            resolved.name.as_deref(),
+                            resolved.global_id,
+                            "omarchy.tray",
+                        )
+                    })
+                    .flatten()
+            });
+
+        let section = layout_zone
+            .map(bar_zone_to_section)
+            .or_else(|| captured_anchor.as_ref().map(|a| a.section))
+            .unwrap_or(if is_card {
+                BarSection::Right
+            } else {
+                BarSection::Center
+            });
+
+        let card_size = preferred_luau_panel_size(owner_id, panel_id, is_card);
+
+        let mut popups = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sync_bar_anchors_to_popups(&mut popups, &resolved);
+
+        let anchor_rect = captured_anchor
+            .as_ref()
+            .map(|a| a.rect)
+            .or_else(|| {
+                popups
+                    .find_bar_target(owner_id, resolved.global_id)
+                    .map(|t| t.rect)
+            })
+            .unwrap_or_else(|| {
+                fallback_anchor_for_section(
+                    section,
+                    bar_edge,
+                    bar_thickness,
+                    floating.then_some((fx, fy)),
+                    gaps_out,
+                    resolved.size,
+                )
+            });
+
+        let kind = if is_card {
+            PopoutKind::Card(PopupCardSpec {
+                owner_id: owner_id.to_owned(),
+                namespace: format!("runeshell-popup-{owner_id}"),
+                section,
+                anchor_rect,
+                size: card_size,
+                max_height: Some(card_size.1),
+                bar_edge,
+                bar_thickness: bar_clearance,
+                gaps_out,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
+                fit_height: true,
+                outside_click_dismiss: true,
+            })
+        } else {
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: owner_id.to_owned(),
+                namespace: format!("runeshell-panel-{owner_id}"),
+                section,
+                anchor_rect,
+                card_size,
+                bar_edge,
+                bar_thickness: bar_clearance,
+                gaps_out,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            })
+        };
+
+        popups.request_popout(kind, false, now);
+        drop(popups);
+
+        self.update_luau_panel_target(&resolved);
+        if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+            let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, true);
+        } else {
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    /// Toggles an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`. Returns `true`
+    /// if the popout is now open, or `false` if it was closed.
+    pub fn toggle_luau_popout(
+        &self,
+        owner_id: &str,
+        panel_id: Option<&str>,
+        is_card: bool,
+        monitor: Option<&str>,
+    ) -> bool {
+        if self.active_popout_owner().as_deref() == Some(owner_id) {
+            self.close_luau_popout(Some(owner_id));
+            false
+        } else {
+            self.open_luau_popout(owner_id, panel_id, is_card, monitor);
+            true
+        }
+    }
+
+    /// Closes the active Luau popout (optionally only when owned by `expected_owner`) and hides
+    /// `"luau-panel"` if mounted.
+    pub fn close_luau_popout(&self, expected_owner: Option<&str>) {
+        let dismissed = {
+            let mut popups = self
+                .popups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match expected_owner {
+                Some(owner) => popups.dismiss_if_owner(owner),
+                None => popups.dismiss().is_some(),
+            }
+        };
+        if !dismissed && expected_owner.is_some() {
+            return;
+        }
+        if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+            let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+        } else {
+            let snap = self.hub.snapshot();
+            self.sync_all_surfaces(&snap);
+        }
+    }
+
+    fn active_bar_exclusive_zone(&self, bar_clearance: f32) -> f32 {
+        if !self.is_bar_hidden() && self.strut_configured.load(Ordering::Acquire) {
+            bar_clearance.ceil().max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Requests a floating bar tooltip on behalf of a `.luau` extension.
+    pub fn show_extension_tooltip(&self, owner_id: &str, text: String) {
+        let Some(tt) = self.tooltip_manager() else {
+            return;
+        };
+        let snap = self.hub.snapshot();
+        let resolved = self.resolve_target_monitor(&snap, None, None, Some(owner_id));
+        let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+            self.effective_bar_geometry(&snap, resolved.name.as_deref());
+        let floating_margins = floating.then_some((fx, fy));
+        let section = snap
+            .config
+            .bar
+            .layout
+            .find_entry(owner_id)
+            .map(|(z, _)| bar_zone_to_section(z))
+            .unwrap_or(BarSection::Center);
+        let anchor_rect = self
+            .bar_anchors
+            .get(resolved.name.as_deref(), resolved.global_id, owner_id)
+            .map(|a| {
+                align_tooltip_anchor_to_bar(
+                    a.rect,
+                    bar_edge,
+                    bar_thickness,
+                    floating_margins,
+                    resolved.size,
+                )
+            })
+            .unwrap_or_else(|| {
+                fallback_anchor_for_section(
+                    section,
+                    bar_edge,
+                    bar_thickness,
+                    floating_margins,
+                    gaps_out,
+                    resolved.size,
+                )
+            });
+        let _ = tt.hover_enter(
+            TooltipRequest {
+                owner_id: owner_id.to_owned(),
+                text,
+                anchor_rect,
+                bar_edge,
+                bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                is_panel: false,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
+            },
+            Instant::now(),
+        );
+    }
+
+    /// Dismisses a floating bar tooltip requested by a `.luau` extension.
+    pub fn hide_extension_tooltip(&self, owner_id: Option<&str>) {
+        let Some(tt) = self.tooltip_manager() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(owner) = owner_id {
+            let _ = tt.hover_leave(owner, now);
+        } else {
+            let _ = tt.dismiss(now, false);
+        }
+    }
+
+    /// Dispatches an IPC action to `target` (`shell`, `launcher`, `omarchy.bar`, `settings`,
+    /// mounted Rust surfaces, or `.luau` extension IPC targets).
+    pub fn dispatch_target(
+        self: &Arc<Self>,
+        target: &str,
+        action: &str,
+        args: &[String],
+    ) -> Response {
+        self.dispatch_target_action(target, action, args)
+    }
+
+    /// Pushes the latest [`ShellSnapshot`] into all mounted component surfaces and updates struts.
+    pub fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
+        let prefs = self
+            .prefs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let visible_surfaces = self.visible_set();
+        let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
+        let drag_active = self.bar_drag_active.load(Ordering::Acquire);
+        let (passthrough_enabled, floating_margins) = {
+            let rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                rt.fullscreen_passthrough,
+                (rt.floating_margin_x, rt.floating_margin_y),
+            )
+        };
+        let active_popout_owner = self.effective_active_popout_owner();
+        let bar_bleed = snapshot.theme.effects.for_bar().max_bleed_px();
+        let mounted = self.component_surfaces();
 
         let strut_mgr = self
             .struts
@@ -98,50 +2123,146 @@ impl ShellController {
             let next_snap = snapshot.clone();
             let next_prefs = prefs.clone();
             let next_visible = visible_surfaces.clone();
+            let next_popout = active_popout_owner.clone();
             let is_visible = surface.visible.load(Ordering::Acquire);
 
-            if let Some(mgr) = &strut_mgr
-                && let Some((edge, zone_px)) = surface.spec.placement.exclusive_zone(&prefs)
+            let pinned_gid = *surface
+                .monitor_global_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stored_name = surface
+                .monitor_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let requested_name = if pinned_gid.is_some()
+                || ((surface.id == LUAU_PANEL_SURFACE_ID || surface.id == LUAU_MODAL_SURFACE_ID)
+                    && is_visible)
             {
-                let effective_zone = if is_visible { zone_px } else { 0 };
-                mgr.set_zone(
-                    surface.spec.id,
+                stored_name.as_deref()
+            } else {
+                None
+            };
+            let resolved = self.resolve_target_monitor(snapshot, requested_name, pinned_gid, None);
+            let monitor_name = resolved.name.or(stored_name);
+            let monitor_size = resolved.size;
+            let mon_gid = pinned_gid.or(resolved.global_id);
+
+            if let Some(name) = &monitor_name {
+                *surface
+                    .monitor_name
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.clone());
+            }
+
+            let under_fullscreen = monitor_name
+                .as_deref()
+                .is_some_and(|name| self.is_monitor_fullscreen(name));
+
+            let adjusted = self.adjusted_placement(surface.spec.placement, monitor_name.as_deref());
+
+            if let Some(mgr) = &strut_mgr
+                && let Some((edge, zone_px)) = adjusted.exclusive_zone_edge(&prefs)
+            {
+                let effective_zone = if is_visible && !bar_hidden {
+                    zone_px
+                } else {
+                    0
+                };
+                mgr.set_output_zone(
+                    &surface.id,
                     surface.spec.namespace,
+                    pinned_gid,
                     edge,
                     effective_zone,
                 );
             }
 
-            if matches!(surface.spec.placement, SurfacePlacement::Bar { .. }) {
-                let strut_active = is_visible && self.strut_configured.load(Ordering::Acquire);
+            if adjusted.is_bar() {
+                let strut_active =
+                    is_visible && !bar_hidden && self.strut_configured.load(Ordering::Acquire);
                 let (size, placement) =
-                    surface
-                        .spec
-                        .placement
-                        .resolve(monitor_w, &prefs, strut_active);
-                let mut last = surface
-                    .last_size
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if (last.0 - size.0).abs() > 0.5 || (last.1 - size.1).abs() > 0.5 {
-                    *last = size;
-                    surface.handle.set_placement(Some(placement));
+                    adjusted.resolve_with_bleed(monitor_size, &prefs, strut_active, bar_bleed);
+                let resized = {
+                    let mut last = surface
+                        .last_size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if (last.0 - size.0).abs() > 0.5 || (last.1 - size.1).abs() > 0.5 {
+                        *last = size;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                surface.handle.set_placement(Some(placement));
+                if resized {
                     surface.handle.resize(size);
-                } else {
-                    surface.handle.set_placement(Some(placement));
+                }
+
+                let desired_input = effective_bar_input_with_bleed(
+                    surface.spec.input,
+                    under_fullscreen && passthrough_enabled,
+                    drag_active,
+                    bar_bleed,
+                );
+                let input_changed = {
+                    let mut last_input = surface
+                        .last_input
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *last_input != desired_input {
+                        *last_input = desired_input;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if input_changed {
+                    surface.handle.set_input(desired_input);
+                }
+            } else if matches!(adjusted, SurfacePlacement::FullScreen) {
+                let resized = {
+                    let mut last = surface
+                        .last_size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if (last.0 - monitor_size.0).abs() > 0.5
+                        || (last.1 - monitor_size.1).abs() > 0.5
+                    {
+                        *last = monitor_size;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if resized {
+                    surface.handle.resize(monitor_size);
                 }
             }
 
-            surface.handle.update(move |host, _| {
+            surface.handle.update(move |host, tx| {
+                let prev_anim = host.component.needs_animation(&host.ctx);
                 host.ctx.snapshot = next_snap;
                 host.ctx.prefs = next_prefs;
                 host.ctx.visible_surfaces = next_visible;
+                host.ctx.monitor_name = monitor_name;
+                host.ctx.monitor_global_id = mon_gid;
+                host.ctx.monitor_size = monitor_size;
+                host.ctx.floating_margins = floating_margins;
+                host.ctx.bar_hidden = bar_hidden;
+                host.ctx.under_fullscreen = under_fullscreen;
+                host.ctx.active_popout_owner = next_popout;
+                let next_anim = host.component.needs_animation(&host.ctx);
+                if next_anim && !prev_anim {
+                    tx.wake_after(Duration::from_millis(16));
+                }
             });
         }
     }
 
-    fn set_surface_visible(&self, id: &str, show: bool) -> Result<bool, String> {
-        let surface = self
+    pub fn set_surface_visible(&self, id: &str, show: bool) -> Result<bool, String> {
+        let kind = self
             .surfaces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -149,24 +2270,53 @@ impl ShellController {
             .cloned()
             .ok_or_else(|| format!("unknown surface `{id}`"))?;
 
-        let prev = surface.visible.swap(show, Ordering::AcqRel);
-        if show {
-            surface.handle.show();
-            if surface.spec.keys.takes_keys() {
-                surface.handle.request_keys();
+        match kind {
+            MountedSurfaceKind::Launcher(launcher) => {
+                let changed = if show {
+                    let was_vis = launcher.is_visible();
+                    self.dismiss_popouts_and_panels();
+                    launcher.show_route("root");
+                    !was_vis
+                } else {
+                    launcher.hide()
+                };
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+                Ok(changed)
             }
-        } else {
-            if surface.spec.keys.takes_keys() {
-                surface.handle.release_keys();
+            MountedSurfaceKind::Component(surface) => {
+                // Mutual exclusion: opening any interactive non-bar surface (e.g. `quick-panel`,
+                // `luau-panel`) closes the embedded Start Menu launcher first (`release_keys();
+                // hide()`), while passive HUD overlays (`luau-hud`, e.g. `key-visualizer`) never
+                // dismiss an open Start Menu.
+                if show && !surface.spec.placement.is_bar() && surface.id != LUAU_HUD_SURFACE_ID {
+                    self.hide_embedded_launcher_only();
+                    if surface.id != LUAU_MODAL_SURFACE_ID {
+                        self.close_active_modal(None, "replaced");
+                    }
+                }
+
+                let prev = surface.visible.swap(show, Ordering::AcqRel);
+                let snap = self.hub.snapshot();
+                if show {
+                    self.sync_all_surfaces(&snap);
+                    surface.handle.show();
+                    if surface.spec.keys.takes_keys() {
+                        surface.handle.request_keys();
+                    }
+                } else {
+                    if surface.spec.keys.takes_keys() {
+                        surface.handle.release_keys();
+                    }
+                    surface.handle.hide();
+                    self.sync_all_surfaces(&snap);
+                }
+                Ok(prev != show)
             }
-            surface.handle.hide();
         }
-        let snap = self.hub.snapshot();
-        self.sync_all_surfaces(&snap);
-        Ok(prev != show)
     }
 
-    fn toggle_surface(&self, id: &str) -> Result<bool, String> {
+    pub fn toggle_surface(&self, id: &str) -> Result<bool, String> {
         let currently_visible = {
             let guard = self
                 .surfaces
@@ -175,7 +2325,7 @@ impl ShellController {
             let surface = guard
                 .get(id)
                 .ok_or_else(|| format!("unknown surface `{id}`"))?;
-            surface.visible.load(Ordering::Acquire)
+            surface.is_visible()
         };
         let next = !currently_visible;
         let _ = self.set_surface_visible(id, next)?;
@@ -214,7 +2364,14 @@ impl ShellController {
             ShellAction::ReloadTheme => {
                 self.hub.reload_theme();
                 self.hub.refresh_hyprland();
-                self.hub.notify_launcher_refresh();
+                self.hub.refresh_geometry();
+                if let Some(launcher) = self.launcher_handle() {
+                    launcher.refresh();
+                    let snap = self.hub.snapshot();
+                    self.sync_launcher_from_snapshot(&snap);
+                } else {
+                    self.hub.notify_launcher_refresh();
+                }
             }
             ShellAction::ReloadHyprland => {
                 if let Err(err) = self.hub.reload_hyprland() {
@@ -232,18 +2389,52 @@ impl ShellController {
                 let snap = self.hub.snapshot();
                 self.sync_all_surfaces(&snap);
             }
+            ShellAction::ToggleBarHidden => {
+                let _ = self.toggle_bar_hidden();
+            }
+            ShellAction::SetBarHidden(hidden) => {
+                self.set_bar_hidden(hidden, true);
+            }
+            ShellAction::SyncBarHidden => {
+                let _ = self.sync_bar_hidden_from_disk();
+            }
             ShellAction::ToggleLauncher { route } => {
-                // Dismiss any open quick-panel drawer before summoning the fullscreen launcher.
-                let _ = self.set_surface_visible("quick-panel", false);
-                if let Err(err) = self.hub.toggle_launcher(&route) {
-                    tracing::warn!(route = %route, error = %err, "failed to toggle startmenu launcher");
+                if self.toggle_launcher_route(&route).is_none() {
+                    // Fallback when embedded launcher is explicitly disabled.
+                    self.dismiss_popouts_and_panels();
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                    if let Err(err) = self.hub.toggle_launcher(&route) {
+                        tracing::warn!(route = %route, error = %err, "failed to toggle startmenu launcher");
+                    }
                 }
             }
             ShellAction::OpenLauncherSettings => {
-                let _ = self.set_surface_visible("quick-panel", false);
-                if let Err(err) = self.hub.open_launcher_settings() {
-                    tracing::warn!(error = %err, "failed to open launcher settings");
+                self.open_unified_settings(None);
+            }
+            ShellAction::OpenSettings { page } => {
+                self.open_unified_settings(page.as_deref());
+            }
+            ShellAction::OpenModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                if let Err(err) = self.open_modal(&modal_id, args, monitor.as_deref()) {
+                    tracing::warn!(modal = %modal_id, error = %err, "failed to open modal");
                 }
+            }
+            ShellAction::ToggleModal {
+                modal_id,
+                args,
+                monitor,
+            } => {
+                if let Err(err) = self.toggle_modal(&modal_id, args, monitor.as_deref()) {
+                    tracing::warn!(modal = %modal_id, error = %err, "failed to toggle modal");
+                }
+            }
+            ShellAction::CloseModal { modal_id, reason } => {
+                self.close_active_modal(modal_id.as_deref(), reason.as_deref().unwrap_or("ipc"));
             }
             ShellAction::ToggleDnd => {
                 if let Err(err) = self.hub.toggle_dnd() {
@@ -276,27 +2467,310 @@ impl ShellController {
                     tracing::warn!(command = %cmd, error = %err, "failed to spawn command");
                 }
             }
+            ShellAction::RequestPopout {
+                owner_id,
+                anchor_rect,
+                monitor_global_id,
+            } => {
+                // Mutual exclusion: opening any bar popout/panel closes the embedded launcher and
+                // any active standalone modal first.
+                self.hide_embedded_launcher_only();
+                self.close_active_modal(None, "replaced");
+                let now = Instant::now();
+                if let Some(tt) = self.tooltip_manager() {
+                    let _ = tt.dismiss(now, false);
+                }
+                let snap = self.hub.snapshot();
+                let resolved =
+                    self.resolve_target_monitor(&snap, None, monitor_global_id, Some(&owner_id));
+                let (bar_edge, _, bar_clearance, _, _, _, gaps_out) =
+                    self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                let section = snap
+                    .config
+                    .bar
+                    .layout
+                    .find_entry(&owner_id)
+                    .map(|(z, _)| bar_zone_to_section(z));
+                let mut popups = self
+                    .popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.sync_bar_anchors_to_popups(&mut popups, &resolved);
+                let resolved_section = section
+                    .or_else(|| {
+                        popups
+                            .find_bar_target(&owner_id, resolved.global_id)
+                            .map(|t| t.section)
+                    })
+                    .unwrap_or(BarSection::Right);
+                let requested_anchor = LogicalRect::from_array(anchor_rect);
+                let already_cycled_panel = matches!(
+                    popups.active(),
+                    Some(active)
+                        if matches!(
+                            &active.kind,
+                            PopoutKind::KeyboardPanel(existing) if existing.owner_id == owner_id
+                        )
+                );
+
+                if already_cycled_panel {
+                    // `LuauPanelSurface` already switched `PopupCoordinator` to the next
+                    // same-section `KeyboardPanel` on `Tab` / `Shift+Tab`; refine its preferred
+                    // size and monitor geometry without toggling it off or downgrading to `Card`.
+                    let panel_size = preferred_luau_panel_size(&owner_id, None, false);
+                    let panel_spec = KeyboardPanelSpec {
+                        namespace: format!("runeshell-panel-{owner_id}"),
+                        owner_id,
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        card_size: panel_size,
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        focus_prime_duration: FOCUS_PRIME_DURATION,
+                    };
+                    popups.request_popout(PopoutKind::KeyboardPanel(panel_spec), false, now);
+                } else {
+                    let card_size = preferred_luau_panel_size(&owner_id, None, true);
+                    let spec = PopupCardSpec {
+                        namespace: format!("runeshell-popup-{owner_id}"),
+                        owner_id,
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        size: card_size,
+                        max_height: Some(card_size.1),
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        fit_height: true,
+                        outside_click_dismiss: true,
+                    };
+                    popups.request_popout(PopoutKind::Card(spec), true, now);
+                }
+                let is_open = popups.active().is_some();
+                drop(popups);
+
+                if is_open {
+                    self.update_luau_panel_target(&resolved);
+                }
+                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, is_open);
+                } else {
+                    self.sync_all_surfaces(&snap);
+                }
+            }
+            ShellAction::DismissPopout => {
+                self.popups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .dismiss();
+                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+                } else {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                }
+            }
+            ShellAction::ShowTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            } => {
+                if let Some(tt) = self.tooltip_manager() {
+                    let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
+                    let resolved = self.resolve_target_monitor(
+                        &snap,
+                        None,
+                        monitor_global_id,
+                        Some(lookup_owner),
+                    );
+                    let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+                        self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                    let floating_margins = floating.then_some((fx, fy));
+                    let bar_local = LogicalRect::from_array(anchor_rect);
+                    let bar_bleed = snap.theme.effects.for_bar().max_bleed_px();
+                    let resolved_anchor = if bar_local.width > 0.0 && bar_local.height > 0.0 {
+                        let translated = translate_bar_rect_to_monitor_with_bleed(
+                            bar_local,
+                            bar_edge,
+                            bar_thickness,
+                            floating_margins,
+                            resolved.size,
+                            bar_bleed,
+                        );
+                        align_tooltip_anchor_to_bar(
+                            translated,
+                            bar_edge,
+                            bar_thickness,
+                            floating_margins,
+                            resolved.size,
+                        )
+                    } else {
+                        let section = snap
+                            .config
+                            .bar
+                            .layout
+                            .find_entry(lookup_owner)
+                            .map(|(z, _)| bar_zone_to_section(z))
+                            .unwrap_or(BarSection::Center);
+                        self.bar_anchors
+                            .get(resolved.name.as_deref(), resolved.global_id, lookup_owner)
+                            .map(|a| {
+                                align_tooltip_anchor_to_bar(
+                                    a.rect,
+                                    bar_edge,
+                                    bar_thickness,
+                                    floating_margins,
+                                    resolved.size,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                fallback_anchor_for_section(
+                                    section,
+                                    bar_edge,
+                                    bar_thickness,
+                                    floating_margins,
+                                    gaps_out,
+                                    resolved.size,
+                                )
+                            })
+                    };
+                    let _ = tt.hover_enter(
+                        TooltipRequest {
+                            owner_id,
+                            text,
+                            anchor_rect: resolved_anchor,
+                            bar_edge,
+                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: false,
+                            monitor_size: resolved.size,
+                            monitor_global_id: monitor_global_id.or(resolved.global_id),
+                        },
+                        Instant::now(),
+                    );
+                }
+            }
+            ShellAction::ShowPanelTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            } => {
+                if let Some(tt) = self.tooltip_manager() {
+                    let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
+                    let resolved = self.resolve_target_monitor(
+                        &snap,
+                        None,
+                        monitor_global_id,
+                        Some(lookup_owner),
+                    );
+                    let (bar_edge, _, bar_clearance, _, _, _, _) =
+                        self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                    let panel_anchor = LogicalRect::from_array(anchor_rect);
+                    let resolved_anchor = if panel_anchor.width > 0.0 && panel_anchor.height > 0.0 {
+                        panel_anchor
+                    } else if let Some(card) = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .active_rect()
+                    {
+                        card
+                    } else {
+                        return;
+                    };
+                    let _ = tt.hover_enter(
+                        TooltipRequest {
+                            owner_id,
+                            text,
+                            anchor_rect: resolved_anchor,
+                            bar_edge,
+                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: true,
+                            monitor_size: resolved.size,
+                            monitor_global_id: monitor_global_id.or(resolved.global_id),
+                        },
+                        Instant::now(),
+                    );
+                }
+            }
+            ShellAction::HideTooltip { owner_id } => {
+                if let Some(tt) = self.tooltip_manager() {
+                    let now = Instant::now();
+                    if let Some(owner) = owner_id {
+                        let _ = tt.hover_leave(&owner, now);
+                    } else {
+                        let _ = tt.dismiss(now, false);
+                    }
+                }
+            }
             ShellAction::Quit => {
-                if let Some(mgr) = self
-                    .struts
+                if let Some(mut guard) = self
+                    .hot_reload
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                 {
+                    guard.stop();
+                }
+                if let Some(guard) = self
+                    .service_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    guard.stop();
+                }
+                if let Some(bridge) = &self.luau_bridge {
+                    bridge.shutdown();
+                }
+                if let Ok(mut guard) = self.settings_window.lock()
+                    && let Some(win) = guard.take()
+                {
+                    win.close();
+                }
+                let tt = self
+                    .tooltips
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(tt) = tt {
+                    tt.close();
+                }
+                let mgr = self
+                    .struts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(mgr) = mgr {
                     mgr.shutdown();
                 }
                 self.hub.quit_isolated_launcher();
                 self.hub.stop();
-                let mounted: Vec<Arc<MountedSurface>> = self
+                let mounted: Vec<MountedSurfaceKind> = self
                     .surfaces
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .values()
                     .cloned()
                     .collect();
-                for surface in mounted {
-                    surface.visible.store(false, Ordering::Release);
-                    surface.handle.close();
+                for kind in mounted {
+                    match kind {
+                        MountedSurfaceKind::Component(surface) => {
+                            surface.visible.store(false, Ordering::Release);
+                            surface.handle.close();
+                        }
+                        MountedSurfaceKind::Launcher(launcher) => {
+                            launcher.close();
+                        }
+                    }
                 }
                 self.app.quit();
             }
@@ -320,6 +2794,7 @@ impl ShellController {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let outputs: Vec<OutputInfo> = self.outputs().into_values().collect();
                 let data = serde_json::json!({
                     "revision": snap.revision,
                     "theme": {
@@ -333,6 +2808,9 @@ impl ShellController {
                         "date": snap.clock.date_short,
                     },
                     "prefs": prefs,
+                    "bar_hidden": self.is_bar_hidden(),
+                    "active_popout_owner": self.active_popout_owner(),
+                    "outputs": outputs,
                     "hyprland": snap.hyprland,
                     "launcher": snap.launcher,
                     "hokum": snap.hokum,
@@ -375,6 +2853,34 @@ impl ShellController {
         action: &str,
         args: &[String],
     ) -> Response {
+        if target == "omarchy.bar" {
+            return match action {
+                "syncHidden" | "sync-hidden" => {
+                    let hidden = self.sync_bar_hidden_from_disk();
+                    Response::ok_data(
+                        if hidden { "bar hidden" } else { "bar visible" },
+                        serde_json::json!({ "hidden": hidden }),
+                    )
+                }
+                "toggle" | "toggle-bar" => {
+                    let hidden = self.toggle_bar_hidden();
+                    Response::ok_data(
+                        if hidden { "bar hidden" } else { "bar visible" },
+                        serde_json::json!({ "hidden": hidden }),
+                    )
+                }
+                "hide" => {
+                    self.set_bar_hidden(true, true);
+                    Response::ok_data("bar hidden", serde_json::json!({ "hidden": true }))
+                }
+                "show" => {
+                    self.set_bar_hidden(false, true);
+                    Response::ok_data("bar visible", serde_json::json!({ "hidden": false }))
+                }
+                other => Response::err(format!("unknown omarchy.bar action `{other}`")),
+            };
+        }
+
         if target == "shell" {
             return match action {
                 "cycle-theme" => {
@@ -385,20 +2891,51 @@ impl ShellController {
                     self.execute_action(ShellAction::ToggleBarFloating);
                     Response::ok("toggled floating bar")
                 }
+                "toggle-bar" => {
+                    let hidden = self.toggle_bar_hidden();
+                    Response::ok_data(
+                        if hidden { "bar hidden" } else { "bar visible" },
+                        serde_json::json!({ "hidden": hidden }),
+                    )
+                }
+                "sync-bar-hidden" => {
+                    let hidden = self.sync_bar_hidden_from_disk();
+                    Response::ok_data(
+                        if hidden { "bar hidden" } else { "bar visible" },
+                        serde_json::json!({ "hidden": hidden }),
+                    )
+                }
+                "set-fullscreen" => {
+                    let Some(monitor) = args.first() else {
+                        return Response::err("missing monitor name argument");
+                    };
+                    let fullscreen = args
+                        .get(1)
+                        .is_none_or(|raw| matches!(raw.as_str(), "1" | "true" | "on" | "yes"));
+                    self.set_monitor_fullscreen(monitor, fullscreen);
+                    Response::ok(format!("fullscreen({monitor}) = {fullscreen}"))
+                }
                 "toggle-launcher" => {
                     let route = args.first().cloned().unwrap_or_else(|| "root".to_owned());
-                    let _ = self.set_surface_visible("quick-panel", false);
-                    match self.hub.toggle_launcher(&route) {
-                        Ok(msg) => Response::ok(msg),
-                        Err(err) => Response::err(err.to_string()),
+                    if let Some(now_visible) = self.toggle_launcher_route(&route) {
+                        Response::ok(if now_visible { "opened" } else { "closed" })
+                    } else {
+                        self.dismiss_popouts_and_panels();
+                        let snap = self.hub.snapshot();
+                        self.sync_all_surfaces(&snap);
+                        match self.hub.toggle_launcher(&route) {
+                            Ok(msg) => Response::ok(msg),
+                            Err(err) => Response::err(err.to_string()),
+                        }
                     }
                 }
-                "launcher-settings" => {
-                    let _ = self.set_surface_visible("quick-panel", false);
-                    match self.hub.open_launcher_settings() {
-                        Ok(()) => Response::ok("opened launcher settings"),
-                        Err(err) => Response::err(err.to_string()),
-                    }
+                "settings" | "launcher-settings" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok(match page {
+                        Some(p) => format!("opened shell settings ({p})"),
+                        None => "opened shell settings".to_owned(),
+                    })
                 }
                 "toggle-dnd" => match self.hub.toggle_dnd() {
                     Ok(dnd) => Response::ok_data(
@@ -439,6 +2976,70 @@ impl ShellController {
                     Ok(()) => Response::ok("sent test notification"),
                     Err(err) => Response::err(err.to_string()),
                 },
+                "open-modal" => {
+                    let Some(modal_id) = args.first() else {
+                        return Response::err("missing modal id argument");
+                    };
+                    let parsed_args = match args.get(1) {
+                        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                return Response::err(format!("invalid modal args JSON: {err}"));
+                            }
+                        },
+                        _ => serde_json::json!({}),
+                    };
+                    let monitor = args.get(2).map(String::as_str);
+                    match self.open_modal(modal_id, parsed_args, monitor) {
+                        Ok(opened) => Response::ok_data(
+                            if opened {
+                                "opened modal"
+                            } else {
+                                "modal open cancelled"
+                            },
+                            serde_json::json!({ "open": opened, "modal_id": modal_id }),
+                        ),
+                        Err(err) => Response::err(err),
+                    }
+                }
+                "toggle-modal" => {
+                    let Some(modal_id) = args.first() else {
+                        return Response::err("missing modal id argument");
+                    };
+                    let parsed_args = match args.get(1) {
+                        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+                            Ok(val) => val,
+                            Err(err) => {
+                                return Response::err(format!("invalid modal args JSON: {err}"));
+                            }
+                        },
+                        _ => serde_json::json!({}),
+                    };
+                    let monitor = args.get(2).map(String::as_str);
+                    match self.toggle_modal(modal_id, parsed_args, monitor) {
+                        Ok(opened) => Response::ok_data(
+                            if opened {
+                                "opened modal"
+                            } else {
+                                "closed modal"
+                            },
+                            serde_json::json!({ "open": opened, "modal_id": modal_id }),
+                        ),
+                        Err(err) => Response::err(err),
+                    }
+                }
+                "close-modal" => {
+                    let modal_id = args.first().map(String::as_str);
+                    let closed = self.close_active_modal(modal_id, "ipc");
+                    Response::ok_data(
+                        if closed {
+                            "closed modal"
+                        } else {
+                            "no active modal"
+                        },
+                        serde_json::json!({ "closed": closed }),
+                    )
+                }
                 "workspace" => {
                     let Some(raw) = args.first() else {
                         return Response::err("missing workspace id argument");
@@ -455,56 +3056,322 @@ impl ShellController {
             };
         }
 
-        let Some(surface) = self
-            .surfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(target)
-            .cloned()
-        else {
-            return Response::err(format!("unknown target `{target}`"));
+        if target == LAUNCHER_SURFACE_ID {
+            let Some(launcher) = self.launcher_handle() else {
+                return Response::err("embedded launcher is not mounted");
+            };
+            return match action {
+                "summon" | "show" => {
+                    let route = args.first().map_or("root", String::as_str);
+                    self.show_launcher_route(route);
+                    Response::ok("opened")
+                }
+                "toggle" => {
+                    let route = args.first().map_or("root", String::as_str);
+                    let opened = self.toggle_launcher_route(route).unwrap_or(false);
+                    Response::ok(if opened { "opened" } else { "closed" })
+                }
+                "close" | "hide" => {
+                    launcher.hide();
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                    Response::ok("closed")
+                }
+                "refresh" => {
+                    launcher.refresh();
+                    let snap = self.hub.snapshot();
+                    self.sync_launcher_from_snapshot(&snap);
+                    Response::ok("refreshed")
+                }
+                "pin" => {
+                    let Some(id) = args.first() else {
+                        return Response::err("missing item id argument");
+                    };
+                    launcher.pin(id.clone());
+                    Response::ok(format!("pinned {id}"))
+                }
+                "unpin" => {
+                    let Some(id) = args.first() else {
+                        return Response::err("missing item id argument");
+                    };
+                    launcher.unpin(id.clone());
+                    Response::ok(format!("unpinned {id}"))
+                }
+                "settings" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok("opened settings")
+                }
+                "status" => Response::ok_data(
+                    "ok",
+                    serde_json::json!({
+                        "embedded": true,
+                        "visible": launcher.is_visible(),
+                    }),
+                ),
+                other => Response::err(format!("unknown launcher action `{other}`")),
+            };
+        }
+
+        if target == "settings" {
+            return match action {
+                "open" | "show" | "toggle" => {
+                    let page = args.first().map(String::as_str);
+                    self.open_unified_settings(page);
+                    Response::ok(match page {
+                        Some(p) => format!("opened shell settings ({p})"),
+                        None => "opened shell settings".to_owned(),
+                    })
+                }
+                other if SettingsPage::parse(other).is_some() => {
+                    self.open_unified_settings(Some(other));
+                    Response::ok(format!("opened shell settings ({other})"))
+                }
+                other => Response::err(format!("unknown settings action `{other}`")),
+            };
+        }
+
+        let resolved_surface = {
+            let guard = self
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.get(target) {
+                Some(MountedSurfaceKind::Component(surface)) => Some(Arc::clone(surface)),
+                None if target == "status-bar" => guard.values().find_map(|kind| match kind {
+                    MountedSurfaceKind::Component(s) if s.spec.placement.is_bar() => {
+                        Some(Arc::clone(s))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            }
         };
 
-        let action_owned = action.to_owned();
-        let args_owned = args.to_vec();
-        let (tx_reply, rx_reply) = std::sync::mpsc::channel();
-        surface.handle.update(move |host, _| {
-            let outcome = host
-                .component
-                .on_ipc(&action_owned, &args_owned, &host.dispatcher);
-            let _ = tx_reply.send(outcome);
-        });
+        if let Some(surface) = resolved_surface {
+            let action_owned = action.to_owned();
+            let args_owned = args.to_vec();
+            let (tx_reply, rx_reply) = std::sync::mpsc::channel();
+            surface.handle.update(move |host, _| {
+                let outcome = host
+                    .component
+                    .on_ipc(&action_owned, &args_owned, &host.dispatcher);
+                let _ = tx_reply.send(outcome);
+            });
 
-        match rx_reply.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(Ok(msg)) => Response::ok(msg),
-            Ok(Err(err)) => Response::err(err),
-            Err(_) => Response::err(format!("timed out dispatching `{action}` to `{target}`")),
+            return match rx_reply.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(Ok(msg)) => Response::ok(msg),
+                Ok(Err(err)) => Response::err(err),
+                Err(_) => Response::err(format!("timed out dispatching `{action}` to `{target}`")),
+            };
+        }
+
+        if let Some(ext_mgr) = &self.extensions {
+            let json_args: Vec<serde_json::Value> = args
+                .iter()
+                .map(|a| serde_json::Value::String(a.clone()))
+                .collect();
+            let outcome = {
+                let mut mgr = ext_mgr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mgr.on_ipc(target, action, json_args)
+            };
+            return match outcome {
+                Ok(val) => {
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
+                    if val.is_null() {
+                        Response::ok("ok")
+                    } else {
+                        Response::ok_data("ok", val)
+                    }
+                }
+                Err(LuauError::IpcTargetNotFound(_)) => {
+                    Response::err(format!("unknown target `{target}`"))
+                }
+                Err(err) => Response::err(err.to_string()),
+            };
+        }
+
+        Response::err(format!("unknown target `{target}`"))
+    }
+}
+
+fn align_tooltip_anchor_to_bar(
+    monitor_rect: LogicalRect,
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+) -> LogicalRect {
+    let (ox, oy) = bar_surface_origin(bar_edge, bar_thickness, floating_margins, monitor_size);
+    if bar_edge.is_horizontal() {
+        LogicalRect {
+            x: monitor_rect.x,
+            y: oy,
+            width: monitor_rect.width,
+            height: bar_thickness,
+        }
+    } else {
+        LogicalRect {
+            x: ox,
+            y: monitor_rect.y,
+            width: bar_thickness,
+            height: monitor_rect.height,
         }
     }
 }
 
-/// Top-level shell host (Quickshell `ShellRoot` equivalent) managing registered components.
+pub(crate) fn preferred_luau_panel_size(
+    owner_id: &str,
+    panel_id: Option<&str>,
+    is_card: bool,
+) -> (f32, f32) {
+    match (owner_id, panel_id) {
+        ("omarchy.clock", _) => (560.0, 560.0),
+        ("omarchy.weather", _) => (480.0, 460.0),
+        ("omarchy.elsewhen", _) => (340.0, 680.0),
+        ("omarchy.media", _) => (320.0, 340.0),
+        ("omarchy.tray", Some("dbusmenu")) => (232.0, 420.0),
+        ("omarchy.tray", _) => (300.0, 420.0),
+        ("io.github.ilkaydnc.omargb", _) => (400.0, 640.0),
+        ("felixzsh.key-visualizer", _) => (250.0, 480.0),
+        ("omarchy.network", _) => (440.0, 680.0),
+        ("omarchy.monitor", _) => (380.0, 760.0),
+        ("omarchy.mv7plus", _) => (380.0, 740.0),
+        _ if is_card => (320.0, 380.0),
+        _ => (380.0, 680.0),
+    }
+}
+
+/// Top-level shell host (Quickshell `ShellRoot` equivalent) managing registered components,
+/// the in-process embedded Start Menu overlay (`WI-07`), and the Unified Settings window (`WI-08`).
 pub struct ShellHost {
     hub: ServiceHub,
     prefs: ShellPrefs,
     components: Vec<Box<dyn ShellComponent>>,
+    bar_factory: Option<BarComponentFactory>,
+    cutouts: Option<DisplayCutouts>,
+    embedded_launcher: bool,
+    extensions: Option<Arc<Mutex<ExtensionManager>>>,
+    luau_bridge: Option<Arc<RealHostBridge>>,
+    popups: Option<Arc<Mutex<PopupCoordinator>>>,
+    active_modal: Option<ActiveModalState>,
+    bar_anchors: Option<Arc<BarAnchorRegistry>>,
+    tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
 }
 
 impl ShellHost {
-    /// Creates a new [`ShellHost`] backed by `hub`.
+    /// Creates a new [`ShellHost`] backed by `hub` with the in-process embedded Start Menu enabled
+    /// by default.
     #[must_use]
     pub fn new(hub: ServiceHub) -> Self {
         Self {
             hub,
             prefs: ShellPrefs::default(),
             components: Vec::new(),
+            bar_factory: None,
+            cutouts: None,
+            embedded_launcher: true,
+            extensions: None,
+            luau_bridge: None,
+            popups: None,
+            active_modal: None,
+            bar_anchors: None,
+            tooltips: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns a thread-safe tooltip synchronization callback wired directly into this host's
+    /// [`TooltipManager`] once mounted on daemon start.
+    ///
+    /// Pass `is_panel = false` for status bars (including multi-monitor `with_bar_factory`
+    /// instances) and `is_panel = true` for anchored panel surfaces so live re-renders update any
+    /// currently visible or pending tooltip on that surface without clobbering tooltips on other
+    /// monitors or surface kinds.
+    #[must_use]
+    pub fn tooltip_sync_callback(&self, is_panel: bool) -> TooltipSyncHook {
+        let tooltips = Arc::clone(&self.tooltips);
+        Arc::new(move |monitor_global_id, updates| {
+            let tt = tooltips
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(tt) = tt {
+                let _ = tt.sync_owner_texts_for_surface(monitor_global_id, is_panel, updates);
+            }
+        })
+    }
+
+    /// Configures whether the Start Menu overlay is mounted directly in-process (`true` by default).
+    #[must_use]
+    pub const fn with_embedded_launcher(mut self, enabled: bool) -> Self {
+        self.embedded_launcher = enabled;
+        self
+    }
+
+    /// Attaches a live `.luau` [`ExtensionManager`] surfaced in the Unified Settings window,
+    /// wired to reactive [`ServiceHub`] events, IPC dispatch, and `inotify` live hot-reload.
+    #[must_use]
+    pub fn with_extension_manager(mut self, extensions: Arc<Mutex<ExtensionManager>>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
+
+    /// Attaches a [`RealHostBridge`] that will be late-bound to the running [`ShellController`]
+    /// on daemon start and shut down cleanly on exit.
+    #[must_use]
+    pub fn with_luau_bridge(mut self, bridge: Arc<RealHostBridge>) -> Self {
+        self.luau_bridge = Some(bridge);
+        self
+    }
+
+    /// Shares a pre-created [`PopupCoordinator`] between [`ShellController`] and `LuauPanelSurface`.
+    #[must_use]
+    pub fn with_popup_coordinator(mut self, popups: Arc<Mutex<PopupCoordinator>>) -> Self {
+        self.popups = Some(popups);
+        self
+    }
+
+    /// Shares a pre-created [`ActiveModalState`] between [`ShellController`] and
+    /// `LuauModalSurface`.
+    #[must_use]
+    pub fn with_active_modal(mut self, active_modal: ActiveModalState) -> Self {
+        self.active_modal = Some(active_modal);
+        self
+    }
+
+    /// Shares a pre-created [`BarAnchorRegistry`] between [`ShellController`] and mounted bar
+    /// components so popout panels align with live rendered widget positions.
+    #[must_use]
+    pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
+        self.bar_anchors = Some(anchors);
+        self
     }
 
     /// Configures initial [`ShellPrefs`].
     #[must_use]
     pub fn with_prefs(mut self, prefs: ShellPrefs) -> Self {
         self.prefs = prefs;
+        self
+    }
+
+    /// Registers a per-monitor bar factory invoked automatically on `wl_output` hotplug add.
+    #[must_use]
+    pub fn with_bar_factory(
+        mut self,
+        factory: impl Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync + 'static,
+    ) -> Self {
+        self.bar_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Overrides the hardware display cutouts table (defaults to reading
+    /// `/usr/share/omarchy-platform/display-cutouts.json`).
+    #[must_use]
+    pub fn with_cutouts(mut self, cutouts: DisplayCutouts) -> Self {
+        self.cutouts = Some(cutouts);
         self
     }
 
@@ -527,9 +3394,10 @@ impl ShellHost {
         rune::set_app_id(APP_ID);
         rune::warm_gpu(wgpu::Features::empty());
 
+        let shell_fonts = crate::fonts::shell_fonts();
         let mut app = App::new(AppSpec {
             fonts: strata_kit::fonts::FONTS,
-            families: strata_kit::fonts::FAMILIES,
+            families: shell_fonts.app_families(),
             ..AppSpec::new("RuneShell", (1.0, 1.0), || (), |_, _| el())
         })
         .windowless()
@@ -537,62 +3405,150 @@ impl ShellHost {
         .args(std::iter::empty::<String>());
 
         let app_handle = app.handle();
+        let bar_off_path = bar_off_state_path();
+        let initial_bar_hidden = is_bar_off_at(&bar_off_path);
+        let socket_label = socket_path.file_name().map_or_else(
+            || "runeshell.sock".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let socket_path_display = socket_path.display().to_string();
+        let cutouts = self.cutouts.unwrap_or_else(DisplayCutouts::load_default);
+        let initial_snap = self.hub.snapshot();
+
+        let popups = self
+            .popups
+            .unwrap_or_else(|| Arc::new(Mutex::new(PopupCoordinator::new())));
+        let active_modal = self
+            .active_modal
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        let bar_anchors = self
+            .bar_anchors
+            .unwrap_or_else(|| Arc::new(BarAnchorRegistry::new()));
+        let tooltip_manager = Arc::new(TooltipManager::mount(
+            &app_handle,
+            Some(initial_snap.theme.look.clone()),
+        ));
+        tooltip_manager.set_style(
+            initial_snap.theme.look.clone(),
+            TOOLTIP_BORDER_WIDTH,
+            initial_snap.geometry.corner_radius.max(0.0),
+        );
+        *self
+            .tooltips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tooltip_manager);
         let controller = Arc::new(ShellController {
-            app: app_handle,
+            app: app_handle.clone(),
             hub: self.hub.clone(),
             prefs: Mutex::new(self.prefs.clone()),
             surfaces: Mutex::new(BTreeMap::new()),
             struts: Mutex::new(None),
             strut_configured: AtomicBool::new(false),
-            output_width: Mutex::new(None),
+            outputs: Mutex::new(BTreeMap::new()),
+            fallback_output_axes: Mutex::new((None, None)),
+            bar_factory: self.bar_factory,
+            bar_hidden: AtomicBool::new(initial_bar_hidden),
+            bar_off_path,
+            fullscreen_monitors: Mutex::new(BTreeSet::new()),
+            bar_drag_active: AtomicBool::new(false),
+            cutouts,
+            socket_label: socket_label.clone(),
+            socket_path_display,
+            tooltips: self.tooltips,
+            popups,
+            active_modal,
+            modal_open_gen: AtomicU64::new(0),
+            bar_anchors,
+            dispatcher: Mutex::new(None),
+            settings_window: Arc::new(Mutex::new(None)),
+            runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            last_launcher_slices: Mutex::new(None),
+            extensions: self.extensions.clone(),
+            luau_bridge: self.luau_bridge.clone(),
+            hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
         });
 
-        let strut_manager = {
-            let ctrl = Arc::clone(&controller);
-            ExclusiveZoneManager::start(move |width| {
-                ctrl.strut_configured.store(true, Ordering::Release);
-                {
-                    let mut guard = ctrl
-                        .output_width
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some(width);
-                }
-                let snap = ctrl.hub.snapshot();
-                ctrl.sync_all_surfaces(&snap);
-            })
-        };
-        *controller
-            .struts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(strut_manager);
+        if let Some(bridge) = &self.luau_bridge {
+            bridge.attach_controller(Arc::downgrade(&controller));
+            if let Some(ext_mgr) = &self.extensions {
+                bridge.attach_extensions(Arc::downgrade(ext_mgr));
+            }
+        }
 
         let dispatcher = {
             let ctrl = Arc::clone(&controller);
             ShellDispatcher::new(move |action| ctrl.execute_action(action))
         };
+        *controller
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatcher.clone());
 
-        let initial_snap = self.hub.snapshot();
-        let monitor_w = monitor_logical_width(&initial_snap.hyprland);
+        let strut_manager = {
+            let ctrl = Arc::clone(&controller);
+            ExclusiveZoneManager::start(move |event| {
+                ctrl.handle_output_event(event);
+            })
+        };
+        if initial_bar_hidden {
+            strut_manager.set_hidden(true);
+        }
+        *controller
+            .struts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(strut_manager);
+
+        let monitor_size = monitor_logical_size(&initial_snap.hyprland);
+        let focused_monitor_name = initial_snap
+            .hyprland
+            .focused_monitor()
+            .map(|m| m.name.clone());
         let initial_visible: BTreeSet<String> = self
             .components
             .iter()
             .filter_map(|c| {
                 let spec = c.spec();
-                spec.visible_on_start.then(|| spec.id.to_owned())
+                let show =
+                    spec.visible_on_start && !(spec.placement.is_bar() && initial_bar_hidden);
+                show.then(|| spec.id.to_owned())
             })
             .collect();
-        let socket_label = socket_path.file_name().map_or_else(
-            || "runeshell.sock".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
 
+        let initial_bar_bleed = initial_snap.theme.effects.for_bar().max_bleed_px();
+        let initial_floating_margins = {
+            let rt = controller
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (rt.floating_margin_x, rt.floating_margin_y)
+        };
         let mut start_visible = Vec::new();
         for component in self.components {
             let spec = component.spec();
-            let (size, options) = spec.overlay_options(monitor_w, &self.prefs);
+            let adjusted =
+                controller.adjusted_placement(spec.placement, focused_monitor_name.as_deref());
+            let (_, mut options) = spec.overlay_options_for_size(monitor_size, &self.prefs);
+            let bleed = if adjusted.is_bar() {
+                initial_bar_bleed
+            } else {
+                0.0
+            };
+            let (size, resolved_place) =
+                adjusted.resolve_with_bleed(monitor_size, &self.prefs, false, bleed);
+            let initial_input = if adjusted.is_bar() {
+                effective_bar_input_with_bleed(spec.input, false, false, initial_bar_bleed)
+            } else {
+                spec.input
+            };
+            options.placement = Some(resolved_place);
+            options.display = display_target_for_output(None);
+            options.input = initial_input;
+
             let mut configured = OverlaySpec::new(spec.namespace, size, render_surface)
                 .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface)
                 .on_key(handle_surface_key);
             if spec.fit_height {
                 configured = configured.fit_content_height();
@@ -607,13 +3563,25 @@ impl ShellHost {
                     visible_surfaces: initial_visible.clone(),
                     preview_mode: false,
                     socket_label: socket_label.clone(),
+                    monitor_name: focused_monitor_name.clone(),
+                    monitor_global_id: None,
+                    monitor_size,
+                    floating_margins: initial_floating_margins,
+                    bar_hidden: initial_bar_hidden,
+                    under_fullscreen: false,
+                    active_popout_owner: None,
+                    elapsed_secs: 0.0,
                 },
                 dispatcher: dispatcher.clone(),
+                animation_waker: None,
+                animation_armed: AtomicBool::new(false),
             };
 
             let handle = app.overlay(configured, host_state);
-            let visible = Arc::new(AtomicBool::new(spec.visible_on_start));
-            if spec.visible_on_start {
+            let should_show =
+                spec.visible_on_start && !(spec.placement.is_bar() && initial_bar_hidden);
+            let visible = Arc::new(AtomicBool::new(should_show));
+            if should_show {
                 start_visible.push((spec, handle.clone()));
             }
             controller
@@ -622,12 +3590,88 @@ impl ShellHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     spec.id.to_owned(),
-                    Arc::new(MountedSurface {
+                    MountedSurfaceKind::Component(Arc::new(MountedSurface {
+                        id: spec.id.to_owned(),
                         spec,
                         handle,
                         visible,
+                        monitor_global_id: Mutex::new(None),
+                        monitor_name: Mutex::new(focused_monitor_name.clone()),
+                        last_display: Mutex::new(display_target_for_output(None)),
                         last_size: Mutex::new(size),
+                        last_input: Mutex::new(initial_input),
+                    })),
+                );
+        }
+
+        // Mount Start Menu directly in-process onto `ShellHost`'s single Rune `App<()>` (`WI-07`).
+        if self.embedded_launcher {
+            let top_inset = controller.compute_launcher_top_inset(&initial_snap);
+            let callbacks = {
+                let ctrl_vis = Arc::downgrade(&controller);
+                let ctrl_settings = Arc::downgrade(&controller);
+                let ctrl_modal = Arc::downgrade(&controller);
+                let hub_focus = self.hub.clone();
+                EmbeddedCallbacks {
+                    on_visibility_changed: Arc::new(move |visible| {
+                        if let Some(ctrl) = ctrl_vis.upgrade() {
+                            ctrl.emit_extension_event(
+                                "launcher.visibility",
+                                serde_json::json!({ "visible": visible }),
+                            );
+                            let snap = ctrl.hub.snapshot();
+                            ctrl.sync_all_surfaces(&snap);
+                        }
                     }),
+                    on_focus_window: Some(Arc::new(move |address: &str| {
+                        let Some(client) = hub_focus.hyprland_client().cloned() else {
+                            return false;
+                        };
+                        let addr = address.to_owned();
+                        hub_focus.spawn_blocking(move || {
+                            if let Err(err) = client.focus_window(&addr) {
+                                tracing::debug!(
+                                    address = %addr,
+                                    error = %err,
+                                    "failed to focus Hyprland window"
+                                );
+                            }
+                        });
+                        true
+                    })),
+                    on_open_settings: Some(Arc::new(move |page: Option<&str>| {
+                        if let Some(ctrl) = ctrl_settings.upgrade() {
+                            ctrl.open_unified_settings(page);
+                        }
+                    })),
+                    on_open_modal: Some(Arc::new(
+                        move |modal_id: &str, args: serde_json::Value| {
+                            let Some(ctrl) = ctrl_modal.upgrade() else {
+                                return false;
+                            };
+                            matches!(ctrl.open_modal(modal_id, args, None), Ok(true))
+                        },
+                    )),
+                }
+            };
+            let launcher_handle = mount_overlay(
+                &mut app,
+                EmbeddedLauncherConfig {
+                    top_inset,
+                    external_theme_sync: true,
+                    external_windows_sync: true,
+                    manage_global_fonts: false,
+                    callbacks,
+                    ..EmbeddedLauncherConfig::default()
+                },
+            );
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    LAUNCHER_SURFACE_ID.to_owned(),
+                    MountedSurfaceKind::Launcher(launcher_handle),
                 );
         }
 
@@ -640,13 +3684,64 @@ impl ShellHost {
             }
         }
         controller.sync_all_surfaces(&initial_snap);
+        controller.sync_launcher_from_snapshot_inner(&initial_snap, true);
 
-        // Wire reactive ServiceHub broadcasts to all mounted overlays.
+        // Wire reactive ServiceHub broadcasts to mounted bar/panel surfaces.
         {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe(move |snapshot| {
+                if let Some(tt) = ctrl.tooltip_manager() {
+                    tt.set_style(
+                        snapshot.theme.look.clone(),
+                        TOOLTIP_BORDER_WIDTH,
+                        snapshot.geometry.corner_radius.max(0.0),
+                    );
+                }
+                if snapshot.hyprland.connected {
+                    let fs_mons: BTreeSet<String> = snapshot
+                        .hyprland
+                        .fullscreen_monitors
+                        .iter()
+                        .filter(|(_, is_fs)| **is_fs)
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    ctrl.sync_fullscreen_monitors(fs_mons);
+                }
                 ctrl.sync_all_surfaces(snapshot);
             });
+        }
+        // Wire reactive ServiceHub domain slices and `inotify` hot-reload to Luau extensions.
+        if let Some(ext_mgr) = &self.extensions {
+            if let Some(bridge) = &self.luau_bridge {
+                wire_service_events_to_bridge(&self.hub, Arc::clone(bridge));
+            } else {
+                let svc_guard = wire_service_events_to_extensions(
+                    &self.hub,
+                    Arc::clone(ext_mgr),
+                    Arc::downgrade(&controller),
+                );
+                *controller
+                    .service_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(svc_guard);
+            }
+            let hot_reload = spawn_extension_hot_reload(
+                self.hub.clone(),
+                Arc::clone(ext_mgr),
+                Arc::downgrade(&controller),
+            );
+            *controller
+                .hot_reload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = hot_reload;
+        }
+        // Wire embedded launcher updates selectively (excluding 1s Clock ticks).
+        {
+            let ctrl = Arc::clone(&controller);
+            self.hub
+                .subscribe_slices(LAUNCHER_SYNC_SLICES, move |snapshot| {
+                    ctrl.sync_launcher_from_snapshot(snapshot);
+                });
         }
         self.hub.start();
 
@@ -657,17 +3752,53 @@ impl ShellHost {
             socket = %socket_path.display(),
             surfaces = controller.summaries().len(),
             hyprland_connected = initial_snap.hyprland.connected,
+            bar_hidden = initial_bar_hidden,
             "runeshell daemon ready"
         );
 
         let run_result = app.try_run();
 
-        if let Some(mgr) = controller
-            .struts
+        if let Some(mut guard) = controller
+            .hot_reload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
+            guard.stop();
+        }
+        if let Some(guard) = controller
+            .service_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            guard.stop();
+        }
+        if let Some(bridge) = &controller.luau_bridge {
+            bridge.shutdown();
+        }
+        if let Ok(mut guard) = controller.settings_window.lock()
+            && let Some(win) = guard.take()
+        {
+            win.close();
+        }
+        if let Some(launcher) = controller.launcher_handle() {
+            launcher.close();
+        }
+        let tt = controller
+            .tooltips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(tt) = tt {
+            tt.close();
+        }
+        let mgr = controller
+            .struts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mgr) = mgr {
             mgr.shutdown();
         }
         self.hub.stop();
@@ -686,12 +3817,331 @@ impl ShellHost {
     }
 }
 
-fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
-    host.component.view(&host.ctx, cx)
+fn setup_surface(host: &mut SurfaceHost, waker: rune::Waker) {
+    host.animation_waker = Some(waker);
+}
+
+pub(crate) fn poll_surface(host: &mut SurfaceHost, clock: f64, tx: &mut Tx) -> bool {
+    if host.component.needs_animation(&host.ctx) {
+        host.animation_armed.store(true, Ordering::Relaxed);
+        host.ctx.elapsed_secs = if clock.is_finite() { clock as f32 } else { 0.0 };
+        tx.wake_after(Duration::from_millis(16));
+        true
+    } else {
+        host.animation_armed.store(false, Ordering::Relaxed);
+        false
+    }
+}
+
+pub(crate) fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+    let el = host.component.view(&host.ctx, cx);
+    let needs = host.component.needs_animation(&host.ctx);
+    let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);
+    if needs
+        && !was_armed
+        && let Some(wake) = &host.animation_waker
+    {
+        wake();
+    }
+    el
 }
 
 fn handle_surface_key(host: &mut SurfaceHost, key: &KeyEvent, tx: &mut Tx) -> bool {
     host.component.on_key(&host.ctx, key, tx, &host.dispatcher)
+}
+
+/// Converts [`runeshell_services::HyprlandGeometry`] active border fields into a
+/// [`LiveHyprlandBorder`] for the embedded Start Menu overlay.
+#[must_use]
+pub fn hyprland_border_from_geometry(
+    geometry: &runeshell_services::HyprlandGeometry,
+) -> Option<LiveHyprlandBorder> {
+    if geometry.active_border.is_none() && geometry.active_border_size.is_none() {
+        return None;
+    }
+    Some(LiveHyprlandBorder {
+        gradient: geometry.active_border.clone(),
+        int_color: None,
+        border_size: geometry
+            .active_border_size
+            .and_then(|s| u16::try_from(s).ok()),
+    })
+}
+
+/// Converts mapped Hyprland client records from zero-fork IPC into Start Menu [`OpenWindow`]s.
+#[must_use]
+pub fn convert_hyprland_clients_to_open_windows(clients: &[HyprlandClientInfo]) -> Vec<OpenWindow> {
+    clients
+        .iter()
+        .filter(|c| {
+            c.mapped
+                && !c.hidden
+                && !c.address.is_empty()
+                && (!c.title.is_empty() || !c.class.is_empty())
+        })
+        .map(|c| {
+            let title = if c.title.is_empty() {
+                c.class.clone()
+            } else {
+                c.title.clone()
+            };
+            OpenWindow {
+                address: c.address.clone(),
+                title,
+                class: c.class.clone(),
+                workspace: c.workspace_name.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+impl ShellController {
+    /// Builds a headless [`ShellController`] with an embedded Start Menu overlay and optional
+    /// components for deterministic unit tests without starting a Wayland event loop.
+    pub(crate) fn headless_for_test(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+    ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_with_cutouts(
+            hub,
+            components,
+            embed_launcher,
+            DisplayCutouts::default(),
+        )
+    }
+
+    /// Builds a headless [`ShellController`] with an explicit [`DisplayCutouts`] table.
+    pub(crate) fn headless_for_test_with_cutouts(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        cutouts: DisplayCutouts,
+    ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_full(
+            hub,
+            components,
+            embed_launcher,
+            cutouts,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// Builds a headless [`ShellController`] with an attached [`ExtensionManager`] and shared
+    /// [`ActiveModalState`] for testing standalone modal coordination, mutual exclusion, and IPC.
+    pub(crate) fn headless_for_test_with_modal(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        extensions: Arc<Mutex<ExtensionManager>>,
+        active_modal: ActiveModalState,
+    ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_full(
+            hub,
+            components,
+            embed_launcher,
+            DisplayCutouts::default(),
+            Some(extensions),
+            active_modal,
+        )
+    }
+
+    fn headless_for_test_full(
+        hub: ServiceHub,
+        components: Vec<Box<dyn ShellComponent>>,
+        embed_launcher: bool,
+        cutouts: DisplayCutouts,
+        extensions: Option<Arc<Mutex<ExtensionManager>>>,
+        active_modal: ActiveModalState,
+    ) -> (App<()>, Arc<Self>) {
+        let mut app =
+            App::new(AppSpec::new("TestShell", (1.0, 1.0), || (), |_, _| el())).windowless();
+        let app_handle = app.handle();
+        let initial_snap = hub.snapshot();
+        let controller = Arc::new(Self {
+            app: app_handle,
+            hub: hub.clone(),
+            prefs: Mutex::new(ShellPrefs::default()),
+            surfaces: Mutex::new(BTreeMap::new()),
+            struts: Mutex::new(None),
+            strut_configured: AtomicBool::new(false),
+            outputs: Mutex::new(BTreeMap::new()),
+            fallback_output_axes: Mutex::new((None, None)),
+            bar_factory: None,
+            bar_hidden: AtomicBool::new(false),
+            bar_off_path: PathBuf::from("/tmp/runeshell-test-bar-off"),
+            fullscreen_monitors: Mutex::new(BTreeSet::new()),
+            bar_drag_active: AtomicBool::new(false),
+            cutouts,
+            socket_label: "test.sock".to_owned(),
+            socket_path_display: "/tmp/test.sock".to_owned(),
+            tooltips: Arc::new(Mutex::new(Some(Arc::new(TooltipManager::headless())))),
+            popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            active_modal,
+            modal_open_gen: AtomicU64::new(0),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
+            dispatcher: Mutex::new(None),
+            settings_window: Arc::new(Mutex::new(None)),
+            runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            last_launcher_slices: Mutex::new(None),
+            extensions,
+            luau_bridge: None,
+            hot_reload: Mutex::new(None),
+            service_events: Mutex::new(None),
+        });
+
+        let dispatcher = {
+            let ctrl = Arc::clone(&controller);
+            ShellDispatcher::new(move |action| ctrl.execute_action(action))
+        };
+        *controller
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatcher.clone());
+
+        let initial_bar_bleed = initial_snap.theme.effects.for_bar().max_bleed_px();
+        let initial_floating_margins = {
+            let rt = controller
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (rt.floating_margin_x, rt.floating_margin_y)
+        };
+        for component in components {
+            let spec = component.spec();
+            let (_, mut options) =
+                spec.overlay_options_for_size((1920.0, 1080.0), &ShellPrefs::default());
+            let bleed = if spec.placement.is_bar() {
+                initial_bar_bleed
+            } else {
+                0.0
+            };
+            let (size, resolved_place) = spec.placement.resolve_with_bleed(
+                (1920.0, 1080.0),
+                &ShellPrefs::default(),
+                false,
+                bleed,
+            );
+            let initial_input = if spec.placement.is_bar() {
+                effective_bar_input_with_bleed(spec.input, false, false, initial_bar_bleed)
+            } else {
+                spec.input
+            };
+            options.placement = Some(resolved_place);
+            options.input = initial_input;
+            let configured = OverlaySpec::new(spec.namespace, size, render_surface)
+                .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface);
+            let host_state = SurfaceHost {
+                component,
+                ctx: SurfaceContext {
+                    surface_id: spec.id,
+                    snapshot: initial_snap.clone(),
+                    prefs: ShellPrefs::default(),
+                    visible_surfaces: BTreeSet::new(),
+                    preview_mode: false,
+                    socket_label: "test.sock".to_owned(),
+                    monitor_name: Some("DP-1".to_owned()),
+                    monitor_global_id: None,
+                    monitor_size: (1920.0, 1080.0),
+                    floating_margins: initial_floating_margins,
+                    bar_hidden: false,
+                    under_fullscreen: false,
+                    active_popout_owner: None,
+                    elapsed_secs: 0.0,
+                },
+                dispatcher: dispatcher.clone(),
+                animation_waker: None,
+                animation_armed: AtomicBool::new(false),
+            };
+            let handle = app.overlay(configured, host_state);
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    spec.id.to_owned(),
+                    MountedSurfaceKind::Component(Arc::new(MountedSurface {
+                        id: spec.id.to_owned(),
+                        spec,
+                        handle,
+                        visible: Arc::new(AtomicBool::new(spec.visible_on_start)),
+                        monitor_global_id: Mutex::new(None),
+                        monitor_name: Mutex::new(Some("DP-1".to_owned())),
+                        last_display: Mutex::new(DisplayTarget::Primary),
+                        last_size: Mutex::new(size),
+                        last_input: Mutex::new(initial_input),
+                    })),
+                );
+        }
+
+        if embed_launcher {
+            let top_inset = controller.compute_launcher_top_inset(&initial_snap);
+            let launcher = mount_overlay(
+                &mut app,
+                EmbeddedLauncherConfig {
+                    top_inset,
+                    external_theme_sync: true,
+                    manage_global_fonts: false,
+                    ..EmbeddedLauncherConfig::default()
+                },
+            );
+            controller
+                .surfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    LAUNCHER_SURFACE_ID.to_owned(),
+                    MountedSurfaceKind::Launcher(launcher),
+                );
+        }
+
+        (app, controller)
+    }
+
+    /// Exposes `dispatch_ipc` for headless unit tests.
+    pub(crate) fn dispatch_ipc_for_test(self: &Arc<Self>, req: Request) -> Response {
+        self.dispatch_ipc(req)
+    }
+
+    /// Exposes `execute_action` for headless unit tests.
+    pub(crate) fn execute_action_for_test(self: &Arc<Self>, action: ShellAction) {
+        self.execute_action(action);
+    }
+
+    /// Returns the pending or visible [`TooltipRequest`] stored by [`TooltipManager`].
+    pub(crate) fn latest_tooltip_request_for_test(&self) -> Option<TooltipRequest> {
+        self.tooltip_manager()
+            .and_then(|tt| tt.pending_or_visible_request())
+    }
+
+    /// Simulates Wayland strut configuration state for exclusive-zone tooltip tests.
+    pub(crate) fn set_strut_configured_for_test(&self, configured: bool) {
+        self.strut_configured.store(configured, Ordering::Release);
+    }
+
+    /// Returns the last applied `(width, height)` for a mounted component surface in tests.
+    pub(crate) fn surface_last_size_for_test(&self, id: &str) -> Option<(f32, f32)> {
+        let surface = self.component_surface(id)?;
+        let size = *surface
+            .last_size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(size)
+    }
+
+    /// Returns the last applied [`OverlayInput`] policy for a mounted component surface in tests.
+    pub(crate) fn surface_last_input_for_test(&self, id: &str) -> Option<OverlayInput> {
+        let surface = self.component_surface(id)?;
+        let input = *surface
+            .last_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(input)
+    }
 }
 
 fn spawn_ipc_server(listener: std::os::unix::net::UnixListener, controller: Arc<ShellController>) {

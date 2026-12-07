@@ -44,6 +44,40 @@ env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATU
   cargo test --workspace --all-targets "$@"
 '''
 
+[tasks.ext-test]
+description = "Run full end-to-end 16-extension integration tests headless and isolated"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u RUNESHELL_SOCKET \
+  WAYLAND_DISPLAY=runeshell-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/runeshell-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test --test full_shell_integration "$@"
+'''
+
+[tasks.luau-check]
+description = "Run luau-analyze strict type checks across bundled .luau extensions (when installed)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if ! command -v luau-analyze >/dev/null 2>&1; then
+  echo "luau-analyze not installed; skipping strict Luau static analysis"
+  exit 0
+fi
+luau-analyze --defs=types/runeshell.d.luau extensions/
+'''
+
 [tasks.typos]
 description = "Check spelling across the repository"
 run = "typos"
@@ -82,7 +116,7 @@ XDG_CONFIG_HOME="$tmp" "$hokum_bin" check "$tmp/hokum/themes/runeshell.kdl"
 
 [tasks.check]
 description = "Run local quality checks"
-depends = ["fmt", "compile", "clippy", "test", "typos", "hypr-verify", "hokum-verify"]
+depends = ["fmt", "compile", "clippy", "test", "ext-test", "luau-check", "typos", "hypr-verify", "hokum-verify"]
 
 [tasks.dev]
 description = "Run the standalone Rune component preview window"
@@ -107,3 +141,44 @@ run = "cargo run -- daemon"
 [tasks.build]
 description = "Build the release binary"
 run = "cargo build --release"
+
+[tasks.install-local]
+description = "Install binary, extensions, systemd service, disable Quickshell omarchy.bar, and rebind Super+Space"
+depends = ["build"]
+raw_args = true
+run = "./scripts/install-local.sh --skip-build"
+
+[tasks.uninstall-local]
+description = "Remove local RuneShell install and restore the full default Omarchy bar and menu"
+raw_args = true
+run = "./scripts/uninstall-local.sh"
+
+[tasks.service-status]
+description = "Inspect the runeshell systemd user service"
+run = "systemctl --user status runeshell.service --no-pager"
+
+[tasks.service-restart]
+description = "Restart the runeshell systemd user service"
+run = "systemctl --user restart runeshell.service"
+
+[tasks.install-scripts-test]
+description = "Run isolated TempDir integration tests for install-local.sh and uninstall-local.sh"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+env -u DISPLAY -u WAYLAND_SOCKET -u XDG_RUNTIME_DIR -u HYPRLAND_INSTANCE_SIGNATURE -u RUNESHELL_SOCKET \
+  WAYLAND_DISPLAY=runeshell-test-no-wayland \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/runeshell-test-no-bus \
+  NO_AT_BRIDGE=1 \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+  RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$tmp" \
+  XDG_CONFIG_HOME="$tmp/config" \
+  XDG_DATA_HOME="$tmp/data" \
+  XDG_CACHE_HOME="$tmp/cache" \
+  XDG_STATE_HOME="$tmp/state" \
+  cargo test --test install_scripts_test "$@"
+'''
