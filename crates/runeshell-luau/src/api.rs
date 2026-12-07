@@ -321,6 +321,41 @@ fn build_theme_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             })?,
         )?;
     }
+    {
+        let c = ctx.clone();
+        t.set(
+            "call",
+            lua.create_function(move |lua, (method, params): (String, Option<Value>)| {
+                let json_params = match params {
+                    Some(v) => from_lua_json(lua, v)?,
+                    None => serde_json::Value::Null,
+                };
+                invoke_service(lua, &c, ServiceDomain::Theme, &method, json_params)
+            })?,
+        )?;
+    }
+    for &method in &[
+        "list",
+        "current",
+        "backgrounds",
+        "current_background",
+        "apply",
+        "preview_colors",
+        "set_background",
+        "next_background",
+        "remove",
+        "install_prompt",
+        "prefetch_thumbnails",
+    ] {
+        let c = ctx.clone();
+        t.set(
+            method,
+            lua.create_function(move |lua, args: MultiValue| {
+                let params = multi_args_to_json(lua, args)?;
+                invoke_service(lua, &c, ServiceDomain::Theme, method, params)
+            })?,
+        )?;
+    }
     Ok(t)
 }
 
@@ -389,6 +424,76 @@ fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "open_modal",
+            lua.create_function(
+                move |lua, (modal_id, args, monitor): (String, Option<Value>, Option<String>)| {
+                    c.require_cap(Capability::Ui, "shell.ui.open_modal")?;
+                    let json_args = match args {
+                        Some(v) => from_lua_json(lua, v)?,
+                        None => serde_json::Value::Null,
+                    };
+                    let res = c
+                        .host
+                        .ui_command(
+                            &c.ext_id,
+                            UiCommand::OpenModal {
+                                modal_id,
+                                args: json_args,
+                                monitor,
+                            },
+                        )
+                        .map_err(host_err)?;
+                    to_lua_json(lua, &res)
+                },
+            )?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "toggle_modal",
+            lua.create_function(
+                move |lua, (modal_id, args, monitor): (String, Option<Value>, Option<String>)| {
+                    c.require_cap(Capability::Ui, "shell.ui.toggle_modal")?;
+                    let json_args = match args {
+                        Some(v) => from_lua_json(lua, v)?,
+                        None => serde_json::Value::Null,
+                    };
+                    let res = c
+                        .host
+                        .ui_command(
+                            &c.ext_id,
+                            UiCommand::ToggleModal {
+                                modal_id,
+                                args: json_args,
+                                monitor,
+                            },
+                        )
+                        .map_err(host_err)?;
+                    to_lua_json(lua, &res)
+                },
+            )?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "close_modal",
+            lua.create_function(
+                move |lua, (modal_id, reason): (Option<String>, Option<String>)| {
+                    c.require_cap(Capability::Ui, "shell.ui.close_modal")?;
+                    let res = c
+                        .host
+                        .ui_command(&c.ext_id, UiCommand::CloseModal { modal_id, reason })
+                        .map_err(host_err)?;
+                    to_lua_json(lua, &res)
+                },
+            )?,
         )?;
     }
     {
@@ -1311,6 +1416,7 @@ fn invoke_service(
             ServiceDomain::PipeWire => ctx.host.pipewire_call(&ctx.ext_id, method, params),
             ServiceDomain::Idle => ctx.host.idle_call(&ctx.ext_id, method, params),
             ServiceDomain::Fcitx5 => ctx.host.fcitx5_call(&ctx.ext_id, method, params),
+            ServiceDomain::Theme => ctx.host.theme_call(&ctx.ext_id, method, params),
         })
         .map_err(host_err)?;
     to_lua_json(lua, &res)

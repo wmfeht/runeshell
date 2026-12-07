@@ -165,6 +165,121 @@ pub enum ImageFit {
     None,
 }
 
+/// Focal anchor alignment for cropped [`ViewNode::Image`] rendering (e.g. `ImageFit::Cover`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageAnchor {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    #[serde(alias = "top_left")]
+    TopLeft,
+    #[serde(alias = "top_right")]
+    TopRight,
+    #[serde(alias = "bottom_left")]
+    BottomLeft,
+    #[serde(alias = "bottom_right")]
+    BottomRight,
+}
+
+impl ImageAnchor {
+    /// Returns normalized `(x, y)` anchor coordinates in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn as_factors(self) -> (f32, f32) {
+        match self {
+            Self::Center => (0.5, 0.5),
+            Self::Top => (0.5, 0.0),
+            Self::Bottom => (0.5, 1.0),
+            Self::Left => (0.0, 0.5),
+            Self::Right => (1.0, 0.5),
+            Self::TopLeft => (0.0, 0.0),
+            Self::TopRight => (1.0, 0.0),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+        }
+    }
+}
+
+/// Declarative spring animation specification lowered to Rune's native analytic spring engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SpringSpec {
+    /// Named Rune spring preset (`"instant"`, `"snap"`, `"settle"`, `"reflow"`, `"glide"`,
+    /// `"morph"`, `"pop"`, `"drift"`, or `"none"`).
+    Preset(String),
+    /// Custom spring parameters (`duration >= 0.0`, `bounce` clamped to `-1.0..=1.0`).
+    Custom {
+        duration: f32,
+        #[serde(default)]
+        bounce: f32,
+    },
+}
+
+/// Declarative enter/exit transition specification lowered to Rune `El::transition`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TransitionSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_spring: Option<SpringSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_spring: Option<SpringSpec>,
+    #[serde(default)]
+    pub enter_in_instant: bool,
+}
+
+/// Declarative box shadow specification lowered to Rune `El::box_shadow`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxShadowSpec {
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub blur: f32,
+    #[serde(default)]
+    pub spread: f32,
+    pub color: String,
+    #[serde(default)]
+    pub inset: bool,
+}
+
+/// Single color stop inside a [`LinearGradientSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearGradientStop {
+    pub pos: f32,
+    pub color: String,
+}
+
+/// Declarative linear gradient specification lowered to Rune `El::linear_gradient`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinearGradientSpec {
+    #[serde(default)]
+    pub angle_deg: f32,
+    pub stops: Vec<LinearGradientStop>,
+}
+
+/// Host surface effects preset role lowered to RuneShell's resolved `SurfaceEffects`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurfaceEffectsRole {
+    #[default]
+    None,
+    Panel,
+    Card,
+}
+
 /// Optical slot sizing for [`ViewNode::BarIconButton`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -257,6 +372,50 @@ pub struct NodeStyle {
     pub ellipsize: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<SpringSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<TransitionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_id: Option<String>,
+    #[serde(default)]
+    pub matched_in_place: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_delay: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_fade: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_blur: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<LinearGradientSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Vec<BoxShadowSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_effects: Option<SurfaceEffectsRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_border: Option<String>,
+    #[serde(default)]
+    pub raise: bool,
+    #[serde(default)]
+    pub cache: bool,
 }
 
 /// Common style + event bindings carried by every `ViewNode`.
@@ -508,6 +667,14 @@ pub enum ViewNode {
         symbolic_tint: bool,
         #[serde(default)]
         fit: ImageFit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_bg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<ImageAnchor>,
     },
     Dot {
         #[serde(default)]
@@ -1114,6 +1281,10 @@ fn lower_node(lua: &Lua, value: Value, path: &str) -> Result<ViewNode, LuauError
                 height: get_opt_f32(&table, "height", &node_path)?,
                 symbolic_tint: get_opt_bool(&table, "symbolic_tint", &node_path)?.unwrap_or(false),
                 fit,
+                decode_width: get_opt_pos_f32(&table, "decode_width", &node_path)?,
+                decode_height: get_opt_pos_f32(&table, "decode_height", &node_path)?,
+                placeholder_bg: get_opt_string(&table, "placeholder_bg", &node_path)?,
+                anchor: lower_opt_image_anchor(&table, "anchor", &node_path)?,
             })
         }
         "dot" => Ok(ViewNode::Dot {
@@ -1323,6 +1494,28 @@ fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeP
         wrap: get_opt_bool(s, "wrap", path)?.unwrap_or(false),
         ellipsize: get_opt_bool(s, "ellipsize", path)?.unwrap_or(false),
         z_index: get_opt_i32(s, "z_index", path)?,
+        x: get_opt_finite_f32(s, "x", path)?,
+        y: get_opt_finite_f32(s, "y", path)?,
+        translate_x: get_opt_finite_f32(s, "translate_x", path)?,
+        translate_y: get_opt_finite_f32(s, "translate_y", path)?,
+        scale: get_opt_finite_f32(s, "scale", path)?,
+        rotate_deg: get_opt_finite_f32(s, "rotate_deg", path)?,
+        origin: lower_opt_origin(s, "origin", path)?,
+        press_scale: get_opt_non_neg_f32(s, "press_scale", path)?,
+        motion: lower_opt_spring(s, "motion", path)?,
+        transition: lower_opt_transition(s, "transition", path)?,
+        matched_id: get_opt_string(s, "matched_id", path)?,
+        matched_in_place: get_opt_bool(s, "matched_in_place", path)?.unwrap_or(false),
+        enter_delay: get_opt_non_neg_f32(s, "enter_delay", path)?,
+        clip_fade: lower_opt_clip_fade(s, "clip_fade", path)?,
+        backdrop_blur: get_opt_non_neg_f32(s, "backdrop_blur", path)?,
+        gradient: lower_opt_gradient(s, "gradient", path)?,
+        shadow: lower_opt_shadows(s, "shadow", path)?,
+        surface_effects: lower_opt_surface_effects(s, "surface_effects", path)?,
+        hover_bg: get_opt_string(s, "hover_bg", path)?,
+        hover_border: get_opt_string(s, "hover_border", path)?,
+        raise: get_opt_bool(s, "raise", path)?.unwrap_or(false),
+        cache: get_opt_bool(s, "cache", path)?.unwrap_or(false),
     };
 
     let events = ActionBinding {
@@ -1534,6 +1727,420 @@ fn lower_opt_font_weight(
         Some(other) => Err(err(
             &format!("{path}.{key}"),
             format!("invalid font_weight '{other}'"),
+        )),
+    }
+}
+
+const VALID_SPRING_PRESETS: &[&str] = &[
+    "instant", "snap", "settle", "reflow", "glide", "morph", "pop", "drift", "none",
+];
+
+fn validate_spring_preset(preset: &str, path: &str) -> Result<SpringSpec, LuauError> {
+    if VALID_SPRING_PRESETS.contains(&preset) {
+        Ok(SpringSpec::Preset(preset.to_owned()))
+    } else {
+        Err(err(
+            path,
+            format!(
+                "invalid spring preset '{preset}', expected one of: {}",
+                VALID_SPRING_PRESETS.join(", ")
+            ),
+        ))
+    }
+}
+
+fn lower_opt_spring(table: &Table, key: &str, path: &str) -> Result<Option<SpringSpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let preset = s.to_str().map_err(|e| err(&field_path, e.to_string()))?;
+            validate_spring_preset(&preset, &field_path).map(Some)
+        }
+        Value::Table(t) => {
+            if let Some(preset) = get_opt_string(&t, "preset", &field_path)? {
+                return validate_spring_preset(&preset, &format!("{field_path}.preset")).map(Some);
+            }
+            let duration = get_req_non_neg_f32(&t, "duration", &field_path)?;
+            let bounce = get_opt_finite_f32(&t, "bounce", &field_path)?
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0);
+            Ok(Some(SpringSpec::Custom { duration, bounce }))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected spring preset string or {{ duration, bounce? }} table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_transition(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<TransitionSpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => Ok(Some(TransitionSpec {
+            opacity: get_opt_finite_f32(&t, "opacity", &field_path)?,
+            scale: get_opt_finite_f32(&t, "scale", &field_path)?,
+            offset_x: get_opt_finite_f32(&t, "offset_x", &field_path)?,
+            offset_y: get_opt_finite_f32(&t, "offset_y", &field_path)?,
+            blur: get_opt_non_neg_f32(&t, "blur", &field_path)?,
+            enter_spring: lower_opt_spring(&t, "enter_spring", &field_path)?,
+            exit_spring: lower_opt_spring(&t, "exit_spring", &field_path)?,
+            enter_in_instant: get_opt_bool(&t, "enter_in_instant", &field_path)?.unwrap_or(false),
+        })),
+        other => Err(err(
+            &field_path,
+            format!("expected transition table, got {}", other.type_name()),
+        )),
+    }
+}
+
+fn lower_opt_origin(table: &Table, key: &str, path: &str) -> Result<Option<[f32; 2]>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let x = match get_opt_finite_f32(&t, "x", &field_path)? {
+                Some(v) => v,
+                None => get_pos_finite_f32(&t, 1, &field_path)?,
+            };
+            let y = match get_opt_finite_f32(&t, "y", &field_path)? {
+                Some(v) => v,
+                None => get_pos_finite_f32(&t, 2, &field_path)?,
+            };
+            Ok(Some([x, y]))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected {{ x, y }} or [x, y] origin table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_clip_fade(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<[f32; 4]>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Number(n) => {
+            let v = validate_non_neg_f32(n, &field_path)?;
+            Ok(Some([v, v, v, v]))
+        }
+        Value::Integer(n) => {
+            let v = validate_non_neg_f32(n as f64, &field_path)?;
+            Ok(Some([v, v, v, v]))
+        }
+        Value::Table(t) => {
+            let len = t.raw_len();
+            if len == 4 {
+                Ok(Some([
+                    get_pos_non_neg_f32(&t, 1, &field_path)?,
+                    get_pos_non_neg_f32(&t, 2, &field_path)?,
+                    get_pos_non_neg_f32(&t, 3, &field_path)?,
+                    get_pos_non_neg_f32(&t, 4, &field_path)?,
+                ]))
+            } else if len > 0 {
+                Err(err(
+                    &field_path,
+                    format!("clip_fade array must have 4 elements, got {len}"),
+                ))
+            } else {
+                let left = get_opt_non_neg_f32(&t, "left", &field_path)?.unwrap_or(0.0);
+                let top = get_opt_non_neg_f32(&t, "top", &field_path)?.unwrap_or(0.0);
+                let right = get_opt_non_neg_f32(&t, "right", &field_path)?.unwrap_or(0.0);
+                let bottom = get_opt_non_neg_f32(&t, "bottom", &field_path)?.unwrap_or(0.0);
+                Ok(Some([left, top, right, bottom]))
+            }
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected number or 4-element clip_fade table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_gradient(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<LinearGradientSpec>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let angle_deg = get_opt_finite_f32(&t, "angle_deg", &field_path)?.unwrap_or(0.0);
+            let stops_path = format!("{field_path}.stops");
+            let stops_table = match get_raw(&t, "stops", &field_path)? {
+                Value::Table(list) => list,
+                Value::Nil => return Err(err(&stops_path, "missing required field 'stops'")),
+                other => {
+                    return Err(err(
+                        &stops_path,
+                        format!("expected stops array table, got {}", other.type_name()),
+                    ));
+                }
+            };
+            let len = stops_table.raw_len();
+            if len == 0 {
+                return Err(err(
+                    &stops_path,
+                    "gradient stops must contain at least one stop",
+                ));
+            }
+            let mut stops = Vec::with_capacity(len);
+            for i in 1..=len {
+                let stop_path = format!("{stops_path}[{i}]");
+                let stop_t = match stops_table
+                    .raw_get::<Value>(i)
+                    .map_err(|e| err(&stop_path, e.to_string()))?
+                {
+                    Value::Table(st) => st,
+                    other => {
+                        return Err(err(
+                            &stop_path,
+                            format!(
+                                "gradient stop must be a table {{ pos, color }}, got {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let pos = match get_opt_finite_f32(&stop_t, "pos", &stop_path)? {
+                    Some(v) => v,
+                    None => get_pos_finite_f32(&stop_t, 1, &stop_path)?,
+                };
+                if !(0.0..=1.0).contains(&pos) {
+                    return Err(err(
+                        &format!("{stop_path}.pos"),
+                        format!("gradient stop pos must be in [0.0, 1.0], got {pos}"),
+                    ));
+                }
+                let color = match get_opt_string(&stop_t, "color", &stop_path)? {
+                    Some(c) => c,
+                    None => match stop_t
+                        .raw_get::<Value>(2)
+                        .map_err(|e| err(&stop_path, e.to_string()))?
+                    {
+                        Value::String(s) => s
+                            .to_str()
+                            .map_err(|e| err(&stop_path, e.to_string()))?
+                            .to_owned(),
+                        _ => {
+                            return Err(err(
+                                &format!("{stop_path}.color"),
+                                "missing required field 'color'",
+                            ));
+                        }
+                    },
+                };
+                stops.push(LinearGradientStop { pos, color });
+            }
+            Ok(Some(LinearGradientSpec { angle_deg, stops }))
+        }
+        other => Err(err(
+            &field_path,
+            format!("expected gradient table, got {}", other.type_name()),
+        )),
+    }
+}
+
+fn lower_single_shadow(table: &Table, path: &str) -> Result<BoxShadowSpec, LuauError> {
+    Ok(BoxShadowSpec {
+        x: get_opt_finite_f32(table, "x", path)?.unwrap_or(0.0),
+        y: get_opt_finite_f32(table, "y", path)?.unwrap_or(0.0),
+        blur: get_opt_non_neg_f32(table, "blur", path)?.unwrap_or(0.0),
+        spread: get_opt_finite_f32(table, "spread", path)?.unwrap_or(0.0),
+        color: get_req_string(table, "color", path)?,
+        inset: get_opt_bool(table, "inset", path)?.unwrap_or(false),
+    })
+}
+
+fn lower_opt_shadows(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<Vec<BoxShadowSpec>>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let len = t.raw_len();
+            if len == 0 {
+                let mut has_shadow_field = false;
+                for field in ["color", "x", "y", "blur", "spread", "inset"] {
+                    if !matches!(get_raw(&t, field, &field_path)?, Value::Nil) {
+                        has_shadow_field = true;
+                        break;
+                    }
+                }
+                if has_shadow_field {
+                    return Ok(Some(vec![lower_single_shadow(&t, &field_path)?]));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            let mut shadows = Vec::with_capacity(len);
+            for i in 1..=len {
+                let item_path = format!("{field_path}[{i}]");
+                let item = match t
+                    .raw_get::<Value>(i)
+                    .map_err(|e| err(&item_path, e.to_string()))?
+                {
+                    Value::Table(st) => st,
+                    Value::Nil => continue,
+                    other => {
+                        return Err(err(
+                            &item_path,
+                            format!("box shadow must be a table, got {}", other.type_name()),
+                        ));
+                    }
+                };
+                shadows.push(lower_single_shadow(&item, &item_path)?);
+            }
+            Ok(Some(shadows))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected box shadow table or list of shadows, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_surface_effects(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<SurfaceEffectsRole>, LuauError> {
+    match get_opt_string(table, key, path)?.as_deref() {
+        None => Ok(None),
+        Some("none") => Ok(Some(SurfaceEffectsRole::None)),
+        Some("panel") => Ok(Some(SurfaceEffectsRole::Panel)),
+        Some("card") => Ok(Some(SurfaceEffectsRole::Card)),
+        Some(other) => Err(err(
+            &format!("{path}.{key}"),
+            format!("invalid surface_effects '{other}', expected 'none', 'panel', or 'card'"),
+        )),
+    }
+}
+
+fn parse_align_axis(raw: &str, path: &str) -> Result<Align, LuauError> {
+    match raw {
+        "start" | "left" | "top" => Ok(Align::Start),
+        "center" => Ok(Align::Center),
+        "end" | "right" | "bottom" => Ok(Align::End),
+        other => Err(err(
+            path,
+            format!("invalid anchor alignment '{other}', expected 'start', 'center', or 'end'"),
+        )),
+    }
+}
+
+fn lower_opt_image_anchor(
+    table: &Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<ImageAnchor>, LuauError> {
+    let field_path = format!("{path}.{key}");
+    match get_raw(table, key, path)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let raw = s.to_str().map_err(|e| err(&field_path, e.to_string()))?;
+            let anchor = match &*raw {
+                "center" => ImageAnchor::Center,
+                "top" => ImageAnchor::Top,
+                "bottom" => ImageAnchor::Bottom,
+                "left" => ImageAnchor::Left,
+                "right" => ImageAnchor::Right,
+                "top-left" | "top_left" => ImageAnchor::TopLeft,
+                "top-right" | "top_right" => ImageAnchor::TopRight,
+                "bottom-left" | "bottom_left" => ImageAnchor::BottomLeft,
+                "bottom-right" | "bottom_right" => ImageAnchor::BottomRight,
+                other => {
+                    return Err(err(&field_path, format!("invalid image anchor '{other}'")));
+                }
+            };
+            Ok(Some(anchor))
+        }
+        Value::Table(t) => {
+            if t.raw_len() != 2 {
+                return Err(err(
+                    &field_path,
+                    format!(
+                        "image anchor pair must have 2 elements, got {}",
+                        t.raw_len()
+                    ),
+                ));
+            }
+            let x_str = match t
+                .raw_get::<Value>(1)
+                .map_err(|e| err(&format!("{field_path}[1]"), e.to_string()))?
+            {
+                Value::String(s) => s
+                    .to_str()
+                    .map_err(|e| err(&format!("{field_path}[1]"), e.to_string()))?
+                    .to_owned(),
+                other => {
+                    return Err(err(
+                        &format!("{field_path}[1]"),
+                        format!("expected alignment string, got {}", other.type_name()),
+                    ));
+                }
+            };
+            let y_str = match t
+                .raw_get::<Value>(2)
+                .map_err(|e| err(&format!("{field_path}[2]"), e.to_string()))?
+            {
+                Value::String(s) => s
+                    .to_str()
+                    .map_err(|e| err(&format!("{field_path}[2]"), e.to_string()))?
+                    .to_owned(),
+                other => {
+                    return Err(err(
+                        &format!("{field_path}[2]"),
+                        format!("expected alignment string, got {}", other.type_name()),
+                    ));
+                }
+            };
+            let ax = parse_align_axis(&x_str, &format!("{field_path}[1]"))?;
+            let ay = parse_align_axis(&y_str, &format!("{field_path}[2]"))?;
+            let anchor = match (ax, ay) {
+                (Align::Start, Align::Start) => ImageAnchor::TopLeft,
+                (Align::Center, Align::Start) => ImageAnchor::Top,
+                (Align::End, Align::Start) => ImageAnchor::TopRight,
+                (Align::Start, Align::Center) => ImageAnchor::Left,
+                (Align::Center, Align::Center) => ImageAnchor::Center,
+                (Align::End, Align::Center) => ImageAnchor::Right,
+                (Align::Start, Align::End) => ImageAnchor::BottomLeft,
+                (Align::Center, Align::End) => ImageAnchor::Bottom,
+                (Align::End, Align::End) => ImageAnchor::BottomRight,
+                _ => ImageAnchor::Center,
+            };
+            Ok(Some(anchor))
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected image anchor string or [x_align, y_align] pair, got {}",
+                other.type_name()
+            ),
         )),
     }
 }
@@ -2003,4 +2610,81 @@ fn get_req_u32(table: &Table, key: &str, path: &str) -> Result<u32, LuauError> {
             format!("missing required field '{key}'"),
         )
     })
+}
+
+fn validate_finite_f32(raw: f64, path: &str) -> Result<f32, LuauError> {
+    let v = raw as f32;
+    if !raw.is_finite() || !v.is_finite() {
+        return Err(err(path, format!("expected finite number, got {raw}")));
+    }
+    Ok(v)
+}
+
+fn validate_non_neg_f32(raw: f64, path: &str) -> Result<f32, LuauError> {
+    let v = validate_finite_f32(raw, path)?;
+    if v < 0.0 {
+        return Err(err(path, format!("expected number >= 0.0, got {v}")));
+    }
+    Ok(v)
+}
+
+fn validate_pos_f32(raw: f64, path: &str) -> Result<f32, LuauError> {
+    let v = validate_finite_f32(raw, path)?;
+    if v <= 0.0 {
+        return Err(err(path, format!("expected number > 0.0, got {v}")));
+    }
+    Ok(v)
+}
+
+fn get_opt_finite_f32(table: &Table, key: &str, path: &str) -> Result<Option<f32>, LuauError> {
+    match get_opt_f64(table, key, path)? {
+        None => Ok(None),
+        Some(raw) => validate_finite_f32(raw, &format!("{path}.{key}")).map(Some),
+    }
+}
+
+fn get_opt_non_neg_f32(table: &Table, key: &str, path: &str) -> Result<Option<f32>, LuauError> {
+    match get_opt_f64(table, key, path)? {
+        None => Ok(None),
+        Some(raw) => validate_non_neg_f32(raw, &format!("{path}.{key}")).map(Some),
+    }
+}
+
+fn get_req_non_neg_f32(table: &Table, key: &str, path: &str) -> Result<f32, LuauError> {
+    let raw = get_req_f64(table, key, path)?;
+    validate_non_neg_f32(raw, &format!("{path}.{key}"))
+}
+
+fn get_opt_pos_f32(table: &Table, key: &str, path: &str) -> Result<Option<f32>, LuauError> {
+    match get_opt_f64(table, key, path)? {
+        None => Ok(None),
+        Some(raw) => validate_pos_f32(raw, &format!("{path}.{key}")).map(Some),
+    }
+}
+
+fn get_pos_finite_f32(table: &Table, index: usize, path: &str) -> Result<f32, LuauError> {
+    let item_path = format!("{path}[{index}]");
+    match table
+        .raw_get::<Value>(index)
+        .map_err(|e| err(&item_path, e.to_string()))?
+    {
+        Value::Number(n) => validate_finite_f32(n, &item_path),
+        Value::Integer(n) => validate_finite_f32(n as f64, &item_path),
+        other => Err(err(
+            &item_path,
+            format!(
+                "expected finite number at index {index}, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn get_pos_non_neg_f32(table: &Table, index: usize, path: &str) -> Result<f32, LuauError> {
+    let item_path = format!("{path}[{index}]");
+    let v = get_pos_finite_f32(table, index, path)?;
+    if v < 0.0 {
+        return Err(err(&item_path, format!("expected number >= 0.0, got {v}")));
+    }
+    Ok(v)
 }

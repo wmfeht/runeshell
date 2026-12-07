@@ -582,6 +582,9 @@ impl HostBridge for RealHostBridge {
                 }
                 Ok(json!({ "open": false }))
             }
+            UiCommand::OpenModal { .. }
+            | UiCommand::ToggleModal { .. }
+            | UiCommand::CloseModal { .. } => Ok(json!({ "open": false })),
             UiCommand::SetOverlay { visible, .. } => {
                 if let Some(ctrl) = self.controller() {
                     let _ = ctrl.set_surface_visible(LUAU_HUD_SURFACE_ID, visible);

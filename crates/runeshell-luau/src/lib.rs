@@ -19,16 +19,17 @@ pub use host_bridge::{
     ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 pub use manifest::{
-    Capability, EnumOption, ExtensionKind, ExtensionManifest, ManifestSource, SettingFieldKind,
-    SettingFieldSchema,
+    Capability, EnumOption, ExtensionKind, ExtensionManifest, ManifestSource, ModalChrome,
+    ModalKeyPolicy, ModalPlacement, ModalSpec, SettingFieldKind, SettingFieldSchema,
 };
 pub use runtime::{
     DEFAULT_INTERRUPT_BUDGET, ExtensionDiagnostics, ExtensionManager, ExtensionStatus,
-    ExtensionSummary, MonitorCtx, OverlayCtx, PanelCtx,
+    ExtensionSummary, ModalCtx, ModalOpenOutcome, MonitorCtx, OverlayCtx, PanelCtx,
 };
 pub use view_node::{
-    ActionBinding, ActionRef, Align, BarSlotKind, ButtonVariant, CanvasOp, CanvasPoint,
-    ChoiceOption, EdgeInsets, FontWeight, IconSource, ImageFit, Justify, NodeProps, NodeStyle,
-    ScrollAxis, SliderTick, TextAlign, ViewNode, register_ui_module,
+    ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,
+    CanvasPoint, ChoiceOption, EdgeInsets, FontWeight, IconSource, ImageAnchor, ImageFit, Justify,
+    LinearGradientSpec, LinearGradientStop, NodeProps, NodeStyle, ScrollAxis, SliderTick,
+    SpringSpec, SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode, register_ui_module,
 };
 pub use watcher::{ExtensionWatcher, ReloadEvent};

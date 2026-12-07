@@ -1609,6 +1609,7 @@ fn render_node_at(
             height,
             symbolic_tint,
             fit,
+            ..
         } => {
             let element = render_image_node(
                 props,

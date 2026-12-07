@@ -1320,6 +1320,7 @@ fn converts_hyprland_geometry_clients_monitor_blocks_and_luau_extension_summarie
                     secret: false,
                 },
             }],
+            modal: None,
         },
         source: runeshell_luau::ManifestSource::Bundled,
         dir: std::path::PathBuf::from("/tmp/clock"),
