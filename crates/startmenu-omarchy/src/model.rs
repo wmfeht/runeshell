@@ -324,3 +324,52 @@ impl MenuTree {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_path_terminates_cleanly_on_self_loop_and_two_node_cycle() {
+        let mut tree = MenuTree::default();
+        tree.items.insert(
+            "self-loop".to_owned(),
+            MenuItem {
+                id: "self-loop".to_owned(),
+                parent: "self-loop".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Self Loop".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.items.insert(
+            "cycle-a".to_owned(),
+            MenuItem {
+                id: "cycle-a".to_owned(),
+                parent: "cycle-b".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Cycle A".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.items.insert(
+            "cycle-b".to_owned(),
+            MenuItem {
+                id: "cycle-b".to_owned(),
+                parent: "cycle-a".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Cycle B".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.order = vec![
+            "self-loop".to_owned(),
+            "cycle-a".to_owned(),
+            "cycle-b".to_owned(),
+        ];
+
+        assert_eq!(tree.ancestor_path("self-loop"), vec!["self-loop"]);
+        assert_eq!(tree.ancestor_path("cycle-a"), vec!["cycle-b", "cycle-a"]);
+        assert_eq!(tree.ancestor_path("cycle-b"), vec!["cycle-a", "cycle-b"]);
+    }
+}

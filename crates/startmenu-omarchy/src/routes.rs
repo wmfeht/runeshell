@@ -318,6 +318,7 @@ fn find_direct_child_matching<'a>(
     }
 
     // Pass 3: case-insensitive label match.
+    let normalized_segment = normalize_label(segment);
     for id in &tree.order {
         let Some(child) = tree.get(id) else {
             continue;
@@ -325,7 +326,7 @@ fn find_direct_child_matching<'a>(
         if child.parent != parent_id || child.kind == MenuKind::App {
             continue;
         }
-        if normalize_label(&child.label) == segment {
+        if normalize_label(&child.label) == normalized_segment {
             return Some(child);
         }
     }
@@ -337,6 +338,7 @@ fn resolve_short_name<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a Me
     if normalized.contains('.') {
         return None;
     }
+    let normalized_label = normalize_label(normalized);
     let mut best: Option<(u8, usize, usize, &'a MenuItem)> = None;
     for (order_idx, id) in tree.order.iter().enumerate() {
         let Some(entry) = tree.get(id) else {
@@ -347,7 +349,7 @@ fn resolve_short_name<'a>(tree: &'a MenuTree, normalized: &str) -> Option<&'a Me
         }
         let match_tier = if normalize_token(leaf_id_for(&entry.id)) == normalized {
             0_u8
-        } else if normalize_label(&entry.label) == normalized {
+        } else if normalize_label(&entry.label) == normalized_label {
             1_u8
         } else {
             continue;
@@ -502,6 +504,23 @@ mod tests {
         );
         assert_eq!(
             resolve_omarchy_menu_route(&tree, "style.windows.corners"),
+            ResolvedMenuRoute::Submenu(vec![
+                "appearance".to_owned(),
+                "appearance.windows".to_owned(),
+                "appearance.windows.corners".to_owned(),
+            ])
+        );
+        // Symmetric label normalization matches spaced labels in both dotted paths and short names.
+        assert_eq!(
+            resolve_omarchy_menu_route(&tree, "style.windows.Window Corners"),
+            ResolvedMenuRoute::Submenu(vec![
+                "appearance".to_owned(),
+                "appearance.windows".to_owned(),
+                "appearance.windows.corners".to_owned(),
+            ])
+        );
+        assert_eq!(
+            resolve_omarchy_menu_route(&tree, "Window Corners"),
             ResolvedMenuRoute::Submenu(vec![
                 "appearance".to_owned(),
                 "appearance.windows".to_owned(),

@@ -574,9 +574,14 @@ impl MenuState {
     fn sync_active_route_key(&mut self, key: Option<String>) {
         self.active_route_key.clone_from(&key);
         if let Some(slot) = &self.active_route_slot {
+            let slot_value = if key.is_some() && !self.is_host_visible() {
+                None
+            } else {
+                key
+            };
             *slot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = slot_value;
         }
     }
 
@@ -814,6 +819,7 @@ impl MenuState {
     pub fn open_settings(&mut self, _tx: &mut Tx) {
         self.release_scrollbars();
         self.clear_launch_feedback();
+        self.sync_active_route_key(None);
         let hook: SettingsChangedHook = match &self.host {
             Some(HostKind::Daemon { overlay, visible }) => {
                 visible.store(false, Ordering::Release);
@@ -1089,20 +1095,47 @@ impl MenuState {
         }
     }
 
-    fn mark_host_visible(&self, shown: bool) {
+    fn mark_host_visible(&mut self, shown: bool) {
         match &self.host {
-            Some(HostKind::Daemon { visible, .. }) => {
+            Some(HostKind::Daemon { overlay, visible }) => {
                 visible.store(shown, Ordering::Release);
+                if shown {
+                    overlay.show();
+                    overlay.request_keys();
+                } else {
+                    overlay.release_keys();
+                    overlay.hide();
+                }
             }
             Some(HostKind::Embedded {
-                visible, callbacks, ..
+                overlay,
+                visible,
+                callbacks,
+                ..
             }) => {
                 let was_visible = visible.swap(shown, Ordering::AcqRel);
+                if shown {
+                    overlay.show();
+                    overlay.request_keys();
+                } else {
+                    overlay.release_keys();
+                    overlay.hide();
+                }
                 if was_visible != shown {
                     (callbacks.on_visibility_changed)(shown);
                 }
             }
             Some(HostKind::Preview { .. }) | None => {}
+        }
+        if shown {
+            if let Some(slot) = &self.active_route_slot {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    self.active_route_key.clone();
+            }
+        } else {
+            self.sync_active_route_key(None);
         }
     }
 
@@ -2352,6 +2385,7 @@ impl MenuState {
             LaunchMode::Dismiss => {
                 self.release_scrollbars();
                 self.clear_launch_feedback();
+                self.sync_active_route_key(None);
                 match &self.host {
                     Some(HostKind::Daemon { overlay, visible }) => {
                         visible.store(false, Ordering::Release);
@@ -2848,18 +2882,32 @@ pub fn modal_request_for_action(
 
     if let Some(cmd) = command {
         let exe = command_executable_basename(cmd);
-        if exe != Some("xdg-open")
-            && let Some(rest) = image_picker_payload_after_token(cmd)
+        if exe == Some("omarchy-shell")
+            && let Some((target, rest)) = omarchy_shell_opening_target(cmd)
         {
-            let compact: String = rest
-                .chars()
-                .filter(|c| !c.is_whitespace() && *c != '\\')
-                .collect();
-            if compact.contains("\"source\":\"themes\"") {
-                return Some(("omarchy.theme-picker", "{}".to_owned()));
-            }
-            if compact.contains("\"source\":\"backgrounds\"") {
-                return Some(("omarchy.background-picker", "{}".to_owned()));
+            match target {
+                "omarchy.image-picker" => {
+                    let compact: String = rest
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '\\')
+                        .collect();
+                    if compact.contains("\"source\":\"themes\"") {
+                        return Some(("omarchy.theme-picker", "{}".to_owned()));
+                    }
+                    if compact.contains("\"source\":\"backgrounds\"") {
+                        return Some(("omarchy.background-picker", "{}".to_owned()));
+                    }
+                }
+                "omarchy.clipboard" | "runeshell.clipboard" => {
+                    return Some(("runeshell.clipboard", "{}".to_owned()));
+                }
+                "omarchy.emojis" | "runeshell.emojis" => {
+                    return Some(("runeshell.emojis", "{}".to_owned()));
+                }
+                "omarchy.reminders" | "runeshell.reminders" => {
+                    return Some(("runeshell.reminders", "{}".to_owned()));
+                }
+                _ => {}
             }
         }
         if exe == Some("omarchy-theme-switcher") {
@@ -2881,31 +2929,9 @@ pub fn modal_request_for_action(
         {
             return Some(("runeshell.reminders", "{}".to_owned()));
         }
-        if exe == Some("omarchy-shell") {
-            if command_has_exact_token(cmd, "omarchy.clipboard")
-                || command_has_exact_token(cmd, "runeshell.clipboard")
-            {
-                return Some(("runeshell.clipboard", "{}".to_owned()));
-            }
-            if command_has_exact_token(cmd, "omarchy.emojis")
-                || command_has_exact_token(cmd, "runeshell.emojis")
-            {
-                return Some(("runeshell.emojis", "{}".to_owned()));
-            }
-            if command_has_exact_token(cmd, "omarchy.reminders")
-                || command_has_exact_token(cmd, "runeshell.reminders")
-            {
-                return Some(("runeshell.reminders", "{}".to_owned()));
-            }
-        }
     }
 
     None
-}
-
-fn command_has_exact_token(cmd: &str, needle: &str) -> bool {
-    cmd.split_whitespace()
-        .any(|tok| tok.trim_matches(|c| matches!(c, '\'' | '"')) == needle)
 }
 
 fn modal_fallback_item_id(modal_id: &str) -> Option<&'static str> {
@@ -2920,26 +2946,49 @@ fn modal_fallback_item_id(modal_id: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns the remainder of `cmd` immediately following an exact whitespace-delimited
-/// `omarchy.image-picker` token (ignoring surrounding quotes), preventing prefix/suffix collisions
-/// such as `omarchy.image-picker-foo` or `custom-omarchy.image-picker`.
-fn image_picker_payload_after_token(cmd: &str) -> Option<&str> {
+/// For an `omarchy-shell` command, extracts `(target_id, trailing_payload)` when invoked with an
+/// explicit opening verb (`summon`, `toggle`, or `open`), e.g.:
+/// - `omarchy-shell shell summon omarchy.image-picker '{"source":"themes"}'`
+/// - `omarchy-shell shell toggle omarchy.clipboard`
+/// - `omarchy-shell open runeshell.reminders`
+///
+/// Rejects non-opening verbs (`dismiss`, `hide`, `close`, `call`, `clear`, etc.).
+fn omarchy_shell_opening_target(cmd: &str) -> Option<(&str, &str)> {
     let mut rest = cmd;
-    while !rest.is_empty() {
-        let trimmed = rest.trim_start();
-        if trimmed.is_empty() {
+    let mut after_exe: Option<&str> = None;
+    while let Some((tok, next_rest)) = next_shell_token(rest) {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if base == "omarchy-shell" {
+            after_exe = Some(next_rest);
             break;
         }
-        let token_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        let raw_tok = &trimmed[..token_len];
-        let after = &trimmed[token_len..];
-        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"'));
-        if tok == "omarchy.image-picker" {
-            return Some(after);
-        }
-        rest = after;
+        rest = next_rest;
     }
-    None
+    let mut rest = after_exe?;
+    let (mut verb, next_rest) = next_shell_token(rest)?;
+    rest = next_rest;
+    if verb == "shell" {
+        let (next_verb, after_verb) = next_shell_token(rest)?;
+        verb = next_verb;
+        rest = after_verb;
+    }
+    if !matches!(verb, "summon" | "toggle" | "open") {
+        return None;
+    }
+    let (target, trailing) = next_shell_token(rest)?;
+    Some((target, trailing))
+}
+
+fn next_shell_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let raw_tok = &trimmed[..token_len];
+    let after = &trimmed[token_len..];
+    let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"'));
+    Some((tok, after))
 }
 
 /// Extracts the basename of the primary executable invoked by `cmd`, skipping leading shell
@@ -5460,8 +5509,142 @@ mod tests {
             Some(("runeshell.clipboard", "{}".to_owned()))
         );
         assert_eq!(
+            modal_request_for_action(
+                "custom.clip-toggle",
+                Some("omarchy-shell shell toggle runeshell.clipboard")
+            ),
+            Some(("runeshell.clipboard", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.rem-open",
+                Some("omarchy-shell open omarchy.reminders")
+            ),
+            Some(("runeshell.reminders", "{}".to_owned()))
+        );
+        assert_eq!(
             modal_request_for_action("trigger.emoji", Some("omarchy-menu-emoji")),
             Some(("runeshell.emojis", "{}".to_owned()))
+        );
+
+        // Negative cases: non-opening verbs and non-`omarchy-shell` commands must never be intercepted.
+        assert_eq!(
+            modal_request_for_action(
+                "custom.dismiss-clip",
+                Some("omarchy-shell shell dismiss omarchy.clipboard"),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.clear-clip",
+                Some("omarchy-shell omarchy.clipboard clear")
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.non-shell-picker",
+                Some(r#"echo omarchy.image-picker '{"source":"themes"}'"#),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn open_settings_and_dismiss_launch_clear_active_route_and_hidden_open_does_not_overwrite_slot()
+    {
+        let (_dir, mut state) = subroute_fixture_state();
+        let mut app = rune::App::new(rune::AppSpec::new(
+            "TestActiveRouteClearHost",
+            (1.0, 1.0),
+            || (),
+            |_, _| rune::el(),
+        ));
+        let visible_flag = Arc::new(AtomicBool::new(true));
+        let active_route_slot = Arc::new(Mutex::new(Some("submenu:trigger.share".to_owned())));
+        let route_tree_slot = Arc::new(Mutex::new(state.tree.clone()));
+        state.set_route_sync(Arc::clone(&active_route_slot), route_tree_slot);
+
+        let overlay = app.overlay(
+            rune::OverlaySpec::new("test-clear-route", (100.0, 100.0), crate::view::view),
+            fixture_state().1,
+        );
+        state.set_host(HostKind::Embedded {
+            overlay,
+            visible: Arc::clone(&visible_flag),
+            callbacks: EmbeddedCallbacks {
+                on_open_settings: Some(Arc::new(|_| {})),
+                ..EmbeddedCallbacks::default()
+            },
+            external_theme_sync: true,
+            manage_global_fonts: false,
+        });
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (
+                crate::view::PANEL_WIDTH + 32.0,
+                crate::view::PANEL_HEIGHT + 32.0,
+            ),
+            rune::Env::new(false, 1.0),
+        );
+
+        // 1. Opening `share` populates the shared slot while visible; `open_settings` clears it.
+        rt.update(|s, tx| s.open_route("share", tx));
+        assert_eq!(
+            *active_route_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some("submenu:trigger.share".to_owned())
+        );
+        rt.update(|s, tx| s.open_settings(tx));
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert_eq!(rt.state.active_route_key(), None);
+        assert_eq!(
+            *active_route_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None
+        );
+
+        // 2. If `open_route_without_redirect` runs after the overlay was already hidden, it must
+        //    not write `Some(...)` back into `active_route_slot`.
+        rt.update(|s, tx| s.open_route_without_redirect("share", tx));
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert_eq!(
+            *active_route_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None
+        );
+
+        // 3. Re-show and dismiss via `launch_action(LaunchMode::Dismiss)` -> clears `active_route`.
+        visible_flag.store(true, Ordering::Release);
+        rt.update(|s, tx| s.open_route("share", tx));
+        assert_eq!(
+            *active_route_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some("submenu:trigger.share".to_owned())
+        );
+        rt.update(|s, tx| {
+            s.launch_action(
+                "system.about".to_owned(),
+                "true".to_owned(),
+                Some("About"),
+                LaunchMode::Dismiss,
+                tx,
+            );
+        });
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert_eq!(rt.state.active_route_key(), None);
+        assert_eq!(
+            *active_route_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None
         );
     }
 }

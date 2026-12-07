@@ -196,6 +196,9 @@ impl LauncherOverlayHandle {
     /// Returns the canonical key of the currently active route while the launcher is open.
     #[must_use]
     pub fn active_route(&self) -> Option<String> {
+        if !self.is_visible() {
+            return None;
+        }
         self.active_route
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -540,5 +543,60 @@ mod tests {
         assert_eq!(handle.active_route().as_deref(), Some("builtin:root"));
         assert!(!handle.toggle_route("root"));
         assert!(!handle.is_visible());
+    }
+
+    #[test]
+    fn toggle_route_handles_keybindings_redirect_unhandled_modal_fallback_and_visibility_gate() {
+        let modal_calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let handle_modals = Arc::new(AtomicBool::new(true));
+        let modal_cb = Arc::clone(&modal_calls);
+        let modal_flag = Arc::clone(&handle_modals);
+
+        let (_app, _dir, handle) = test_handle(EmbeddedCallbacks {
+            on_open_modal: Some(Arc::new(move |id, args| {
+                modal_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((id.to_owned(), args));
+                modal_flag.load(Ordering::Acquire)
+            })),
+            ..EmbeddedCallbacks::default()
+        });
+
+        // 1. `keybindings` and `{"mode":"keybindings"}` redirect to `runeshell.keybindings` modal
+        //    without showing Start Menu when handled.
+        assert!(!handle.toggle_route("keybindings"));
+        assert!(!handle.is_visible());
+        assert!(!handle.toggle_route(r#"{"mode":"keybindings"}"#));
+        assert!(!handle.is_visible());
+        assert_eq!(
+            *modal_calls.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                ("runeshell.keybindings".to_owned(), serde_json::json!({})),
+                ("runeshell.keybindings".to_owned(), serde_json::json!({})),
+            ]
+        );
+
+        // 2. When `on_open_modal` returns `false` (unhandled modal), `toggle_route("reminder-set")`
+        //    falls back to opening Start Menu on the fallback submenu route, and toggling again closes it.
+        handle_modals.store(false, Ordering::Release);
+        assert!(handle.toggle_route("reminder-set"));
+        assert!(handle.is_visible());
+        assert_eq!(
+            handle.active_route().as_deref(),
+            Some("modal:runeshell.reminders")
+        );
+        assert!(!handle.toggle_route(r#"{"menu":"reminder-set"}"#));
+        assert!(!handle.is_visible());
+        assert_eq!(handle.active_route(), None);
+
+        // 3. `active_route()` is gated on `is_visible()`: even if the slot holds a stale value
+        //    while hidden, `active_route()` returns `None`.
+        *handle
+            .active_route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some("submenu:trigger.share".to_owned());
+        assert!(!handle.is_visible());
+        assert_eq!(handle.active_route(), None);
     }
 }
