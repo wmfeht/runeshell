@@ -246,12 +246,16 @@ local function render_item_icon(item: TrayItem, size: number): ViewNode
 		return ui.icon({
 			name = item.icon_name,
 			size = size,
+			width = size,
+			height = size,
 			color = if item.is_symbolic == true then "bar.fg" else nil,
 		})
 	end
 	return ui.icon({
 		glyph = "\u{f059}",
 		size = size,
+		width = size,
+		height = size,
 		color = "bar.fg",
 	})
 end
@@ -290,7 +294,7 @@ function Menu.render_manage(
 					padding = { v = 6, h = 8 },
 					opacity = if is_hidden then 0.5 else 1.0,
 				}, {
-					render_item_icon(item, 14),
+					render_item_icon(item, 18),
 					ui.text(display_name, {
 						flex = 1,
 						ellipsize = true,

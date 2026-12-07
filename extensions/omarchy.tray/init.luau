@@ -172,12 +172,16 @@ local function apply_config(state: TrayState, cfg: JsonObject?)
 	end
 end
 
-local function render_tray_icon(item: TrayItem): ViewNode
+local function tray_icon_size(bar_thickness: number): number
+	return math.max(18, math.floor(bar_thickness * 0.65))
+end
+
+local function render_tray_icon(item: TrayItem, icon_size: number): ViewNode
 	if type(item.icon_path) == "string" and item.icon_path ~= "" then
 		return ui.image({
 			source = item.icon_path,
-			width = 12,
-			height = 12,
+			width = icon_size,
+			height = icon_size,
 			symbolic_tint = item.is_symbolic == true,
 			fit = "contain",
 		})
@@ -185,13 +189,13 @@ local function render_tray_icon(item: TrayItem): ViewNode
 	if type(item.icon_name) == "string" and item.icon_name ~= "" then
 		return ui.icon({
 			name = item.icon_name,
-			size = 12,
+			size = icon_size,
 			color = if item.is_symbolic == true then "bar.fg" else nil,
 		})
 	end
 	return ui.icon({
 		glyph = "\u{f059}",
-		size = 12,
+		size = icon_size,
 		color = "bar.fg",
 	})
 end
@@ -201,8 +205,10 @@ local function render_tray_item_slot(item: TrayItem, bar_thickness: number, is_v
 	local has_menu = item_has_menu(item)
 	local only_menu = item_only_menu(item)
 	local display_title = if type(item.title) == "string" and item.title ~= "" then item.title else item.id
-	local slot_w = if is_vertical then bar_thickness else 27
-	local slot_h = if is_vertical then 27 else bar_thickness
+	local icon_size = tray_icon_size(bar_thickness)
+	local slot_extent = math.max(27, icon_size + 8)
+	local slot_w = if is_vertical then bar_thickness else slot_extent
+	local slot_h = if is_vertical then slot_extent else bar_thickness
 
 	return ui.box({
 		key = "tray-item:" .. item.id,
@@ -239,7 +245,7 @@ local function render_tray_item_slot(item: TrayItem, bar_thickness: number, is_v
 			item_id = item.id,
 		}),
 	}, {
-		render_tray_icon(item),
+		render_tray_icon(item, icon_size),
 	})
 end
 

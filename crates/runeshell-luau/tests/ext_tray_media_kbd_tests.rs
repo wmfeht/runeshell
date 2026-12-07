@@ -558,10 +558,13 @@ fn tray_filtering_pinning_drawer_slot_and_hover_reveal() {
                 Some(ViewNode::Image {
                     source,
                     symbolic_tint,
+                    props: img_props,
                     ..
                 }) => {
                     assert_eq!(source, "/usr/share/icons/hokum-symbolic.svg");
                     assert!(*symbolic_tint);
+                    assert_eq!(img_props.style.width, Some(18.0));
+                    assert_eq!(img_props.style.height, Some(18.0));
                 }
                 other => panic!("expected Image child for hokum, got {other:?}"),
             }
@@ -611,6 +614,138 @@ fn tray_filtering_pinning_drawer_slot_and_hover_reveal() {
     assert!(find_by_key(&with_optional, "tray-item:superwhisper").is_some());
     assert!(find_by_key(&with_optional, "tray-item:localsend").is_none());
     assert!(find_by_key(&with_optional, "tray-item:passive-app").is_none());
+}
+
+#[test]
+fn tray_icon_sizing_scales_with_bar_thickness_and_renders_cached_pixmap_paths() {
+    let host = ExtMockBridge::new();
+    host.set_tray_items(vec![
+        json!({
+            "service_key": ":1.20/StatusNotifierItem",
+            "id": "hokum",
+            "title": "Steam (Pixmap)",
+            "status": "active",
+            "icon_path": "/tmp/cache/runeshell/tray-icons/deadbeef.png",
+            "is_symbolic": false,
+            "item_is_menu": true,
+            "menu_path": "/MenuBar"
+        }),
+        json!({
+            "service_key": ":1.21/StatusNotifierItem",
+            "id": "fallback-app",
+            "title": "Fallback App",
+            "status": "active",
+            "icon_name": "applications-games",
+            "is_symbolic": false,
+            "item_is_menu": false
+        }),
+    ]);
+
+    let mut mgr = load_manager(Arc::clone(&host));
+    mgr.on_action("omarchy.tray", "hover_change", json!({ "hovered": true }))
+        .expect("expand drawer");
+
+    // Standard 26px bar -> icon is at least 18x18 inside a >= 26px slot.
+    let bar_26 = mgr
+        .render_bar("omarchy.tray", &MonitorCtx::default())
+        .expect("bar at 26px");
+    match find_by_key(&bar_26, "tray-item:hokum").expect("pixmap item") {
+        ViewNode::Box { props, children } => {
+            assert_eq!(props.style.width, Some(27.0));
+            assert_eq!(props.style.height, Some(26.0));
+            match children.first() {
+                Some(ViewNode::Image {
+                    source,
+                    symbolic_tint,
+                    props: img_props,
+                    ..
+                }) => {
+                    assert_eq!(source, "/tmp/cache/runeshell/tray-icons/deadbeef.png");
+                    assert!(!*symbolic_tint);
+                    assert_eq!(img_props.style.width, Some(18.0));
+                    assert_eq!(img_props.style.height, Some(18.0));
+                }
+                other => panic!("expected Image child, got {other:?}"),
+            }
+        }
+        other => panic!("expected Box slot, got {other:?}"),
+    }
+    match find_by_key(&bar_26, "tray-item:fallback-app").expect("fallback icon item") {
+        ViewNode::Box { children, .. } => match children.first() {
+            Some(ViewNode::Icon { source, size, .. }) => {
+                assert_eq!(*source, IconSource::Named("applications-games".to_owned()));
+                assert_eq!(*size, Some(18.0));
+            }
+            other => panic!("expected Icon child, got {other:?}"),
+        },
+        other => panic!("expected Box slot, got {other:?}"),
+    }
+
+    // Thicker 36px horizontal bar -> icon scales to floor(36 * 0.65) = 23px, slot = 31px.
+    let thick_ctx = MonitorCtx {
+        bar_thickness: 36.0,
+        ..MonitorCtx::default()
+    };
+    let bar_36 = mgr
+        .render_bar("omarchy.tray", &thick_ctx)
+        .expect("bar at 36px");
+    match find_by_key(&bar_36, "tray-item:hokum").expect("thick bar item") {
+        ViewNode::Box { props, children } => {
+            assert_eq!(props.style.width, Some(31.0));
+            assert_eq!(props.style.height, Some(36.0));
+            match children.first() {
+                Some(ViewNode::Image {
+                    props: img_props, ..
+                }) => {
+                    assert_eq!(img_props.style.width, Some(23.0));
+                    assert_eq!(img_props.style.height, Some(23.0));
+                }
+                other => panic!("expected Image child, got {other:?}"),
+            }
+        }
+        other => panic!("expected Box slot, got {other:?}"),
+    }
+
+    // Vertical 36px bar -> slot flips width/height (36x31) while keeping 23x23 icon.
+    let vert_ctx = MonitorCtx {
+        bar_thickness: 36.0,
+        vertical: true,
+        ..MonitorCtx::default()
+    };
+    let bar_vert = mgr
+        .render_bar("omarchy.tray", &vert_ctx)
+        .expect("vertical bar");
+    match find_by_key(&bar_vert, "tray-item:hokum").expect("vertical bar item") {
+        ViewNode::Box { props, .. } => {
+            assert_eq!(props.style.width, Some(36.0));
+            assert_eq!(props.style.height, Some(31.0));
+        }
+        other => panic!("expected vertical Box slot, got {other:?}"),
+    }
+
+    // Manage Tray popup renders cached PNG icon_path at 18x18.
+    mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
+        .expect("open manage tray");
+    let manage = mgr
+        .render_panel("omarchy.tray", &PanelCtx::default())
+        .expect("manage tray popup");
+    match find_by_key(&manage, "tray-manage-row:hokum").expect("manage row") {
+        ViewNode::Row { children, .. } => match children.first() {
+            Some(ViewNode::Image {
+                source,
+                symbolic_tint,
+                props: img_props,
+                ..
+            }) => {
+                assert_eq!(source, "/tmp/cache/runeshell/tray-icons/deadbeef.png");
+                assert!(!*symbolic_tint);
+                assert_eq!(img_props.style.width, Some(18.0));
+                assert_eq!(img_props.style.height, Some(18.0));
+            }
+            other => panic!("expected 18x18 Image in manage row, got {other:?}"),
+        },
+        other => panic!("expected manage Row, got {other:?}"),
+    }
 }
 
 #[test]
