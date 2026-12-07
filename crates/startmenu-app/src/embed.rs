@@ -318,6 +318,8 @@ pub fn mount_overlay(app: &mut App<()>, config: EmbeddedLauncherConfig) -> Launc
         prewarm: true,
         ..OverlayOptions::default()
     })
+    .wayland_layer(rune::WaylandLayer::Overlay)
+    .exclusive_zone(rune::ExclusiveZone::Ignore)
     .modifier_keys()
     .on_key(on_key)
     .poll(poll);

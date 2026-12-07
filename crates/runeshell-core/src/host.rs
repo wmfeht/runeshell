@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rune::{
-    App, AppHandle, AppSpec, DisplayTarget, KeyEvent, KeyPolicy, NativeDisplayId, OverlayHandle,
-    OverlayInput, OverlayPlacement, OverlaySpec, Tx, el,
+    App, AppHandle, AppSpec, DisplayTarget, ExclusiveZone, KeyEvent, KeyPolicy, NativeDisplayId,
+    OverlayHandle, OverlayInput, OverlayPlacement, OverlaySpec, Tx, WaylandLayer, el,
 };
 use runeshell_ipc::{
     OmarchyCompatError, OmarchyCompatReply, OmarchyCompatServer, Request, Response, bind_listener,
@@ -41,7 +41,6 @@ use startmenu_style::{LauncherSettings, LiveHyprlandBorder};
 use crate::APP_ID;
 use crate::background_layer::BackgroundLayerManager;
 use crate::cutout::DisplayCutouts;
-use crate::exclusive_zone::{ExclusiveZoneManager, OutputChangeEvent, OutputInfo};
 use crate::luau_host::{
     ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID,
     LUAU_PANEL_SURFACE_ID, RealHostBridge, spawn_extension_hot_reload,
@@ -60,9 +59,10 @@ use crate::overlay_host::{
 use crate::session_lock::NativeSessionLocker;
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
-    ActiveModal, ActiveModalState, BarEdge, ShellAction, ShellComponent, ShellDispatcher,
-    ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec, SurfaceSummary,
-    monitor_logical_size,
+    ActiveModal, ActiveModalState, BarEdge, OutputChangeEvent, OutputInfo, ShellAction,
+    ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost, SurfacePlacement,
+    SurfaceSpec, SurfaceSummary, monitor_logical_size, output_event_from_rune_display_event,
+    output_info_from_rune_display,
 };
 
 /// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
@@ -163,34 +163,6 @@ pub fn effective_bar_input_with_bleed(
     }
 }
 
-/// Merges a strut's `zwlr_layer_surface_v1::Configure` dimensions into `base_size`, updating ONLY
-/// the axis stretched across the monitor (`width` for horizontal edges, `height` for vertical
-/// edges) and preserving the orthogonal monitor dimension so a 26px/28px bar thickness never
-/// overwrites the screen size.
-#[must_use]
-pub fn merge_configure_size(
-    base_size: (f32, f32),
-    edge: BarEdge,
-    configured_width: f32,
-    configured_height: f32,
-) -> (f32, f32) {
-    if edge.is_horizontal() {
-        let w = if configured_width.is_finite() && configured_width >= 320.0 {
-            configured_width
-        } else {
-            base_size.0
-        };
-        (w, base_size.1)
-    } else {
-        let h = if configured_height.is_finite() && configured_height >= 240.0 {
-            configured_height
-        } else {
-            base_size.1
-        };
-        (base_size.0, h)
-    }
-}
-
 struct MountedSurface {
     id: String,
     spec: SurfaceSpec,
@@ -203,7 +175,9 @@ struct MountedSurface {
     last_size: Mutex<(f32, f32)>,
     last_input: Mutex<OverlayInput>,
     last_placement: Mutex<Option<OverlayPlacement>>,
-    last_strut: Mutex<Option<(BarEdge, u32)>>,
+    last_wayland_layer: Mutex<WaylandLayer>,
+    last_exclusive_zone: Mutex<ExclusiveZone>,
+    last_span_edge: Mutex<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -248,17 +222,14 @@ impl MountedSurfaceKind {
 }
 
 /// Runtime controller coordinating mounted Wayland overlays, embedded Start Menu launcher,
-/// Unified Interactive Shell Settings window, multi-monitor `wl_output` hotplug, per-output
-/// exclusive-zone struts, `bar-off`, fullscreen passthrough, tooltips, and popups.
+/// Unified Interactive Shell Settings window, multi-monitor `wl_output` hotplug, native Wayland
+/// layer/exclusive-zone updates, `bar-off`, fullscreen passthrough, tooltips, and popups.
 pub struct ShellController {
     app: AppHandle<()>,
     hub: ServiceHub,
     prefs: Mutex<ShellPrefs>,
     surfaces: Mutex<BTreeMap<String, MountedSurfaceKind>>,
-    struts: Mutex<Option<ExclusiveZoneManager>>,
-    strut_configured: AtomicBool,
     outputs: Mutex<BTreeMap<u32, OutputInfo>>,
-    fallback_output_axes: Mutex<(Option<f32>, Option<f32>)>,
     bar_factory: Option<BarComponentFactory>,
     bar_hidden: AtomicBool,
     bar_off_path: PathBuf,
@@ -360,7 +331,7 @@ impl ShellController {
             .floating_bar
     }
 
-    /// Updates floating bar mode and refreshes mounted bar surfaces and struts.
+    /// Updates floating bar mode and refreshes mounted bar surfaces and native exclusive zones.
     pub fn set_bar_floating(&self, floating: bool) {
         {
             let mut prefs = self
@@ -796,11 +767,16 @@ impl ShellController {
         let placement = self.adjusted_placement(spec.placement, monitor_name.as_deref());
         let (size, mut options) = spec.overlay_options_for_size(monitor_size, &prefs);
         let bleed = if placement.is_bar() { bar_bleed } else { 0.0 };
-        let (adj_size, adj_place) =
-            placement.resolve_with_bleed(monitor_size, &prefs, false, bleed);
+        let (adj_size, adj_place) = placement.resolve_with_bleed(monitor_size, &prefs, bleed);
         options.display = display.clone();
         options.placement = Some(adj_place);
         options.input = effective_input;
+
+        let should_show = spec.visible_on_start && !(spec.placement.is_bar() && bar_hidden);
+        let wayland_layer = spec.wayland_layer();
+        let exclusive_zone =
+            spec.wayland_exclusive_zone_for(&placement, &prefs, should_show, bar_hidden);
+        let span_edge = placement.span_edge();
 
         let dispatcher = self
             .dispatcher
@@ -837,6 +813,9 @@ impl ShellController {
         let handle = self.app.overlay(move || {
             let mut configured = OverlaySpec::new(namespace, adj_size, render_surface)
                 .options(options)
+                .wayland_layer(wayland_layer)
+                .exclusive_zone(exclusive_zone)
+                .span_edge(span_edge)
                 .setup(setup_surface)
                 .poll(poll_surface)
                 .on_key(handle_surface_key);
@@ -846,7 +825,6 @@ impl ShellController {
             (configured, host_state)
         });
 
-        let should_show = spec.visible_on_start && !(spec.placement.is_bar() && bar_hidden);
         let visible = Arc::new(AtomicBool::new(should_show));
         if should_show {
             handle.show();
@@ -867,7 +845,9 @@ impl ShellController {
             last_size: Mutex::new(if adj_size.0 > 0.0 { adj_size } else { size }),
             last_input: Mutex::new(effective_input),
             last_placement: Mutex::new(Some(adj_place)),
-            last_strut: Mutex::new(None),
+            last_wayland_layer: Mutex::new(wayland_layer),
+            last_exclusive_zone: Mutex::new(exclusive_zone),
+            last_span_edge: Mutex::new(span_edge),
         });
 
         self.surfaces
@@ -879,8 +859,7 @@ impl ShellController {
         Ok(())
     }
 
-    /// Unmounts and closes a dynamically mounted surface by `id`, releasing any associated
-    /// per-output exclusive-zone strut.
+    /// Unmounts and closes a dynamically mounted surface by `id`.
     pub fn unmount_surface(&self, id: &str) -> bool {
         let removed = self
             .surfaces
@@ -894,14 +873,6 @@ impl ShellController {
         match kind {
             MountedSurfaceKind::Component(surface) => {
                 surface.visible.store(false, Ordering::Release);
-                let strut_mgr = self
-                    .struts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(mgr) = strut_mgr {
-                    mgr.remove_zone(&surface.id);
-                }
                 surface.handle.close();
             }
             MountedSurfaceKind::Launcher(launcher) => {
@@ -1002,8 +973,8 @@ impl ShellController {
         }
     }
 
-    /// Sets global `bar-off` hidden state, optionally persisting the toggle file, setting
-    /// `exclusive_zone = 0` on all struts, and hiding/showing bar surfaces.
+    /// Sets global `bar-off` hidden state, optionally persisting the toggle file, updating native
+    /// Wayland `ExclusiveZone` (`ExclusiveZone::None` when hidden), and hiding/showing bar surfaces.
     pub fn set_bar_hidden(&self, hidden: bool, persist: bool) {
         self.bar_hidden.store(hidden, Ordering::Release);
         if persist && let Err(err) = set_bar_off_at(&self.bar_off_path, hidden) {
@@ -1014,14 +985,11 @@ impl ShellController {
             );
         }
 
-        let strut_mgr = self
-            .struts
+        let prefs = self
+            .prefs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(mgr) = strut_mgr {
-            mgr.set_hidden(hidden);
-        }
 
         let bars: Vec<Arc<MountedSurface>> = self
             .component_surfaces()
@@ -1032,6 +1000,25 @@ impl ShellController {
         for bar in bars {
             let show = !hidden;
             bar.visible.store(show, Ordering::Release);
+            let mon_name = bar
+                .monitor_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let adjusted = self.adjusted_placement(bar.spec.placement, mon_name.as_deref());
+            let desired_zone = bar
+                .spec
+                .wayland_exclusive_zone_for(&adjusted, &prefs, show, hidden);
+            {
+                let mut last_zone = bar
+                    .last_exclusive_zone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *last_zone != desired_zone {
+                    *last_zone = desired_zone;
+                    bar.handle.set_exclusive_zone(desired_zone);
+                }
+            }
             if show {
                 bar.handle.show();
             } else {
@@ -1080,7 +1067,7 @@ impl ShellController {
         hidden
     }
 
-    /// Handles `wl_output` hotplug and strut configure events from [`ExclusiveZoneManager`].
+    /// Handles Wayland output hotplug and geometry change events from Rune's `App::on_displays`.
     pub fn handle_output_event(&self, event: OutputChangeEvent) {
         match event {
             OutputChangeEvent::Added(info) => {
@@ -1228,37 +1215,6 @@ impl ShellController {
                 }
                 self.sync_all_surfaces(&snap);
             }
-            OutputChangeEvent::ConfigureSize {
-                output_global_id,
-                edge,
-                width,
-                height,
-            } => {
-                self.strut_configured.store(true, Ordering::Release);
-                if let Some(gid) = output_global_id {
-                    let mut outputs = self
-                        .outputs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(info) = outputs.get_mut(&gid) {
-                        let merged = merge_configure_size(info.logical_size(), edge, width, height);
-                        info.logical_width = merged.0;
-                        info.logical_height = merged.1;
-                    }
-                } else {
-                    let mut axes = self
-                        .fallback_output_axes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if edge.is_horizontal() && width.is_finite() && width >= 320.0 {
-                        axes.0 = Some(width);
-                    } else if edge.is_vertical() && height.is_finite() && height >= 240.0 {
-                        axes.1 = Some(height);
-                    }
-                }
-                let snap = self.hub.snapshot();
-                self.sync_all_surfaces(&snap);
-            }
         }
     }
 
@@ -1373,10 +1329,6 @@ impl ShellController {
         fallback_owner_id: Option<&str>,
     ) -> ResolvedMonitor {
         let outputs = self.outputs();
-        let fallback_axes = *self
-            .fallback_output_axes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let requested_name = requested_monitor
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "primary");
@@ -1469,13 +1421,7 @@ impl ShellController {
             }
             (Some(out), _, _) => out,
             (None, Some(hypr), _) => hypr,
-            (None, None, _) => {
-                let base = monitor_logical_size(&snap.hyprland);
-                (
-                    fallback_axes.0.unwrap_or(base.0),
-                    fallback_axes.1.unwrap_or(base.1),
-                )
-            }
+            (None, None, _) => monitor_logical_size(&snap.hyprland),
         };
 
         ResolvedMonitor {
@@ -2345,9 +2291,9 @@ impl ShellController {
         }
     }
 
-    fn active_bar_exclusive_zone(&self, bar_clearance: f32) -> f32 {
-        if !self.is_bar_hidden() && self.strut_configured.load(Ordering::Acquire) {
-            bar_clearance.ceil().max(0.0)
+    fn active_bar_exclusive_zone(&self, bar_thickness: f32, floating: bool) -> f32 {
+        if !self.is_bar_hidden() && !floating && bar_thickness.is_finite() && bar_thickness > 0.0 {
+            bar_thickness.ceil()
         } else {
             0.0
         }
@@ -2360,7 +2306,7 @@ impl ShellController {
         };
         let snap = self.hub.snapshot();
         let resolved = self.resolve_target_monitor(&snap, None, None, Some(owner_id));
-        let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+        let (bar_edge, bar_thickness, _bar_clearance, floating, fx, fy, gaps_out) =
             self.effective_bar_geometry(&snap, resolved.name.as_deref());
         let floating_margins = floating.then_some((fx, fy));
         let section = find_bar_layout_entry(&snap.config.bar.layout, owner_id)
@@ -2394,7 +2340,7 @@ impl ShellController {
                 text,
                 anchor_rect,
                 bar_edge,
-                bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                bar_exclusive_zone: self.active_bar_exclusive_zone(bar_thickness, floating),
                 is_panel: false,
                 monitor_size: resolved.size,
                 monitor_global_id: resolved.global_id,
@@ -2427,7 +2373,8 @@ impl ShellController {
         self.dispatch_target_action(target, action, args)
     }
 
-    /// Pushes the latest [`ShellSnapshot`] into all mounted component surfaces and updates struts.
+    /// Pushes the latest [`ShellSnapshot`] into all mounted component surfaces and updates native
+    /// Wayland layer/exclusive-zone properties.
     pub fn sync_all_surfaces(&self, snapshot: &ShellSnapshot) {
         let prefs = self
             .prefs
@@ -2450,12 +2397,6 @@ impl ShellController {
         let active_popout_owner = self.effective_active_popout_owner();
         let bar_bleed = snapshot.theme.effects.for_bar().max_bleed_px();
         let mounted = self.component_surfaces();
-
-        let strut_mgr = self
-            .struts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
 
         for surface in mounted {
             let next_snap = snapshot.clone();
@@ -2501,35 +2442,57 @@ impl ShellController {
 
             let adjusted = self.adjusted_placement(surface.spec.placement, monitor_name.as_deref());
 
-            if let Some(mgr) = &strut_mgr
-                && let Some((edge, zone_px)) = adjusted.exclusive_zone_edge(&prefs)
-            {
-                let effective_zone = if is_visible && !bar_hidden {
-                    zone_px
+            let desired_layer = surface.spec.wayland_layer();
+            let layer_changed = {
+                let mut last_layer = surface
+                    .last_wayland_layer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *last_layer != desired_layer {
+                    *last_layer = desired_layer;
+                    true
                 } else {
-                    0
-                };
-                let strut_changed = {
-                    let mut last_strut = surface
-                        .last_strut
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *last_strut != Some((edge, effective_zone)) {
-                        *last_strut = Some((edge, effective_zone));
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if strut_changed {
-                    mgr.set_output_zone(
-                        &surface.id,
-                        surface.spec.namespace,
-                        pinned_gid,
-                        edge,
-                        effective_zone,
-                    );
+                    false
                 }
+            };
+            if layer_changed {
+                surface.handle.set_wayland_layer(desired_layer);
+            }
+
+            let desired_zone = surface
+                .spec
+                .wayland_exclusive_zone_for(&adjusted, &prefs, is_visible, bar_hidden);
+            let zone_changed = {
+                let mut last_zone = surface
+                    .last_exclusive_zone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *last_zone != desired_zone {
+                    *last_zone = desired_zone;
+                    true
+                } else {
+                    false
+                }
+            };
+            if zone_changed {
+                surface.handle.set_exclusive_zone(desired_zone);
+            }
+
+            let desired_span = adjusted.span_edge();
+            let span_changed = {
+                let mut last_span = surface
+                    .last_span_edge
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *last_span != desired_span {
+                    *last_span = desired_span;
+                    true
+                } else {
+                    false
+                }
+            };
+            if span_changed {
+                surface.handle.set_span_edge(desired_span);
             }
 
             if !is_visible && !adjusted.is_bar() {
@@ -2537,10 +2500,8 @@ impl ShellController {
             }
 
             if adjusted.is_bar() {
-                let strut_active =
-                    is_visible && !bar_hidden && self.strut_configured.load(Ordering::Acquire);
                 let (size, placement) =
-                    adjusted.resolve_with_bleed(monitor_size, &prefs, strut_active, bar_bleed);
+                    adjusted.resolve_with_bleed(monitor_size, &prefs, bar_bleed);
                 let resized = {
                     let mut last = surface
                         .last_size
@@ -2983,7 +2944,7 @@ impl ShellController {
                         monitor_global_id,
                         Some(lookup_owner),
                     );
-                    let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+                    let (bar_edge, bar_thickness, _bar_clearance, floating, fx, fy, gaps_out) =
                         self.effective_bar_geometry(&snap, resolved.name.as_deref());
                     let floating_margins = floating.then_some((fx, fy));
                     let bar_local = LogicalRect::from_array(anchor_rect);
@@ -3036,7 +2997,8 @@ impl ShellController {
                             text,
                             anchor_rect: resolved_anchor,
                             bar_edge,
-                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            bar_exclusive_zone: self
+                                .active_bar_exclusive_zone(bar_thickness, floating),
                             is_panel: false,
                             monitor_size: resolved.size,
                             monitor_global_id: monitor_global_id.or(resolved.global_id),
@@ -3060,7 +3022,7 @@ impl ShellController {
                         monitor_global_id,
                         Some(lookup_owner),
                     );
-                    let (bar_edge, _, bar_clearance, _, _, _, _) =
+                    let (bar_edge, bar_thickness, _, floating, _, _, _) =
                         self.effective_bar_geometry(&snap, resolved.name.as_deref());
                     let panel_anchor = LogicalRect::from_array(anchor_rect);
                     let resolved_anchor = if panel_anchor.width > 0.0 && panel_anchor.height > 0.0 {
@@ -3081,7 +3043,8 @@ impl ShellController {
                             text,
                             anchor_rect: resolved_anchor,
                             bar_edge,
-                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            bar_exclusive_zone: self
+                                .active_bar_exclusive_zone(bar_thickness, floating),
                             is_panel: true,
                             monitor_size: resolved.size,
                             monitor_global_id: monitor_global_id.or(resolved.global_id),
@@ -3132,14 +3095,6 @@ impl ShellController {
                     .take();
                 if let Some(tt) = tt {
                     tt.close();
-                }
-                let mgr = self
-                    .struts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(mgr) = mgr {
-                    mgr.shutdown();
                 }
                 self.shutdown_session_services();
                 self.hub.quit_isolated_launcher();
@@ -5176,10 +5131,7 @@ impl ShellHost {
             hub: self.hub.clone(),
             prefs: Mutex::new(self.prefs.clone()),
             surfaces: Mutex::new(BTreeMap::new()),
-            struts: Mutex::new(None),
-            strut_configured: AtomicBool::new(false),
             outputs: Mutex::new(BTreeMap::new()),
-            fallback_output_axes: Mutex::new((None, None)),
             bar_factory: self.bar_factory,
             bar_hidden: AtomicBool::new(initial_bar_hidden),
             bar_off_path,
@@ -5231,19 +5183,26 @@ impl ShellHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatcher.clone());
 
-        let strut_manager = {
+        // Subscribe to Rune's native Wayland display hotplug watch (`wl_output` + `zxdg_output_v1`)
+        // and seed initial outputs once the event loop resumes on the UI thread.
+        {
             let ctrl = Arc::clone(&controller);
-            ExclusiveZoneManager::start(move |event| {
-                ctrl.handle_output_event(event);
-            })
-        };
-        if initial_bar_hidden {
-            strut_manager.set_hidden(true);
+            app = app.on_displays(move |event, _| {
+                if let Some(out_event) = output_event_from_rune_display_event(event) {
+                    ctrl.handle_output_event(out_event);
+                }
+            });
         }
-        *controller
-            .struts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(strut_manager);
+        {
+            let ctrl = Arc::clone(&controller);
+            app_handle.update(move |_, _| {
+                for display in rune::displays() {
+                    if let Some(info) = output_info_from_rune_display(&display) {
+                        ctrl.handle_output_event(OutputChangeEvent::Added(info));
+                    }
+                }
+            });
+        }
 
         let monitor_size = monitor_logical_size(&initial_snap.hyprland);
         let focused_monitor_name = initial_snap
@@ -5290,18 +5249,31 @@ impl ShellHost {
                 0.0
             };
             let (size, resolved_place) =
-                adjusted.resolve_with_bleed(monitor_size, &self.prefs, false, bleed);
+                adjusted.resolve_with_bleed(monitor_size, &self.prefs, bleed);
             let initial_input = if adjusted.is_bar() {
                 effective_bar_input_with_bleed(spec.input, false, false, initial_bar_bleed)
             } else {
                 spec.input
             };
+            let should_show =
+                spec.visible_on_start && !(spec.placement.is_bar() && initial_bar_hidden);
+            let wayland_layer = spec.wayland_layer();
+            let exclusive_zone = spec.wayland_exclusive_zone_for(
+                &adjusted,
+                &self.prefs,
+                should_show,
+                initial_bar_hidden,
+            );
+            let span_edge = adjusted.span_edge();
             options.placement = Some(resolved_place);
             options.display = display_target_for_output(None);
             options.input = initial_input;
 
             let mut configured = OverlaySpec::new(spec.namespace, size, render_surface)
                 .options(options)
+                .wayland_layer(wayland_layer)
+                .exclusive_zone(exclusive_zone)
+                .span_edge(span_edge)
                 .setup(setup_surface)
                 .poll(poll_surface)
                 .on_key(handle_surface_key);
@@ -5334,8 +5306,6 @@ impl ShellHost {
             };
 
             let handle = app.overlay(configured, host_state);
-            let should_show =
-                spec.visible_on_start && !(spec.placement.is_bar() && initial_bar_hidden);
             let visible = Arc::new(AtomicBool::new(should_show));
             if should_show {
                 start_visible.push((spec, handle.clone()));
@@ -5358,7 +5328,9 @@ impl ShellHost {
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(initial_input),
                         last_placement: Mutex::new(Some(resolved_place)),
-                        last_strut: Mutex::new(None),
+                        last_wayland_layer: Mutex::new(wayland_layer),
+                        last_exclusive_zone: Mutex::new(exclusive_zone),
+                        last_span_edge: Mutex::new(span_edge),
                     })),
                 );
         }
@@ -5677,14 +5649,6 @@ impl ShellHost {
         if let Some(tt) = tt {
             tt.close();
         }
-        let mgr = controller
-            .struts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(mgr) = mgr {
-            mgr.shutdown();
-        }
         controller.shutdown_session_services();
         self.hub.stop();
         sd_notify_stopping();
@@ -5855,10 +5819,7 @@ impl ShellController {
             hub: hub.clone(),
             prefs: Mutex::new(ShellPrefs::default()),
             surfaces: Mutex::new(BTreeMap::new()),
-            struts: Mutex::new(None),
-            strut_configured: AtomicBool::new(false),
             outputs: Mutex::new(BTreeMap::new()),
-            fallback_output_axes: Mutex::new((None, None)),
             bar_factory: None,
             bar_hidden: AtomicBool::new(false),
             bar_off_path: PathBuf::from("/tmp/runeshell-test-bar-off"),
@@ -5929,21 +5890,29 @@ impl ShellController {
             } else {
                 0.0
             };
-            let (size, resolved_place) = spec.placement.resolve_with_bleed(
-                (1920.0, 1080.0),
-                &ShellPrefs::default(),
-                false,
-                bleed,
-            );
+            let (size, resolved_place) =
+                spec.placement
+                    .resolve_with_bleed((1920.0, 1080.0), &ShellPrefs::default(), bleed);
             let initial_input = if spec.placement.is_bar() {
                 effective_bar_input_with_bleed(spec.input, false, false, initial_bar_bleed)
             } else {
                 spec.input
             };
+            let wayland_layer = spec.wayland_layer();
+            let exclusive_zone = spec.wayland_exclusive_zone_for(
+                &spec.placement,
+                &ShellPrefs::default(),
+                spec.visible_on_start,
+                false,
+            );
+            let span_edge = spec.span_edge();
             options.placement = Some(resolved_place);
             options.input = initial_input;
             let configured = OverlaySpec::new(spec.namespace, size, render_surface)
                 .options(options)
+                .wayland_layer(wayland_layer)
+                .exclusive_zone(exclusive_zone)
+                .span_edge(span_edge)
                 .setup(setup_surface)
                 .poll(poll_surface);
             let wants_clock_ticks = component.wants_clock_ticks();
@@ -5988,7 +5957,9 @@ impl ShellController {
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(initial_input),
                         last_placement: Mutex::new(Some(resolved_place)),
-                        last_strut: Mutex::new(None),
+                        last_wayland_layer: Mutex::new(wayland_layer),
+                        last_exclusive_zone: Mutex::new(exclusive_zone),
+                        last_span_edge: Mutex::new(span_edge),
                     })),
                 );
         }
@@ -6033,9 +6004,34 @@ impl ShellController {
             .and_then(|tt| tt.pending_or_visible_request())
     }
 
-    /// Simulates Wayland strut configuration state for exclusive-zone tooltip tests.
-    pub(crate) fn set_strut_configured_for_test(&self, configured: bool) {
-        self.strut_configured.store(configured, Ordering::Release);
+    /// Returns the last applied [`WaylandLayer`] for a mounted component surface in tests.
+    pub(crate) fn surface_last_wayland_layer_for_test(&self, id: &str) -> Option<WaylandLayer> {
+        let surface = self.component_surface(id)?;
+        let layer = *surface
+            .last_wayland_layer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(layer)
+    }
+
+    /// Returns the last applied [`ExclusiveZone`] for a mounted component surface in tests.
+    pub(crate) fn surface_last_exclusive_zone_for_test(&self, id: &str) -> Option<ExclusiveZone> {
+        let surface = self.component_surface(id)?;
+        let zone = *surface
+            .last_exclusive_zone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(zone)
+    }
+
+    /// Returns the last applied `span_edge` flag for a mounted component surface in tests.
+    pub(crate) fn surface_last_span_edge_for_test(&self, id: &str) -> Option<bool> {
+        let surface = self.component_surface(id)?;
+        let span = *surface
+            .last_span_edge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(span)
     }
 
     /// Returns the last applied `(width, height)` for a mounted component surface in tests.

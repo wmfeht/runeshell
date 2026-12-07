@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use rune::{
-    Align, Cx, El, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, ScreenEdge, Tx,
+    Align, Cx, Display, DisplayEvent, El, ExclusiveZone, KeyEvent, KeyPolicy, NativeDisplayId,
+    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, ScreenEdge, Tx, WaylandLayer,
 };
 use runeshell_luau::ModalSpec;
 use runeshell_services::{HyprlandSnapshot, ShellSnapshot, ThemeSource};
@@ -14,6 +14,116 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_MONITOR_WIDTH: f32 = 1440.0;
 const DEFAULT_MONITOR_HEIGHT: f32 = 900.0;
+
+/// Live Wayland output descriptor tracked from Rune's native display events (`App::on_displays`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OutputInfo {
+    /// Wayland registry global name (passed to `NativeDisplayId::Wayland(global_name)`).
+    pub global_name: u32,
+    /// Connector name reported by the compositor (e.g. `"DP-1"`, `"eDP-1"`).
+    pub connector_name: String,
+    /// Logical output width in Wayland points (accounting for scale and 90°/270° rotation).
+    pub logical_width: f32,
+    /// Logical output height in Wayland points (accounting for scale and 90°/270° rotation).
+    pub logical_height: f32,
+    /// Effective output scale factor (integer or fractional).
+    pub scale: f32,
+}
+
+impl OutputInfo {
+    /// Returns the output's logical `(width, height)`.
+    #[must_use]
+    pub const fn logical_size(&self) -> (f32, f32) {
+        (self.logical_width, self.logical_height)
+    }
+}
+
+/// Lifecycle notification emitted whenever the Wayland output topology changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputChangeEvent {
+    /// A new Wayland output became available.
+    Added(OutputInfo),
+    /// An existing Wayland output changed mode, scale, rotation, or connector name.
+    Updated(OutputInfo),
+    /// A Wayland output was disconnected.
+    Removed {
+        global_name: u32,
+        connector_name: String,
+    },
+}
+
+/// Converts a Rune [`Display`] into a Wayland [`OutputInfo`], returning `None` for non-Wayland
+/// displays (or headless virtual displays without a Wayland global ID).
+#[must_use]
+pub fn output_info_from_rune_display(display: &Display) -> Option<OutputInfo> {
+    let global_name = match display.native_id()? {
+        NativeDisplayId::Wayland(id) => id,
+        _ => return None,
+    };
+    let scale = if display.scale.is_finite() && display.scale > 0.0 {
+        display.scale as f32
+    } else {
+        1.0
+    };
+    let bounds = display.native_bounds();
+    let logical_width = if bounds[2].is_finite() && bounds[2] > 0.0 {
+        bounds[2] as f32
+    } else {
+        (display.size.0 as f32) / scale
+    };
+    let logical_height = if bounds[3].is_finite() && bounds[3] > 0.0 {
+        bounds[3] as f32
+    } else {
+        (display.size.1 as f32) / scale
+    };
+    let connector_name = display
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| format!("wl-output-{global_name}"), str::to_owned);
+    Some(OutputInfo {
+        global_name,
+        connector_name,
+        logical_width,
+        logical_height,
+        scale,
+    })
+}
+
+/// Converts a Rune [`DisplayEvent`] (from `App::on_displays`) into an [`OutputChangeEvent`].
+#[must_use]
+pub fn output_event_from_rune_display_event(event: &DisplayEvent) -> Option<OutputChangeEvent> {
+    match event {
+        DisplayEvent::Added(display) => {
+            output_info_from_rune_display(display).map(OutputChangeEvent::Added)
+        }
+        DisplayEvent::Changed(display) => {
+            output_info_from_rune_display(display).map(OutputChangeEvent::Updated)
+        }
+        DisplayEvent::Removed(display) => {
+            let info = output_info_from_rune_display(display)?;
+            Some(OutputChangeEvent::Removed {
+                global_name: info.global_name,
+                connector_name: info.connector_name,
+            })
+        }
+    }
+}
+
+/// Maps a Rune [`OverlayLevel`] onto its native Wayland `zwlr_layer_shell_v1` [`WaylandLayer`].
+///
+/// - [`OverlayLevel::Status`] maps to [`WaylandLayer::Top`] (Layer 2) so fullscreen games and
+///   windows cleanly cover the status bar.
+/// - [`OverlayLevel::AboveStatus`] and [`OverlayLevel::AboveOverlays`] map to
+///   [`WaylandLayer::Overlay`] (Layer 3) so modals, panels, popouts, toasts, and HUDs sit above
+///   fullscreen windows.
+#[must_use]
+pub const fn wayland_layer_for_level(level: OverlayLevel) -> WaylandLayer {
+    match level {
+        OverlayLevel::Status => WaylandLayer::Top,
+        OverlayLevel::AboveStatus | OverlayLevel::AboveOverlays => WaylandLayer::Overlay,
+    }
+}
 
 /// Four-edge screen attachment for docked or floating shell bars and struts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,6 +149,17 @@ impl BarEdge {
         matches!(self, Self::Left | Self::Right)
     }
 
+    /// Maps all four bar edges directly onto Rune's [`ScreenEdge`].
+    #[must_use]
+    pub const fn to_screen_edge(self) -> ScreenEdge {
+        match self {
+            Self::Top => ScreenEdge::Top,
+            Self::Bottom => ScreenEdge::Bottom,
+            Self::Left => ScreenEdge::Left,
+            Self::Right => ScreenEdge::Right,
+        }
+    }
+
     /// Maps horizontal edges to Rune's [`ScreenEdge`]; returns `None` for vertical edges.
     #[must_use]
     pub const fn screen_edge(self) -> Option<ScreenEdge> {
@@ -55,6 +176,8 @@ impl BarEdge {
         match edge {
             ScreenEdge::Top => Self::Top,
             ScreenEdge::Bottom => Self::Bottom,
+            ScreenEdge::Left => Self::Left,
+            ScreenEdge::Right => Self::Right,
         }
     }
 
@@ -120,20 +243,14 @@ pub enum SurfacePlacement {
 
 impl SurfacePlacement {
     /// Computes the `(size, OverlayPlacement)` pair to pass to Rune's layer-shell overlay for the
-    /// given monitor logical width, shell preferences, and whether an active exclusive-zone strut
-    /// is reserving this bar's edge space.
+    /// given monitor logical width and shell preferences.
     #[must_use]
     pub fn resolve(
         &self,
         monitor_width: f32,
         prefs: &ShellPrefs,
-        exclusive_zone_active: bool,
     ) -> ((f32, f32), OverlayPlacement) {
-        self.resolve_with_size(
-            (monitor_width, DEFAULT_MONITOR_HEIGHT),
-            prefs,
-            exclusive_zone_active,
-        )
+        self.resolve_with_size((monitor_width, DEFAULT_MONITOR_HEIGHT), prefs)
     }
 
     /// Computes `(size, OverlayPlacement)` using both logical width and height of the target
@@ -143,9 +260,8 @@ impl SurfacePlacement {
         &self,
         monitor_size: (f32, f32),
         prefs: &ShellPrefs,
-        exclusive_zone_active: bool,
     ) -> ((f32, f32), OverlayPlacement) {
-        self.resolve_with_bleed(monitor_size, prefs, exclusive_zone_active, 0.0)
+        self.resolve_with_bleed(monitor_size, prefs, 0.0)
     }
 
     /// Computes `(size, OverlayPlacement)` with an additional transparent `shadow_bleed` expansion
@@ -156,7 +272,6 @@ impl SurfacePlacement {
         &self,
         monitor_size: (f32, f32),
         prefs: &ShellPrefs,
-        exclusive_zone_active: bool,
         shadow_bleed: f32,
     ) -> ((f32, f32), OverlayPlacement) {
         let width = if monitor_size.0.is_finite() && monitor_size.0 >= 320.0 {
@@ -183,7 +298,6 @@ impl SurfacePlacement {
                 floating_margin_y,
                 (width, height_mon),
                 prefs,
-                exclusive_zone_active,
                 shadow_bleed,
             ),
             Self::BarEdge {
@@ -198,7 +312,6 @@ impl SurfacePlacement {
                 floating_margin_y,
                 (width, height_mon),
                 prefs,
-                exclusive_zone_active,
                 shadow_bleed,
             ),
             Self::Edge {
@@ -238,6 +351,13 @@ impl SurfacePlacement {
     #[must_use]
     pub const fn is_bar(&self) -> bool {
         matches!(self, Self::Bar { .. } | Self::BarEdge { .. })
+    }
+
+    /// Returns `true` when this placement should stretch across its anchored edge via Rune's
+    /// native `ConfiguredOverlay::span_edge(true)`.
+    #[must_use]
+    pub const fn span_edge(&self) -> bool {
+        self.is_bar()
     }
 
     /// Returns a copy of this placement with an overridden bar thickness (e.g. raised for a
@@ -294,62 +414,60 @@ impl SurfacePlacement {
         }
     }
 
-    /// Returns the Wayland `zwlr_layer_shell_v1` `(ScreenEdge, exclusive_zone_px)` for horizontal
-    /// bars. Prefer [`Self::exclusive_zone_edge`] for four-edge (`Top`/`Bottom`/`Left`/`Right`)
-    /// strut reservation.
+    /// Returns the Wayland `zwlr_layer_shell_v1` `(ScreenEdge, exclusive_zone_px)` reserved by
+    /// docked bars on any edge, or `None` for floating bars and non-bar placements.
     #[must_use]
     pub fn exclusive_zone(&self, prefs: &ShellPrefs) -> Option<(ScreenEdge, u32)> {
         let (edge, px) = self.exclusive_zone_edge(prefs)?;
-        edge.screen_edge().map(|screen_edge| (screen_edge, px))
+        Some((edge.to_screen_edge(), px))
     }
 
     /// Returns the Wayland `zwlr_layer_shell_v1` `(BarEdge, exclusive_zone_px)` this placement
-    /// should reserve so tiled windows stay clear of docked or floating bars on any edge.
+    /// reserves when docked (`!prefs.floating_bar`), or `None` when floating or non-bar.
     #[must_use]
     pub fn exclusive_zone_edge(&self, prefs: &ShellPrefs) -> Option<(BarEdge, u32)> {
+        if prefs.floating_bar {
+            return None;
+        }
         match *self {
-            Self::Bar {
-                edge,
-                height,
-                floating_margin_y,
-                ..
-            } => compute_zone_px(
-                BarEdge::from_screen_edge(edge),
-                height,
-                floating_margin_y,
-                prefs,
-            ),
-            Self::BarEdge {
-                edge,
-                thickness,
-                floating_margin_x,
-                floating_margin_y,
-            } => {
-                let outer_margin = if edge.is_horizontal() {
-                    floating_margin_y
-                } else {
-                    floating_margin_x
-                };
-                compute_zone_px(edge, thickness, outer_margin, prefs)
+            Self::Bar { edge, height, .. } => {
+                compute_zone_px(BarEdge::from_screen_edge(edge), height)
             }
+            Self::BarEdge {
+                edge, thickness, ..
+            } => compute_zone_px(edge, thickness),
             Self::Edge { .. } | Self::Rect { .. } | Self::FullScreen => None,
+        }
+    }
+
+    /// Resolves this placement's native Rune [`ExclusiveZone`] policy.
+    ///
+    /// - Docked, visible bars (`!prefs.floating_bar && !bar_hidden`) reserve their exact logical
+    ///   thickness (`ExclusiveZone::Reserve(px)`).
+    /// - Floating or hidden bars reserve no space (`ExclusiveZone::None`).
+    /// - Fullscreen overlays (modals, HUDs, toasts, fullscreen scrims) ignore bar exclusive zones
+    ///   (`ExclusiveZone::Ignore`) so they cover the full output cleanly.
+    /// - Edge drawers, popout cards, and rect tooltips use `ExclusiveZone::None`.
+    #[must_use]
+    pub fn wayland_exclusive_zone(&self, prefs: &ShellPrefs, bar_hidden: bool) -> ExclusiveZone {
+        match *self {
+            Self::Bar { .. } | Self::BarEdge { .. } => {
+                if bar_hidden || prefs.floating_bar {
+                    ExclusiveZone::None
+                } else {
+                    self.exclusive_zone_edge(prefs)
+                        .map_or(ExclusiveZone::None, |(_, px)| ExclusiveZone::Reserve(px))
+                }
+            }
+            Self::FullScreen => ExclusiveZone::Ignore,
+            Self::Edge { .. } | Self::Rect { .. } => ExclusiveZone::None,
         }
     }
 }
 
-fn compute_zone_px(
-    edge: BarEdge,
-    thickness: f32,
-    outer_margin: f32,
-    prefs: &ShellPrefs,
-) -> Option<(BarEdge, u32)> {
-    let total = if prefs.floating_bar {
-        thickness + outer_margin
-    } else {
-        thickness
-    };
-    let px = if total.is_finite() && total > 0.0 {
-        total.ceil() as u32
+fn compute_zone_px(edge: BarEdge, thickness: f32) -> Option<(BarEdge, u32)> {
+    let px = if thickness.is_finite() && thickness > 0.0 {
+        thickness.ceil() as u32
     } else {
         0
     };
@@ -442,10 +560,6 @@ pub fn compute_bar_bleed_insets(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal bar geometry helper takes explicit edge, thickness, margins, monitor, prefs, strut flag, and shadow bleed"
-)]
 fn resolve_bar_geometry_with_bleed(
     edge: BarEdge,
     thickness: f32,
@@ -453,7 +567,6 @@ fn resolve_bar_geometry_with_bleed(
     floating_margin_y: f32,
     monitor_size: (f32, f32),
     prefs: &ShellPrefs,
-    exclusive_zone_active: bool,
     shadow_bleed: f32,
 ) -> ((f32, f32), OverlayPlacement) {
     let (width, height_mon) = monitor_size;
@@ -473,64 +586,50 @@ fn resolve_bar_geometry_with_bleed(
 
     match edge {
         BarEdge::Top | BarEdge::Bottom => {
-            let screen_edge = match edge {
-                BarEdge::Top => ScreenEdge::Top,
-                BarEdge::Bottom => ScreenEdge::Bottom,
-                BarEdge::Left | BarEdge::Right => unreachable!(),
-            };
-            let (bar_w, desired_margin) = if prefs.floating_bar {
+            let (bar_w, desired_margin, desired_inset) = if prefs.floating_bar {
+                let w = (width - 2.0 * fx).max(320.0).min(width);
+                let side_margin = ((width - w) * 0.5).max(0.0);
                 (
-                    (width - 2.0 * fx).max(320.0).min(width),
+                    w,
                     (fy - insets.outer).max(0.0),
+                    (side_margin - insets.side).max(0.0),
                 )
             } else {
-                (width, 0.0)
+                (width, 0.0, 0.0)
             };
             let surface_w = bar_w + 2.0 * insets.side;
             let surface_h = thickness + insets.outer + insets.inward;
-            // Rune overlays use `exclusive_zone = 0`, so the compositor pushes them inward past
-            // our strut's reserved zone. Pulling back by `-zone_px` (strictly based on `thickness`
-            // and `fy`, never `shadow_bleed`) lands the bar strip flush inside its own reserved
-            // space while tiled windows remain clear of the strut and the transparent bleed
-            // overlaps cleanly around the bar.
-            let zone_offset = if exclusive_zone_active {
-                compute_zone_px(edge, thickness, fy, prefs)
-                    .map_or(0.0, |(_, zone_px)| zone_px as f32)
-            } else {
-                0.0
-            };
             (
                 (surface_w, surface_h),
                 OverlayPlacement::Edge {
-                    edge: screen_edge,
-                    margin: desired_margin - zone_offset,
+                    edge: edge.to_screen_edge(),
+                    margin: desired_margin,
                     align: Align::Center,
-                    inset: 0.0,
+                    inset: desired_inset,
                 },
             )
         }
         BarEdge::Left | BarEdge::Right => {
-            let (bar_h, margin_x, margin_y) = if prefs.floating_bar {
+            let (bar_h, desired_margin, desired_inset) = if prefs.floating_bar {
                 let h = (height_mon - 2.0 * fy).max(240.0).min(height_mon);
-                let eff_y = ((height_mon - h) * 0.5).max(0.0);
-                (h, fx, (eff_y - insets.side).max(0.0))
+                let side_margin = ((height_mon - h) * 0.5).max(0.0);
+                (
+                    h,
+                    (fx - insets.outer).max(0.0),
+                    (side_margin - insets.side).max(0.0),
+                )
             } else {
                 (height_mon, 0.0, 0.0)
             };
             let surface_w = thickness + insets.outer + insets.inward;
             let surface_h = bar_h + 2.0 * insets.side;
-            let x = match edge {
-                BarEdge::Left => (margin_x - insets.outer).max(0.0),
-                BarEdge::Right => (width - thickness - insets.inward - margin_x).max(0.0),
-                BarEdge::Top | BarEdge::Bottom => unreachable!(),
-            };
             (
                 (surface_w, surface_h),
-                OverlayPlacement::Rect {
-                    x,
-                    y: margin_y,
-                    width: surface_w,
-                    height: surface_h,
+                OverlayPlacement::Edge {
+                    edge: edge.to_screen_edge(),
+                    margin: desired_margin,
+                    align: Align::Center,
+                    inset: desired_inset,
                 },
             )
         }
@@ -570,6 +669,47 @@ impl SurfaceSpec {
         self.visible_on_start || !matches!(self.placement, SurfacePlacement::FullScreen)
     }
 
+    /// Resolves the native Wayland `zwlr_layer_shell_v1` [`WaylandLayer`] for this surface.
+    #[must_use]
+    pub const fn wayland_layer(&self) -> WaylandLayer {
+        if self.placement.is_bar() {
+            WaylandLayer::Top
+        } else {
+            wayland_layer_for_level(self.level)
+        }
+    }
+
+    /// Resolves the native Wayland `zwlr_layer_surface_v1` [`ExclusiveZone`] policy for this
+    /// surface using its declared placement.
+    #[must_use]
+    pub fn wayland_exclusive_zone(&self, prefs: &ShellPrefs, bar_hidden: bool) -> ExclusiveZone {
+        self.wayland_exclusive_zone_for(&self.placement, prefs, true, bar_hidden)
+    }
+
+    /// Resolves the native Wayland `zwlr_layer_surface_v1` [`ExclusiveZone`] policy for a runtime-
+    /// adjusted `placement` (e.g. notch-adapted bar thickness) and current visibility state.
+    #[must_use]
+    pub fn wayland_exclusive_zone_for(
+        &self,
+        placement: &SurfacePlacement,
+        prefs: &ShellPrefs,
+        visible: bool,
+        bar_hidden: bool,
+    ) -> ExclusiveZone {
+        if placement.is_bar() {
+            placement.wayland_exclusive_zone(prefs, bar_hidden || !visible)
+        } else {
+            placement.wayland_exclusive_zone(prefs, bar_hidden)
+        }
+    }
+
+    /// Returns `true` when this surface should stretch along its anchored screen edge via
+    /// `ConfiguredOverlay::span_edge(true)`.
+    #[must_use]
+    pub const fn span_edge(&self) -> bool {
+        self.placement.span_edge()
+    }
+
     /// Builds Rune's [`OverlayOptions`] for the current monitor width and shell preferences.
     #[must_use]
     pub fn overlay_options(
@@ -587,7 +727,7 @@ impl SurfaceSpec {
         monitor_size: (f32, f32),
         prefs: &ShellPrefs,
     ) -> ((f32, f32), OverlayOptions) {
-        let (size, placement) = self.placement.resolve_with_size(monitor_size, prefs, false);
+        let (size, placement) = self.placement.resolve_with_size(monitor_size, prefs);
         let options = OverlayOptions {
             placement: Some(placement),
             level: self.level,
