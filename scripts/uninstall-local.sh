@@ -6,9 +6,10 @@ usage() {
   cat <<'EOF'
 Usage: uninstall-local.sh [OPTIONS]
 
-Remove the local RuneShell installation, disable runeshell.service and any
-legacy omarchy-startmenu.service, revert Hyprland RuneShell bindings, and
-restore the full default Omarchy bar, menu, and pickers.
+Remove the local RuneShell installation, managed Omarchy shell shims, bundled
+key-visualizer hook, and runeshell.service / legacy omarchy-startmenu.service,
+revert Hyprland key-visualizer hook and RuneShell bindings, and restore the
+full default Omarchy Quickshell bar, menu, and pickers.
 
 Options:
   --dry-run        Print every planned action without modifying disk or invoking services
@@ -58,18 +59,27 @@ state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 
 bin_path="$bin_dir/runeshell"
 startmenu_link="$bin_dir/omarchy-startmenu"
+launch_shell_shim="$bin_dir/omarchy-launch-shell"
+restart_shell_shim="$bin_dir/omarchy-restart-shell"
 data_dir="$data_home/runeshell"
+key_visualizer_hook_dest="$data_dir/hooks/key-visualizer.lua"
 state_dir="$state_home/runeshell"
 config_dir="$config_home/runeshell"
 unit_dir="$config_home/systemd/user"
 runeshell_unit="$unit_dir/runeshell.service"
 startmenu_unit="$unit_dir/omarchy-startmenu.service"
+hyprland_lua="$config_home/hypr/hyprland.lua"
 bindings_file="$config_home/hypr/bindings.lua"
 shell_json="$config_home/omarchy/shell.json"
 quickshell_bar_id="local.runeshell-bar"
 quickshell_bar_dir="$config_home/omarchy/plugins/$quickshell_bar_id"
 legacy_plugin_dir="$config_home/omarchy/plugins/local.omarchy-startmenu"
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
+
+SHIM_MARKER="# managed-by: runeshell"
+KV_HOOK_START_MARKER="-- runeshell: key-visualizer-hook start"
+KV_HOOK_ORIG_PREFIX="-- runeshell: key-visualizer-hook original: "
+KV_HOOK_END_MARKER="-- runeshell: key-visualizer-hook end"
 
 CLEANUP_PATHS=()
 cleanup() {
@@ -103,6 +113,22 @@ set_temp_mode() {
   fi
 }
 
+is_runeshell_managed_shim() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] && grep -Fqx -e "$SHIM_MARKER" "$path"
+}
+
+remove_managed_shim() {
+  local target="$1"
+  if is_runeshell_managed_shim "$target"; then
+    log "Removing RuneShell-managed shim $target"
+    rm -f "$target"
+    hash -r 2>/dev/null || true
+  elif [[ -e "$target" || -L "$target" ]]; then
+    log "Preserving unmanaged user script $target"
+  fi
+}
+
 # Pre-flight validation before mutating any files or stopping services.
 if ((!dry_run)) && [[ -f "$shell_json" ]] && ! command -v jq >/dev/null 2>&1; then
   printf 'error: `jq` is required to update %s\n' "$shell_json" >&2
@@ -121,10 +147,12 @@ else
   systemctl --user daemon-reload 2>/dev/null || true
 fi
 
-# 2. Remove binaries, data, state (and user config only when --purge-config is given).
+# 2. Remove binaries, RuneShell-managed shims (BEFORE restarting stock Omarchy shell),
+#    bundled hooks/data, state (and user config only when --purge-config is given).
 if ((dry_run)); then
   dry "Would remove: $bin_path $startmenu_link"
-  dry "Would remove directory: $data_dir"
+  dry "Would remove managed shims (only if carrying '$SHIM_MARKER'): $launch_shell_shim $restart_shell_shim"
+  dry "Would remove bundled hook and data directory: $key_visualizer_hook_dest ($data_dir)"
   dry "Would remove directory: $state_dir"
   if ((purge_config)); then
     dry "Would purge user config directory: $config_dir"
@@ -132,8 +160,11 @@ if ((dry_run)); then
     dry "Would preserve user config directory: $config_dir (pass --purge-config to remove)"
   fi
 else
-  log "Removing binaries and RuneShell data/state directories"
+  log "Removing binaries, managed shims, and RuneShell data/state directories"
   rm -f "$bin_path" "$startmenu_link"
+  remove_managed_shim "$launch_shell_shim"
+  remove_managed_shim "$restart_shell_shim"
+  rm -f "$key_visualizer_hook_dest"
   rm -rf "$data_dir" "$state_dir"
   if ((purge_config)); then
     log "Purging user config directory $config_dir"
@@ -143,7 +174,7 @@ else
   fi
 fi
 
-# 3. Revert Hyprland bindings.lua (strip both runeshell and legacy omarchy-startmenu blocks).
+# 3. Revert Hyprland key-visualizer hook in hyprland.lua and managed bindings in bindings.lua.
 #    Record any Hyprland config errors and defer failing until after Omarchy's default bar &
 #    shell have been restored so the user is never stranded without a bar.
 runeshell_start_marker="-- runeshell: bindings start"
@@ -153,11 +184,44 @@ legacy_end_marker="-- omarchy-startmenu: super-space end"
 hypr_failed=0
 
 if ((dry_run)); then
+  dry "Would restore original key-visualizer hook in $hyprland_lua (if modified by RuneShell)"
   dry "Would strip runeshell and omarchy-startmenu blocks from $bindings_file (if present)"
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
+  if [[ -f "$hyprland_lua" ]] && grep -Fqx -e "$KV_HOOK_START_MARKER" "$hyprland_lua"; then
+    log "Restoring original key-visualizer hook in $hyprland_lua"
+    tmp_hypr="$(mktemp "$hyprland_lua.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_hypr")
+
+    awk \
+      -v s="$KV_HOOK_START_MARKER" \
+      -v p="$KV_HOOK_ORIG_PREFIX" \
+      -v e="$KV_HOOK_END_MARKER" '
+      $0 == s {
+        in_block = 1
+        next
+      }
+      in_block {
+        if ($0 == e) {
+          in_block = 0
+          next
+        }
+        if (index($0, p) == 1) {
+          print substr($0, length(p) + 1)
+        }
+        next
+      }
+      { print }
+    ' "$hyprland_lua" > "$tmp_hypr"
+
+    set_temp_mode "$hyprland_lua" "$tmp_hypr"
+    if ! cmp -s "$hyprland_lua" "$tmp_hypr"; then
+      mv "$tmp_hypr" "$hyprland_lua"
+    fi
+  fi
+
   if [[ -f "$bindings_file" ]] && grep -Fqx -e "$runeshell_start_marker" -e "$legacy_start_marker" "$bindings_file"; then
     log "Reverting RuneShell bindings in $bindings_file"
     tmp_bind="$(mktemp "$bindings_file.tmp.XXXXXX")"
@@ -199,13 +263,13 @@ else
 fi
 
 # 4. Restore full default Omarchy bar & menu in shell.json, remove Quickshell bar placeholder,
-#    legacy plugin, and bar-off toggle.
+#    legacy plugin, and bar-off toggle, and re-launch stock Omarchy shell.
 if ((dry_run)); then
-  dry "Would clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins out of .disabledPlugins, remove any legacy \"omarchy.bar\" from .disabledPlugins, and replace \"local.omarchy-startmenu\" -> \"omarchy.menu\" in $shell_json (if present)"
+  dry "Would clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins out of .disabledPlugins, remove any legacy \"omarchy.bar\" from .disabledPlugins, replace \"local.omarchy-startmenu\" -> \"omarchy.menu\", and restore runeshell.agents/audio/bluetooth -> omarchy.* in $shell_json (if present)"
   dry "Would remove Quickshell bar placeholder directory: $quickshell_bar_dir"
   dry "Would remove legacy plugin directory: $legacy_plugin_dir"
   dry "Would remove bar-off toggle: $bar_off_toggle"
-  dry "Would restart Omarchy shell (omarchy-restart-shell, or fallback to omarchy-shell shell rescanPlugins)"
+  dry "Would restart stock Omarchy shell (omarchy-restart-shell, or fallback to omarchy-shell shell rescanPlugins / omarchy-launch-shell)"
 else
   if [[ -f "$shell_json" ]]; then
     log "Restoring default Omarchy bar and menu in $shell_json"
@@ -213,6 +277,25 @@ else
     CLEANUP_PATHS+=("$tmp_shell")
 
     jq --arg bar_id "$quickshell_bar_id" '
+      def entry_id:
+        if type == "string" then .
+        elif type == "object" and (.id | type) == "string" then .id
+        else null
+        end;
+
+      def rename_entry($from; $to):
+        if . == $from then $to
+        elif type == "object" and .id == $from then .id = $to
+        else .
+        end;
+
+      def layout_has($id):
+        ((.bar | type) == "object" and (.bar.layout | type) == "object")
+        and (
+          [.bar.layout | to_entries[] | select(.value | type == "array") | .value[] | entry_id]
+          | index($id) != null
+        );
+
       (if (.runeshellOwnedPlugins | type) == "array" then
         .runeshellOwnedPlugins
       else [] end) as $owned
@@ -224,17 +307,19 @@ else
       else . end)
       | del(.runeshellOwnedPlugins)
       | (if (.bar | type) == "object" and (.bar.layout | type) == "object" then
-        .bar.layout |= with_entries(
-          if (.value | type) == "array" then
-            .value |= map(
-              if . == "local.omarchy-startmenu" then
-                "omarchy.menu"
-              elif (. | type) == "object" and .id == "local.omarchy-startmenu" then
-                .id = "omarchy.menu"
-              else . end
-            )
-          else . end
-        )
+        (layout_has("omarchy.agents")) as $has_om_agents
+        | (layout_has("omarchy.audio")) as $has_om_audio
+        | (layout_has("omarchy.bluetooth")) as $has_om_bt
+        | .bar.layout |= with_entries(
+            if (.value | type) == "array" then
+              .value |= map(
+                rename_entry("local.omarchy-startmenu"; "omarchy.menu")
+                | (if $has_om_agents then . else rename_entry("runeshell.agents"; "omarchy.agents") end)
+                | (if $has_om_audio then . else rename_entry("runeshell.audio"; "omarchy.audio") end)
+                | (if $has_om_bt then . else rename_entry("runeshell.bluetooth"; "omarchy.bluetooth") end)
+              )
+            else . end
+          )
       else . end)
     ' "$shell_json" > "$tmp_shell"
 
@@ -260,11 +345,13 @@ else
   fi
 
   if command -v omarchy-restart-shell >/dev/null 2>&1; then
-    log "Restarting Omarchy shell"
+    log "Restarting stock Omarchy shell"
     omarchy-restart-shell >/dev/null 2>&1 || true
-  elif command -v omarchy-shell >/dev/null 2>&1; then
-    log "Rescanning Omarchy shell plugins"
-    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  elif command -v omarchy-shell >/dev/null 2>&1 && omarchy-shell shell rescanPlugins >/dev/null 2>&1; then
+    log "Rescanned Omarchy shell plugins"
+  elif command -v omarchy-launch-shell >/dev/null 2>&1; then
+    log "Launching stock Omarchy shell"
+    omarchy-launch-shell </dev/null >/dev/null 2>&1 &
   fi
 fi
 

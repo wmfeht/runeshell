@@ -7,15 +7,16 @@ usage() {
 Usage: install-local.sh [OPTIONS]
 
 Build (unless skipped) and install RuneShell locally for the current user,
-configure the systemd user service, switch Quickshell to RuneShell's no-op bar
-placeholder so omarchy.bar is unloaded, suppress duplicated Quickshell plugins,
-and rebind Hyprland shortcuts for RuneShell's embedded Start Menu and Theme /
-Background pickers.
+configure the systemd user service, install the bundled Hyprland key-visualizer
+hook, cut over to Quickshell-free mode by default (or preserve side-by-side
+Quickshell coexistence with --keep-quickshell), clean shell.json for first-party
+runeshell.* extensions, and rebind Hyprland shortcuts.
 
 Options:
   --dry-run          Print every planned action without modifying disk or invoking services
   --skip-build       Skip `cargo build --release` and use existing target/release/runeshell
   --binary <path>    Install binary from <path> instead of building
+  --keep-quickshell  Preserve side-by-side Quickshell coexistence using local.runeshell-bar
   -h, --help         Show this help message
 
 Environment overrides:
@@ -29,6 +30,7 @@ EOF
 
 dry_run=0
 skip_build=0
+keep_quickshell=0
 binary_override=""
 
 while (($# > 0)); do
@@ -39,6 +41,10 @@ while (($# > 0)); do
       ;;
     --skip-build)
       skip_build=1
+      shift
+      ;;
+    --keep-quickshell)
+      keep_quickshell=1
       shift
       ;;
     --binary)
@@ -80,9 +86,13 @@ omarchy_path="${OMARCHY_PATH:-/usr/share/omarchy}"
 
 bin_path="$bin_dir/runeshell"
 startmenu_link="$bin_dir/omarchy-startmenu"
+launch_shell_shim="$bin_dir/omarchy-launch-shell"
+restart_shell_shim="$bin_dir/omarchy-restart-shell"
 data_dir="$data_home/runeshell"
 extensions_dest="$data_dir/extensions"
 types_dest="$data_dir/types/runeshell.d.luau"
+hooks_dest_dir="$data_dir/hooks"
+key_visualizer_hook_dest="$hooks_dest_dir/key-visualizer.lua"
 unit_dir="$config_home/systemd/user"
 unit_dest="$unit_dir/runeshell.service"
 shell_json="$config_home/omarchy/shell.json"
@@ -90,17 +100,28 @@ default_shell="$omarchy_path/config/omarchy/shell.json"
 omarchy_plugins_dir="$config_home/omarchy/plugins"
 quickshell_bar_id="local.runeshell-bar"
 quickshell_bar_dest="$omarchy_plugins_dir/$quickshell_bar_id"
-# Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces and must
-# suppress in Quickshell via `.disabledPlugins` while keeping enabled in RuneShell via
-# `.runeshellOwnedPlugins`.
+# Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces in
+# `--keep-quickshell` coexistence mode and suppresses in Quickshell via `.disabledPlugins` while
+# keeping enabled in RuneShell via `.runeshellOwnedPlugins`.
 runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb","omarchy.image-picker"]'
+# Stale/dropped third-party Quickshell plugins cleaned from shell.json in Quickshell-free mode.
+dropped_plugins='["wmfeht.border-fx","com.omastorm.radar","omakade.guide"]'
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
+hyprland_lua="$config_home/hypr/hyprland.lua"
 bindings_file="$config_home/hypr/bindings.lua"
 
 extensions_src="$REPO_ROOT/extensions"
 types_src="$REPO_ROOT/types/runeshell.d.luau"
+key_visualizer_hook_src="$REPO_ROOT/hooks/key-visualizer.lua"
 service_template="$REPO_ROOT/systemd/runeshell.service"
 quickshell_bar_src="$REPO_ROOT/quickshell/$quickshell_bar_id"
+
+SHIM_MARKER="# managed-by: runeshell"
+KV_HOOK_START_MARKER="-- runeshell: key-visualizer-hook start"
+KV_HOOK_ORIG_PREFIX="-- runeshell: key-visualizer-hook original: "
+KV_HOOK_END_MARKER="-- runeshell: key-visualizer-hook end"
+KV_LEGACY_PATH="/.config/omarchy/plugins/felixzsh.key-visualizer/key-visualizer.lua"
+KV_BUNDLED_PATH="/.local/share/runeshell/hooks/key-visualizer.lua"
 
 if [[ -n "$binary_override" ]]; then
   source_binary="$binary_override"
@@ -166,6 +187,44 @@ set_temp_mode() {
     chmod --reference="$target" "$tmp"
   else
     chmod 0644 "$tmp"
+  fi
+}
+
+is_runeshell_managed_shim() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] && grep -Fqx -e "$SHIM_MARKER" "$path"
+}
+
+install_managed_shim() {
+  local target="$1"
+  local content="$2"
+
+  if [[ -e "$target" || -L "$target" ]]; then
+    if ! is_runeshell_managed_shim "$target"; then
+      printf 'warning: refusing to overwrite unmanaged user script at %s\n' "$target" >&2
+      return 0
+    fi
+  fi
+
+  local target_dir target_base tmp_shim
+  target_dir="$(dirname "$target")"
+  target_base="${target##*/}"
+  install -d "$target_dir"
+  tmp_shim="$(mktemp "$target_dir/.${target_base}.tmp.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp_shim")
+  printf '%s\n' "$content" > "$tmp_shim"
+  chmod 0755 "$tmp_shim"
+  if [[ ! -f "$target" ]] || ! cmp -s "$target" "$tmp_shim"; then
+    mv "$tmp_shim" "$target"
+  fi
+}
+
+remove_managed_shim() {
+  local target="$1"
+  if is_runeshell_managed_shim "$target"; then
+    log "Removing RuneShell-managed shim $target"
+    rm -f "$target"
+    hash -r 2>/dev/null || true
   fi
 }
 
@@ -277,11 +336,15 @@ if ((!dry_run)); then
     printf 'error: Luau type definitions not found at %s\n' "$types_src" >&2
     exit 1
   fi
+  if [[ ! -f "$key_visualizer_hook_src" ]]; then
+    printf 'error: bundled key-visualizer hook not found at %s\n' "$key_visualizer_hook_src" >&2
+    exit 1
+  fi
   if [[ ! -f "$service_template" ]]; then
     printf 'error: systemd service template not found at %s\n' "$service_template" >&2
     exit 1
   fi
-  if [[ ! -f "$quickshell_bar_src/manifest.json" || ! -f "$quickshell_bar_src/Bar.qml" ]]; then
+  if ((keep_quickshell)) && [[ ! -f "$quickshell_bar_src/manifest.json" || ! -f "$quickshell_bar_src/Bar.qml" ]]; then
     printf 'error: Quickshell bar placeholder plugin not found at %s\n' "$quickshell_bar_src" >&2
     exit 1
   fi
@@ -303,10 +366,11 @@ else
 fi
 
 # 3. Atomically sync bundled extensions (removing stale bundled files without touching
-#    user overrides) and install Luau type definitions.
+#    user overrides), install Luau type definitions, and install bundled Hyprland hooks.
 if ((dry_run)); then
   dry "Would sync bundled extensions: $extensions_src -> $extensions_dest (preserving $config_home/runeshell/extensions)"
   dry "Would install Luau types: $types_src -> $types_dest (0644)"
+  dry "Would install bundled hook: $key_visualizer_hook_src -> $key_visualizer_hook_dest (0644)"
 else
   log "Syncing bundled extensions to $extensions_dest"
   install -d "$data_dir"
@@ -332,6 +396,9 @@ else
 
   log "Installing Luau type definitions to $types_dest"
   install -Dm644 "$types_src" "$types_dest"
+
+  log "Installing bundled key-visualizer hook to $key_visualizer_hook_dest"
+  install -Dm644 "$key_visualizer_hook_src" "$key_visualizer_hook_dest"
 fi
 
 # 4. Stop & disable standalone omarchy-startmenu.service if present.
@@ -359,97 +426,250 @@ else
   fi
 fi
 
-# 6. Install the no-op Quickshell bar placeholder (`local.runeshell-bar`), select it via
-#    `.bar.id` in shell.json so Quickshell unloads `omarchy.bar`, clear any bar-off toggle, and
-#    restart Omarchy shell BEFORE starting runeshell.service so Quickshell drops its bar first.
-#    (Omarchy's PluginRegistry ignores `disabledPlugins` for `kinds: ["bar"]` plugins and only
-#    unloads `omarchy.bar` when `.bar.id` selects another valid `bar` plugin.)
-if ((dry_run)); then
-  dry "Would install Quickshell bar placeholder plugin: $quickshell_bar_src -> $quickshell_bar_dest"
-  if [[ ! -f "$shell_json" ]]; then
-    dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
-  fi
-  dry "Would set .bar.id = \"$quickshell_bar_id\", suppress Quickshell duplicates ($runeshell_owned_candidates) in .disabledPlugins + .runeshellOwnedPlugins (preserving any already user-disabled plugins), and remove any stale \"omarchy.bar\" from .disabledPlugins in $shell_json"
-  dry "Would remove $bar_off_toggle if present"
-  dry "Would run: omarchy-restart-shell (or fallback to omarchy-shell shell rescanPlugins)"
-else
-  log "Installing Quickshell bar placeholder plugin to $quickshell_bar_dest"
-  install -d "$omarchy_plugins_dir"
-  tmp_bar_plugin="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.tmp.XXXXXX")"
-  CLEANUP_PATHS+=("$tmp_bar_plugin")
-  install -Dm644 "$quickshell_bar_src/manifest.json" "$tmp_bar_plugin/manifest.json"
-  install -Dm644 "$quickshell_bar_src/Bar.qml" "$tmp_bar_plugin/Bar.qml"
-  chmod 0755 "$tmp_bar_plugin"
-
-  if [[ -e "$quickshell_bar_dest" || -L "$quickshell_bar_dest" ]]; then
-    backup_bar_parent="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.bak.XXXXXX")"
-    mv -T "$quickshell_bar_dest" "$backup_bar_parent/prev"
-    if mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"; then
-      rm -rf "$backup_bar_parent"
-    else
-      mv -T "$backup_bar_parent/prev" "$quickshell_bar_dest" 2>/dev/null || true
-      rm -rf "$backup_bar_parent" 2>/dev/null || true
-      printf 'error: failed to swap Quickshell bar placeholder into %s\n' "$quickshell_bar_dest" >&2
-      exit 1
+# 6. Shell cutover: Quickshell-free by default, or legacy coexistence when --keep-quickshell is set.
+if ((keep_quickshell)); then
+  if ((dry_run)); then
+    dry "Would remove RuneShell-managed shims ($launch_shell_shim, $restart_shell_shim) if present"
+    dry "Would install Quickshell bar placeholder plugin: $quickshell_bar_src -> $quickshell_bar_dest"
+    if [[ ! -f "$shell_json" ]]; then
+      dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
     fi
+    dry "Would set .bar.id = \"$quickshell_bar_id\", suppress Quickshell duplicates ($runeshell_owned_candidates) in .disabledPlugins + .runeshellOwnedPlugins (preserving any already user-disabled plugins), and remove any stale \"omarchy.bar\" from .disabledPlugins in $shell_json"
+    dry "Would remove $bar_off_toggle if present"
+    dry "Would run: omarchy-restart-shell (or fallback to omarchy-shell shell rescanPlugins)"
   else
-    mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"
-  fi
+    remove_managed_shim "$launch_shell_shim"
+    remove_managed_shim "$restart_shell_shim"
 
-  log "Updating $shell_json to select $quickshell_bar_id and unload Quickshell omarchy.bar"
-  install -d "$(dirname "$shell_json")"
-  tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
-  CLEANUP_PATHS+=("$tmp_shell")
+    log "Installing Quickshell bar placeholder plugin to $quickshell_bar_dest"
+    install -d "$omarchy_plugins_dir"
+    tmp_bar_plugin="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_bar_plugin")
+    install -Dm644 "$quickshell_bar_src/manifest.json" "$tmp_bar_plugin/manifest.json"
+    install -Dm644 "$quickshell_bar_src/Bar.qml" "$tmp_bar_plugin/Bar.qml"
+    chmod 0755 "$tmp_bar_plugin"
 
-  jq_filter='
-    $owned_candidates as $candidates
-    | (if (.disabledPlugins | type) == "array" then
-        .disabledPlugins | map(select(. != "omarchy.bar"))
-      else [] end) as $prev_disabled
-    | (if (.runeshellOwnedPlugins | type) == "array" then
-        .runeshellOwnedPlugins
-      else [] end) as $prev_owned
-    | ($candidates | map(select(
-        (. as $p | ($prev_disabled | index($p)) == null)
-        or (. as $p | ($prev_owned | index($p)) != null)
-      ))) as $to_own
-    | ($prev_owned + ($to_own | map(select(. as $p | ($prev_owned | index($p)) == null)))) as $next_owned
-    | ($prev_disabled + ($next_owned | map(select(. as $p | ($prev_disabled | index($p)) == null)))) as $next_disabled
-    | .bar = (
-        (if (.bar | type) == "object" then .bar else {} end)
-        | .id = $bar_id
-      )
-    | .disabledPlugins = $next_disabled
-    | (if ($next_owned | length) > 0 then
-        .runeshellOwnedPlugins = $next_owned
+    if [[ -e "$quickshell_bar_dest" || -L "$quickshell_bar_dest" ]]; then
+      backup_bar_parent="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.bak.XXXXXX")"
+      mv -T "$quickshell_bar_dest" "$backup_bar_parent/prev"
+      if mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"; then
+        rm -rf "$backup_bar_parent"
       else
-        del(.runeshellOwnedPlugins)
-      end)
-  '
+        mv -T "$backup_bar_parent/prev" "$quickshell_bar_dest" 2>/dev/null || true
+        rm -rf "$backup_bar_parent" 2>/dev/null || true
+        printf 'error: failed to swap Quickshell bar placeholder into %s\n' "$quickshell_bar_dest" >&2
+        exit 1
+      fi
+    else
+      mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"
+    fi
 
-  if [[ -f "$shell_json" ]]; then
-    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" "$shell_json" > "$tmp_shell"
-  elif [[ -f "$default_shell" ]]; then
-    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" "$default_shell" > "$tmp_shell"
+    log "Updating $shell_json to select $quickshell_bar_id and unload Quickshell omarchy.bar"
+    install -d "$(dirname "$shell_json")"
+    tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_shell")
+
+    jq_keep_qs_filter='
+      $owned_candidates as $candidates
+      | (if (.disabledPlugins | type) == "array" then
+          .disabledPlugins | map(select(. != "omarchy.bar"))
+        else [] end) as $prev_disabled
+      | (if (.runeshellOwnedPlugins | type) == "array" then
+          .runeshellOwnedPlugins
+        else [] end) as $prev_owned
+      | ($candidates | map(select(
+          (. as $p | ($prev_disabled | index($p)) == null)
+          or (. as $p | ($prev_owned | index($p)) != null)
+        ))) as $to_own
+      | ($prev_owned + ($to_own | map(select(. as $p | ($prev_owned | index($p)) == null)))) as $next_owned
+      | ($prev_disabled + ($next_owned | map(select(. as $p | ($prev_disabled | index($p)) == null)))) as $next_disabled
+      | .bar = (
+          (if (.bar | type) == "object" then .bar else {} end)
+          | .id = $bar_id
+        )
+      | .disabledPlugins = $next_disabled
+      | (if ($next_owned | length) > 0 then
+          .runeshellOwnedPlugins = $next_owned
+        else
+          del(.runeshellOwnedPlugins)
+        end)
+    '
+
+    if [[ -f "$shell_json" ]]; then
+      jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_keep_qs_filter" "$shell_json" > "$tmp_shell"
+    elif [[ -f "$default_shell" ]]; then
+      jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_keep_qs_filter" "$default_shell" > "$tmp_shell"
+    else
+      jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_keep_qs_filter" <<< '{}' > "$tmp_shell"
+    fi
+    set_temp_mode "$shell_json" "$tmp_shell"
+    if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then
+      mv "$tmp_shell" "$shell_json"
+    fi
+
+    if [[ -e "$bar_off_toggle" || -L "$bar_off_toggle" ]]; then
+      log "Removing bar-off toggle $bar_off_toggle"
+      rm -f "$bar_off_toggle"
+    fi
+
+    if command -v omarchy-restart-shell >/dev/null 2>&1; then
+      log "Restarting Omarchy shell"
+      omarchy-restart-shell >/dev/null 2>&1 || true
+    elif command -v omarchy-shell >/dev/null 2>&1; then
+      log "Rescanning Omarchy shell plugins"
+      omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+    fi
+  fi
+else
+  # Default: Quickshell-free cutover (reversible via uninstall-local.sh).
+  if ((dry_run)); then
+    dry "Would install managed shim: $launch_shell_shim (starts runeshell.service; preserves unmanaged scripts)"
+    dry "Would install managed shim: $restart_shell_shim (restarts runeshell.service; preserves unmanaged scripts)"
+    dry "Would remove temporary Quickshell bar placeholder directory: $quickshell_bar_dest (if present)"
+    if [[ ! -f "$shell_json" ]]; then
+      dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
+    fi
+    dry "Would clean $shell_json (clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins, drop $dropped_plugins, migrate omarchy.agents/audio/bluetooth -> runeshell.*, and ensure runeshell.audio & runeshell.bluetooth are wired in .bar.layout)"
+    dry "Would remove $bar_off_toggle if present"
+    dry "Would stop live Quickshell: pkill -TERM -f '/omarchy-launch-shell$' && quickshell kill -p $omarchy_path/shell --any-display"
   else
-    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" <<< '{}' > "$tmp_shell"
-  fi
-  set_temp_mode "$shell_json" "$tmp_shell"
-  if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then
-    mv "$tmp_shell" "$shell_json"
-  fi
+    log "Installing RuneShell-managed Omarchy shell shims in $bin_dir"
+    launch_shim_content="$(cat <<EOF
+#!/usr/bin/env bash
+$SHIM_MARKER
+# Omarchy shell launcher shim installed by RuneShell.
+# Starts runeshell.service instead of launching Quickshell.
+# Run scripts/uninstall-local.sh to remove this shim and restore stock Quickshell.
+set -euo pipefail
+systemctl --user start runeshell.service
+EOF
+)"
+    restart_shim_content="$(cat <<EOF
+#!/usr/bin/env bash
+$SHIM_MARKER
+# Omarchy shell restart shim installed by RuneShell.
+# Restarts runeshell.service instead of restarting Quickshell.
+# Run scripts/uninstall-local.sh to remove this shim and restore stock Quickshell.
+set -euo pipefail
+systemctl --user restart runeshell.service
+EOF
+)"
+    install_managed_shim "$launch_shell_shim" "$launch_shim_content"
+    install_managed_shim "$restart_shell_shim" "$restart_shim_content"
 
-  if [[ -e "$bar_off_toggle" || -L "$bar_off_toggle" ]]; then
-    log "Removing bar-off toggle $bar_off_toggle"
-    rm -f "$bar_off_toggle"
-  fi
+    if [[ -e "$quickshell_bar_dest" || -L "$quickshell_bar_dest" ]]; then
+      log "Removing temporary Quickshell bar placeholder $quickshell_bar_dest"
+      rm -rf "$quickshell_bar_dest"
+    fi
 
-  if command -v omarchy-restart-shell >/dev/null 2>&1; then
-    log "Restarting Omarchy shell"
-    omarchy-restart-shell >/dev/null 2>&1 || true
-  elif command -v omarchy-shell >/dev/null 2>&1; then
-    log "Rescanning Omarchy shell plugins"
-    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+    log "Updating $shell_json for Quickshell-free RuneShell mode"
+    install -d "$(dirname "$shell_json")"
+    tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_shell")
+
+    jq_qs_free_filter='
+      def entry_id:
+        if type == "string" then .
+        elif type == "object" and (.id | type) == "string" then .id
+        else null
+        end;
+
+      def rename_entry($from; $to):
+        if . == $from then $to
+        elif type == "object" and .id == $from then .id = $to
+        else .
+        end;
+
+      def layout_has($id):
+        ((.bar | type) == "object" and (.bar.layout | type) == "object")
+        and (
+          [.bar.layout | to_entries[] | select(.value | type == "array") | .value[] | entry_id]
+          | index($id) != null
+        );
+
+      def insert_widgets($items):
+        if ($items | length) == 0 then .
+        else
+          ([to_entries[] | select((.value | entry_id) == "omarchy.network") | .key] | first) as $net_idx
+          | ([to_entries[] | select((.value | entry_id) == "runeshell.agents") | .key] | first) as $agents_idx
+          | if $net_idx != null then
+              .[:($net_idx + 1)] + $items + .[($net_idx + 1):]
+            elif $agents_idx != null then
+              .[:$agents_idx] + $items + .[$agents_idx:]
+            else
+              . + $items
+            end
+        end;
+
+      $dropped_plugins as $dropped
+      | (if (.runeshellOwnedPlugins | type) == "array" then .runeshellOwnedPlugins else [] end) as $prev_owned
+      | (if (.bar | type) == "object" and .bar.id == $bar_id then del(.bar.id) else . end)
+      | (if (.disabledPlugins | type) == "array" then
+          .disabledPlugins |= map(select(
+            . != "omarchy.bar"
+            and (. as $p | ($prev_owned | index($p)) == null)
+            and (. as $p | ($dropped | index($p)) == null)
+          ))
+        else . end)
+      | del(.runeshellOwnedPlugins)
+      | (if (.plugins | type) == "array" then
+          .plugins |= map(select((entry_id as $id | $id == null or ($dropped | index($id)) == null)))
+        else . end)
+      | (if (.bar | type) == "object" and (.bar.layout | type) == "object" then
+          (layout_has("runeshell.agents")) as $has_rs_agents
+          | (layout_has("runeshell.audio")) as $has_rs_audio
+          | (layout_has("runeshell.bluetooth")) as $has_rs_bt
+          | .bar.layout |= with_entries(
+              if (.value | type) == "array" then
+                .value |= (
+                  map(select((entry_id as $id | $id == null or ($dropped | index($id)) == null)))
+                  | map(
+                      (if $has_rs_agents then . else rename_entry("omarchy.agents"; "runeshell.agents") end)
+                      | (if $has_rs_audio then . else rename_entry("omarchy.audio"; "runeshell.audio") end)
+                      | (if $has_rs_bt then . else rename_entry("omarchy.bluetooth"; "runeshell.bluetooth") end)
+                    )
+                )
+              else . end
+            )
+        else . end)
+      | ([
+          (if layout_has("runeshell.audio") then empty else {"id": "runeshell.audio"} end),
+          (if layout_has("runeshell.bluetooth") then empty else {"id": "runeshell.bluetooth"} end)
+        ]) as $missing_widgets
+      | if ($missing_widgets | length) > 0 then
+          .bar = (if (.bar | type) == "object" then .bar else {} end)
+          | .bar.layout = (if (.bar.layout | type) == "object" then .bar.layout else {} end)
+          | .bar.layout.right = (
+              (if (.bar.layout.right | type) == "array" then .bar.layout.right else [] end)
+              | insert_widgets($missing_widgets)
+            )
+        else . end
+    '
+
+    if [[ -f "$shell_json" ]]; then
+      jq --arg bar_id "$quickshell_bar_id" --argjson dropped_plugins "$dropped_plugins" "$jq_qs_free_filter" "$shell_json" > "$tmp_shell"
+    elif [[ -f "$default_shell" ]]; then
+      jq --arg bar_id "$quickshell_bar_id" --argjson dropped_plugins "$dropped_plugins" "$jq_qs_free_filter" "$default_shell" > "$tmp_shell"
+    else
+      jq --arg bar_id "$quickshell_bar_id" --argjson dropped_plugins "$dropped_plugins" "$jq_qs_free_filter" <<< '{}' > "$tmp_shell"
+    fi
+    set_temp_mode "$shell_json" "$tmp_shell"
+    if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then
+      mv "$tmp_shell" "$shell_json"
+    fi
+
+    if [[ -e "$bar_off_toggle" || -L "$bar_off_toggle" ]]; then
+      log "Removing bar-off toggle $bar_off_toggle"
+      rm -f "$bar_off_toggle"
+    fi
+
+    log "Stopping live Omarchy Quickshell supervisor and runtime (if running)"
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -f '/omarchy-launch-shell$' 2>/dev/null || true
+    fi
+    if command -v quickshell >/dev/null 2>&1; then
+      quickshell kill -p "$omarchy_path/shell" --any-display >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -465,23 +685,77 @@ else
   systemctl --user restart runeshell.service
 fi
 
-# 8. Wire Hyprland Start Menu and Theme/Background picker bindings in bindings.lua.
+# 8. Decouple Hyprland key-visualizer hook in hyprland.lua and wire RuneShell bindings in bindings.lua.
 old_start_marker="-- omarchy-startmenu: super-space start"
 old_end_marker="-- omarchy-startmenu: super-space end"
 start_marker="-- runeshell: bindings start"
 end_marker="-- runeshell: bindings end"
 
 quoted_bin="$(shell_quote_if_needed "$bin_path")"
+quoted_startmenu="$(shell_quote_if_needed "$startmenu_link")"
 lua_rebind_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-launcher")"
+lua_apps_cmd="$(escape_lua_string "$quoted_startmenu toggle apps")"
 lua_theme_picker_cmd="$(escape_lua_string "$quoted_bin picker theme")"
 lua_bg_picker_cmd="$(escape_lua_string "$quoted_bin picker background")"
+lua_clipboard_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-modal runeshell.clipboard")"
 
 if ((dry_run)); then
-  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background"
+  dry "Would decouple key-visualizer hook in $hyprland_lua ($KV_LEGACY_PATH -> $KV_BUNDLED_PATH) if present"
+  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents"
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
+  if [[ -f "$hyprland_lua" ]] && grep -Fq -e "$KV_LEGACY_PATH" "$hyprland_lua"; then
+    log "Decoupling key-visualizer hook in $hyprland_lua"
+    tmp_hypr="$(mktemp "$hyprland_lua.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_hypr")
+
+    awk \
+      -v s="$KV_HOOK_START_MARKER" \
+      -v p="$KV_HOOK_ORIG_PREFIX" \
+      -v e="$KV_HOOK_END_MARKER" \
+      -v old_path="$KV_LEGACY_PATH" \
+      -v new_path="$KV_BUNDLED_PATH" '
+      function replace_all(str, needle, repl,    idx, out, nlen) {
+        out = ""
+        nlen = length(needle)
+        while ((idx = index(str, needle)) > 0) {
+          out = out substr(str, 1, idx - 1) repl
+          str = substr(str, idx + nlen)
+        }
+        return out str
+      }
+      $0 == s {
+        in_block = 1
+        print
+        next
+      }
+      in_block {
+        print
+        if ($0 == e) {
+          in_block = 0
+        }
+        next
+      }
+      {
+        if ($0 !~ /^[[:space:]]*--/ && index($0, old_path) > 0) {
+          print s
+          print p $0
+          print replace_all($0, old_path, new_path)
+          print e
+        } else {
+          print
+        }
+      }
+    ' "$hyprland_lua" > "$tmp_hypr"
+
+    set_temp_mode "$hyprland_lua" "$tmp_hypr"
+    if ! cmp -s "$hyprland_lua" "$tmp_hypr"; then
+      mv "$tmp_hypr" "$hyprland_lua"
+    fi
+  fi
+
   log "Wiring RuneShell Hyprland bindings in $bindings_file"
   install -d "$(dirname "$bindings_file")"
 
@@ -508,10 +782,15 @@ else
   cat >> "$tmp_bind" <<EOF
 $start_marker
 o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
+o.rebind("SUPER + ALT + SPACE", "Apps", "$lua_apps_cmd")
 o.rebind("SUPER + CTRL + T", "Theme picker", "$lua_theme_picker_cmd")
 o.rebind("SUPER + SHIFT + CTRL + SPACE", "Theme picker", "$lua_theme_picker_cmd")
 o.rebind("SUPER + CTRL + W", "Background picker", "$lua_bg_picker_cmd")
 o.rebind("SUPER + CTRL + SPACE", "Background picker", "$lua_bg_picker_cmd")
+o.rebind("SUPER + CTRL + A", "Audio", "omarchy-shell shell toggle runeshell.audio")
+o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell shell toggle runeshell.bluetooth")
+o.rebind("SUPER + CTRL + V", "Clipboard manager", "$lua_clipboard_cmd")
+o.rebind("SUPER + CTRL + X", "Agents", "omarchy-shell shell toggle runeshell.agents")
 $end_marker
 EOF
 
