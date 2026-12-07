@@ -17,7 +17,7 @@ use startmenu_omarchy::{
 };
 use startmenu_style::{
     LauncherLayout, LauncherSettings, LiveHyprlandBorder, LiveThemeSnapshot, Look, OmarchyVariant,
-    PinnedLayout,
+    PinnedLayout, ScrollBar,
 };
 
 use crate::settings::{self, SettingsChangedHook, SettingsWindowHandle};
@@ -297,6 +297,9 @@ pub struct MenuState {
     /// Dynamic top inset in logical points below the status bar (`StartMenu` layout only).
     pub top_inset: f32,
     pub status_hint: Option<String>,
+    pub menu_bar: ScrollBar,
+    pub pinned_bar: ScrollBar,
+    pub list_bar: ScrollBar,
 
     settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
     theme_snapshot: Option<LiveThemeSnapshot>,
@@ -396,6 +399,9 @@ impl MenuState {
             host: None,
             top_inset: DEFAULT_TOP_INSET,
             status_hint: None,
+            menu_bar: ScrollBar::always(),
+            pinned_bar: ScrollBar::always(),
+            list_bar: ScrollBar::always(),
             settings_window: Arc::new(Mutex::new(None)),
             theme_snapshot,
             theme_watcher_started: false,
@@ -1767,6 +1773,9 @@ impl MenuState {
     pub fn dismiss(&mut self, tx: &mut Tx) {
         self.context_menu = None;
         self.last_pointer_pos = None;
+        self.menu_bar.release();
+        self.pinned_bar.release();
+        self.list_bar.release();
         self.clear_launch_feedback();
         match &self.host {
             Some(HostKind::Daemon { overlay, visible }) => {
@@ -2526,6 +2535,9 @@ mod tests {
             host: None,
             top_inset: DEFAULT_TOP_INSET,
             status_hint: None,
+            menu_bar: ScrollBar::always(),
+            pinned_bar: ScrollBar::always(),
+            list_bar: ScrollBar::always(),
             settings_window: Arc::new(Mutex::new(None)),
             theme_snapshot: None,
             theme_watcher_started: false,
@@ -3091,6 +3103,22 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rect_by_key(&rt, "startmenu-hyprland-border").is_none());
         assert!(rect_by_key(&rt, "startmenu-panel-border").is_some());
+
+        // Disabling panel_border renders zero border around Start Menu.
+        rt.update(|s, _| {
+            s.apply_settings(LauncherSettings {
+                panel_border: false,
+                hyprland_border: true,
+                menu_backdrop_dim: 0,
+                ..LauncherSettings::default()
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.look.panel_border);
+        assert!(rt.state.look.hyprland_border.is_none());
+        assert_eq!(rt.state.look.fill.panel_scrim.a, 0.0);
+        assert!(rect_by_key(&rt, "startmenu-hyprland-border").is_none());
+        assert!(rect_by_key(&rt, "startmenu-panel-border").is_none());
     }
 
     #[test]

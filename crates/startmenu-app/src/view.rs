@@ -4,7 +4,10 @@ use rune::{
 };
 use rune_kit::{MenuItem as KitMenuItem, TableStyle, context_menu, root};
 use startmenu_omarchy::{AppBadge, DisplayRow, MenuKind, OpenWindow, PowerActionKind, RecentFile};
-use startmenu_style::{HyprlandBorder, IconName, LauncherLayout, Look, PinnedLayout, icons};
+use startmenu_style::{
+    HyprlandBorder, IconName, LauncherLayout, Look, PinnedLayout, ScrollBarLook,
+    bounded_scroll_with_bar, icons,
+};
 
 use crate::state::{
     ContextMenuOrigin, HomeFocus, HostKind, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, MenuState,
@@ -65,18 +68,20 @@ pub fn view(state: &MenuState, _cx: &mut Cx<MenuState>) -> El {
         .child(hairline(kit.c.border_muted))
         .child(footer_bar(state, look));
 
-    let border_overlay = match &look.hyprland_border {
-        Some(border) if border.is_gradient() => {
-            hyprland_gradient_border(border, panel_w, panel_h, panel_radius)
-        }
-        Some(border) => solid_panel_border(panel_radius, border.width, border.solid_color()),
-        None => solid_panel_border(
-            panel_radius,
-            1.0,
-            look.transparency.frosted_border(kit.c.border_base),
-        ),
-    };
-    panel = panel.child(border_overlay);
+    if look.panel_border {
+        let border_overlay = match &look.hyprland_border {
+            Some(border) if border.is_gradient() => {
+                hyprland_gradient_border(border, panel_w, panel_h, panel_radius)
+            }
+            Some(border) => solid_panel_border(panel_radius, border.width, border.solid_color()),
+            None => solid_panel_border(
+                panel_radius,
+                1.0,
+                look.transparency.frosted_border(kit.c.border_base),
+            ),
+        };
+        panel = panel.child(border_overlay);
+    }
 
     if look.transparency.frosted_glass {
         panel = panel.backdrop_blur(look.transparency.backdrop_blur);
@@ -648,8 +653,18 @@ fn omarchy_menu_column(state: &MenuState, look: &Look) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_scroll_offset(state.menu_bar.watch())
         .preserve_focus_on_press(true)
         .child(list_col);
+
+    let scrolled = bounded_scroll_with_bar::<MenuState>(
+        viewport,
+        &state.menu_bar,
+        "startmenu-menu-scrollbar",
+        MENU_VIEWPORT_KEY,
+        startmenu_bar_look(look),
+    )
+    .grow(1.0);
 
     let col_width = match look.launcher_layout {
         LauncherLayout::StartMenu => MENU_COL_WIDTH,
@@ -661,7 +676,7 @@ fn omarchy_menu_column(state: &MenuState, look: &Look) -> El {
         .w(col_width)
         .h_full()
         .child(col_header)
-        .child(viewport)
+        .child(scrolled)
 }
 
 #[derive(Clone, Copy)]
@@ -1136,7 +1151,7 @@ fn pinned_column(state: &MenuState, look: &Look) -> El {
                     grid_col = grid_col.child(tile_row);
                 }
 
-                col()
+                let viewport = col()
                     .key(PINNED_VIEWPORT_KEY)
                     .role("grid")
                     .label("Pinned applications and shortcuts")
@@ -1147,8 +1162,17 @@ fn pinned_column(state: &MenuState, look: &Look) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .on_scroll_offset(state.pinned_bar.watch())
                     .preserve_focus_on_press(true)
-                    .child(grid_col)
+                    .child(grid_col);
+                bounded_scroll_with_bar::<MenuState>(
+                    viewport,
+                    &state.pinned_bar,
+                    "startmenu-pinned-scrollbar",
+                    PINNED_VIEWPORT_KEY,
+                    startmenu_bar_look(look),
+                )
+                .grow(1.0)
             }
             PinnedLayout::List => {
                 let mut list_col = col()
@@ -1166,7 +1190,7 @@ fn pinned_column(state: &MenuState, look: &Look) -> El {
                     list_col = list_col.child(pinned_list_row(tile, idx, selected, feedback, look));
                 }
 
-                col()
+                let viewport = col()
                     .key(PINNED_VIEWPORT_KEY)
                     .role("listbox")
                     .label("Pinned applications and shortcuts")
@@ -1177,8 +1201,17 @@ fn pinned_column(state: &MenuState, look: &Look) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .on_scroll_offset(state.pinned_bar.watch())
                     .preserve_focus_on_press(true)
-                    .child(list_col)
+                    .child(list_col);
+                bounded_scroll_with_bar::<MenuState>(
+                    viewport,
+                    &state.pinned_bar,
+                    "startmenu-pinned-scrollbar",
+                    PINNED_VIEWPORT_KEY,
+                    startmenu_bar_look(look),
+                )
+                .grow(1.0)
             }
         }
     };
@@ -1609,7 +1642,7 @@ fn search_body(state: &MenuState, look: &Look) -> El {
         list_col = list_col.child(row_el);
     }
 
-    scroll_viewport(LIST_VIEWPORT_KEY, "Search results", list_col)
+    scroll_viewport(state, look, LIST_VIEWPORT_KEY, "Search results", list_col)
 }
 
 fn browse_body(state: &MenuState, look: &Look) -> El {
@@ -1668,11 +1701,27 @@ fn browse_body(state: &MenuState, look: &Look) -> El {
         .shrink()
         .min_h(0.0)
         .child(route_header)
-        .child(scroll_viewport(LIST_VIEWPORT_KEY, "Menu items", list_col))
+        .child(scroll_viewport(
+            state,
+            look,
+            LIST_VIEWPORT_KEY,
+            "Menu items",
+            list_col,
+        ))
 }
 
-fn scroll_viewport(key: &'static str, label: &'static str, content: El) -> El {
-    col()
+fn startmenu_bar_look(look: &Look) -> ScrollBarLook {
+    ScrollBarLook::from_startmenu_look(look).with_insets(2.0, 4.0)
+}
+
+fn scroll_viewport(
+    state: &MenuState,
+    look: &Look,
+    key: &'static str,
+    label: &'static str,
+    content: El,
+) -> El {
+    let viewport = col()
         .key(key)
         .role("listbox")
         .label(label)
@@ -1683,8 +1732,17 @@ fn scroll_viewport(key: &'static str, label: &'static str, content: El) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_scroll_offset(state.list_bar.watch())
         .preserve_focus_on_press(true)
-        .child(content)
+        .child(content);
+    bounded_scroll_with_bar::<MenuState>(
+        viewport,
+        &state.list_bar,
+        "startmenu-list-scrollbar",
+        key,
+        startmenu_bar_look(look),
+    )
+    .grow(1.0)
 }
 
 fn section_label(label: &str, look: &Look) -> El {

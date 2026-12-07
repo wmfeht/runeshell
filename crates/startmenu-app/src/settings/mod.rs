@@ -19,10 +19,11 @@ use runeshell_services::{
 use serde_json::Value;
 use startmenu_style::{
     CornerRoundness, FAMILIES, IconName, LauncherSettings, Look, MAX_EFFECT_BLUR,
-    MAX_EFFECT_OFFSET, MAX_EFFECT_SPREAD, MAX_SURFACE_TRANSPARENCY,
-    MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER, MIN_EFFECT_BLUR, MIN_EFFECT_OFFSET, MIN_EFFECT_SPREAD,
-    MIN_SURFACE_TRANSPARENCY, MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER,
-    UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP, read_live_omarchy_raw,
+    MAX_EFFECT_OFFSET, MAX_EFFECT_SPREAD, MAX_MENU_BACKDROP_DIM, MAX_SCROLLBAR_HOVER_WIDTH,
+    MAX_SURFACE_TRANSPARENCY, MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER, MIN_EFFECT_BLUR,
+    MIN_EFFECT_OFFSET, MIN_EFFECT_SPREAD, MIN_MENU_BACKDROP_DIM, MIN_SCROLLBAR_HOVER_WIDTH,
+    MIN_SURFACE_TRANSPARENCY, MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER, ScrollBar,
+    UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP, bounded_scroll_with_bar, read_live_omarchy_raw,
 };
 
 use crate::APP_ID;
@@ -225,6 +226,8 @@ pub struct SettingsState {
     pub bg_transparency: SliderFieldState,
     pub raised_transparency: SliderFieldState,
     pub unfocused_multiplier: SliderFieldState,
+    pub menu_backdrop_dim: SliderFieldState,
+    pub scrollbar_hover_width: SliderFieldState,
     pub glow_blur: SliderFieldState,
     pub glow_spread: SliderFieldState,
     pub glow_offset_x: SliderFieldState,
@@ -233,6 +236,8 @@ pub struct SettingsState {
     pub shadow_spread: SliderFieldState,
     pub shadow_offset_x: SliderFieldState,
     pub shadow_offset_y: SliderFieldState,
+    pub page_bar: ScrollBar,
+    pub theme_bar: ScrollBar,
 
     // Unified Shell Settings host bridge & cached snapshots (`WI-08`).
     pub host: Arc<dyn ShellSettingsHost>,
@@ -320,6 +325,18 @@ impl SettingsState {
             1.0,
         )
         .page(4.0);
+        let backdrop_dim_range = Range::new(
+            f64::from(MIN_MENU_BACKDROP_DIM),
+            f64::from(MAX_MENU_BACKDROP_DIM),
+            1.0,
+        )
+        .page(10.0);
+        let scrollbar_width_range = Range::new(
+            f64::from(MIN_SCROLLBAR_HOVER_WIDTH),
+            f64::from(MAX_SCROLLBAR_HOVER_WIDTH),
+            1.0,
+        )
+        .page(4.0);
 
         let shell_config = host.shell_config();
         let shell_style = host.shell_style();
@@ -349,6 +366,16 @@ impl SettingsState {
                 multiplier_range,
                 "\u{00D7}",
             ),
+            menu_backdrop_dim: SliderFieldState::new(
+                f64::from(settings.menu_backdrop_dim),
+                backdrop_dim_range,
+                "%",
+            ),
+            scrollbar_hover_width: SliderFieldState::new(
+                f64::from(settings.scrollbar_hover_width.get()),
+                scrollbar_width_range,
+                "px",
+            ),
             glow_blur: SliderFieldState::new(f64::from(settings.glow_blur), blur_range, "px"),
             glow_spread: SliderFieldState::new(f64::from(settings.glow_spread), spread_range, "px"),
             glow_offset_x: SliderFieldState::new(
@@ -377,6 +404,8 @@ impl SettingsState {
                 offset_range,
                 "px",
             ),
+            page_bar: controls::settings_bar(),
+            theme_bar: controls::settings_bar(),
             settings,
             settings_path,
             look,
@@ -447,6 +476,8 @@ impl SettingsState {
         self.page = page;
         self.open_choice = None;
         self.font_picker.close();
+        self.page_bar.release();
+        self.theme_bar.release();
     }
 
     /// Jumps directly to `WidgetsExtensions` with `ext_id` selected (used by Bar zone gear icons).
@@ -809,6 +840,10 @@ impl SettingsState {
         ));
         self.unfocused_multiplier
             .sync(self.settings.transparency.unfocused_multiplier);
+        self.menu_backdrop_dim
+            .sync(f64::from(self.settings.menu_backdrop_dim));
+        self.scrollbar_hover_width
+            .sync(f64::from(self.settings.scrollbar_hover_width.get()));
         self.glow_blur.sync(f64::from(self.settings.glow_blur));
         self.glow_spread.sync(f64::from(self.settings.glow_spread));
         self.glow_offset_x
@@ -895,6 +930,20 @@ impl SettingsState {
             if let Some(v) = moved {
                 self.unfocused_multiplier.set_from_field(v);
                 appearance::apply_unfocused_multiplier(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.menu_backdrop_dim.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.menu_backdrop_dim.set_from_field(v);
+                appearance::apply_menu_backdrop_dim(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.scrollbar_hover_width.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.scrollbar_hover_width.set_from_field(v);
+                appearance::apply_scrollbar_hover_width(self, v, tx);
             }
         }
         if let Some(moved) = self.glow_blur.field.poll_blur() {
@@ -1403,7 +1452,21 @@ fn build_main_column(state: &SettingsState, look: &Look, menu_layer: &mut Vec<El
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_scroll_offset(state.page_bar.watch())
         .child(body_inner);
+
+    let scrolled = bounded_scroll_with_bar::<SettingsState>(
+        viewport,
+        &state.page_bar,
+        "settings-page-scrollbar",
+        "settings-page-scroll",
+        controls::settings_bar_look(
+            look,
+            controls::SCROLLBAR_EDGE_INSET,
+            controls::SCROLLBAR_END_INSET,
+        ),
+    )
+    .grow(1.0);
 
     col()
         .w_full()
@@ -1412,7 +1475,7 @@ fn build_main_column(state: &SettingsState, look: &Look, menu_layer: &mut Vec<El
         .min_w(0.0)
         .min_h(0.0)
         .child(topbar)
-        .child(viewport)
+        .child(scrolled)
 }
 
 #[cfg(test)]
@@ -2834,5 +2897,153 @@ color1 = "#e67e80"
         assert!((controls::row_title_font(&darker_look).weight - 600.0).abs() < f32::EPSILON);
         assert!((controls::section_heading_font(&darker_look).weight - 700.0).abs() < f32::EPSILON);
         assert!((controls::page_title_font(&darker_look).weight - 700.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn panel_border_backdrop_dim_and_scrollbar_controls_toggle_slide_and_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let state = SettingsState::new(
+            LauncherSettings::default(),
+            Some(path.clone()),
+            None,
+            true,
+            None,
+        );
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll_settings);
+
+        // Global search finds Appearance for all new keywords.
+        for query in [
+            "panel border",
+            "menu border",
+            "backdrop dim",
+            "darken",
+            "scrim",
+            "scrollbar",
+            "scrollbars",
+        ] {
+            rt.state.search_query = TextEdit::new(query);
+            assert!(
+                rt.state
+                    .matching_pages()
+                    .contains(&SettingsPage::Appearance),
+                "expected Appearance to match `{query}`"
+            );
+        }
+
+        // Full Appearance page renders both Strata expanding scrollbars (page + theme catalog).
+        rt.state.search_query = TextEdit::new("");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let all_keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(all_keys.iter().any(|k| k == "settings-page-scrollbar"));
+        assert!(
+            all_keys
+                .iter()
+                .any(|k| k == "settings-theme-catalog-scrollbar")
+        );
+
+        let click_key = |rt: &mut rune::Runtime<SettingsState>, key: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected element `{key}`"));
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // 1. Panel & menu border toggles off, disables indented Hyprland border, and persists.
+        rt.update(|s, _| s.search_query = TextEdit::new("panel border"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.panel_border);
+        assert!(rt.state.settings.hyprland_border);
+        assert!(rt.state.look.panel_border);
+        assert!(rt.state.look.hyprland_border.is_some());
+
+        click_key(&mut rt, "settings-switch-panel-border");
+        assert!(!rt.state.settings.panel_border);
+        assert!(!rt.state.look.panel_border);
+        assert!(rt.state.look.hyprland_border.is_none());
+        assert!(!rt.state.look.effects.panel_border);
+
+        // Clicking indented Hyprland border while panel_border is off must be ignored (disabled).
+        click_key(&mut rt, "settings-switch-hyprland-border");
+        assert!(
+            rt.state.settings.hyprland_border,
+            "Hyprland border must stay disabled when Panel & menu border is off"
+        );
+
+        // 2. Scrollbar expand toggle & width slider.
+        rt.update(|s, _| s.search_query = TextEdit::new("scrollbar"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.scrollbar_expand_on_hover);
+        assert_eq!(rt.state.settings.scrollbar_hover_width.get(), 8);
+        assert_eq!(rt.state.look.scrollbar_hover_width, Some(8.0));
+
+        // Click near right end of Expanded scrollbar width slider -> increases width toward 24px.
+        let width_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-scrollbar-hover-width"))
+            .map(|e| e.rect)
+            .expect("settings-scrollbar-hover-width slider");
+        let wx = width_rect[0] + width_rect[2] - 4.0;
+        let wy = width_rect[1] + width_rect[3] * 0.5;
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.settings.scrollbar_hover_width.get() >= 20,
+            "expected slider click near max to raise width, got {}",
+            rt.state.settings.scrollbar_hover_width.get()
+        );
+        assert_eq!(
+            rt.state.look.scrollbar_hover_width,
+            Some(rt.state.settings.scrollbar_hover_width.get() as f32)
+        );
+
+        // Toggle Expand scrollbars on hover off -> look.scrollbar_hover_width becomes None.
+        click_key(&mut rt, "settings-switch-scrollbar-expand-on-hover");
+        assert!(!rt.state.settings.scrollbar_expand_on_hover);
+        assert_eq!(rt.state.look.scrollbar_hover_width, None);
+
+        // 3. Menu backdrop dimming slider -> clicking left end sets 0% (disables dimming).
+        rt.update(|s, _| s.search_query = TextEdit::new("backdrop dim"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.menu_backdrop_dim, 36);
+        assert!((rt.state.look.fill.panel_scrim.a - 0.36).abs() < 0.001);
+
+        let dim_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-menu-backdrop-dim"))
+            .map(|e| e.rect)
+            .expect("settings-menu-backdrop-dim slider");
+        let dx = dim_rect[0] + 2.0;
+        let dy = dim_rect[1] + dim_rect[3] * 0.5;
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.menu_backdrop_dim, 0);
+        assert_eq!(rt.state.look.fill.panel_scrim.a, 0.0);
+
+        // Verify all updated fields persisted to settings.toml.
+        let persisted = LauncherSettings::load_from(&path);
+        assert!(!persisted.panel_border);
+        assert_eq!(persisted.menu_backdrop_dim, 0);
+        assert!(!persisted.scrollbar_expand_on_hover);
+        assert!(persisted.scrollbar_hover_width.get() >= 20);
     }
 }

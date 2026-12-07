@@ -15,6 +15,20 @@ use strata_kit::transparency::TransparencyParams;
 use crate::look::FileIconColors;
 use crate::omarchy::OmarchyVariant;
 
+/// Minimum Start Menu backdrop dimming percentage (`0` = no darkening).
+pub const MIN_MENU_BACKDROP_DIM: u8 = 0;
+/// Maximum Start Menu backdrop dimming percentage (`100` = opaque black scrim).
+pub const MAX_MENU_BACKDROP_DIM: u8 = 100;
+/// Default Start Menu backdrop dimming percentage (`36%`).
+pub const DEFAULT_MENU_BACKDROP_DIM: u8 = 36;
+
+/// Minimum expanded scrollbar width in logical pixels when hovered or dragged.
+pub const MIN_SCROLLBAR_HOVER_WIDTH: u32 = 6;
+/// Maximum expanded scrollbar width in logical pixels when hovered or dragged.
+pub const MAX_SCROLLBAR_HOVER_WIDTH: u32 = 24;
+/// Default expanded scrollbar width in logical pixels when hovered or dragged.
+pub const DEFAULT_SCROLLBAR_HOVER_WIDTH: u32 = 8;
+
 /// Minimum surface transparency percentage (`0` = opaque).
 pub const MIN_SURFACE_TRANSPARENCY: u8 = 0;
 /// Maximum surface transparency percentage (`100` = fully clear).
@@ -174,6 +188,51 @@ impl<'de> Deserialize<'de> for CornerRoundness {
     }
 }
 
+/// Scrollbar thickness in logical pixels when hovered or dragged (`6..=24`, default `8`),
+/// matching Strata's `ScrollbarHoverWidth`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ScrollbarHoverWidth(u32);
+
+impl ScrollbarHoverWidth {
+    pub const MIN: u32 = MIN_SCROLLBAR_HOVER_WIDTH;
+    pub const MAX: u32 = MAX_SCROLLBAR_HOVER_WIDTH;
+    pub const DEFAULT: Self = Self(DEFAULT_SCROLLBAR_HOVER_WIDTH);
+
+    /// Creates a scrollbar hover width clamped to `6..=24` logical pixels.
+    #[must_use]
+    pub const fn new(pixels: u32) -> Self {
+        if pixels < Self::MIN {
+            Self(Self::MIN)
+        } else if pixels > Self::MAX {
+            Self(Self::MAX)
+        } else {
+            Self(pixels)
+        }
+    }
+
+    /// Expanded scrollbar width in logical pixels (`6..=24`).
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for ScrollbarHoverWidth {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl<'de> Deserialize<'de> for ScrollbarHoverWidth {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let pixels = i64::deserialize(deserializer)?;
+        Ok(Self::new(
+            pixels.clamp(i64::from(Self::MIN), i64::from(Self::MAX)) as u32,
+        ))
+    }
+}
+
 fn is_omarchy(os_release: &Path, system_version: &Path, user_version: Option<&Path>) -> bool {
     os_release_is_omarchy(os_release)
         || system_version.is_file()
@@ -207,6 +266,16 @@ pub fn normalized_font_family(family: Option<String>) -> Option<String> {
 pub const fn normalized_surface_transparency(percent: u8) -> u8 {
     if percent > MAX_SURFACE_TRANSPARENCY {
         MAX_SURFACE_TRANSPARENCY
+    } else {
+        percent
+    }
+}
+
+/// Clamps a Start Menu backdrop dimming percentage to `0..=100`.
+#[must_use]
+pub const fn normalized_menu_backdrop_dim(percent: u8) -> u8 {
+    if percent > MAX_MENU_BACKDROP_DIM {
+        MAX_MENU_BACKDROP_DIM
     } else {
         percent
     }
@@ -261,6 +330,10 @@ const fn default_raised_surface_transparency() -> u8 {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_menu_backdrop_dim() -> u8 {
+    DEFAULT_MENU_BACKDROP_DIM
 }
 
 const fn default_unfocused_multiplier() -> f64 {
@@ -397,9 +470,21 @@ pub struct LauncherSettings {
     /// Overall launcher presentation (`start_menu` or wider centered `omacast` dialog).
     #[serde(default)]
     pub launcher_layout: LauncherLayout,
-    /// Apply Hyprland's active border colors and width around the launcher panel.
+    /// Show a border around the Start Menu and bar popout panels.
+    #[serde(default = "default_true")]
+    pub panel_border: bool,
+    /// Apply Hyprland's active border colors and width around the launcher panel and bar popout panels.
     #[serde(default = "default_true")]
     pub hyprland_border: bool,
+    /// How much to darken the desktop behind the Start Menu (`0..=100`; `0` disables dimming).
+    #[serde(default = "default_menu_backdrop_dim")]
+    pub menu_backdrop_dim: u8,
+    /// Widen scrollbars when hovering over them so they are easier to grab.
+    #[serde(default = "default_true")]
+    pub scrollbar_expand_on_hover: bool,
+    /// Expanded scrollbar thickness in logical pixels when hovered or dragged (`6..=24`).
+    #[serde(default)]
+    pub scrollbar_hover_width: ScrollbarHoverWidth,
     /// Show accent glow around the launcher panel and dialogs.
     #[serde(default = "default_true")]
     pub element_glow: bool,
@@ -455,7 +540,11 @@ impl Default for LauncherSettings {
             file_icon_colors: FileIconColors::Brand,
             pinned_layout: PinnedLayout::Tiles,
             launcher_layout: LauncherLayout::StartMenu,
+            panel_border: true,
             hyprland_border: true,
+            menu_backdrop_dim: DEFAULT_MENU_BACKDROP_DIM,
+            scrollbar_expand_on_hover: true,
+            scrollbar_hover_width: ScrollbarHoverWidth::DEFAULT,
             element_glow: true,
             glow_blur: DEFAULT_GLOW_BLUR,
             glow_spread: DEFAULT_GLOW_SPREAD,
@@ -585,8 +674,35 @@ impl LauncherSettings {
                 _ => LauncherLayout::StartMenu,
             };
         }
+        if let Some(panel_border) = table.get("panel_border").and_then(toml::Value::as_bool) {
+            settings.panel_border = panel_border;
+        }
         if let Some(border) = table.get("hyprland_border").and_then(toml::Value::as_bool) {
             settings.hyprland_border = border;
+        }
+        if let Some(dim) = table
+            .get("menu_backdrop_dim")
+            .and_then(toml::Value::as_integer)
+        {
+            settings.menu_backdrop_dim = dim.clamp(
+                i64::from(MIN_MENU_BACKDROP_DIM),
+                i64::from(MAX_MENU_BACKDROP_DIM),
+            ) as u8;
+        }
+        if let Some(expand) = table
+            .get("scrollbar_expand_on_hover")
+            .and_then(toml::Value::as_bool)
+        {
+            settings.scrollbar_expand_on_hover = expand;
+        }
+        if let Some(width) = table
+            .get("scrollbar_hover_width")
+            .and_then(toml::Value::as_integer)
+        {
+            settings.scrollbar_hover_width = ScrollbarHoverWidth::new(width.clamp(
+                i64::from(MIN_SCROLLBAR_HOVER_WIDTH),
+                i64::from(MAX_SCROLLBAR_HOVER_WIDTH),
+            ) as u32);
         }
         if let Some(glow) = table.get("element_glow").and_then(toml::Value::as_bool) {
             settings.element_glow = glow;
@@ -666,6 +782,8 @@ impl LauncherSettings {
     pub fn normalized(mut self) -> Self {
         self.interface_font = normalized_font_family(self.interface_font.take());
         self.corner_roundness = CornerRoundness::new(self.corner_roundness.percent());
+        self.menu_backdrop_dim = normalized_menu_backdrop_dim(self.menu_backdrop_dim);
+        self.scrollbar_hover_width = ScrollbarHoverWidth::new(self.scrollbar_hover_width.get());
         self.glow_blur = normalized_effect_blur(self.glow_blur, DEFAULT_GLOW_BLUR);
         self.glow_spread = normalized_effect_spread(self.glow_spread, DEFAULT_GLOW_SPREAD);
         self.glow_offset_x = normalized_effect_offset(self.glow_offset_x, DEFAULT_GLOW_OFFSET_X);
@@ -930,5 +1048,72 @@ bar_border = true
         assert!((non_finite.glow_blur - DEFAULT_GLOW_BLUR).abs() < f32::EPSILON);
         assert!((non_finite.glow_spread - DEFAULT_GLOW_SPREAD).abs() < f32::EPSILON);
         assert!((non_finite.shadow_offset_y - DEFAULT_SHADOW_OFFSET_Y).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn panel_border_backdrop_dim_and_scrollbar_settings_roundtrip_and_clamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+
+        // Legacy settings.toml without new keys gets exact backwards-compatible defaults.
+        let legacy = LauncherSettings::parse_tolerant("hyprland_border = true\n");
+        assert!(legacy.panel_border);
+        assert!(legacy.hyprland_border);
+        assert_eq!(legacy.menu_backdrop_dim, DEFAULT_MENU_BACKDROP_DIM);
+        assert!(legacy.scrollbar_expand_on_hover);
+        assert_eq!(legacy.scrollbar_hover_width, ScrollbarHoverWidth::DEFAULT);
+        assert_eq!(legacy.scrollbar_hover_width.get(), 8);
+
+        // Save + load roundtrip with non-default values.
+        let custom = LauncherSettings {
+            panel_border: false,
+            hyprland_border: false,
+            menu_backdrop_dim: 0,
+            scrollbar_expand_on_hover: false,
+            scrollbar_hover_width: ScrollbarHoverWidth::new(18),
+            ..LauncherSettings::default()
+        };
+        custom.save_to(&path).expect("save custom settings");
+        let loaded = LauncherSettings::load_from(&path);
+        assert_eq!(loaded, custom);
+
+        // Out-of-range values clamp in tolerant parser (including fallback path with invalid sibling key).
+        let clamped_high = LauncherSettings::parse_tolerant(
+            r#"
+raised_surface_transparency = -5
+panel_border = false
+menu_backdrop_dim = 180
+scrollbar_expand_on_hover = true
+scrollbar_hover_width = 99
+"#,
+        );
+        assert!(!clamped_high.panel_border);
+        assert_eq!(clamped_high.menu_backdrop_dim, MAX_MENU_BACKDROP_DIM);
+        assert!(clamped_high.scrollbar_expand_on_hover);
+        assert_eq!(
+            clamped_high.scrollbar_hover_width.get(),
+            MAX_SCROLLBAR_HOVER_WIDTH
+        );
+
+        let clamped_low = LauncherSettings::parse_tolerant(
+            r#"
+menu_backdrop_dim = -12
+scrollbar_expand_on_hover = false
+scrollbar_hover_width = 2
+"#,
+        );
+        assert_eq!(clamped_low.menu_backdrop_dim, MIN_MENU_BACKDROP_DIM);
+        assert!(!clamped_low.scrollbar_expand_on_hover);
+        assert_eq!(
+            clamped_low.scrollbar_hover_width.get(),
+            MIN_SCROLLBAR_HOVER_WIDTH
+        );
+
+        // Direct fast-path deserialization also clamps ScrollbarHoverWidth & menu_backdrop_dim.
+        let fast = LauncherSettings::parse_tolerant(
+            "menu_backdrop_dim = 200\nscrollbar_hover_width = 40\n",
+        );
+        assert_eq!(fast.menu_backdrop_dim, 100);
+        assert_eq!(fast.scrollbar_hover_width.get(), MAX_SCROLLBAR_HOVER_WIDTH);
     }
 }

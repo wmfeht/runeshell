@@ -243,3 +243,106 @@ fn service_hub_watches_launcher_settings_toml_and_reloads_shell_theme_live() {
     assert!(shadow_on);
     assert!((shadow_offset_y - 8.0).abs() < f32::EPSILON);
 }
+
+#[test]
+fn shell_theme_reflects_panel_border_modes_and_scrollbar_hover_width() {
+    use startmenu_style::{LiveHyprlandBorder, ScrollbarHoverWidth};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    let theme_dir = current.join("theme");
+    fs::create_dir_all(&theme_dir).expect("mkdir");
+    fs::write(current.join("theme.name"), "mirai\n").expect("write slug");
+    fs::write(
+        theme_dir.join("colors.toml"),
+        "mode = \"dark\"\nbackground = \"#071114\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\nhyprland_active_border = \"#3ee0e8 #f2751a 45deg\"\n",
+    )
+    .expect("write colors");
+
+    // 1. Default settings on Omarchy theme: panel_border=true, hyprland_border=true, hover_width=8.
+    let default_theme = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &LauncherSettings::default(),
+    );
+    assert!(default_theme.effects.panel_border);
+    assert!(default_theme.effects.panel_border_color.is_some());
+    assert!(default_theme.effects.panel_border_width.is_some());
+    assert_eq!(default_theme.look.slots.scroll.hover_width, Some(8.0));
+
+    // 2. Live Hyprland border snapshot overrides color & width when panel_border && hyprland_border.
+    let live = LiveHyprlandBorder {
+        gradient: Some("ffff0000 ff0000ff 45deg".to_owned()),
+        int_color: None,
+        border_size: Some(3),
+    };
+    let custom_scroll = LauncherSettings {
+        panel_border: true,
+        hyprland_border: true,
+        scrollbar_expand_on_hover: true,
+        scrollbar_hover_width: ScrollbarHoverWidth::new(14),
+        ..LauncherSettings::default()
+    };
+    let with_live = ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &custom_scroll,
+        Some(&live),
+    );
+    assert!(with_live.effects.panel_border);
+    let live_color = with_live
+        .effects
+        .panel_border_color
+        .expect("live border color");
+    assert!(live_color.r > 0.95 && live_color.g < 0.05 && live_color.b < 0.05);
+    assert_eq!(with_live.effects.panel_border_width, Some(3.0));
+    assert_eq!(with_live.look.slots.scroll.hover_width, Some(14.0));
+
+    // 3. Bundled theme without live Hyprland border falls back to look.kit.c.border_active width 2.0.
+    let bundled_hypr = LauncherSettings {
+        mode: ThemeMode::Theme,
+        theme: "tokyo-night".to_owned(),
+        panel_border: true,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    };
+    let bundled_theme =
+        ShellTheme::load_from_dir_with_settings(&ThemeSource::OmarchyLive, &current, &bundled_hypr);
+    assert!(bundled_theme.effects.panel_border);
+    assert_eq!(
+        bundled_theme.effects.panel_border_color,
+        Some(bundled_theme.look.kit.c.border_active)
+    );
+    assert_eq!(bundled_theme.effects.panel_border_width, Some(2.0));
+
+    // 4. panel_border=true && hyprland_border=false -> panel_border true, no Hyprland override.
+    let subtle = LauncherSettings {
+        panel_border: true,
+        hyprland_border: false,
+        scrollbar_expand_on_hover: false,
+        scrollbar_hover_width: ScrollbarHoverWidth::new(20),
+        ..LauncherSettings::default()
+    };
+    let subtle_theme =
+        ShellTheme::load_from_dir_with_settings(&ThemeSource::OmarchyLive, &current, &subtle);
+    assert!(subtle_theme.effects.panel_border);
+    assert!(subtle_theme.effects.panel_border_color.is_none());
+    assert!(subtle_theme.effects.panel_border_width.is_none());
+    assert_eq!(subtle_theme.look.slots.scroll.hover_width, None);
+
+    // 5. panel_border=false disables panel border completely even when live Hyprland border exists.
+    let disabled = LauncherSettings {
+        panel_border: false,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    };
+    let disabled_theme = ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &disabled,
+        Some(&live),
+    );
+    assert!(!disabled_theme.effects.panel_border);
+    assert!(disabled_theme.effects.panel_border_color.is_none());
+    assert!(disabled_theme.effects.panel_border_width.is_none());
+}

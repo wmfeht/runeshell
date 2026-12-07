@@ -19,7 +19,7 @@ use crate::settings::{
     DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X, DEFAULT_GLOW_OFFSET_Y, DEFAULT_GLOW_SPREAD,
     DEFAULT_SHADOW_BLUR, DEFAULT_SHADOW_OFFSET_X, DEFAULT_SHADOW_OFFSET_Y, DEFAULT_SHADOW_SPREAD,
     LauncherLayout, LauncherSettings, PinnedLayout, ThemeMode, normalized_effect_blur,
-    normalized_effect_offset, normalized_effect_spread,
+    normalized_effect_offset, normalized_effect_spread, normalized_menu_backdrop_dim,
 };
 
 /// Strata's base corner radii at 100% roundness.
@@ -181,6 +181,9 @@ pub struct SurfaceEffects {
     pub shadow_offset_y: f32,
     pub bar_shadow: bool,
     pub bar_border: bool,
+    pub panel_border: bool,
+    pub panel_border_color: Option<Color>,
+    pub panel_border_width: Option<f32>,
 }
 
 impl SurfaceEffects {
@@ -219,7 +222,24 @@ impl SurfaceEffects {
             ),
             bar_shadow: settings.bar_shadow,
             bar_border: settings.bar_border,
+            panel_border: settings.panel_border,
+            panel_border_color: None,
+            panel_border_width: None,
         }
+    }
+
+    /// Attaches an explicit active border color and width (e.g. Hyprland active border) when
+    /// `panel_border` is enabled.
+    #[must_use]
+    pub const fn with_panel_border(mut self, color: Option<Color>, width: Option<f32>) -> Self {
+        if self.panel_border {
+            self.panel_border_color = color;
+            self.panel_border_width = width;
+        } else {
+            self.panel_border_color = None;
+            self.panel_border_width = None;
+        }
+        self
     }
 
     /// Returns a copy of these effects gated for the status bar (`bar_glow` / `bar_shadow`),
@@ -330,7 +350,9 @@ pub struct Look {
     pub file_icon_colors: FileIconColors,
     pub pinned_layout: PinnedLayout,
     pub launcher_layout: LauncherLayout,
+    pub panel_border: bool,
     pub hyprland_border: Option<HyprlandBorder>,
+    pub scrollbar_hover_width: Option<f32>,
     pub ty: Ramp,
     pub space: Space,
     pub row_height: f32,
@@ -524,20 +546,11 @@ impl Look {
             .lh(16.0),
         };
 
-        let panel_scrim = if colors.is_light {
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.22,
-            }
-        } else {
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.36,
-            }
+        let panel_scrim = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: f32::from(normalized_menu_backdrop_dim(settings.menu_backdrop_dim)) / 100.0,
         };
 
         let tile_alpha = if transparency.enabled {
@@ -547,7 +560,7 @@ impl Look {
         };
         let tile = kit.alpha(colors.muted.color(), tile_alpha);
         let folder_header = kit.alpha(colors.accent.color(), 0.11);
-        let hyprland_border = if settings.hyprland_border {
+        let hyprland_border = if settings.panel_border && settings.hyprland_border {
             live_hyprland_border
                 .and_then(|live| live.resolve(theme.hyprland_border.as_ref()))
                 .or_else(|| theme.hyprland_border.clone())
@@ -566,7 +579,15 @@ impl Look {
             colors.accent.color(),
             SurfaceEffects::DEFAULT_GLOW_OPACITY,
             colors.is_light,
+        )
+        .with_panel_border(
+            hyprland_border.as_ref().map(HyprlandBorder::solid_color),
+            hyprland_border.as_ref().map(|b| b.width),
         );
+
+        let scrollbar_hover_width = settings
+            .scrollbar_expand_on_hover
+            .then_some(settings.scrollbar_hover_width.get() as f32);
 
         Self {
             theme_id: theme.slug.clone(),
@@ -578,7 +599,9 @@ impl Look {
             file_icon_colors: settings.file_icon_colors,
             pinned_layout: settings.pinned_layout,
             launcher_layout: settings.launcher_layout,
+            panel_border: settings.panel_border,
             hyprland_border,
+            scrollbar_hover_width,
             ty,
             space: Space {
                 xxs: 2.0,
@@ -1072,5 +1095,56 @@ mod tests {
         assert!(huge_bar.glow_on);
         assert!(huge_bar.shadow_on);
         assert_eq!(huge_bar.max_bleed_px(), 64.0);
+    }
+
+    #[test]
+    fn look_resolves_panel_border_backdrop_dim_and_scrollbar_hover_width() {
+        use crate::settings::ScrollbarHoverWidth;
+
+        // Default: panel_border=true, hyprland_border=true, menu_backdrop_dim=36, scrollbar hover=8px.
+        let default_look = Look::resolve(&LauncherSettings::default(), None, true);
+        assert!(default_look.panel_border);
+        assert!(default_look.hyprland_border.is_some());
+        assert!(default_look.effects.panel_border);
+        assert!(default_look.effects.panel_border_color.is_some());
+        assert!(default_look.effects.panel_border_width.is_some());
+        assert!((default_look.fill.panel_scrim.a - 0.36).abs() < 0.001);
+        assert_eq!(default_look.scrollbar_hover_width, Some(8.0));
+
+        // panel_border=false gates off hyprland_border and clears effects border color/width.
+        let no_border = LauncherSettings {
+            panel_border: false,
+            hyprland_border: true,
+            menu_backdrop_dim: 0,
+            scrollbar_expand_on_hover: false,
+            scrollbar_hover_width: ScrollbarHoverWidth::new(16),
+            ..LauncherSettings::default()
+        };
+        let look_off = Look::resolve(&no_border, None, true);
+        assert!(!look_off.panel_border);
+        assert!(look_off.hyprland_border.is_none());
+        assert!(!look_off.effects.panel_border);
+        assert!(look_off.effects.panel_border_color.is_none());
+        assert!(look_off.effects.panel_border_width.is_none());
+        assert_eq!(look_off.fill.panel_scrim.a, 0.0);
+        assert_eq!(look_off.scrollbar_hover_width, None);
+
+        // panel_border=true && hyprland_border=false -> panel_border active with subtle fallback (no hyprland override).
+        let subtle_border = LauncherSettings {
+            panel_border: true,
+            hyprland_border: false,
+            menu_backdrop_dim: 100,
+            scrollbar_expand_on_hover: true,
+            scrollbar_hover_width: ScrollbarHoverWidth::new(16),
+            ..LauncherSettings::default()
+        };
+        let look_subtle = Look::resolve(&subtle_border, None, true);
+        assert!(look_subtle.panel_border);
+        assert!(look_subtle.hyprland_border.is_none());
+        assert!(look_subtle.effects.panel_border);
+        assert!(look_subtle.effects.panel_border_color.is_none());
+        assert!(look_subtle.effects.panel_border_width.is_none());
+        assert_eq!(look_subtle.fill.panel_scrim.a, 1.0);
+        assert_eq!(look_subtle.scrollbar_hover_width, Some(16.0));
     }
 }
