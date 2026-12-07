@@ -30,9 +30,17 @@ type State = {
 local MAP_TOPIC = "workspaces.map_changed"
 
 local LAYOUT_GLYPHS: { [string]: string } = {
+	master = "󰯌",
 	dwindle = "󱓻",
 	scrolling = "󰝥",
 	floating = "󰔶",
+}
+
+local NEXT_LAYOUT: { [string]: string } = {
+	master = "dwindle",
+	dwindle = "scrolling",
+	scrolling = "floating",
+	floating = "master",
 }
 
 local DEFAULT_LAYOUT = "dwindle"
@@ -44,17 +52,56 @@ local function trim(s: string): string
 	return matched or ""
 end
 
-local function resolve_map_path(): string
+local function resolve_state_dir(): string
 	local ok, xdg = pcall(shell.fs.xdg_paths)
 	if ok and type(xdg) == "table" then
 		if type(xdg.state_home) == "string" and xdg.state_home ~= "" then
-			return xdg.state_home .. "/omarchy/monitors/workspaces"
+			return xdg.state_home
 		end
 		if type(xdg.home) == "string" and xdg.home ~= "" then
-			return xdg.home .. "/.local/state/omarchy/monitors/workspaces"
+			return xdg.home .. "/.local/state"
 		end
 	end
-	return ".local/state/omarchy/monitors/workspaces"
+	return ".local/state"
+end
+
+local function resolve_map_path(): string
+	return resolve_state_dir() .. "/omarchy/monitors/workspaces"
+end
+
+local function resolve_layout_file(ws_id: number): string
+	return resolve_state_dir() .. "/omarchy/workspace-layouts/" .. tostring(math.floor(ws_id)) .. ".lua"
+end
+
+local function eval_succeeded(ok: boolean, res: any): boolean
+	if not ok or res == nil or res == false then
+		return false
+	end
+	if type(res) == "table" then
+		if res.ok == false or res.error ~= nil then
+			return false
+		end
+		return true
+	end
+	if type(res) == "string" then
+		local lower = string.lower(trim(res))
+		if lower == "" or lower == "ok" or lower == "nil" or lower == "true" then
+			return true
+		end
+		if
+			string.find(lower, "error", 1, true) ~= nil
+			or string.find(lower, "err:", 1, true) ~= nil
+			or string.find(lower, "unknown request", 1, true) ~= nil
+			or string.find(lower, "invalid", 1, true) ~= nil
+			or string.find(lower, "failed", 1, true) ~= nil
+			or string.find(lower, "attempt to", 1, true) ~= nil
+			or string.sub(lower, 1, 8) == "[string "
+		then
+			return false
+		end
+		return true
+	end
+	return true
 end
 
 local function parse_monitor_blocks(raw: string): { [string]: number }
@@ -343,6 +390,22 @@ function M.on_action(state: State, action_id: string, payload: any)
 		end
 	elseif action_id == "toggle_layout" then
 		local ws_id = if type(payload) == "table" and type(payload.id) == "number" then payload.id else nil
+		if ws_id ~= nil and ws_id >= 1 then
+			local ws_num = math.floor(ws_id)
+			local current = query_layout(state, ws_num)
+			local next_layout = NEXT_LAYOUT[current] or "master"
+			local apply_expr = 'o.workspace_mode({ workspace = "'
+				.. tostring(ws_num)
+				.. '", mode = "'
+				.. next_layout
+				.. '" })'
+			local ok, res = pcall(shell.hyprland.eval, apply_expr)
+			if eval_succeeded(ok, res) then
+				pcall(shell.fs.write_atomic, resolve_layout_file(ws_num), apply_expr .. "\n")
+				state.layout_cache[ws_num] = next_layout
+				return
+			end
+		end
 		pcall(shell.process.run, "omarchy-hyprland-workspace-layout-toggle", {})
 		invalidate_layout_cache(state, ws_id)
 		if ws_id ~= nil then
