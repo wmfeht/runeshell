@@ -1,0 +1,19 @@
+id = "omarchy.background-picker"
+name = "Background Picker"
+version = "1.0.0"
+description = "Minimal animated widescreen 16:9 background carousel picker"
+entry = "init.luau"
+kinds = ["modal"]
+capabilities = ["theme", "ui", "ipc", "timer"]
+
+[modal]
+placement = "center"
+max_width_fraction = 0.94
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "frameless"
+preload_on_start = true
+commands = ["picker.background", "background-picker"]

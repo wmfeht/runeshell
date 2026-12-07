@@ -7,8 +7,8 @@ usage() {
 Usage: uninstall-local.sh [OPTIONS]
 
 Remove the local RuneShell installation, disable runeshell.service and any
-legacy omarchy-startmenu.service, revert Hyprland SUPER + SPACE bindings, and
-restore the full default Omarchy bar and menu.
+legacy omarchy-startmenu.service, revert Hyprland RuneShell bindings, and
+restore the full default Omarchy bar, menu, and pickers.
 
 Options:
   --dry-run        Print every planned action without modifying disk or invoking services
@@ -159,7 +159,7 @@ if ((dry_run)); then
   fi
 else
   if [[ -f "$bindings_file" ]] && grep -Fqx -e "$runeshell_start_marker" -e "$legacy_start_marker" "$bindings_file"; then
-    log "Reverting SUPER + SPACE bindings in $bindings_file"
+    log "Reverting RuneShell bindings in $bindings_file"
     tmp_bind="$(mktemp "$bindings_file.tmp.XXXXXX")"
     CLEANUP_PATHS+=("$tmp_bind")
 
@@ -191,7 +191,7 @@ else
     else
       errors="$(hyprctl configerrors 2>/dev/null || true)"
       if [[ -n "${errors//[[:space:]]/}" ]]; then
-        printf 'Hyprland config errors after reverting SUPER + SPACE:\n%s\n' "$errors" >&2
+        printf 'Hyprland config errors after reverting RuneShell bindings:\n%s\n' "$errors" >&2
         hypr_failed=1
       fi
     fi
