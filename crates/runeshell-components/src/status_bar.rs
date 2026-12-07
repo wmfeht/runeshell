@@ -141,6 +141,9 @@ impl ShellComponent for StatusBar {
             ],
         };
 
+        let bar_fx = ctx.snapshot.theme.effects.for_bar();
+        let shadow_bleed = bar_fx.max_bleed_px();
+
         compose_five_zone_bar(
             FiveZoneBarOptions {
                 key: "status-bar-root",
@@ -152,7 +155,9 @@ impl ShellComponent for StatusBar {
                 quake_console_active: false,
                 notch_floor: self.notch_floor,
                 item_gap: 4.0 * self.metrics.font_scale,
-                effects: Some(ctx.snapshot.theme.effects),
+                effects: Some(bar_fx),
+                shadow_bleed,
+                show_border: bar_fx.bar_border,
             },
             zones,
             look,

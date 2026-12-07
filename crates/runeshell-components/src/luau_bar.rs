@@ -415,6 +415,9 @@ impl LuauStatusBar {
             sync(ctx.monitor_global_id, updates);
         }
 
+        let bar_fx = ctx.snapshot.theme.effects.for_bar();
+        let shadow_bleed = bar_fx.max_bleed_px();
+
         compose_five_zone_bar(
             FiveZoneBarOptions {
                 key: "luau-status-bar-root",
@@ -426,7 +429,9 @@ impl LuauStatusBar {
                 quake_console_active: rendered.quake_console_active,
                 notch_floor: rendered.notch_floor,
                 item_gap: 2.0 * rendered.metrics.font_scale,
-                effects: Some(ctx.snapshot.theme.effects),
+                effects: Some(bar_fx),
+                shadow_bleed,
+                show_border: bar_fx.bar_border,
             },
             zones,
             look,
@@ -592,8 +597,15 @@ fn wrap_bar_widget_anchor(
             .prefs
             .floating_bar
             .then_some((DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y));
-        let monitor_rect =
-            translate_bar_rect_to_monitor(local, edge, thickness, floating_margins, monitor_size);
+        let surface_thickness =
+            thickness + host.ctx.snapshot.theme.effects.for_bar().max_bleed_px();
+        let monitor_rect = translate_bar_rect_to_monitor(
+            local,
+            edge,
+            surface_thickness,
+            floating_margins,
+            monitor_size,
+        );
         let monitor_name = host
             .ctx
             .monitor_name

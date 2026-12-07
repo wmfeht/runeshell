@@ -24,9 +24,10 @@ use super::controls::{
 use super::{SettingsState, ThemeFilter};
 
 const UNFOCUSED_SNAPS: &[f64] = &[1.0];
+const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow spread offset drop shadow animations reduce motion";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow animations reduce motion";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]
@@ -711,6 +712,22 @@ fn effects_section(
             },
         )));
     }
+    if matches("effects element glow bar glow status bar apply to bar accent aura") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "bar-glow",
+                "Apply to bar",
+                "Cast the configured accent glow from the status bar.",
+            )
+            .indented()
+            .disabled(glow_disabled),
+            state.settings.bar_glow,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.bar_glow = on);
+            },
+        )));
+    }
     if matches("effects element glow blur radius softness") {
         let control = slider_field_el(
             state,
@@ -743,7 +760,7 @@ fn effects_section(
             "Glow spread",
             |s| &s.glow_spread,
             |s| &mut s.glow_spread,
-            &[],
+            ZERO_SNAP,
             glow_disabled,
             apply_glow_spread,
         );
@@ -767,7 +784,7 @@ fn effects_section(
             "Glow offset X",
             |s| &s.glow_offset_x,
             |s| &mut s.glow_offset_x,
-            &[],
+            ZERO_SNAP,
             glow_disabled,
             apply_glow_offset_x,
         );
@@ -791,7 +808,7 @@ fn effects_section(
             "Glow offset Y",
             |s| &s.glow_offset_y,
             |s| &mut s.glow_offset_y,
-            &[],
+            ZERO_SNAP,
             glow_disabled,
             apply_glow_offset_y,
         );
@@ -819,6 +836,22 @@ fn effects_section(
             state.settings.element_shadow,
             |s, on, _| {
                 s.update_settings(|cfg| cfg.element_shadow = on);
+            },
+        )));
+    }
+    if matches("effects drop shadow bar shadow status bar apply to bar elevation depth") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "bar-shadow",
+                "Apply to bar",
+                "Cast the configured drop shadow from the status bar.",
+            )
+            .indented()
+            .disabled(shadow_disabled),
+            state.settings.bar_shadow,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.bar_shadow = on);
             },
         )));
     }
@@ -854,7 +887,7 @@ fn effects_section(
             "Shadow spread",
             |s| &s.shadow_spread,
             |s| &mut s.shadow_spread,
-            &[],
+            ZERO_SNAP,
             shadow_disabled,
             apply_shadow_spread,
         );
@@ -878,7 +911,7 @@ fn effects_section(
             "Shadow offset X",
             |s| &s.shadow_offset_x,
             |s| &mut s.shadow_offset_x,
-            &[],
+            ZERO_SNAP,
             shadow_disabled,
             apply_shadow_offset_x,
         );
@@ -902,7 +935,7 @@ fn effects_section(
             "Shadow offset Y",
             |s| &s.shadow_offset_y,
             |s| &mut s.shadow_offset_y,
-            &[],
+            ZERO_SNAP,
             shadow_disabled,
             apply_shadow_offset_y,
         );

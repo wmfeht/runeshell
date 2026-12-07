@@ -27,8 +27,8 @@ pub use fonts::{
 };
 pub use host::{
     BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
-    convert_hyprland_clients_to_open_windows, effective_bar_input, hyprland_border_from_geometry,
-    is_bar_off_at, merge_configure_size, set_bar_off_at,
+    convert_hyprland_clients_to_open_windows, effective_bar_input, effective_bar_input_with_bleed,
+    hyprland_border_from_geometry, is_bar_off_at, merge_configure_size, set_bar_off_at,
 };
 pub use luau_host::{
     EXTENSION_EVENT_SLICES, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,

@@ -17,7 +17,7 @@ use super::controls::{
 };
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right docked floating margin background opaque glassy transparent none visibility hide bar-off fullscreen passthrough notch display cutout layout zones center begin end tray drawer widgets reorder add remove";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right docked floating margin border background opaque glassy transparent none visibility hide bar-off fullscreen passthrough notch display cutout layout zones center begin end tray drawer widgets reorder add remove";
 
 /// Returns `true` if `needle` (already lowercased) matches any bar setting or placed widget ID.
 #[must_use]
@@ -240,6 +240,21 @@ fn placement_section(
             .indented()
             .disabled(disabled),
             my_ctrl,
+        )));
+    }
+
+    if matches("bar border chrome edge outline docked floating") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "bar-border",
+                "Bar border",
+                "Draw a 1px border along the bar's inner edge when docked, or all sides when floating.",
+            ),
+            state.settings.bar_border,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.bar_border = on);
+            },
         )));
     }
 
