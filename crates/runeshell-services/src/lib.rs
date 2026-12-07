@@ -19,7 +19,7 @@ pub mod tz;
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -476,7 +476,9 @@ struct ServiceHubInner {
     hyprland: Option<HyprlandClient>,
     launcher: LauncherClient,
     hokum: HokumClient,
-    hokum_theme_sync: AtomicBool,
+    hokum_theme_sync: Arc<AtomicBool>,
+    hokum_sync_gen: Arc<AtomicU64>,
+    hokum_sync_lock: Arc<Mutex<()>>,
     tray: TrayService,
     media: MediaService,
     network: NetworkService,
@@ -621,9 +623,24 @@ impl ServiceHubInner {
         if !self.hokum_theme_sync.load(Ordering::Acquire) {
             return;
         }
+        let sync_gen = self
+            .hokum_sync_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let hokum = self.hokum.clone();
+        let hokum_theme_sync = Arc::clone(&self.hokum_theme_sync);
+        let hokum_sync_gen = Arc::clone(&self.hokum_sync_gen);
+        let hokum_sync_lock = Arc::clone(&self.hokum_sync_lock);
         let theme_for_hokum = theme.clone();
         self.runtime_handle.spawn_blocking(move || {
+            let _guard = hokum_sync_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sync_gen != hokum_sync_gen.load(Ordering::Acquire)
+                || !hokum_theme_sync.load(Ordering::Acquire)
+            {
+                return;
+            }
             if let Err(err) = hokum.sync_theme(&theme_for_hokum) {
                 tracing::warn!(error = %err, reason, "failed to sync Hokum theme");
             }
@@ -703,7 +720,9 @@ impl ServiceHub {
             hyprland,
             launcher,
             hokum,
-            hokum_theme_sync: AtomicBool::new(true),
+            hokum_theme_sync: Arc::new(AtomicBool::new(true)),
+            hokum_sync_gen: Arc::new(AtomicU64::new(0)),
+            hokum_sync_lock: Arc::new(Mutex::new(())),
             tray,
             media,
             network,
@@ -860,7 +879,9 @@ impl ServiceHub {
             hyprland: None,
             launcher,
             hokum,
-            hokum_theme_sync: AtomicBool::new(true),
+            hokum_theme_sync: Arc::new(AtomicBool::new(true)),
+            hokum_sync_gen: Arc::new(AtomicU64::new(0)),
+            hokum_sync_lock: Arc::new(Mutex::new(())),
             tray,
             media,
             network,
@@ -1344,6 +1365,8 @@ impl ServiceHub {
         if enabled {
             let theme = self.snapshot().theme;
             self.inner.sync_hokum_theme_if_enabled(&theme, "enable");
+        } else {
+            self.inner.hokum_sync_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 

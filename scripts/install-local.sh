@@ -185,24 +185,42 @@ render_systemd_unit() {
       }
       return out str
     }
+    function ltrim(str) {
+      sub(/^[[:space:]]+/, "", str)
+      return str
+    }
     {
       line = replace_all($0, "@BIN@", ENVIRON["RENDER_BIN"])
       line = replace_all(line, "@EXTENSIONS_DIR@", ENVIRON["RENDER_EXT_DIR"])
-      if (index(line, "RUNESHELL_HOKUM_CONFIG_HOME=") > 0) {
+      trimmed = ltrim(line)
+      if (trimmed ~ /^\[[^]]+\][[:space:]]*$/) {
+        in_service = (trimmed ~ /^\[Service\][[:space:]]*$/)
+      } else if (in_service && trimmed !~ /^[#;]/ && trimmed ~ /^Environment=/ && trimmed ~ /(^|[="[:space:]])RUNESHELL_HOKUM_CONFIG_HOME=/) {
         has_hokum_env = 1
       }
       lines[++n] = line
     }
     END {
+      in_service = 0
       inserted = 0
       for (i = 1; i <= n; i++) {
-        print lines[i]
-        if (!has_hokum_env && !inserted && index(lines[i], "Environment=\"RUNESHELL_EXTENSIONS_DIR=") == 1) {
-          print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
-          inserted = 1
+        trimmed = ltrim(lines[i])
+        if (trimmed ~ /^\[[^]]+\][[:space:]]*$/) {
+          if (in_service && !has_hokum_env && !inserted) {
+            print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
+            inserted = 1
+          }
+          in_service = (trimmed ~ /^\[Service\][[:space:]]*$/)
+          print lines[i]
+        } else {
+          print lines[i]
+          if (in_service && !has_hokum_env && !inserted && trimmed ~ /^Environment="RUNESHELL_EXTENSIONS_DIR=/) {
+            print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
+            inserted = 1
+          }
         }
       }
-      if (!has_hokum_env && !inserted) {
+      if (in_service && !has_hokum_env && !inserted) {
         print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
       }
     }

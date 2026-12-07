@@ -384,6 +384,11 @@ fn install_local_full_flow_cutover_order_and_idempotency() {
         .join("runeshell/extensions/user.custom/init.luau");
     write_file(&user_override, "-- user override\nreturn {}\n");
 
+    // Pre-existing user Hokum config (must NEVER be overwritten by install-local.sh)
+    let hokum_config = sb.config_home.join("hokum/config.kdl");
+    let hokum_config_initial = "// user hokum config\ntheme \"custom-user-theme\"\n";
+    write_file(&hokum_config, hokum_config_initial);
+
     // Pre-existing Omarchy shell.json with existing disabledPlugins (including stale `omarchy.bar`
     // from an earlier install) & rich bar.layout
     write_file(
@@ -484,6 +489,11 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     assert_eq!(
         fs::read_to_string(&user_override).expect("read user override"),
         "-- user override\nreturn {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_config).expect("read hokum config.kdl"),
+        hokum_config_initial,
+        "install-local.sh must leave existing hokum/config.kdl completely unchanged"
     );
     let types_dest = sb.data_home.join("runeshell/types/runeshell.d.luau");
     assert_eq!(
@@ -650,6 +660,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         fs::read_to_string(&unit_path).expect("read unit 2"),
         first_unit
     );
+    assert_eq!(
+        fs::read_to_string(&hokum_config).expect("read hokum config.kdl 2"),
+        hokum_config_initial
+    );
 }
 
 #[test]
@@ -691,6 +705,10 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     assert!(
         unit_text.contains("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"),
         "missing RUNESHELL_HOKUM_CONFIG_HOME in:\n{unit_text}"
+    );
+    assert!(
+        !sb.config_home.join("hokum/config.kdl").exists(),
+        "install-local.sh must not create hokum/config.kdl when absent"
     );
 
     // bindings.lua POSIX single-quotes `$bin_path` (`'` -> `'\''`) and Lua-escapes `\` -> `\\`.
@@ -1250,5 +1268,101 @@ fn install_and_uninstall_dedup_quickshell_plugins_idempotently_and_respect_user_
     assert_eq!(
         sb2_restored["disabledPlugins"],
         json!(["omarchy.notifications", "omarchy.osd"])
+    );
+}
+
+#[test]
+fn render_systemd_unit_handles_section_boundaries_and_commented_directives() {
+    let script = repo_root().join("scripts/install-local.sh");
+    let script_src = fs::read_to_string(&script).expect("read install-local.sh");
+    let fn_start = script_src
+        .find("render_systemd_unit() {")
+        .expect("find render_systemd_unit definition");
+    let fn_body = &script_src[fn_start..];
+    let fn_end = fn_body
+        .find("\n}\n")
+        .map(|idx| idx + 3)
+        .expect("find end of render_systemd_unit");
+    let fn_def = &fn_body[..fn_end];
+
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let run_render = |name: &str, template: &str| -> String {
+        let tpl_path = temp.path().join(name);
+        write_file(&tpl_path, template);
+        let cmd_str =
+            format!("{fn_def}\nrender_systemd_unit \"$1\" \"/bin/runeshell\" \"/share/ext\"\n");
+        let out = Command::new("/usr/bin/env")
+            .args(["bash", "-euo", "pipefail", "-c", &cmd_str, "--"])
+            .arg(&tpl_path)
+            .output()
+            .expect("run render_systemd_unit");
+        assert!(
+            out.status.success(),
+            "render_systemd_unit failed for {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME in [Service] without RUNESHELL_EXTENSIONS_DIR
+    //    must still inject the active directive inside [Service] (before [Install]).
+    let out1 = run_render(
+        "commented.service",
+        "\
+[Unit]
+Description=Test
+
+[Service]
+ExecStart=\"@BIN@\" daemon
+# Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
+; Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
+
+[Install]
+WantedBy=graphical-session.target
+",
+    );
+    let pos_service = out1.find("[Service]").expect("[Service]");
+    let pos_env = out1
+        .find("\nEnvironment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\n")
+        .expect("active env inserted");
+    let pos_install = out1.find("[Install]").expect("[Install]");
+    assert!(
+        pos_service < pos_env && pos_env < pos_install,
+        "must insert inside [Service] before [Install]:\n{out1}"
+    );
+
+    // 2. [Service] at EOF (no [Install]) inserts inside [Service] at EOF.
+    let out2 = run_render(
+        "eof_service.service",
+        "\
+[Unit]
+Description=Test
+
+[Service]
+ExecStart=\"@BIN@\" daemon
+",
+    );
+    assert!(
+        out2.ends_with("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\n"),
+        "expected directive appended at EOF inside [Service]:\n{out2}"
+    );
+
+    // 3. Existing active directive inside [Service] is never duplicated.
+    let out3 = run_render(
+        "already_present.service",
+        "\
+[Service]
+Environment=\"RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@\"
+Environment=\"RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\"
+
+[Install]
+WantedBy=graphical-session.target
+",
+    );
+    assert_eq!(
+        out3.matches("RUNESHELL_HOKUM_CONFIG_HOME=").count(),
+        1,
+        "must not duplicate active RUNESHELL_HOKUM_CONFIG_HOME:\n{out3}"
     );
 }

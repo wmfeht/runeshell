@@ -1,12 +1,11 @@
 //! Client and reactive Do Not Disturb watcher for Anomalyco's Hokum
 //! (`org.freedesktop.Notifications` daemon + Sound & Bluetooth control center).
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -487,17 +486,12 @@ rule urgency="critical" {{
 }
 
 fn write_theme_kdl(config_home: &Path, theme: &ShellTheme) -> Result<(), ServiceError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let themes_dir = config_home.join("hokum").join("themes");
-    fs::create_dir_all(&themes_dir)?;
-    let target = themes_dir.join("runeshell.kdl");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = themes_dir.join(format!(".runeshell.kdl.tmp.{}.{seq}", std::process::id()));
+    let target = config_home
+        .join("hokum")
+        .join("themes")
+        .join("runeshell.kdl");
     let kdl = render_theme_kdl(theme);
-    fs::write(&tmp, kdl)?;
-    fs::rename(&tmp, &target)?;
-    Ok(())
+    crate::config::write_file_atomic(&target, kdl.as_bytes())
 }
 
 fn f32_to_u8(v: f32) -> u8 {

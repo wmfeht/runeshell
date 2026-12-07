@@ -376,5 +376,59 @@ fn service_hub_hokum_theme_sync_toggle_gates_and_writes_immediately_on_enable() 
     let updated = wait_for_file_content(&kdl_path, &format!("`{next_id}`"), Duration::from_secs(2));
     assert!(updated.contains("name \"RuneShell\""));
 
+    // Rapid consecutive theme switches always settle on the newest theme without stale overwrites.
+    for id in [
+        "catppuccin-mocha",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "tokyo-night",
+        "catppuccin-mocha",
+    ] {
+        hub.set_theme_source(ThemeSource::Bundled { id: id.to_owned() });
+    }
+    let final_id = hub.snapshot().theme.id;
+    let settled =
+        wait_for_file_content(&kdl_path, &format!("`{final_id}`"), Duration::from_secs(2));
+    // Give any earlier queued tasks time to finish and verify they did not overwrite the latest theme.
+    std::thread::sleep(Duration::from_millis(80));
+    let reread = std::fs::read_to_string(&kdl_path).expect("reread runeshell.kdl");
+    assert_eq!(reread, settled);
+    assert!(reread.contains(&format!("`{final_id}`")));
+
     hub.stop();
+}
+
+#[test]
+fn sync_theme_cleans_up_temp_file_on_failed_rename() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let themes_dir = dir.path().join("hokum/themes");
+    let blocking_dir = themes_dir.join("runeshell.kdl");
+    std::fs::create_dir_all(&blocking_dir).expect("create blocking directory at target path");
+
+    let theme = crate::theme::ShellTheme::load_from_dir(
+        &crate::theme::ThemeSource::OmarchyLive,
+        dir.path(),
+    );
+    let client = HokumClient::from_paths(None, Some(dir.path().to_path_buf()));
+
+    assert!(
+        client.sync_theme(&theme).is_err(),
+        "sync_theme must fail when target runeshell.kdl is a directory"
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(&themes_dir)
+        .expect("read themes dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["runeshell.kdl".to_owned()],
+        "no stray temp files may remain after failed atomic rename, found: {entries:?}"
+    );
 }

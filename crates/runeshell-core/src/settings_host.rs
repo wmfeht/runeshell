@@ -573,8 +573,8 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     RuntimeShellSettings::default();
-                self.hub.set_hokum_theme_sync(true);
                 self.hub.reload_theme();
+                self.hub.set_hokum_theme_sync(true);
             }
         }
         Ok(())
