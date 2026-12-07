@@ -942,11 +942,12 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 	local password_box = ui.row({
 		key = "polkit-password-field",
 		width = inner_width,
+		height = 42,
 		bg = "surface.raised",
 		border_color = if has_error then "danger" elseif state.authenticating then "border" else "accent",
 		border_width = 1.5,
 		radius = field_radius,
-		padding = { v = 10, h = 12 },
+		padding = { h = 12 },
 		gap = 10,
 		align = "center",
 	}, {
