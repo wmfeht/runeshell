@@ -909,13 +909,15 @@ function Elsewhen.init(ctx: any): ElsewhenState
 end
 
 function Elsewhen.render_bar(state: ElsewhenState, monitor_ctx: any): any
-	local active = state.panel_open or (type(monitor_ctx) == "table" and monitor_ctx.panel_open == true)
+	if type(monitor_ctx) == "table" then
+		state.panel_open = monitor_ctx.panel_open == true
+	end
 	return ui.bar_icon_button({
 		key = "omarchy-elsewhen-bar",
 		glyph = "\u{f01e7}",
 		slot = "status",
 		tooltip = "World Clock",
-		active = active,
+		active = state.panel_open,
 		on_press = "toggle_panel",
 		on_secondary_press = "refresh",
 		on_middle_press = "refresh",

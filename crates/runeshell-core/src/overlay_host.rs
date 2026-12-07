@@ -41,9 +41,9 @@ pub const TOOLTIP_WATCHDOG_INTERVAL: Duration = Duration::from_millis(100);
 /// Gap between a hovered bar element's rect and the floating tooltip overlay.
 pub const TOOLTIP_OFFSET_PX: f32 = 6.0;
 /// Horizontal padding inside the floating tooltip bubble.
-pub const TOOLTIP_PAD_X: f32 = 10.0;
+pub const TOOLTIP_PAD_X: f32 = 8.0;
 /// Vertical padding inside the floating tooltip bubble.
-pub const TOOLTIP_PAD_Y: f32 = 7.0;
+pub const TOOLTIP_PAD_Y: f32 = 4.0;
 /// Border width for floating tooltips (`[tooltip] border-width` default).
 pub const TOOLTIP_BORDER_WIDTH: f32 = 1.0;
 
@@ -116,6 +116,9 @@ pub struct TooltipRequest {
     pub text: String,
     pub anchor_rect: LogicalRect,
     pub bar_edge: BarEdge,
+    /// Active Wayland exclusive-zone reservation along `bar_edge` (in logical pixels) so
+    /// `OverlayPlacement::Rect` (`exclusive_zone = 0`) never double-counts bar thickness.
+    pub bar_exclusive_zone: f32,
     pub monitor_size: (f32, f32),
     pub monitor_global_id: Option<u32>,
 }
@@ -396,19 +399,56 @@ pub fn compute_tooltip_rect(
     }
 }
 
-/// Estimates an initial bounding width/height for a tooltip label so Rune's `OverlayPlacement::Rect`
-/// centers cleanly before `fit_content_height` settles.
+/// Converts a monitor-local tooltip rectangle into a Rune [`OverlayPlacement::Rect`] adjusted for
+/// Wayland `zwlr_layer_shell_v1` `exclusive_zone = 0` anchoring (`Anchor::Top | Anchor::Left`).
+///
+/// Rune assigns `exclusive_zone = 0` to `OverlayPlacement::Rect` overlays, so the compositor
+/// measures top/left margins relative to the usable work area (after active `Top`/`Left` bar
+/// exclusive-zone struts). Subtracting the active `bar_exclusive_zone` along `Top` or `Left`
+/// prevents double-counting the bar thickness while preserving exact `Bottom`/`Right` placement.
+#[must_use]
+pub fn tooltip_overlay_placement(
+    rect: LogicalRect,
+    bar_edge: BarEdge,
+    bar_exclusive_zone: f32,
+) -> OverlayPlacement {
+    let zone = if bar_exclusive_zone.is_finite() {
+        bar_exclusive_zone.max(0.0)
+    } else {
+        0.0
+    };
+    let (x, y) = match bar_edge {
+        BarEdge::Top => (rect.x, rect.y - zone),
+        BarEdge::Left => (rect.x - zone, rect.y),
+        BarEdge::Bottom | BarEdge::Right => (rect.x, rect.y),
+    };
+    OverlayPlacement::Rect {
+        x,
+        y,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+/// Estimates a tight bounding width/height for a tooltip label using 11px monospace metrics so
+/// Rune's `OverlayPlacement::Rect` wraps text snugly without trailing whitespace.
 #[must_use]
 pub fn estimate_tooltip_size(label: &str) -> (f32, f32) {
-    let max_line_chars = label
+    let max_line_px = label
         .lines()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { 6.6_f32 } else { 7.4_f32 })
+                .sum::<f32>()
+        })
+        .fold(6.6_f32, f32::max);
     let line_count = label.lines().count().max(1);
-    let est_w = (max_line_chars as f32 * 7.2 + TOOLTIP_PAD_X * 2.0 + 4.0).clamp(48.0, 360.0);
-    let est_h = (line_count as f32 * 16.0 + TOOLTIP_PAD_Y * 2.0 + 2.0).clamp(28.0, 180.0);
+    let chrome_x = TOOLTIP_PAD_X * 2.0 + TOOLTIP_BORDER_WIDTH * 2.0;
+    let chrome_y = TOOLTIP_PAD_Y * 2.0 + TOOLTIP_BORDER_WIDTH * 2.0;
+    let est_w = (max_line_px + chrome_x).ceil().clamp(36.0, 360.0);
+    let est_h = (line_count as f32 * 14.0 + chrome_y)
+        .ceil()
+        .clamp(22.0, 180.0);
     (est_w, est_h)
 }
 
@@ -426,7 +466,7 @@ fn render_tooltip_overlay(state: &TooltipOverlayState, _cx: &mut Cx<TooltipOverl
             look.kit.alpha(look.kit.c.bg_base, 0.96),
             look.kit.c.border_base,
             look.kit.c.text_base,
-            look.kit.ty.small,
+            look.kit.ty.small.lh(14.0),
         ),
         None => (
             Color {
@@ -447,17 +487,30 @@ fn render_tooltip_overlay(state: &TooltipOverlayState, _cx: &mut Cx<TooltipOverl
                 b: 0.973,
                 a: 1.0,
             },
-            rune::TextStyle::new(11.5, 400.0),
+            rune::TextStyle::new(11.0, 400.0).lh(14.0),
         ),
     };
 
+    let corner_radius = if state.corner_radius.is_finite() {
+        state.corner_radius.max(0.0)
+    } else {
+        0.0
+    };
+
     el().key("floating-tooltip-root")
+        .w_full()
+        .center()
         .px(TOOLTIP_PAD_X)
         .py(TOOLTIP_PAD_Y)
         .fill(bg)
         .border(state.border_width, border)
-        .radius(state.corner_radius)
-        .child(text(&state.text).font(font).color(fg))
+        .radius(corner_radius)
+        .child(
+            text(&state.text)
+                .font(font)
+                .color(fg)
+                .align(rune::Align::Center),
+        )
 }
 
 /// Dedicated floating tooltip overlay host backed by a single reusable click-through Rune overlay
@@ -469,6 +522,7 @@ pub struct TooltipManager {
     closed: AtomicBool,
     generation: Arc<AtomicU64>,
     dispatch_lock: Arc<Mutex<()>>,
+    style: Mutex<(f32, f32)>,
     overlay: Option<OverlayHandle<TooltipOverlayState>>,
 }
 
@@ -484,6 +538,7 @@ impl TooltipManager {
             closed: AtomicBool::new(true),
             generation: Arc::new(AtomicU64::new(0)),
             dispatch_lock: Arc::new(Mutex::new(())),
+            style: Mutex::new((TOOLTIP_BORDER_WIDTH, 0.0)),
             overlay: None,
         }
     }
@@ -502,9 +557,9 @@ impl TooltipManager {
             let options = OverlayOptions {
                 placement: Some(OverlayPlacement::Rect {
                     x: 0.0,
-                    y: 32.0,
+                    y: TOOLTIP_OFFSET_PX,
                     width: 120.0,
-                    height: 30.0,
+                    height: 24.0,
                 }),
                 display: DisplayTarget::Primary,
                 level: OverlayLevel::AboveStatus,
@@ -513,7 +568,7 @@ impl TooltipManager {
                 prewarm: true,
                 ..OverlayOptions::default()
             };
-            let spec = OverlaySpec::new("runeshell-tooltip", (120.0, 30.0), render_tooltip_overlay)
+            let spec = OverlaySpec::new("runeshell-tooltip", (120.0, 24.0), render_tooltip_overlay)
                 .options(options)
                 .fit_content_height()
                 .max_size((360.0, 180.0));
@@ -588,19 +643,43 @@ impl TooltipManager {
             closed: AtomicBool::new(false),
             generation,
             dispatch_lock,
+            style: Mutex::new((TOOLTIP_BORDER_WIDTH, 0.0)),
             overlay: Some(handle),
         }
     }
 
     /// Updates theme tokens and border/radius settings on the floating tooltip overlay.
     pub fn set_style(&self, look: Look, border_width: f32, corner_radius: f32) {
+        let safe_border = if border_width.is_finite() {
+            border_width.max(0.0)
+        } else {
+            TOOLTIP_BORDER_WIDTH
+        };
+        let safe_radius = if corner_radius.is_finite() {
+            corner_radius.max(0.0)
+        } else {
+            0.0
+        };
+        *self
+            .style
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (safe_border, safe_radius);
         if let Some(overlay) = &self.overlay {
             overlay.update(move |state, _| {
                 state.look = Some(look);
-                state.border_width = border_width;
-                state.corner_radius = corner_radius;
+                state.border_width = safe_border;
+                state.corner_radius = safe_radius;
             });
         }
+    }
+
+    /// Returns the currently configured `(border_width, corner_radius)` style for tooltips.
+    #[must_use]
+    pub fn style(&self) -> (f32, f32) {
+        *self
+            .style
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Records a pointer hover entry on a bar element and applies any immediate overlay update.
@@ -739,9 +818,10 @@ fn apply_tooltip_command(overlay: &OverlayHandle<TooltipOverlayState>, cmd: &Too
                 req.monitor_size,
                 TOOLTIP_OFFSET_PX,
             );
+            let placement = tooltip_overlay_placement(rect, req.bar_edge, req.bar_exclusive_zone);
             let label = req.text.clone();
             overlay.set_display(display_target_for_output(req.monitor_global_id));
-            overlay.set_placement(Some(rect.to_overlay_placement()));
+            overlay.set_placement(Some(placement));
             overlay.resize((rect.width, rect.height));
             overlay.update(move |state, _| {
                 state.text = label;
@@ -1480,7 +1560,7 @@ impl PopupCoordinator {
     }
 
     /// Convenience helper matching `request_popout(owner_id, anchor_rect, monitor_global_id)`
-    /// for quick popup cards using default bar thickness (`26px`) and gaps (`8px`).
+    /// for quick popup cards using default bar thickness (`30px`) and gaps (`8px`).
     ///
     /// Automatically inherits [`BarSection`] from any matching registered [`BarHitTarget`].
     pub fn request_anchored_card(
@@ -1506,7 +1586,7 @@ impl PopupCoordinator {
             size,
             max_height: None,
             bar_edge: BarEdge::Top,
-            bar_thickness: 26.0,
+            bar_thickness: 30.0,
             gaps_out: 8.0,
             monitor_size,
             monitor_global_id,

@@ -13,13 +13,18 @@ use crate::exclusive_zone::{
     ExclusiveZoneManager, OutputInfo, compute_output_logical_size, is_rotated_90_or_270,
     strut_layer_geometry,
 };
-use crate::host::{effective_bar_input, is_bar_off_at, merge_configure_size, set_bar_off_at};
+use crate::host::{
+    effective_bar_input, is_bar_off_at, merge_configure_size, preferred_luau_panel_size,
+    set_bar_off_at,
+};
 use crate::overlay_host::{
     BackdropClickOutcome, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, FocusPrimePhase,
     HudOverlaySpec, KeyboardPanelSpec, LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec,
-    PopupCoordinator, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX, TOOLTIP_WARM_WINDOW,
-    TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase, TooltipRequest,
-    TooltipStateMachine, compute_popup_rect, compute_tooltip_rect, display_target_for_output,
+    PopupCoordinator, TOOLTIP_BORDER_WIDTH, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX,
+    TOOLTIP_PAD_X, TOOLTIP_PAD_Y, TOOLTIP_WARM_WINDOW, TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand,
+    TooltipManager, TooltipPhase, TooltipRequest, TooltipStateMachine, compute_popup_rect,
+    compute_tooltip_rect, display_target_for_output, estimate_tooltip_size,
+    tooltip_overlay_placement,
 };
 use crate::surface::{BarEdge, ShellPrefs, SurfacePlacement};
 
@@ -335,10 +340,11 @@ fn sample_tooltip(owner: &str, text: &str, x: f32) -> TooltipRequest {
         anchor_rect: LogicalRect {
             x,
             y: 0.0,
-            width: 27.0,
-            height: 26.0,
+            width: 30.0,
+            height: 30.0,
         },
         bar_edge: BarEdge::Top,
+        bar_exclusive_zone: 30.0,
         monitor_size: (1920.0, 1080.0),
         monitor_global_id: Some(7),
     }
@@ -2209,7 +2215,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
         let rect = coord.active_rect().expect("clock rect");
         assert_eq!(rect.width, 560.0);
         assert_eq!(rect.x, 1640.0); // 1860 + 60 - 280
-        assert_eq!(rect.y, 34.0); // 26 + 8 (gaps_out)
+        assert_eq!(rect.y, 38.0); // 30 + 8 (gaps_out)
     }
 
     // 2. CenterEnd weather widget (480px wide) aligns directly under x=2010..2074 (center=2042).
@@ -2221,7 +2227,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
         assert_eq!(active.kind.section(), BarSection::CenterEnd);
         let rect = coord.active_rect().expect("weather rect");
         assert_eq!(rect.x, 1802.0); // 2010 + 32 - 240
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     // 3. Left widget near x=12 clamps cleanly to left edge `gaps_out` (8.0).
@@ -2233,7 +2239,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
         assert_eq!(active.kind.section(), BarSection::Left);
         let rect = coord.active_rect().expect("left rect");
         assert_eq!(rect.x, 8.0);
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     // 4. Right widget (`omarchy.power`, 380px wide) clamps cleanly to right edge `3840 - 380 - 8`.
@@ -2245,7 +2251,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
         assert_eq!(active.kind.section(), BarSection::Right);
         let rect = coord.active_rect().expect("power rect");
         assert_eq!(rect.x, 3840.0 - 380.0 - 8.0);
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     // 5. Embedded `bar.layout.tray` widget without its own anchor inherits `omarchy.tray`'s rect.
@@ -2257,7 +2263,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
         assert_eq!(active.kind.section(), BarSection::Right);
         let rect = coord.active_rect().expect("tray widget rect");
         assert_eq!(rect.x, 3840.0 - 380.0 - 8.0);
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     hub.stop();
@@ -2317,7 +2323,7 @@ fn open_luau_popout_fallback_aligns_by_bar_layout_zone_and_real_monitor_size_wit
         let coord = popups.lock().expect("lock");
         let rect = coord.active_rect().expect("fallback clock rect");
         assert_eq!(rect.x, 1640.0); // centered on 3840px: 1920 - 280
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     ctrl.open_luau_popout("omarchy.workspaces", None, false, None);
@@ -2357,7 +2363,7 @@ fn open_luau_popout_fallback_aligns_by_bar_layout_zone_and_real_monitor_size_wit
         assert_eq!(active.kind.monitor_global_id(), Some(56));
         let rect = coord.active_rect().expect("hdmi clock rect");
         assert_eq!(rect.x, 680.0); // centered on 1920px: 960 - 280
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
 
     hub.stop();
@@ -2540,8 +2546,8 @@ fn popout_alignment_and_bar_origin_translation_cover_bottom_left_right_and_float
         let coord = popups.lock().expect("lock");
         let rect = coord.active_rect().expect("floating clock rect");
         assert_eq!(rect.x, 1640.0);
-        // bar_thickness(26) + floating_margin_y(8) + gaps_out(8) = 42
-        assert_eq!(rect.y, 42.0);
+        // bar_thickness(30) + floating_margin_y(8) + gaps_out(8) = 46
+        assert_eq!(rect.y, 46.0);
     }
 
     // 6. Tall panel on a short monitor clamps height to stay clear of the top bar.
@@ -2802,8 +2808,207 @@ fn tab_panel_cycling_through_shell_controller_skips_panel_less_widgets_and_keeps
         let rect = coord.active_rect().expect("weather rect");
         assert_eq!(rect.width, 480.0);
         assert_eq!(rect.x, 1970.0 + 32.0 - 240.0); // 1762.0
-        assert_eq!(rect.y, 34.0);
+        assert_eq!(rect.y, 38.0);
     }
+
+    hub.stop();
+}
+
+#[test]
+fn tooltip_placement_avoids_double_offset_sizes_tightly_and_tracks_corner_radius() {
+    // 1. Docked Top bar (30px exclusive zone): monitor-local y = 30 + 6 = 36, but Wayland's
+    //    `exclusive_zone = 0` Rect overlay shifts down by the 30px strut, so placement margin_y
+    //    must be 6.0 (never 36.0!).
+    let top_rect = compute_tooltip_rect(
+        LogicalRect {
+            x: 40.0,
+            y: 0.0,
+            width: 30.0,
+            height: 30.0,
+        },
+        estimate_tooltip_size("Workspace 1 (dwindle)"),
+        BarEdge::Top,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(top_rect.y, 36.0);
+    assert_eq!(
+        tooltip_overlay_placement(top_rect, BarEdge::Top, 30.0),
+        OverlayPlacement::Rect {
+            x: top_rect.x,
+            y: TOOLTIP_OFFSET_PX,
+            width: top_rect.width,
+            height: top_rect.height,
+        }
+    );
+
+    // Floating Top bar (30px bar + 8px margin = 38px exclusive zone): anchor sits at y=8..38,
+    // tooltip monitor y=44 -> Wayland margin_y = 44 - 38 = 6px below the bar.
+    let floating_top = compute_tooltip_rect(
+        LogicalRect {
+            x: 500.0,
+            y: 8.0,
+            width: 30.0,
+            height: 30.0,
+        },
+        (120.0, 24.0),
+        BarEdge::Top,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(floating_top.y, 44.0);
+    assert_eq!(
+        tooltip_overlay_placement(floating_top, BarEdge::Top, 38.0),
+        OverlayPlacement::Rect {
+            x: floating_top.x,
+            y: TOOLTIP_OFFSET_PX,
+            width: 120.0,
+            height: 24.0,
+        }
+    );
+
+    // Left bar (32px exclusive zone): subtracts 32px from x.
+    let left_rect = compute_tooltip_rect(
+        LogicalRect {
+            x: 0.0,
+            y: 200.0,
+            width: 32.0,
+            height: 30.0,
+        },
+        (100.0, 24.0),
+        BarEdge::Left,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(left_rect.x, 38.0);
+    assert_eq!(
+        tooltip_overlay_placement(left_rect, BarEdge::Left, 32.0),
+        OverlayPlacement::Rect {
+            x: TOOLTIP_OFFSET_PX,
+            y: left_rect.y,
+            width: 100.0,
+            height: 24.0,
+        }
+    );
+
+    // Bottom and Right bars anchor to Top|Left with zero top/left strut offset, so coordinates
+    // stay unmodified.
+    let bottom_rect = compute_tooltip_rect(
+        LogicalRect {
+            x: 500.0,
+            y: 1050.0,
+            width: 30.0,
+            height: 30.0,
+        },
+        (100.0, 24.0),
+        BarEdge::Bottom,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(
+        tooltip_overlay_placement(bottom_rect, BarEdge::Bottom, 30.0),
+        bottom_rect.to_overlay_placement()
+    );
+    let right_rect = compute_tooltip_rect(
+        LogicalRect {
+            x: 1888.0,
+            y: 200.0,
+            width: 32.0,
+            height: 30.0,
+        },
+        (100.0, 24.0),
+        BarEdge::Right,
+        (1920.0, 1080.0),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(
+        tooltip_overlay_placement(right_rect, BarEdge::Right, 32.0),
+        right_rect.to_overlay_placement()
+    );
+
+    // 2. Tight tooltip sizing without excessive right whitespace.
+    assert_eq!(TOOLTIP_PAD_X, 8.0);
+    assert_eq!(TOOLTIP_PAD_Y, 4.0);
+    let (ws_w, ws_h) = estimate_tooltip_size("Workspace 1 (dwindle)");
+    assert!(
+        (150.0..=162.0).contains(&ws_w),
+        "expected tight width for 21-char tooltip, got {ws_w}"
+    );
+    assert_eq!(ws_h, 24.0);
+    let (short_w, short_h) = estimate_tooltip_size("92%");
+    assert!(
+        (36.0..=44.0).contains(&short_w),
+        "expected compact width for short label, got {short_w}"
+    );
+    assert_eq!(short_h, 24.0);
+
+    // 3. Corner radius tracks Hyprland rounding (0.0 stays square; positive rounds cleanly).
+    let look = runeshell_services::ShellTheme::load(&runeshell_services::ThemeSource::Bundled {
+        id: "tokyo-night".to_owned(),
+    })
+    .look;
+    let mgr = TooltipManager::headless();
+    mgr.set_style(look.clone(), TOOLTIP_BORDER_WIDTH, 0.0);
+    assert_eq!(mgr.style(), (TOOLTIP_BORDER_WIDTH, 0.0));
+    mgr.set_style(look.clone(), TOOLTIP_BORDER_WIDTH, 6.0);
+    assert_eq!(mgr.style(), (TOOLTIP_BORDER_WIDTH, 6.0));
+    mgr.set_style(look, TOOLTIP_BORDER_WIDTH, -4.0);
+    assert_eq!(mgr.style(), (TOOLTIP_BORDER_WIDTH, 0.0));
+}
+
+#[test]
+fn preferred_luau_panel_size_gives_network_440px_width() {
+    assert_eq!(
+        preferred_luau_panel_size("omarchy.network", None, false),
+        (440.0, 680.0)
+    );
+    assert_eq!(
+        preferred_luau_panel_size("omarchy.network", Some("omarchy.network"), false),
+        (440.0, 680.0)
+    );
+}
+
+#[test]
+fn active_popout_owner_clears_cleanly_on_switch_and_dismiss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+
+    // Open weather -> weather owns active popout.
+    ctrl.open_luau_popout("omarchy.weather", Some("omarchy.weather"), false, None);
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.weather")
+    );
+
+    // Switch to elsewhen -> elsewhen replaces weather as sole owner.
+    ctrl.open_luau_popout("omarchy.elsewhen", Some("omarchy.elsewhen"), false, None);
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.elsewhen")
+    );
+
+    // Dismiss via backdrop / Escape -> no active owner remains.
+    ctrl.execute_action_for_test(crate::ShellAction::DismissPopout);
+    assert_eq!(ctrl.active_popout_owner(), None);
+
+    // Re-open weather and close via close_luau_popout -> clears cleanly.
+    ctrl.open_luau_popout("omarchy.weather", Some("omarchy.weather"), false, None);
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.weather")
+    );
+    ctrl.close_luau_popout(Some("omarchy.weather"));
+    assert_eq!(ctrl.active_popout_owner(), None);
 
     hub.stop();
 }

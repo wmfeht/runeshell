@@ -153,6 +153,7 @@ struct ExtensionInstance {
     status: ExtensionStatus,
     diagnostics: ExtensionDiagnostics,
     bar_cache: HashMap<String, CachedBarRender>,
+    last_panel_open: HashMap<String, bool>,
     dirty: bool,
 }
 
@@ -493,6 +494,7 @@ impl ExtensionManager {
                     existing.diagnostics.errors += 1;
                     existing.dirty = true;
                     existing.bar_cache.clear();
+                    existing.last_panel_open.clear();
                 }
                 return Err(err);
             }
@@ -542,15 +544,31 @@ impl ExtensionManager {
         } else {
             ext.status = ExtensionStatus::Disabled;
             ext.bar_cache.clear();
+            ext.last_panel_open.clear();
         }
         Ok(())
     }
 
     /// Marks an extension's bar render cache dirty so the next `render_bar` re-evaluates Luau.
     pub fn invalidate_render_cache(&mut self, ext_id: &str) {
+        self.invalidate_bar_cache(ext_id);
+    }
+
+    /// Invalidates the cached bar `ViewNode`s for a single extension.
+    pub fn invalidate_bar_cache(&mut self, ext_id: &str) {
         if let Some(ext) = self.extensions.get_mut(ext_id) {
             ext.dirty = true;
             ext.bar_cache.clear();
+            ext.last_panel_open.clear();
+        }
+    }
+
+    /// Invalidates cached bar `ViewNode`s across all loaded extensions.
+    pub fn invalidate_all_bar_caches(&mut self) {
+        for ext in self.extensions.values_mut() {
+            ext.dirty = true;
+            ext.bar_cache.clear();
+            ext.last_panel_open.clear();
         }
     }
 
@@ -607,7 +625,14 @@ impl ExtensionManager {
             ExtensionStatus::Active => {}
         }
 
+        let panel_open_changed = ext.last_panel_open.get(&monitor_ctx.monitor_name).copied()
+            != Some(monitor_ctx.panel_open);
+        if panel_open_changed {
+            ext.bar_cache.remove(&monitor_ctx.monitor_name);
+        }
+
         if !ext.dirty
+            && !panel_open_changed
             && let Some(cached) = ext.bar_cache.get(&monitor_ctx.monitor_name)
             && &cached.ctx == monitor_ctx
         {
@@ -623,6 +648,8 @@ impl ExtensionManager {
             Ok(node) => {
                 ext.diagnostics.bar_renders += 1;
                 ext.diagnostics.last_render_us = elapsed_us;
+                ext.last_panel_open
+                    .insert(monitor_ctx.monitor_name.clone(), monitor_ctx.panel_open);
                 ext.bar_cache.insert(
                     monitor_ctx.monitor_name.clone(),
                     CachedBarRender {
@@ -1117,6 +1144,7 @@ impl ExtensionManager {
             status: ExtensionStatus::Active,
             diagnostics: ExtensionDiagnostics::default(),
             bar_cache: HashMap::new(),
+            last_panel_open: HashMap::new(),
             dirty: true,
         };
 
@@ -1350,6 +1378,7 @@ fn record_extension_error(ext: &mut ExtensionInstance, message: &str, traceback:
     };
     ext.diagnostics.errors += 1;
     ext.bar_cache.clear();
+    ext.last_panel_open.clear();
     ext.dirty = true;
 }
 
@@ -1520,4 +1549,266 @@ fn resolve_sandboxed_module_path(
     Err(mlua::Error::RuntimeError(format!(
         "require('{module_name}') not found inside extension directory"
     )))
+}
+
+#[cfg(test)]
+mod panel_active_tests {
+    use super::*;
+    use crate::host_bridge::NoopHostBridge;
+
+    fn write_test_ext(dir: &Path, id: &str, init_luau: &str) {
+        std::fs::create_dir_all(dir).expect("create ext dir");
+        let manifest = format!(
+            r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+entry = "init.luau"
+"#
+        );
+        std::fs::write(dir.join("manifest.toml"), manifest).expect("write manifest");
+        std::fs::write(dir.join("init.luau"), init_luau).expect("write init.luau");
+    }
+
+    #[test]
+    fn bar_cache_busts_on_panel_open_change_and_explicit_invalidators() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_a = tmp.path().join("ext.a");
+        let ext_b = tmp.path().join("ext.b");
+        let script = r#"
+local M = {}
+function M.init()
+    return { panel_open = false }
+end
+function M.render_bar(state, monitor_ctx)
+    state.panel_open = monitor_ctx.panel_open == true
+    return ui.bar_icon_button({
+        key = "btn",
+        glyph = "A",
+        active = state.panel_open,
+        on_press = "toggle_panel",
+    })
+end
+function M.on_action(state, action_id)
+    if action_id == "toggle_panel" then
+        state.panel_open = not state.panel_open
+    end
+end
+return M
+"#;
+        write_test_ext(&ext_a, "test.a", script);
+        write_test_ext(&ext_b, "test.b", script);
+
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&ext_a, ManifestSource::Bundled)
+            .expect("load a");
+        mgr.load_extension_dir(&ext_b, ManifestSource::Bundled)
+            .expect("load b");
+
+        let closed_ctx = MonitorCtx {
+            panel_open: false,
+            ..MonitorCtx::default()
+        };
+        let open_ctx = MonitorCtx {
+            panel_open: true,
+            ..MonitorCtx::default()
+        };
+
+        // Initial render + cache hit with identical context.
+        let n1 = mgr.render_bar("test.a", &closed_ctx).expect("render a 1");
+        assert!(matches!(n1, ViewNode::BarIconButton { active: false, .. }));
+        let _ = mgr.render_bar("test.a", &closed_ctx).expect("render a hit");
+        assert_eq!(
+            mgr.extension_diagnostics("test.a")
+                .expect("diag")
+                .bar_renders,
+            1
+        );
+        assert_eq!(
+            mgr.extension_diagnostics("test.a")
+                .expect("diag")
+                .bar_cache_hits,
+            1
+        );
+
+        // Switching `panel_open` false -> true -> false busts cache automatically.
+        let n_open = mgr.render_bar("test.a", &open_ctx).expect("render a open");
+        assert!(matches!(
+            n_open,
+            ViewNode::BarIconButton { active: true, .. }
+        ));
+        let n_closed = mgr
+            .render_bar("test.a", &closed_ctx)
+            .expect("render a closed");
+        assert!(matches!(
+            n_closed,
+            ViewNode::BarIconButton { active: false, .. }
+        ));
+        assert_eq!(
+            mgr.extension_diagnostics("test.a")
+                .expect("diag")
+                .bar_renders,
+            3
+        );
+
+        // Explicit `invalidate_bar_cache` and `invalidate_all_bar_caches` force fresh renders.
+        let _ = mgr.render_bar("test.b", &closed_ctx).expect("render b 1");
+        mgr.invalidate_bar_cache("test.a");
+        let _ = mgr.render_bar("test.a", &closed_ctx).expect("render a 4");
+        assert_eq!(
+            mgr.extension_diagnostics("test.a")
+                .expect("diag")
+                .bar_renders,
+            4
+        );
+        let _ = mgr.render_bar("test.b", &closed_ctx).expect("render b hit");
+        assert_eq!(
+            mgr.extension_diagnostics("test.b")
+                .expect("diag")
+                .bar_renders,
+            1
+        );
+
+        mgr.invalidate_all_bar_caches();
+        let _ = mgr.render_bar("test.a", &closed_ctx).expect("render a 5");
+        let _ = mgr.render_bar("test.b", &closed_ctx).expect("render b 2");
+        assert_eq!(
+            mgr.extension_diagnostics("test.a")
+                .expect("diag")
+                .bar_renders,
+            5
+        );
+        assert_eq!(
+            mgr.extension_diagnostics("test.b")
+                .expect("diag")
+                .bar_renders,
+            2
+        );
+    }
+
+    #[test]
+    fn elsewhen_clears_active_highlight_when_host_dismisses_panel() {
+        let ext_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/omarchy.elsewhen");
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+            .expect("load omarchy.elsewhen");
+
+        // Click opens panel locally via on_action("toggle_panel").
+        mgr.on_action("omarchy.elsewhen", "toggle_panel", serde_json::Value::Null)
+            .expect("toggle_panel");
+
+        let open_ctx = MonitorCtx {
+            panel_open: true,
+            ..MonitorCtx::default()
+        };
+        let open_node = mgr
+            .render_bar("omarchy.elsewhen", &open_ctx)
+            .expect("bar while open");
+        assert!(matches!(
+            open_node,
+            ViewNode::BarIconButton { active: true, .. }
+        ));
+
+        // Backdrop dismiss / panel switch flips host `panel_open` to false -> active MUST clear.
+        let closed_ctx = MonitorCtx {
+            panel_open: false,
+            ..MonitorCtx::default()
+        };
+        let closed_node = mgr
+            .render_bar("omarchy.elsewhen", &closed_ctx)
+            .expect("bar after dismiss");
+        assert!(
+            matches!(closed_node, ViewNode::BarIconButton { active: false, .. }),
+            "elsewhen bar button must clear active state after panel dismiss, got {closed_node:?}"
+        );
+    }
+
+    #[test]
+    fn weather_clears_active_highlight_when_host_dismisses_panel() {
+        use crate::error::{HostError, HostResult};
+        use crate::host_bridge::{HttpRequest, HttpResponse};
+
+        struct WeatherMockBridge;
+        impl HostBridge for WeatherMockBridge {
+            fn fs_exists(&self, _ext_id: &str, path: &str) -> HostResult<bool> {
+                Ok(path.contains("weather"))
+            }
+
+            fn fs_read(&self, _ext_id: &str, path: &str) -> HostResult<String> {
+                if path.contains("weather") {
+                    Ok(serde_json::json!({
+                        "name": "Zurich",
+                        "latitude": 47.37,
+                        "longitude": 8.54,
+                        "country": "CH"
+                    })
+                    .to_string())
+                } else {
+                    Err(HostError::NotFound(path.to_owned()))
+                }
+            }
+
+            fn http_get(&self, _ext_id: &str, _request: HttpRequest) -> HostResult<HttpResponse> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "current": {
+                            "temperature_2m": 18.0,
+                            "apparent_temperature": 17.0,
+                            "relative_humidity_2m": 55,
+                            "wind_speed_10m": 8.0,
+                            "weather_code": 0,
+                            "is_day": 1
+                        },
+                        "daily": {
+                            "time": ["2026-12-07"],
+                            "weather_code": [0],
+                            "temperature_2m_max": [20.0],
+                            "temperature_2m_min": [10.0],
+                            "precipitation_probability_max": [0]
+                        }
+                    })
+                    .to_string(),
+                    headers: BTreeMap::new(),
+                })
+            }
+        }
+
+        let ext_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/omarchy.weather");
+        let mut mgr = ExtensionManager::new(Arc::new(WeatherMockBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+            .expect("load omarchy.weather");
+
+        // Click opens panel locally via on_action("toggle_panel").
+        mgr.on_action("omarchy.weather", "toggle_panel", serde_json::Value::Null)
+            .expect("toggle_panel");
+
+        let open_ctx = MonitorCtx {
+            panel_open: true,
+            ..MonitorCtx::default()
+        };
+        let open_node = mgr
+            .render_bar("omarchy.weather", &open_ctx)
+            .expect("weather bar while open");
+        assert!(matches!(
+            open_node,
+            ViewNode::BarIconButton { active: true, .. }
+        ));
+
+        // Backdrop dismiss / panel switch flips host `panel_open` to false -> active MUST clear.
+        let closed_ctx = MonitorCtx {
+            panel_open: false,
+            ..MonitorCtx::default()
+        };
+        let closed_node = mgr
+            .render_bar("omarchy.weather", &closed_ctx)
+            .expect("weather bar after dismiss");
+        assert!(
+            matches!(closed_node, ViewNode::BarIconButton { active: false, .. }),
+            "weather bar button must clear active state after panel dismiss, got {closed_node:?}"
+        );
+    }
 }
