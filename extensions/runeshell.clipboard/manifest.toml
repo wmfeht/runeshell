@@ -1,0 +1,42 @@
+id = "runeshell.clipboard"
+name = "Clipboard History"
+version = "1.0.0"
+description = "Searchable clipboard history modal with text & image previews, per-item delete, and auto-paste"
+entry = "init.luau"
+kinds = ["modal"]
+capabilities = ["clipboard", "process", "ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 680.0
+max_width_fraction = 0.90
+max_height_fraction = 0.85
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "card"
+preload_on_start = false
+commands = ["clipboard", "clipboard-history"]
+
+[defaults]
+auto_paste = true
+max_visible = 50
+decode_max_px = 320
+
+[[settings_schema]]
+key = "auto_paste"
+label = "Auto-paste on select"
+description = "Dispatch Hyprland universal paste (`o.universal_paste`) automatically after copying a selected clipboard entry."
+section = "Behavior"
+type = "bool"
+
+[[settings_schema]]
+key = "max_visible"
+label = "Maximum visible entries"
+description = "Maximum number of history entries rendered in the modal window."
+section = "Layout"
+type = "int"
+min = 10
+max = 200
+step = 10
