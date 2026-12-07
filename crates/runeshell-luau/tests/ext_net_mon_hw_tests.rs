@@ -1737,6 +1737,48 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
         );
     });
 
+    // Multi-monitor panel_open guard: opening on DP-1 and rendering DP-2 (panel_open=false)
+    // must NOT cancel stats_timer_id; re-copying cancels prior copied_timer_id cleanly.
+    let cancel_count_before = host.with_state(|s| s.timers_cancelled.len());
+    mgr.on_action(
+        "omarchy.network",
+        "toggle_panel",
+        json!({ "monitor": "DP-1" }),
+    )
+    .expect("toggle open on DP-1");
+    let dp2_closed = MonitorCtx {
+        monitor_name: "DP-2".to_owned(),
+        panel_open: false,
+        ..MonitorCtx::default()
+    };
+    mgr.render_bar("omarchy.network", &dp2_closed);
+    assert_eq!(
+        host.with_state(|s| s.timers_cancelled.len()),
+        cancel_count_before,
+        "secondary monitor render_bar(panel_open=false) must not cancel active DP-1 stats timer"
+    );
+
+    mgr.on_action(
+        "omarchy.network",
+        "copy_text",
+        json!({ "text": "10.0.0.1", "field": "ip" }),
+    )
+    .expect("first copy");
+    let cancel_after_first_copy = host.with_state(|s| s.timers_cancelled.len());
+    mgr.on_action(
+        "omarchy.network",
+        "copy_text",
+        json!({ "text": "10.0.0.2", "field": "gw" }),
+    )
+    .expect("second copy");
+    assert_eq!(
+        host.with_state(|s| s.timers_cancelled.len()),
+        cancel_after_first_copy + 1,
+        "re-copying must cancel prior copied_timer_id"
+    );
+    mgr.on_action("omarchy.network", "key", json!({ "key": "Escape" }))
+        .expect("close panel");
+
     // Disconnect clears stale ping / loss / stats so panel does not display old rates
     mgr.on_event(
         "network.changed",

@@ -576,20 +576,6 @@ fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     {
         let c = ctx.clone();
         t.set(
-            "request_redraw",
-            lua.create_function(move |lua, ()| {
-                c.require_cap(Capability::Ui, "shell.ui.request_redraw")?;
-                let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::RequestRedraw)
-                    .map_err(host_err)?;
-                to_lua_json(lua, &res)
-            })?,
-        )?;
-    }
-    {
-        let c = ctx.clone();
-        t.set(
             "show_tooltip",
             lua.create_function(move |lua, text: String| {
                 c.require_cap(Capability::Ui, "shell.ui.show_tooltip")?;
@@ -783,16 +769,12 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(
                 move |lua, (delay_ms, topic, cb): (u64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.after_ms")?;
-                    let timer_id = c
-                        .host
-                        .timer_schedule(
-                            &c.ext_id,
-                            TimerSpec::AfterMs {
-                                delay_ms,
-                                topic: topic.clone(),
-                            },
-                        )
-                        .map_err(host_err)?;
+                    let spec = TimerSpec::AfterMs {
+                        delay_ms,
+                        topic: topic.clone(),
+                    }
+                    .clamp_with_warn(&c.ext_id);
+                    let timer_id = c.host.timer_schedule(&c.ext_id, spec).map_err(host_err)?;
                     c.subscribe(lua, topic, cb)?;
                     Ok(timer_id)
                 },
@@ -806,16 +788,12 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             lua.create_function(
                 move |lua, (interval_ms, topic, cb): (u64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.every_ms")?;
-                    let timer_id = c
-                        .host
-                        .timer_schedule(
-                            &c.ext_id,
-                            TimerSpec::EveryMs {
-                                interval_ms,
-                                topic: topic.clone(),
-                            },
-                        )
-                        .map_err(host_err)?;
+                    let spec = TimerSpec::EveryMs {
+                        interval_ms,
+                        topic: topic.clone(),
+                    }
+                    .clamp_with_warn(&c.ext_id);
+                    let timer_id = c.host.timer_schedule(&c.ext_id, spec).map_err(host_err)?;
                     c.subscribe(lua, topic, cb)?;
                     Ok(timer_id)
                 },
@@ -830,16 +808,12 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 move |lua, (step_ms, topic, cb): (u64, Option<String>, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.wall_clock")?;
                     let resolved_topic = topic.unwrap_or_else(|| "timer.wall_clock".to_owned());
-                    let timer_id = c
-                        .host
-                        .timer_schedule(
-                            &c.ext_id,
-                            TimerSpec::WallClock {
-                                step_ms,
-                                topic: resolved_topic.clone(),
-                            },
-                        )
-                        .map_err(host_err)?;
+                    let spec = TimerSpec::WallClock {
+                        step_ms,
+                        topic: resolved_topic.clone(),
+                    }
+                    .clamp_with_warn(&c.ext_id);
+                    let timer_id = c.host.timer_schedule(&c.ext_id, spec).map_err(host_err)?;
                     c.subscribe(lua, resolved_topic, cb)?;
                     Ok(timer_id)
                 },

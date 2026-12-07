@@ -16,17 +16,17 @@ use std::time::SystemTime;
 
 use rune::el::{Phase, PointerPress, ScrollSpec};
 use rune::{
-    Align as RuneAlign, Color, Cursor, Drag, Effect, El, Family, GesturePhase, GridTrack, Icon,
-    Image, ImageCache, ImageLimits, Key, KeyEvent, LineCap, Path as RunePath, Pixels, Shadow,
-    Shape, Spring, SpringPair, SurfaceFit, TextStyle, Transition, Tx, Vec2, WheelEvent, canvas,
-    col, el, icon, row, spacer, text,
+    Align as RuneAlign, Beat, Color, Cursor, Cycle, Drag, Easing, Effect, El, Family, GesturePhase,
+    GridTrack, Icon, Image, ImageCache, ImageLimits, Key, KeyEvent, LineCap, LoopSpec,
+    Path as RunePath, Pixels, Sequence, Shadow, Shape, Spring, SpringPair, SurfaceFit, TextStyle,
+    Transition, Tx, Vec2, WheelEvent, canvas, col, el, icon, row, spacer, text,
 };
 use runeshell_core::{BarEdge, LogicalRect, ShellAction, SurfaceContext, SurfaceHost};
 use runeshell_luau::{
     ActionBinding, ActionRef, Align as NodeAlign, BarSlotKind as LuauBarSlotKind, ButtonVariant,
-    CanvasOp, ChoiceOption, ExtensionManager, FontWeight, IconSource, ImageAnchor, ImageFit,
-    Justify, NodeProps, NodeStyle, ScrollAxis, SliderTick, SpringSpec, SurfaceEffectsRole,
-    TextAlign, TransitionSpec, ViewNode,
+    CanvasOp, ChoiceOption, EffectSequencePreset, EffectSequenceSpec, ExtensionManager, FontWeight,
+    IconSource, ImageAnchor, ImageFit, Justify, NodeProps, NodeStyle, ScrollAxis, SliderTick,
+    SpringSpec, SurfaceEffectsRole, TextAlign, TransitionSpec, ViewNode,
 };
 use runeshell_services::{
     HyprlandBorder, ScrollBar, ScrollBarLook, SurfaceEffects, hyprland_border_overlay, scrollbar,
@@ -801,8 +801,6 @@ pub struct RenderViewCtx {
     /// Effective Hyprland / surface corner radius (`0.0` forces strict square corners).
     pub corner_radius: f32,
     pub reduce_motion: bool,
-    /// Monotonic animation phase clock in seconds (drives marquee offset and pulsing progress).
-    pub elapsed_secs: f32,
     /// Shared per-node layout rect cache populated by `El::on_layout` for tooltip anchoring.
     pub layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     /// Shared per-node touchpad wheel step accumulators.
@@ -838,7 +836,6 @@ impl Default for RenderViewCtx {
             scale: 1.0,
             corner_radius: 8.0,
             reduce_motion: false,
-            elapsed_secs: 0.0,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: Some(default_image_cache()),
@@ -987,7 +984,6 @@ impl RenderViewCtx {
             scale,
             corner_radius,
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
-            elapsed_secs: ctx.elapsed_secs,
             layout_rects,
             wheel_accum,
             image_cache: Some(image_cache),
@@ -1292,51 +1288,192 @@ const fn font_weight_to_f32(weight: FontWeight) -> f32 {
 }
 
 // ============================================================================
-// Pure Math Helpers (Marquee & Slider)
+// ============================================================================
+// Native Rune Animation Presets & Pure Math Helpers (Marquee, Cycles, Slider)
 // ============================================================================
 
-/// Computes the horizontal scroll offset (in logical px) for a smart-paused [`ViewNode::Marquee`].
-///
-/// Returns `0.0` when paused, under reduced motion, or when the text fits within `max_width`.
-/// Otherwise dwells briefly at `0.0` before scrolling smoothly across `text_width + gap`.
+const MARQUEE_DWELL_SECS: f64 = 1.5;
+
+/// Quantized static piecewise dwell curves (`0.05..=0.40` in `0.05` steps) so `El::looping`
+/// preserves the 1.5 s start-of-cycle dwell with zero heap allocation.
+const MARQUEE_DWELL_CURVES: &[(f32, &[[f32; 2]])] = &[
+    (0.05, &[[0.0, 0.0], [0.05, 0.0], [1.0, 1.0]]),
+    (0.10, &[[0.0, 0.0], [0.10, 0.0], [1.0, 1.0]]),
+    (0.15, &[[0.0, 0.0], [0.15, 0.0], [1.0, 1.0]]),
+    (0.20, &[[0.0, 0.0], [0.20, 0.0], [1.0, 1.0]]),
+    (0.25, &[[0.0, 0.0], [0.25, 0.0], [1.0, 1.0]]),
+    (0.30, &[[0.0, 0.0], [0.30, 0.0], [1.0, 1.0]]),
+    (0.35, &[[0.0, 0.0], [0.35, 0.0], [1.0, 1.0]]),
+    (0.40, &[[0.0, 0.0], [0.40, 0.0], [1.0, 1.0]]),
+];
+
+const PROGRESS_PULSE_STOPS: &[(f32, f32)] = &[
+    (0.0, 0.65),
+    (0.25, 0.90),
+    (0.5, 1.0),
+    (0.75, 0.90),
+    (1.0, 0.65),
+];
+
+const OPACITY_CYCLE_STOPS: &[(f32, &[(f32, f32)])] = &[
+    (0.0, &[(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)]),
+    (0.1, &[(0.0, 0.1), (0.5, 1.0), (1.0, 0.1)]),
+    (0.2, &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)]),
+    (0.3, &[(0.0, 0.3), (0.5, 1.0), (1.0, 0.3)]),
+    (0.4, &[(0.0, 0.4), (0.5, 1.0), (1.0, 0.4)]),
+    (0.5, &[(0.0, 0.5), (0.5, 1.0), (1.0, 0.5)]),
+    (0.6, &[(0.0, 0.6), (0.5, 1.0), (1.0, 0.6)]),
+    (0.7, &[(0.0, 0.7), (0.5, 1.0), (1.0, 0.7)]),
+    (0.8, &[(0.0, 0.8), (0.5, 1.0), (1.0, 0.8)]),
+    (0.9, &[(0.0, 0.9), (0.5, 1.0), (1.0, 0.9)]),
+    (1.0, &[(0.0, 1.0), (1.0, 1.0)]),
+];
+
+const SHAKE_SMALL_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(2.0, 0.0),
+    Beat::new(0.03).translate(0.0, -2.0).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(-2.0, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, 2.0).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const SHAKE_MEDIUM_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(3.2, 0.0),
+    Beat::new(0.03).translate(0.0, -3.2).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(-3.2, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, 3.2).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const SHAKE_LARGE_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(4.8, 0.0),
+    Beat::new(0.03).translate(0.0, -4.8).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(-4.8, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, 4.8).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const JITTER_BEATS: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(0.08).translate(1.5, -1.0).easing(Easing::LINEAR),
+    Beat::new(0.16).translate(-1.2, 1.4).easing(Easing::LINEAR),
+    Beat::new(0.24).translate(-1.5, -0.8).easing(Easing::LINEAR),
+    Beat::new(0.32).translate(1.0, 1.5).easing(Easing::LINEAR),
+    Beat::new(0.40).translate(0.0, 0.0).easing(Easing::LINEAR),
+];
+
+const POP_UP_BEATS: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0).scale(0.92).translate(0.0, 0.0),
+    Beat::new(0.08)
+        .opacity(1.0)
+        .scale(1.08)
+        .translate(0.0, -4.0)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.50)
+        .opacity(0.0)
+        .scale(1.0)
+        .translate(0.0, -20.0)
+        .easing(Easing::EASE_OUT),
+];
+
+/// Selects the closest quantized piecewise dwell curve (`0.05..=0.40` in `0.05` steps)
+/// matching `dwell_frac`.
 #[must_use]
-pub fn compute_marquee_offset(
+pub fn select_marquee_dwell_curve(dwell_frac: f32) -> &'static [[f32; 2]] {
+    let target = if dwell_frac.is_finite() {
+        dwell_frac.clamp(0.05, 0.40)
+    } else {
+        0.20
+    };
+    let mut best = MARQUEE_DWELL_CURVES[0];
+    let mut best_dist = (best.0 - target).abs();
+    for &entry in &MARQUEE_DWELL_CURVES[1..] {
+        let dist = (entry.0 - target).abs();
+        if dist < best_dist {
+            best = entry;
+            best_dist = dist;
+        }
+    }
+    best.1
+}
+
+/// Computes the native Rune [`LoopSpec`] for an actively scrolling [`ViewNode::Marquee`].
+///
+/// Returns `None` when fitting, paused, or under reduced motion so the caller omits `.looping(...)`
+/// completely and the track rests cleanly at offset `0.0`.
+#[must_use]
+pub fn build_marquee_loop_spec(
     text_width: f32,
     max_width: f32,
-    elapsed_secs: f32,
     speed_px_per_sec: f32,
     paused: bool,
     gap: f32,
     reduce_motion: bool,
-) -> f32 {
+) -> Option<LoopSpec> {
     if paused || reduce_motion || !text_width.is_finite() || !max_width.is_finite() {
-        return 0.0;
+        return None;
     }
     if text_width <= max_width || max_width <= 0.0 {
-        return 0.0;
+        return None;
     }
     let speed = if speed_px_per_sec.is_finite() && speed_px_per_sec > 0.0 {
         speed_px_per_sec
     } else {
         28.0
     };
-    let safe_gap = if gap.is_finite() && gap >= 0.0 {
-        gap
-    } else {
-        32.0
-    };
+    let safe_gap = if gap.is_finite() { gap.max(8.0) } else { 28.0 };
+    let track_w = 2.0 * text_width + safe_gap;
     let travel = text_width + safe_gap;
-    let dwell_secs = 1.5_f32;
-    let scroll_secs = travel / speed;
-    let cycle_secs = dwell_secs + scroll_secs;
-    if cycle_secs <= 0.0 || !elapsed_secs.is_finite() {
-        return 0.0;
+    let scroll_secs = f64::from(travel / speed);
+    let period = MARQUEE_DWELL_SECS + scroll_secs;
+    if !period.is_finite() || period <= 0.0 || !track_w.is_finite() || track_w <= 0.0 {
+        return None;
     }
-    let phase = elapsed_secs.rem_euclid(cycle_secs);
-    if phase <= dwell_secs {
-        0.0
+    let end_frac = -travel / track_w;
+    let dwell_curve = select_marquee_dwell_curve((MARQUEE_DWELL_SECS / period) as f32);
+    Some(
+        LoopSpec::slide(period, [0.0, 0.0], [end_frac, 0.0]).easing(Easing::Piecewise(dwell_curve)),
+    )
+}
+
+fn select_opacity_cycle_stops(low_ratio: f32) -> &'static [(f32, f32)] {
+    let target = if low_ratio.is_finite() {
+        low_ratio.clamp(0.0, 1.0)
     } else {
-        ((phase - dwell_secs) * speed).clamp(0.0, travel)
+        0.5
+    };
+    let mut best = OPACITY_CYCLE_STOPS[0];
+    let mut best_dist = (best.0 - target).abs();
+    for &entry in &OPACITY_CYCLE_STOPS[1..] {
+        let dist = (entry.0 - target).abs();
+        if dist < best_dist {
+            best = entry;
+            best_dist = dist;
+        }
+    }
+    best.1
+}
+
+fn build_effect_sequence(spec: EffectSequenceSpec) -> Option<Sequence> {
+    match spec.preset {
+        EffectSequencePreset::None => None,
+        EffectSequencePreset::Shake => {
+            let amp = spec
+                .amplitude
+                .filter(|a| a.is_finite())
+                .unwrap_or(3.0)
+                .clamp(0.0, 32.0);
+            let beats = if amp <= 2.2 {
+                SHAKE_SMALL_BEATS
+            } else if amp <= 3.6 {
+                SHAKE_MEDIUM_BEATS
+            } else {
+                SHAKE_LARGE_BEATS
+            };
+            Some(Sequence::new(beats).release())
+        }
+        EffectSequencePreset::Jitter => Some(Sequence::new(JITTER_BEATS).repeating().fps(30.0)),
+        EffectSequencePreset::PopUp => Some(Sequence::new(POP_UP_BEATS)),
     }
 }
 
@@ -2854,33 +2991,38 @@ fn render_marquee_node(
         .unwrap_or(look.kit.c.text_strong);
 
     let safe_gap = gap.filter(|v| v.is_finite()).unwrap_or(28.0).max(8.0);
+    let speed = speed_px_per_sec
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(28.0);
     let overflows = text_w > max_w;
-    let actively_scrolling = overflows && !paused && !ctx.reduce_motion;
-    let scroll_x = compute_marquee_offset(
-        text_w,
-        max_w,
-        ctx.elapsed_secs,
-        speed_px_per_sec.unwrap_or(28.0),
-        paused,
-        safe_gap,
-        ctx.reduce_motion,
-    );
+    let loop_spec =
+        build_marquee_loop_spec(text_w, max_w, speed, paused, safe_gap, ctx.reduce_motion);
+    let actively_scrolling = loop_spec.is_some();
 
+    let node_key = props.events.key.as_deref().unwrap_or("marquee");
+    let track_key = format!(
+        "{node_key}:track:{content}:{speed_bits}:{gap_bits}",
+        speed_bits = speed.to_bits(),
+        gap_bits = safe_gap.to_bits()
+    );
     let mut track = row()
+        .key(track_key)
         .items_center()
-        .offset(-scroll_x, 0.0)
         .child(text(content).font(ts).color(ink).nowrap());
-    if actively_scrolling {
+    if let Some(spec) = loop_spec {
+        let track_w = 2.0 * text_w + safe_gap;
         track = track
+            .w(track_w)
             .gap(safe_gap)
-            .child(text(content).font(ts).color(ink).nowrap());
+            .child(text(content).font(ts).color(ink).nowrap())
+            .looping(spec);
     }
 
     let clip_r = ctx.effective_radius(props.style.radius.unwrap_or(0.0));
     let mut viewport = el().max_w(max_w);
     if overflows {
-        let fade_right = 12.0_f32.min(max_w * 0.25);
-        let fade_left = if actively_scrolling && scroll_x > 1.0 {
+        let fade_right = 10.0_f32.min(max_w * 0.25);
+        let fade_left = if actively_scrolling {
             10.0_f32.min(max_w * 0.25)
         } else {
             0.0
@@ -4097,26 +4239,29 @@ fn render_progress_node(
         .and_then(|tok| resolve_color(tok, look))
         .unwrap_or(look.fill.muted);
 
-    let pulse_alpha = if pulsing && !ctx.reduce_motion && ctx.elapsed_secs.is_finite() {
-        0.65 + 0.35 * (ctx.elapsed_secs * 3.0).sin().abs()
-    } else {
-        1.0
-    };
-
     let mut fill_row = row()
         .w_full()
         .min_w(0.0)
         .h(rail_h)
         .clip_rounded(rail_radius);
     if clamped > 0.0 {
-        fill_row = fill_row.child(
-            el().grow(clamped)
-                .min_w(0.0)
-                .h(rail_h)
-                .radius(rail_radius)
-                .fill(bar_fill)
-                .opacity(pulse_alpha),
-        );
+        let mut fill_bar = el()
+            .key("progress-fill")
+            .grow(clamped)
+            .min_w(0.0)
+            .h(rail_h)
+            .radius(rail_radius)
+            .fill(bar_fill);
+        if pulsing && !ctx.reduce_motion {
+            fill_bar = fill_bar.a11y_hidden().cycle(Cycle {
+                period: 2.094,
+                phase: 0.0,
+                stops: PROGRESS_PULSE_STOPS,
+                still: 1.0,
+                fps: 30.0,
+            });
+        }
+        fill_row = fill_row.child(fill_bar);
     }
     if clamped < 1.0 {
         fill_row = fill_row.child(el().grow(1.0 - clamped).min_w(0.0).h(rail_h));
@@ -4949,6 +5094,64 @@ fn apply_node_style(
     }
     if let Some(opacity) = style.opacity {
         element = element.opacity(opacity.clamp(0.0, 1.0));
+    }
+    if !ctx.reduce_motion {
+        if let Some(loop_op) = style.loop_opacity {
+            let period = if loop_op.period.is_finite() {
+                loop_op.period.clamp(0.1, 3600.0)
+            } else {
+                1.5
+            };
+            let lo = if loop_op.low.is_finite() {
+                loop_op.low.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let hi = if loop_op.high.is_finite() {
+                loop_op.high.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let (low, high) = (lo.min(hi), lo.max(hi));
+            if let Some(fps) = loop_op.fps.filter(|f| f.is_finite()) {
+                let hz = fps.clamp(1.0, 60.0);
+                if high > 0.0 {
+                    let ratio = (low / high).clamp(0.0, 1.0);
+                    if high < 1.0 {
+                        let base = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+                        element = element.opacity(base * high);
+                    }
+                    element = element.cycle(Cycle {
+                        period,
+                        phase: 0.0,
+                        stops: select_opacity_cycle_stops(ratio),
+                        still: 1.0,
+                        fps: hz,
+                    });
+                } else {
+                    element = element.opacity(0.0);
+                }
+            } else {
+                element = element.looping(LoopSpec::opacity(f64::from(period), 0.0, low, high));
+            }
+        }
+        if let Some(loop_rot) = style.loop_rotate {
+            let period = if loop_rot.period.is_finite() {
+                loop_rot.period.clamp(0.1, 3600.0)
+            } else {
+                1.0
+            };
+            let mut spec = LoopSpec::rotation(f64::from(period));
+            if let Some(fps) = loop_rot.fps.filter(|f| f.is_finite()) {
+                spec = spec.fps(fps.clamp(1.0, 60.0));
+            }
+            element = element.looping(spec);
+        }
+        if let Some(seq_spec) = style.effect_sequence
+            && let Some(seq) = build_effect_sequence(seq_spec)
+        {
+            element = element.sequence(seq);
+        }
     }
     if apply_bg
         && let Some(bg_tok) = style.bg.as_deref()

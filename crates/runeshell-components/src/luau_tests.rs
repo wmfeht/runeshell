@@ -12,8 +12,9 @@ use runeshell_core::{
 };
 use runeshell_luau::{
     ActionBinding, ActionRef, Align, BarSlotKind as LuauBarSlotKind, ButtonVariant, CanvasOp,
-    CanvasPoint, ChoiceOption, EdgeInsets, ExtensionManager, FontWeight, IconSource, ImageFit,
-    Justify, NodeProps, NodeStyle, NoopHostBridge, ScrollAxis, SliderTick, TextAlign, ViewNode,
+    CanvasPoint, ChoiceOption, EdgeInsets, EffectSequencePreset, EffectSequenceSpec,
+    ExtensionManager, FontWeight, IconSource, ImageFit, Justify, LoopOpacitySpec, LoopRotateSpec,
+    NodeProps, NodeStyle, NoopHostBridge, ScrollAxis, SliderTick, TextAlign, ViewNode,
 };
 use runeshell_services::{
     BarBackground, BarConfig, BarLayout, BarPosition, ClockSnapshot, HyprlandGeometry,
@@ -27,8 +28,9 @@ use crate::{
     BarBackgroundMode, CanvasLayerKind, ExtensionActionSink, LUAU_HUD_ID, LUAU_PANEL_ID,
     LUAU_STATUS_BAR_ID, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
     NoopActionSink, RenderViewCtx, TRAY_DRAWER_SLOT_KEY, WheelAccumulator, build_canvas_shape,
-    compute_marquee_offset, merge_event_payload, parse_hex_color, partition_canvas_layers,
-    render_view_node, resolve_color, resolve_font_family, resolve_named_icon, snap_slider_value,
+    build_marquee_loop_spec, merge_event_payload, parse_hex_color, partition_canvas_layers,
+    render_view_node, resolve_color, resolve_font_family, resolve_named_icon,
+    select_marquee_dwell_curve, snap_slider_value,
 };
 
 fn test_look() -> strata_kit::look::Look {
@@ -99,7 +101,6 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,
-        elapsed_secs: 0.0,
     }
 }
 
@@ -302,24 +303,18 @@ fn icons_fonts_marquee_slider_and_wheel_accumulator_behave_deterministically() {
         resolve_font_family("Custom Test Font")
     );
 
-    // Marquee smart pause: fits -> 0, paused -> 0, reduce_motion -> 0, dwell -> 0, scrolling -> >0
-    assert_eq!(
-        compute_marquee_offset(100.0, 180.0, 5.0, 30.0, false, 24.0, false),
-        0.0
-    );
-    assert_eq!(
-        compute_marquee_offset(260.0, 120.0, 5.0, 30.0, true, 24.0, false),
-        0.0
-    );
-    assert_eq!(
-        compute_marquee_offset(260.0, 120.0, 5.0, 30.0, false, 24.0, true),
-        0.0
-    );
-    assert_eq!(
-        compute_marquee_offset(260.0, 120.0, 1.0, 30.0, false, 24.0, false),
-        0.0
-    );
-    assert!(compute_marquee_offset(260.0, 120.0, 3.0, 30.0, false, 24.0, false) > 40.0);
+    // Marquee native LoopSpec::slide builder: fits -> None, paused -> None, reduce_motion -> None,
+    // overflowing & active -> Some(LoopSpec::slide) with quantized dwell curve and exact end_frac.
+    assert!(build_marquee_loop_spec(100.0, 180.0, 30.0, false, 24.0, false).is_none());
+    assert!(build_marquee_loop_spec(260.0, 120.0, 30.0, true, 24.0, false).is_none());
+    assert!(build_marquee_loop_spec(260.0, 120.0, 30.0, false, 24.0, true).is_none());
+    let active_spec = build_marquee_loop_spec(260.0, 120.0, 30.0, false, 24.0, false)
+        .expect("overflowing unpaused marquee must produce LoopSpec");
+    let expected_period = 1.5 + (260.0 + 24.0) / 30.0;
+    assert!((active_spec.period - expected_period).abs() < 1e-4);
+    assert_eq!(select_marquee_dwell_curve(0.01)[1][0], 0.05);
+    assert_eq!(select_marquee_dwell_curve(0.21)[1][0], 0.20);
+    assert_eq!(select_marquee_dwell_curve(0.95)[1][0], 0.40);
 
     // Slider snapping
     assert_eq!(snap_slider_value(0.5, 0.0, 100.0, Some(5.0)), 50.0);
@@ -363,7 +358,6 @@ fn lowers_all_26_view_node_variants_and_all_8_canvas_ops_headless() {
     let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
     let ctx = RenderViewCtx {
         active_popout_owner: Some("test.all".to_owned()),
-        elapsed_secs: 2.5,
         ..RenderViewCtx::default()
     };
 
@@ -1467,10 +1461,7 @@ fn canvas_preserves_painters_order_across_interleaved_vector_text_and_pixels_ops
 fn guards_non_finite_floats_and_preserves_progress_and_separator_color_precedence() {
     let look = test_look();
     let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
-    let ctx = RenderViewCtx {
-        elapsed_secs: f32::NAN,
-        ..RenderViewCtx::default()
-    };
+    let ctx = RenderViewCtx::default();
 
     // Non-finite rgb()/rgba() must return None instead of producing NaN Color components.
     assert!(resolve_color("rgb(NaN, 0, 0)", &look).is_none());
@@ -4406,10 +4397,11 @@ return M
 }
 
 #[test]
-fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtime() {
+fn omarchy_media_marquee_uses_native_rune_slide_loop_in_headless_runtime() {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use runeshell_core::ShellComponent;
+    use runeshell_core::SurfaceHost;
     use runeshell_luau::{HostBridge, HostResult, ManifestSource};
 
     #[derive(Clone)]
@@ -4489,175 +4481,172 @@ fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtim
     let mut ctx = make_surface_ctx(cfg, ShellStyleConfig::default());
     ctx.snapshot.geometry.animations_enabled = true;
 
-    // 1. Long playing track -> needs_animation is true.
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(
-        bar.needs_animation(&ctx),
-        "overflowing playing media marquee must request animation"
+    struct CountingBar {
+        inner: LuauStatusBar,
+        view_calls: Arc<AtomicUsize>,
+    }
+
+    impl ShellComponent for CountingBar {
+        fn spec(&self) -> runeshell_core::SurfaceSpec {
+            self.inner.spec()
+        }
+
+        fn view(&self, ctx: &SurfaceContext, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            self.view_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.view(ctx, cx)
+        }
+    }
+
+    let view_calls = Arc::new(AtomicUsize::new(0));
+    let host = SurfaceHost::new(
+        Box::new(CountingBar {
+            inner: bar,
+            view_calls: Arc::clone(&view_calls),
+        }),
+        ctx,
+        ShellDispatcher::noop(),
+    );
+    let mut rt = rune::Runtime::new(
+        host,
+        |h: &SurfaceHost, cx| h.component.view(&h.ctx, cx),
+        (1920.0, 30.0),
+        rune::Env::new(true, 1.0),
     );
 
-    // 2. Hovering pauses the marquee -> needs_animation becomes false, unhovering resumes it.
+    let count_copies = |runtime: &rune::Runtime<SurfaceHost>, label: &str| -> usize {
+        runtime
+            .elements()
+            .iter()
+            .filter(|e| e.text.as_deref() == Some(label))
+            .count()
+    };
+
+    let find_track_key = |runtime: &rune::Runtime<SurfaceHost>| -> Option<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .find(|k| k.contains(":track:"))
+    };
+
+    // 1. Long playing track -> native Rune LoopSpec::slide is active, 2 wrap copies rendered,
+    //    and advancing frames slides the track smoothly with ZERO extra view() rebuilds!
+    assert!(
+        rt.frame(0.0),
+        "overflowing playing media marquee must run native Rune slide loop"
+    );
+    assert_eq!(count_copies(&rt, &long_label), 2);
+    let track_key = find_track_key(&rt).expect("active marquee track key");
+    let pose_t0 = rt
+        .presented(&track_key)
+        .expect("track presented rect at t0")
+        .0;
+
+    // One follow-up frame drains initial `on_layout` anchor reporting; steady-state animation
+    // frames thereafter must perform ZERO `view()` rebuilds!
+    assert!(rt.frame(0.05));
+    let views_steady_start = view_calls.load(Ordering::Relaxed);
+
+    // During initial dwell (~1.5s, quantized piecewise curve), stays at x0 with zero view() calls.
+    assert!(rt.frame(0.45));
+    let pose_dwell = rt.presented(&track_key).expect("track rect during dwell").0;
+    assert!(
+        (pose_dwell[0] - pose_t0[0]).abs() < 1.0,
+        "marquee must dwell near initial x0 (t0={}, dwell={})",
+        pose_t0[0],
+        pose_dwell[0]
+    );
+
+    // Advance into scrolling phase across multiple frames -> moves strictly left, ZERO view() rebuilds!
+    assert!(rt.frame(1.5));
+    assert!(rt.frame(2.0));
+    let pose_scroll = rt
+        .presented(&track_key)
+        .expect("track rect during scroll")
+        .0;
+    assert!(
+        pose_scroll[0] < pose_t0[0] - 40.0,
+        "marquee must slide smoothly left via native LoopSpec::slide (t0={}, scroll={})",
+        pose_t0[0],
+        pose_scroll[0]
+    );
+    assert_eq!(
+        view_calls.load(Ordering::Relaxed),
+        views_steady_start,
+        "native Rune marquee slide must advance with ZERO steady-state view() rebuilds"
+    );
+
+    // 2. Hovering pauses the marquee -> omits .looping() (1 copy, cools naturally to idle).
     extensions
         .lock()
         .expect("lock")
         .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
         .expect("hover enter");
-    let _ = bar.compose_bar_el(&ctx);
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    rt.frame(2.0);
     assert!(
-        !bar.needs_animation(&ctx),
-        "hovered media marquee must pause animation"
+        !rt.frame(0.05),
+        "hovered marquee must settle to zero active loops"
     );
+
     extensions
         .lock()
         .expect("lock")
         .on_action("omarchy.media", "hover_change", json!({ "hovered": false }))
         .expect("hover leave");
-    let _ = bar.compose_bar_el(&ctx);
+    rt.update(|_, _| {});
     assert!(
-        bar.needs_animation(&ctx),
-        "unhovered playing media marquee must resume animation"
+        rt.frame(0.0),
+        "unhovered playing marquee must resume native slide loop"
     );
+    assert_eq!(count_copies(&rt, &long_label), 2);
 
-    // 3. Bar hidden, fullscreen, and reduced motion all suppress animation AND clear stale hover
-    //    state so hiding or covering the bar without a pointer-leave never traps the marquee paused.
-    extensions
-        .lock()
-        .expect("lock")
-        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
-        .expect("hover enter before bar.visibility hide");
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
-    let _ = extensions
-        .lock()
-        .expect("lock")
-        .on_event("bar.visibility", json!({ "hidden": true }));
-    ctx.bar_hidden = true;
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(!bar.needs_animation(&ctx), "hidden bar must not animate");
-    // Re-show bar without emitting a synthetic hover-leave -> marquee must resume immediately!
-    let _ = extensions
-        .lock()
-        .expect("lock")
-        .on_event("bar.visibility", json!({ "hidden": false }));
-    ctx.bar_hidden = false;
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(
-        bar.needs_animation(&ctx),
-        "marquee must resume after bar.visibility restores without pointer-leave"
-    );
+    // 3. Bar hidden, fullscreen, and reduced motion all omit .looping() cleanly.
+    rt.update(|h, _| h.ctx.bar_hidden = true);
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    rt.frame(2.0);
+    assert!(!rt.frame(0.05), "hidden bar must have zero active loops");
+    rt.update(|h, _| h.ctx.bar_hidden = false);
+    assert!(rt.frame(0.0));
+    assert_eq!(count_copies(&rt, &long_label), 2);
 
-    // Same invariant across fullscreen coverage without pointer-leave.
-    extensions
-        .lock()
-        .expect("lock")
-        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
-        .expect("hover enter before fullscreen");
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
-    ctx.under_fullscreen = true;
-    let _ = bar.compose_bar_el(&ctx);
+    rt.update(|h, _| h.ctx.under_fullscreen = true);
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    rt.frame(2.0);
     assert!(
-        !bar.needs_animation(&ctx),
-        "fullscreen-covered bar must not animate"
+        !rt.frame(0.05),
+        "fullscreen bar must have zero active loops"
     );
-    ctx.under_fullscreen = false;
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(
-        bar.needs_animation(&ctx),
-        "marquee must resume after fullscreen clears without pointer-leave"
-    );
+    rt.update(|h, _| h.ctx.under_fullscreen = false);
+    assert!(rt.frame(0.0));
 
-    ctx.snapshot.geometry.animations_enabled = false;
-    let _ = bar.compose_bar_el(&ctx);
+    rt.update(|h, _| h.ctx.snapshot.geometry.animations_enabled = false);
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    rt.frame(2.0);
     assert!(
-        !bar.needs_animation(&ctx),
-        "reduced motion must disable marquee animation"
+        !rt.frame(0.05),
+        "reduced motion must have zero active loops"
     );
-    ctx.snapshot.geometry.animations_enabled = true;
+    rt.update(|h, _| h.ctx.snapshot.geometry.animations_enabled = true);
 
-    // 4. Paused track -> needs_animation is false.
+    // 4. Paused track -> omits .looping().
     player_state.lock().expect("lock").status = "Paused".to_owned();
     let _ = extensions
         .lock()
         .expect("lock")
         .on_event("mpris.changed", serde_json::Value::Null);
-    let _ = bar.compose_bar_el(&ctx);
-    assert!(
-        !bar.needs_animation(&ctx),
-        "paused media player must not animate"
-    );
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    rt.frame(2.0);
+    assert!(!rt.frame(0.05), "paused player must have zero active loops");
 
-    // Resume playing for headless scroll geometry verification.
-    player_state.lock().expect("lock").status = "Playing".to_owned();
-    let _ = extensions
-        .lock()
-        .expect("lock")
-        .on_event("mpris.changed", serde_json::Value::Null);
-
-    let sample_text_xs = |surface_ctx: &SurfaceContext, target_text: &str| -> (Vec<f32>, f32) {
-        let elements = layout_elements(bar.compose_bar_el(surface_ctx), (1920.0, 30.0));
-        let matches: Vec<&rune::ElementInfo> = elements
-            .iter()
-            .filter(|e| e.text.as_deref() == Some(target_text))
-            .collect();
-        let ts = matches
-            .first()
-            .and_then(|e| e.text_style.as_ref())
-            .expect("marquee text style");
-        let natural_w = rune::text::advance(target_text, rune::TextStyle::new(ts.size, ts.weight));
-        let xs = matches.into_iter().map(|e| e.rect[0]).collect();
-        (xs, natural_w)
-    };
-
-    // At t = 0.0 (initial 1.5s hold) and t = 1.0 (still in hold): offset is 0, 2 wrap copies exist.
-    ctx.elapsed_secs = 0.0;
-    let (xs_t0, measured_w) = sample_text_xs(&ctx, &long_label);
-    assert_eq!(
-        xs_t0.len(),
-        2,
-        "overflowing active marquee must render 2 copies for seamless loop"
-    );
-    assert!(measured_w > 140.0, "expected overflowing width > 140px");
-
-    ctx.elapsed_secs = 1.0;
-    let (xs_t1, _) = sample_text_xs(&ctx, &long_label);
-    assert!(
-        (xs_t1[0] - xs_t0[0]).abs() < 0.01,
-        "marquee must hold steady during initial 1.5s pause (t0={}, t1={})",
-        xs_t0[0],
-        xs_t1[0]
-    );
-
-    // At t = 3.5 (2.0s into scrolling at 28px/s => 56px left shift).
-    ctx.elapsed_secs = 3.5;
-    let (xs_t35, _) = sample_text_xs(&ctx, &long_label);
-    let shift_35 = xs_t0[0] - xs_t35[0];
-    assert!(
-        (shift_35 - 56.0).abs() < 1.0,
-        "expected ~56px horizontal shift at t=3.5s, got {shift_35}"
-    );
-
-    // At t = 5.5 (4.0s into scrolling => 112px left shift).
-    ctx.elapsed_secs = 5.5;
-    let (xs_t55, _) = sample_text_xs(&ctx, &long_label);
-    let shift_55 = xs_t0[0] - xs_t55[0];
-    assert!(
-        (shift_55 - 112.0).abs() < 1.0,
-        "expected ~112px horizontal shift at t=5.5s, got {shift_55}"
-    );
-
-    // Seamless cycle wrap: at cycle_secs + 0.5s (back in next cycle's 1.5s hold), returns to x0.
-    let cycle_secs = 1.5 + (measured_w + 28.0) / 28.0;
-    ctx.elapsed_secs = cycle_secs + 0.5;
-    let (xs_wrap, _) = sample_text_xs(&ctx, &long_label);
-    assert!(
-        (xs_wrap[0] - xs_t0[0]).abs() < 0.5,
-        "marquee must wrap back cleanly to initial x0 after one full cycle (x0={}, wrap={})",
-        xs_t0[0],
-        xs_wrap[0]
-    );
-
-    // 5. Short title fitting within max_width -> needs_animation is false, 1 copy, fixed at offset 0.
+    // 5. Short title fitting within max_width -> 1 copy, zero active loops.
     {
         let mut p = player_state.lock().expect("lock");
         p.title = "Short".to_owned();
@@ -4669,31 +4658,266 @@ fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtim
         .expect("lock")
         .on_event("mpris.changed", serde_json::Value::Null);
     let short_label = "Short  ·  Hit";
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    assert_eq!(count_copies(&rt, short_label), 1);
+    rt.frame(2.0);
+    assert!(!rt.frame(0.05));
+}
 
-    ctx.elapsed_secs = 0.0;
-    let (short_t0, short_w) = sample_text_xs(&ctx, short_label);
-    assert!(
-        short_w <= 140.0,
-        "short label should fit within 140px, got {short_w}"
+#[test]
+fn progress_pulsing_uses_native_rune_cycle_and_respects_reduce_motion() {
+    struct NodeRuntimeState {
+        node: ViewNode,
+        ctx: RenderViewCtx,
+        look: strata_kit::look::Look,
+        sink: Arc<dyn LuauActionSink>,
+    }
+
+    fn render_node_state(s: &NodeRuntimeState, _cx: &mut rune::Cx<NodeRuntimeState>) -> rune::El {
+        render_view_node(&s.node, "test.prog", &s.ctx, &s.look, &s.sink)
+    }
+
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    let make_progress = |pulsing: bool| ViewNode::Progress {
+        props: NodeProps::default(),
+        fraction: 0.6,
+        tick: None,
+        pulsing,
+        height: Some(8.0),
+        color: Some("accent".to_owned()),
+        track_color: None,
+    };
+
+    // 1. pulsing = true && !reduce_motion -> Rune El::cycle drives oscillating alpha at 30 Hz.
+    let mut rt = rune::Runtime::new(
+        NodeRuntimeState {
+            node: make_progress(true),
+            ctx: RenderViewCtx::default(),
+            look: look.clone(),
+            sink: Arc::clone(&sink),
+        },
+        render_node_state,
+        (240.0, 24.0),
+        rune::Env::new(true, 1.0),
     );
-    assert_eq!(
-        short_t0.len(),
-        1,
-        "fitting marquee must render only 1 copy (no wrap duplicate)"
+    rt.frame(0.0);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "pulsing progress bar must arm Rune's paced Cycle wake_deadline"
+    );
+    let alpha_t0 = rt.presented("progress-fill").expect("fill at t=0").1;
+    rt.frame(1.047); // half period (~2.094 / 2) -> peak alpha 1.0
+    let alpha_half = rt
+        .presented("progress-fill")
+        .expect("fill at half period")
+        .1;
+    assert!(
+        (alpha_t0 - 0.65).abs() < 0.05,
+        "expected starting cycle alpha ~0.65, got {alpha_t0}"
     );
     assert!(
-        !bar.needs_animation(&ctx),
-        "short fitting title must not request animation"
+        (alpha_half - 1.0).abs() < 0.05,
+        "expected mid-cycle alpha ~1.0, got {alpha_half}"
     );
 
-    ctx.elapsed_secs = 4.0;
-    let (short_t4, _) = sample_text_xs(&ctx, short_label);
-    assert!(
-        (short_t4[0] - short_t0[0]).abs() < 0.01,
-        "short fitting title must stay fixed at offset 0 (t0={}, t4={})",
-        short_t0[0],
-        short_t4[0]
+    // 2. reduce_motion = true -> omits Cycle completely (no wake_deadline, steady alpha 1.0).
+    let mut rt_rm = rune::Runtime::new(
+        NodeRuntimeState {
+            node: make_progress(true),
+            ctx: RenderViewCtx {
+                reduce_motion: true,
+                ..RenderViewCtx::default()
+            },
+            look: look.clone(),
+            sink: Arc::clone(&sink),
+        },
+        render_node_state,
+        (240.0, 24.0),
+        rune::Env::new(true, 1.0),
     );
+    assert!(!rt_rm.frame(0.0));
+    assert_eq!(rt_rm.wake_deadline(), None);
+    let alpha_rm = rt_rm.presented("progress-fill").expect("fill under rm").1;
+    assert!((alpha_rm - 1.0).abs() < 1e-4);
+
+    // 3. pulsing = false -> omits Cycle completely (steady alpha 1.0).
+    let mut rt_steady = rune::Runtime::new(
+        NodeRuntimeState {
+            node: make_progress(false),
+            ctx: RenderViewCtx::default(),
+            look,
+            sink,
+        },
+        render_node_state,
+        (240.0, 24.0),
+        rune::Env::new(true, 1.0),
+    );
+    assert!(!rt_steady.frame(0.0));
+    assert_eq!(rt_steady.wake_deadline(), None);
+    let alpha_steady = rt_steady.presented("progress-fill").expect("steady fill").1;
+    assert!((alpha_steady - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn node_style_declarative_loops_and_sequences_lower_to_rune_and_honor_reduce_motion() {
+    struct AnimState {
+        node: ViewNode,
+        ctx: RenderViewCtx,
+        look: strata_kit::look::Look,
+        sink: Arc<dyn LuauActionSink>,
+    }
+
+    fn render_anim_state(s: &AnimState, _cx: &mut rune::Cx<AnimState>) -> rune::El {
+        render_view_node(&s.node, "test.anim", &s.ctx, &s.look, &s.sink)
+    }
+
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    let run_node = |node: ViewNode, reduce_motion: bool| {
+        rune::Runtime::new(
+            AnimState {
+                node,
+                ctx: RenderViewCtx {
+                    reduce_motion,
+                    ..RenderViewCtx::default()
+                },
+                look: look.clone(),
+                sink: Arc::clone(&sink),
+            },
+            render_anim_state,
+            (200.0, 80.0),
+            rune::Env::new(true, 1.0),
+        )
+    };
+
+    // 1. loop_opacity (paced fps -> Cycle with wake_deadline; reduced motion -> idle)
+    let make_loop_opacity = |fps: Option<f32>| ViewNode::Box {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(40.0),
+                height: Some(20.0),
+                bg: Some("accent".to_owned()),
+                loop_opacity: Some(LoopOpacitySpec {
+                    period: 1.0,
+                    low: 0.4,
+                    high: 1.0,
+                    fps,
+                }),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("pulse-box".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![],
+    };
+    let mut rt_op = run_node(make_loop_opacity(Some(20.0)), false);
+    rt_op.frame(0.0);
+    assert!(rt_op.wake_deadline().is_some());
+    let mut rt_op_unpaced = run_node(make_loop_opacity(None), false);
+    assert!(rt_op_unpaced.frame(0.0));
+    let mut rt_op_rm = run_node(make_loop_opacity(Some(20.0)), true);
+    assert!(!rt_op_rm.frame(0.0));
+    assert_eq!(rt_op_rm.wake_deadline(), None);
+
+    // 2. loop_rotate (paced fps -> active rotation loop; reduced motion -> idle)
+    let rot_node = ViewNode::Box {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(24.0),
+                height: Some(24.0),
+                bg: Some("accent".to_owned()),
+                loop_rotate: Some(LoopRotateSpec {
+                    period: 1.0,
+                    fps: Some(30.0),
+                }),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("spin-box".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![],
+    };
+    let mut rt_rot = run_node(rot_node.clone(), false);
+    rt_rot.frame(0.0);
+    assert!(rt_rot.wake_deadline().is_some());
+    let mut rt_rot_rm = run_node(rot_node, true);
+    assert!(!rt_rot_rm.frame(0.0));
+    assert_eq!(rt_rot_rm.wake_deadline(), None);
+
+    // 3. effect_sequence presets: shake (one-shot release), jitter (repeating), pop-up (hold), none (idle)
+    let make_seq = |preset: EffectSequencePreset, amp: Option<f32>| ViewNode::Box {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(40.0),
+                height: Some(20.0),
+                bg: Some("accent".to_owned()),
+                effect_sequence: Some(EffectSequenceSpec {
+                    preset,
+                    amplitude: amp,
+                }),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("seq-box".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![],
+    };
+
+    // Shake: active during 0.12s, translates away from 0, then releases back to idle.
+    let mut rt_shake = run_node(make_seq(EffectSequencePreset::Shake, Some(4.5)), false);
+    assert!(rt_shake.frame(0.0));
+    let shake_start = rt_shake
+        .presented("test.anim:seq-box")
+        .expect("shake start")
+        .0;
+    assert!(shake_start[0].abs() > 1.0, "shake must translate at t=0");
+    assert!(!rt_shake.frame(0.20), "one-shot shake must finish by 0.20s");
+    let shake_end = rt_shake
+        .presented("test.anim:seq-box")
+        .expect("shake end")
+        .0;
+    assert!(
+        shake_end[0].abs() < 0.01 && shake_end[1].abs() < 0.01,
+        "released shake must return to origin, got {shake_end:?}"
+    );
+
+    // Jitter: repeating paced sequence stays active; omitted under reduce_motion.
+    let mut rt_jitter = run_node(make_seq(EffectSequencePreset::Jitter, None), false);
+    rt_jitter.frame(0.0);
+    assert!(rt_jitter.wake_deadline().is_some());
+    let mut rt_jitter_rm = run_node(make_seq(EffectSequencePreset::Jitter, None), true);
+    assert!(!rt_jitter_rm.frame(0.0));
+    assert_eq!(rt_jitter_rm.wake_deadline(), None);
+
+    // Pop-up: rises and fades out to 0.0 and holds invisible pose after 0.50s.
+    let mut rt_pop = run_node(make_seq(EffectSequencePreset::PopUp, None), false);
+    assert!(rt_pop.frame(0.0));
+    let (_, pop_alpha_0) = rt_pop.presented("test.anim:seq-box").expect("pop at t=0");
+    assert!((pop_alpha_0 - 1.0).abs() < 0.05);
+    assert!(
+        !rt_pop.frame(0.60),
+        "pop-up one-shot must complete by 0.60s"
+    );
+    let (_, pop_alpha_end) = rt_pop.presented("test.anim:seq-box").expect("pop at end");
+    assert!(
+        pop_alpha_end < 0.05,
+        "pop-up must hold transparent final pose, got {pop_alpha_end}"
+    );
+
+    // None preset -> idle.
+    let mut rt_none = run_node(make_seq(EffectSequencePreset::None, None), false);
+    assert!(!rt_none.frame(0.0));
+    assert_eq!(rt_none.wake_deadline(), None);
 }
 
 #[test]

@@ -145,7 +145,6 @@ fn make_surface_context(
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner,
-        elapsed_secs: 0.0,
     }
 }
 

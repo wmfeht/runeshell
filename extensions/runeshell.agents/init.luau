@@ -446,7 +446,6 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 	elseif action_id == "refresh" then
 		trigger_usage_refresh(state, true)
 		reload_all(state)
-		pcall(shell.ui.request_redraw)
 	elseif action_id == "launch_default" then
 		pcall(shell.process.spawn_detached, "omarchy-agent", {})
 	elseif action_id == "toggle_expand" then
@@ -458,7 +457,6 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 				state.expanded_id = id
 				state.focused_id = id
 			end
-			pcall(shell.ui.request_redraw)
 		end
 	elseif action_id == "move_provider" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
@@ -473,7 +471,6 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 				save_order(state, next_order)
 				state.providers = Model.order_providers(state.providers, state.provider_order)
 				state.providers_fingerprint = Model.providers_fingerprint(state.providers)
-				pcall(shell.ui.request_redraw)
 			end
 		end
 	elseif action_id == "launch_agent" then
@@ -513,18 +510,17 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 			local status = LocalModels.request_use(state.local_models, recipe)
 			if status == "started" or status == "queued" then
 				state.local_fingerprint = LocalModels.fingerprint(state.local_models)
-				pcall(shell.ui.request_redraw)
 			end
 		end
 	elseif action_id == "local_start" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if Model.is_valid_recipe_id(recipe) and LocalModels.request_start(state.local_models, recipe) then
-			pcall(shell.ui.request_redraw)
+		if Model.is_valid_recipe_id(recipe) then
+			LocalModels.request_start(state.local_models, recipe)
 		end
 	elseif action_id == "local_stop" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if Model.is_valid_recipe_id(recipe) and LocalModels.request_stop(state.local_models, recipe) then
-			pcall(shell.ui.request_redraw)
+		if Model.is_valid_recipe_id(recipe) then
+			LocalModels.request_stop(state.local_models, recipe)
 		end
 	elseif action_id == "local_open" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
@@ -543,7 +539,6 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 		elseif key == "r" or key == "R" then
 			trigger_usage_refresh(state, true)
 			reload_all(state)
-			pcall(shell.ui.request_redraw)
 		end
 	end
 end
@@ -613,7 +608,6 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 	elseif action == "refresh" then
 		trigger_usage_refresh(state, true)
 		reload_all(state)
-		pcall(shell.ui.request_redraw)
 		return { ok = true, refreshing = true }
 	elseif action == "showAgent" then
 		local provider_id = if type(args) == "table" and type(args[1]) == "string" then args[1] else ""
@@ -624,7 +618,6 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 		if shown_arg == false or shown_arg == "false" then
 			set_provider_enabled(state, provider_id, false)
 			load_providers(state)
-			pcall(shell.ui.request_redraw)
 			return { ok = true, provider = provider_id, shown = false }
 		end
 
@@ -637,7 +630,6 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 		state.panel_open = true
 		sync_countdown_timer(state)
 		pcall(shell.ui.open_panel, EXT_ID)
-		pcall(shell.ui.request_redraw)
 		return {
 			ok = true,
 			open = true,
@@ -676,7 +668,6 @@ function M.on_config_changed(state: AgentsState, new_config: { [string]: any })
 		state.hero_timer_id = cancel_timer(state.hero_timer_id)
 	end
 	load_providers(state)
-	pcall(shell.ui.request_redraw)
 end
 
 function M.destroy(state: AgentsState)

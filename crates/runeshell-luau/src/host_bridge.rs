@@ -85,7 +85,6 @@ pub enum UiCommand {
         text: String,
     },
     ClipboardRead,
-    RequestRedraw,
     ShowTooltip {
         text: String,
     },
@@ -97,16 +96,87 @@ pub enum UiCommand {
     },
 }
 
+/// Minimum interval (ms) allowed for `shell.timer.every_ms`.
+pub const MIN_EVERY_MS: u64 = 1000;
+/// Minimum step (ms) allowed for `shell.timer.wall_clock`.
+pub const MIN_WALL_CLOCK_MS: u64 = 1000;
+/// Minimum delay (ms) allowed for `shell.timer.after_ms`.
+pub const MIN_AFTER_MS: u64 = 50;
+/// Maximum simultaneous active timers permitted per extension.
+pub const MAX_TIMERS_PER_EXT: usize = 8;
+
 /// Timer scheduling specification for `shell.timer.*`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimerSpec {
-    /// Fires once after `delay_ms` milliseconds.
+    /// Fires once after `delay_ms` milliseconds (clamped to `>= MIN_AFTER_MS`).
     AfterMs { delay_ms: u64, topic: String },
-    /// Fires repeatedly every `interval_ms` milliseconds.
+    /// Fires repeatedly every `interval_ms` milliseconds (clamped to `>= MIN_EVERY_MS`).
     EveryMs { interval_ms: u64, topic: String },
-    /// Fires aligned to wall-clock boundaries (e.g. `60_000` for top-of-minute, `1_000` for seconds).
+    /// Fires aligned to wall-clock boundaries (clamped to `>= MIN_WALL_CLOCK_MS`).
     WallClock { step_ms: u64, topic: String },
+}
+
+impl TimerSpec {
+    /// Clamps sub-floor timer durations up to their policy floor, logging a warning with the
+    /// offending extension ID and topic so third-party scripts never crash while preventing
+    /// Luau frame-pumping loops.
+    #[must_use]
+    pub fn clamp_with_warn(self, ext_id: &str) -> Self {
+        match self {
+            Self::AfterMs { delay_ms, topic } => {
+                if delay_ms < MIN_AFTER_MS {
+                    tracing::warn!(
+                        extension = %ext_id,
+                        topic = %topic,
+                        requested_ms = delay_ms,
+                        clamped_ms = MIN_AFTER_MS,
+                        "clamping shell.timer.after_ms delay to policy floor"
+                    );
+                    Self::AfterMs {
+                        delay_ms: MIN_AFTER_MS,
+                        topic,
+                    }
+                } else {
+                    Self::AfterMs { delay_ms, topic }
+                }
+            }
+            Self::EveryMs { interval_ms, topic } => {
+                if interval_ms < MIN_EVERY_MS {
+                    tracing::warn!(
+                        extension = %ext_id,
+                        topic = %topic,
+                        requested_ms = interval_ms,
+                        clamped_ms = MIN_EVERY_MS,
+                        "clamping shell.timer.every_ms interval to policy floor"
+                    );
+                    Self::EveryMs {
+                        interval_ms: MIN_EVERY_MS,
+                        topic,
+                    }
+                } else {
+                    Self::EveryMs { interval_ms, topic }
+                }
+            }
+            Self::WallClock { step_ms, topic } => {
+                if step_ms < MIN_WALL_CLOCK_MS {
+                    tracing::warn!(
+                        extension = %ext_id,
+                        topic = %topic,
+                        requested_ms = step_ms,
+                        clamped_ms = MIN_WALL_CLOCK_MS,
+                        "clamping shell.timer.wall_clock step to policy floor"
+                    );
+                    Self::WallClock {
+                        step_ms: MIN_WALL_CLOCK_MS,
+                        topic,
+                    }
+                } else {
+                    Self::WallClock { step_ms, topic }
+                }
+            }
+        }
+    }
 }
 
 /// Standard XDG directories exposed to extensions via `shell.fs.xdg_paths()`.
@@ -288,9 +358,14 @@ pub trait HostBridge: Send + Sync + 'static {
         Err(HostError::Unsupported("timer_schedule".to_owned()))
     }
 
-    /// Cancels a previously scheduled timer.
+    /// Cancels a previously scheduled timer owned by `ext_id`.
     fn timer_cancel(&self, _ext_id: &str, _timer_id: &str) -> HostResult<bool> {
         Err(HostError::Unsupported("timer_cancel".to_owned()))
+    }
+
+    /// Cancels all active timers owned by `ext_id`, returning how many were aborted.
+    fn timer_cancel_all(&self, _ext_id: &str) -> HostResult<usize> {
+        Ok(0)
     }
 
     /// Reads a UTF-8 file from disk.

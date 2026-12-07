@@ -1531,3 +1531,109 @@ fn empty_shadow_table_lowers_to_empty_vec() {
     };
     assert_eq!(props.style.shadow, Some(Vec::new()));
 }
+
+#[test]
+fn node_style_parses_and_clamps_declarative_animation_specs() {
+    use runeshell_luau::{
+        EffectSequencePreset, EffectSequenceSpec, LoopOpacitySpec, LoopRotateSpec,
+    };
+
+    let box_style = |node: ViewNode| match node {
+        ViewNode::Box { props, .. } => props.style,
+        other => panic!("expected Box, got {other:?}"),
+    };
+
+    // loop_opacity: defaults, explicit values, and defensive clamping
+    let op_default = eval_view_node(r#"return ui.box({ loop_opacity = { period = 0.01 } })"#)
+        .expect("loop_opacity defaults");
+    assert_eq!(
+        box_style(op_default).loop_opacity,
+        Some(LoopOpacitySpec {
+            period: 0.1,
+            low: 0.5,
+            high: 1.0,
+            fps: None,
+        })
+    );
+
+    let op_clamped = eval_view_node(
+        r#"return ui.box({ loop_opacity = { period = 2.0, low = -0.5, high = 2.5, fps = 120 } })"#,
+    )
+    .expect("loop_opacity clamped");
+    assert_eq!(
+        box_style(op_clamped).loop_opacity,
+        Some(LoopOpacitySpec {
+            period: 2.0,
+            low: 0.0,
+            high: 1.0,
+            fps: Some(60.0),
+        })
+    );
+
+    // loop_rotate: clamping period >= 0.1 and fps in 1..=60
+    let rot = eval_view_node(r#"return ui.box({ loop_rotate = { period = 0.05, fps = 0.2 } })"#)
+        .expect("loop_rotate clamped");
+    assert_eq!(
+        box_style(rot).loop_rotate,
+        Some(LoopRotateSpec {
+            period: 0.1,
+            fps: Some(1.0),
+        })
+    );
+
+    // effect_sequence: string form & table form across all 4 presets
+    for (lua_expr, expected) in [
+        (
+            r#""shake""#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::Shake,
+                amplitude: None,
+            },
+        ),
+        (
+            r#""jitter""#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::Jitter,
+                amplitude: None,
+            },
+        ),
+        (
+            r#""pop-up""#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::PopUp,
+                amplitude: None,
+            },
+        ),
+        (
+            r#""none""#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::None,
+                amplitude: None,
+            },
+        ),
+        (
+            r#"{ preset = "shake", amplitude = 4.2 }"#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::Shake,
+                amplitude: Some(4.2),
+            },
+        ),
+        (
+            r#"{ preset = "shake", amplitude = 999 }"#,
+            EffectSequenceSpec {
+                preset: EffectSequencePreset::Shake,
+                amplitude: Some(32.0),
+            },
+        ),
+    ] {
+        let src = format!("return ui.box({{ effect_sequence = {lua_expr} }})");
+        let node = eval_view_node(&src).expect("effect_sequence valid");
+        assert_eq!(box_style(node).effect_sequence, Some(expected));
+    }
+
+    // Invalid specs rejected cleanly
+    assert!(eval_view_node(r#"return ui.box({ loop_opacity = {} })"#).is_err());
+    assert!(eval_view_node(r#"return ui.box({ loop_rotate = "fast" })"#).is_err());
+    assert!(eval_view_node(r#"return ui.box({ effect_sequence = "bounce" })"#).is_err());
+    assert!(eval_view_node(r#"return ui.box({ effect_sequence = {} })"#).is_err());
+}

@@ -17,7 +17,7 @@ export type DisplayRow = {
 local M = {}
 
 M.MAX_STATE_AGE_MS = 1500
-M.HISTORY_TICK_MS = 250
+M.MIN_EXPIRY_MS = 50
 
 --------------------------------------------------------------------------------
 -- Minimal Pure-Luau JSON Codec (UTF-8 safe for arrow/keycap symbols)
@@ -459,7 +459,7 @@ function M.applyKeys(
 	return outcome
 end
 
--- Periodic tick (250ms): releases stale held chords (>1500ms) and prunes expired linger rows.
+-- Exact-deadline expiry check: releases stale held chords (>1500ms) and prunes expired linger rows.
 -- Returns true if the overlay should now be hidden.
 function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 	local entries: { KeyEntry } = state.entries
@@ -494,6 +494,38 @@ function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 		combo.resetAll(state.combo)
 	end
 	return not state.opened
+end
+
+-- Computes exact remaining milliseconds until the next stale-chord or linger expiry,
+-- clamped to >= MIN_EXPIRY_MS, or nil when no timed expiry is pending.
+function M.nextExpiryMs(state: any, nowMs: number): number?
+	local entries: { KeyEntry } = state.entries
+	if #entries == 0 then
+		return nil
+	end
+	local earliest: number? = nil
+	local lingerMs = state.config.lingerMs
+
+	if entries[1].released_at_ms == 0 then
+		local age = if state.last_active_ms > 0 then math.max(0, nowMs - state.last_active_ms) else 0
+		earliest = math.max(0, M.MAX_STATE_AGE_MS - age)
+	end
+
+	if lingerMs > 0 then
+		for _, e in ipairs(entries) do
+			if e.released_at_ms > 0 then
+				local rem = math.max(0, lingerMs - math.max(0, nowMs - e.released_at_ms))
+				if earliest == nil or rem < earliest then
+					earliest = rem
+				end
+			end
+		end
+	end
+
+	if earliest == nil then
+		return nil
+	end
+	return math.max(M.MIN_EXPIRY_MS, math.ceil(earliest))
 end
 
 --------------------------------------------------------------------------------
@@ -567,6 +599,7 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 				gap = 8,
 				align = "center",
 				opacity = M.entryOpacity(item.pos),
+				transition = { opacity = 0.0, offset_y = 6 },
 			}, chipNodes)
 		)
 	end
@@ -590,28 +623,35 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	if showBanner then
 		local bannerColor = combo.bannerColor(state.combo)
 		local bannerItems: { ViewNode } = {}
-		if state.combo.pop_visible and state.combo.pop_text ~= "" then
+		if state.combo.pop_visible and state.combo.pop_text ~= "" and state.combo.pop_gen > 0 then
 			table.insert(
 				bannerItems,
 				ui.text(state.combo.pop_text, {
-					key = "kv-score-pop",
+					key = "kv-score-pop-" .. tostring(state.combo.pop_gen),
 					color = state.combo.pop_color,
 					font_weight = "bold",
+					effect_sequence = "pop-up",
 				})
 			)
 		end
+		local bannerProps: { [string]: any } = {
+			key = "kv-combo-banner",
+			bg = "popup.bg",
+			border_color = bannerColor,
+			border_width = 2,
+			padding = { v = 6, h = 14 },
+			motion = "glide",
+		}
+		if state.combo.count >= 10 then
+			bannerProps.loop_opacity = { period = 1.4, low = 0.78, high = 1.0, fps = 30 }
+		end
 		table.insert(
 			bannerItems,
-			ui.box({
-				key = "kv-combo-banner",
-				bg = "popup.bg",
-				border_color = bannerColor,
-				border_width = 2,
-				padding = { v = 6, h = 14 },
-			}, {
+			ui.box(bannerProps, {
 				ui.text(combo.bannerText(state.combo), {
 					color = bannerColor,
 					font_weight = "bold",
+					motion = "glide",
 				}),
 			})
 		)
@@ -661,23 +701,45 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 
 	local marginPx = state.config.margin
 	local minTop = math.min(math.floor(screenH / 2), M.minTopClearance(fontScale))
-	local padTop = if topHalf then math.max(minTop, anchorY + state.combo.shake_y) else 0
-	local padBottom = if not topHalf then math.max(0, (screenH - anchorY) - state.combo.shake_y) else 0
-	local padLeft = math.max(0, marginPx + state.config.offsetX + state.combo.shake_x)
-	local padRight = math.max(0, marginPx - state.config.offsetX - state.combo.shake_x)
+	local padTop = if topHalf then math.max(minTop, anchorY) else 0
+	local padBottom = if not topHalf then math.max(0, screenH - anchorY) else 0
+	local padLeft = math.max(0, marginPx + state.config.offsetX)
+	local padRight = math.max(0, marginPx - state.config.offsetX)
 
 	local rootChildren: { ViewNode } = {}
 	if not topHalf then
 		table.insert(rootChildren, ui.spacer())
 	end
-	table.insert(
-		rootChildren,
-		ui.col({
+	local groupNode: ViewNode
+	if state.combo.count >= 20 then
+		groupNode = ui.col({
+			key = "kv-group",
+			gap = 8,
+			align = horizontalAlign(state.config.position),
+			effect_sequence = "jitter",
+		}, groupChildren)
+	elseif state.combo.shake_gen > 0 and state.combo.shake_amp > 0 then
+		groupNode = ui.box({
+			key = "kv-shake-" .. tostring(state.combo.shake_gen),
+			effect_sequence = {
+				preset = "shake",
+				amplitude = state.combo.shake_amp,
+			},
+		}, {
+			ui.col({
+				key = "kv-group",
+				gap = 8,
+				align = horizontalAlign(state.config.position),
+			}, groupChildren),
+		})
+	else
+		groupNode = ui.col({
 			key = "kv-group",
 			gap = 8,
 			align = horizontalAlign(state.config.position),
 		}, groupChildren)
-	)
+	end
+	table.insert(rootChildren, groupNode)
 
 	return ui.col({
 		key = "kv-overlay-root",

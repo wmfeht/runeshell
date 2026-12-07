@@ -20,8 +20,8 @@ use rune::OverlayInput;
 use runeshell_ipc::Response;
 use runeshell_luau::{
     ExtensionManager, ExtensionWatcher, HostBridge, HostError, HostResult, HttpRequest,
-    HttpResponse, OverlayInputMode, ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest,
-    ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+    HttpResponse, MAX_TIMERS_PER_EXT, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
+    ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 use runeshell_services::{
     HttpHostRequest, NotificationRecord, ProcessRunSpec, ProcessSpawnSpec, ServiceError,
@@ -197,6 +197,11 @@ impl Drop for ExtensionEventGuard {
     }
 }
 
+struct OwnedTimer {
+    ext_id: String,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 /// Production [`HostBridge`] connecting `.luau` extensions to [`ServiceHub`] and late-bound
 /// [`ShellController`] / [`ExtensionManager`] handles.
 pub struct RealHostBridge {
@@ -207,7 +212,7 @@ pub struct RealHostBridge {
     event_worker: ExtensionEventGuard,
     tcp_sockets: TcpSocketManager,
     unix_sockets: UnixSocketManager,
-    timers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    timers: Arc<Mutex<HashMap<String, OwnedTimer>>>,
     fs_watches: Mutex<HashMap<String, WatchGuard>>,
     process_watchers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     next_handle_id: AtomicU64,
@@ -363,6 +368,17 @@ impl RealHostBridge {
             .len()
     }
 
+    /// Returns the count of currently scheduled background timers owned by `ext_id`.
+    #[must_use]
+    pub fn active_timer_count_for(&self, ext_id: &str) -> usize {
+        self.timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.ext_id == ext_id)
+            .count()
+    }
+
     /// Returns the count of active filesystem watches registered by extensions.
     #[must_use]
     pub fn active_fs_watch_count(&self) -> usize {
@@ -376,13 +392,13 @@ impl RealHostBridge {
     /// stops the serialized event worker, and closes all open TCP and Unix socket handles.
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::Release);
-        for (_, handle) in self
+        for (_, owned) in self
             .timers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
         {
-            handle.abort();
+            owned.handle.abort();
         }
         self.fs_watches
             .lock()
@@ -896,10 +912,6 @@ impl HostBridge for RealHostBridge {
                     .map_err(map_service_err)?;
                 Ok(Value::String(text))
             }
-            UiCommand::RequestRedraw => {
-                self.request_redraw();
-                Ok(Value::Bool(true))
-            }
             UiCommand::ShowTooltip { text } => {
                 if let Some(ctrl) = self.controller() {
                     ctrl.show_extension_tooltip(ext_id, text);
@@ -1063,6 +1075,21 @@ impl HostBridge for RealHostBridge {
     }
 
     fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let spec = spec.clamp_with_warn(ext_id);
+        let mut timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_for_ext = timers
+            .values()
+            .filter(|entry| entry.ext_id == ext_id)
+            .count();
+        if active_for_ext >= MAX_TIMERS_PER_EXT {
+            return Err(HostError::OperationFailed(format!(
+                "extension `{ext_id}` exceeded maximum active timers ({MAX_TIMERS_PER_EXT})"
+            )));
+        }
+
         let timer_id = self.next_id("timer", ext_id);
         let id_for_task = timer_id.clone();
         let running = Arc::clone(&self.running);
@@ -1072,20 +1099,22 @@ impl HostBridge for RealHostBridge {
         let rt = self.hub.runtime_handle();
         let handle = match spec {
             TimerSpec::AfterMs { delay_ms, topic } => rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(delay_ms.max(1))).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                // Remove before emitting so a callback re-arming at the per-extension cap
+                // never collides with its own completed one-shot slot.
+                timers_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id_for_task);
                 if running.load(Ordering::Acquire) {
                     let _ = event_tx.send(ExtensionDispatchMsg::Event {
                         topic,
                         payload: json!({ "timer_id": id_for_task, "kind": "after_ms" }),
                     });
                 }
-                timers_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id_for_task);
             }),
             TimerSpec::EveryMs { interval_ms, topic } => rt.spawn(async move {
-                let step = Duration::from_millis(interval_ms.max(10));
+                let step = Duration::from_millis(interval_ms);
                 while running.load(Ordering::Acquire) {
                     tokio::time::sleep(step).await;
                     if !running.load(Ordering::Acquire) {
@@ -1098,9 +1127,8 @@ impl HostBridge for RealHostBridge {
                 }
             }),
             TimerSpec::WallClock { step_ms, topic } => rt.spawn(async move {
-                let step = step_ms.max(100);
                 while running.load(Ordering::Acquire) {
-                    tokio::time::sleep(duration_until_next_wall_clock(step)).await;
+                    tokio::time::sleep(duration_until_next_wall_clock(step_ms)).await;
                     if !running.load(Ordering::Acquire) {
                         break;
                     }
@@ -1117,25 +1145,60 @@ impl HostBridge for RealHostBridge {
             }),
         };
 
-        self.timers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(timer_id.clone(), handle);
+        timers.insert(
+            timer_id.clone(),
+            OwnedTimer {
+                ext_id: ext_id.to_owned(),
+                handle,
+            },
+        );
         Ok(timer_id)
     }
 
-    fn timer_cancel(&self, _ext_id: &str, timer_id: &str) -> HostResult<bool> {
-        let removed = self
+    fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        let mut timers = self
             .timers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(timer_id);
-        if let Some(handle) = removed {
-            handle.abort();
-            Ok(true)
-        } else {
-            Ok(false)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match timers.get(timer_id) {
+            Some(entry) if entry.ext_id == ext_id => {
+                if let Some(owned) = timers.remove(timer_id) {
+                    owned.handle.abort();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Some(entry) => {
+                tracing::warn!(
+                    caller = %ext_id,
+                    owner = %entry.ext_id,
+                    timer_id = %timer_id,
+                    "blocked cross-extension shell.timer.cancel attempt"
+                );
+                Ok(false)
+            }
+            None => Ok(false),
         }
+    }
+
+    fn timer_cancel_all(&self, ext_id: &str) -> HostResult<usize> {
+        let mut timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let to_remove: Vec<String> = timers
+            .iter()
+            .filter(|(_, entry)| entry.ext_id == ext_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut cancelled = 0;
+        for id in to_remove {
+            if let Some(owned) = timers.remove(&id) {
+                owned.handle.abort();
+                cancelled += 1;
+            }
+        }
+        Ok(cancelled)
     }
 
     fn fs_read(&self, _ext_id: &str, path: &str) -> HostResult<String> {

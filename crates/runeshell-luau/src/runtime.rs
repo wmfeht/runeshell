@@ -541,6 +541,7 @@ impl ExtensionManager {
         self.bump_state_revision();
 
         if let Some(err) = load_err {
+            let _ = self.host.timer_cancel_all(&ext_id);
             Err(err)
         } else {
             Ok(ext_id)
@@ -588,6 +589,7 @@ impl ExtensionManager {
         self.bump_state_revision();
 
         if let Some(err) = reload_err {
+            let _ = self.host.timer_cancel_all(ext_id);
             Err(err)
         } else {
             Ok(())
@@ -621,6 +623,7 @@ impl ExtensionManager {
             ext.status = ExtensionStatus::Disabled;
             ext.bar_cache.clear();
             ext.last_panel_open.clear();
+            let _ = self.host.timer_cancel_all(ext_id);
         }
         self.bump_state_revision();
         Ok(())
@@ -1514,6 +1517,7 @@ impl ExtensionManager {
                 tracing::warn!(extension = %ext_id, "error during destroy(): {err}");
             }
         }
+        let _ = self.host.timer_cancel_all(ext_id);
     }
 
     fn resolve_extension_location(

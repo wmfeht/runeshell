@@ -46,6 +46,7 @@ export type NetworkState = {
 	copied_field: string?,
 	scanning: boolean,
 	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
 	focused_ap_index: number,
 	prompt_ssid: string?,
 	prompt_bssid: string?,
@@ -55,6 +56,7 @@ export type NetworkState = {
 	show_password: boolean,
 	status_message: string?,
 	stats_timer_id: string?,
+	copied_timer_id: string?,
 }
 
 local Panel = {}

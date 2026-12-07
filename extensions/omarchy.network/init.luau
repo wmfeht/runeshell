@@ -147,6 +147,19 @@ local function stop_stats_timer(state: NetworkState)
 	end
 end
 
+local function cancel_copied_timer(state: NetworkState)
+	if state.copied_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.copied_timer_id)
+		state.copied_timer_id = nil
+	end
+end
+
+local function close_panel_state(state: NetworkState)
+	state.panel_open = false
+	state.panel_open_by_monitor = {}
+	stop_stats_timer(state)
+end
+
 local function trigger_scan(state: NetworkState)
 	state.scanning = true
 	pcall(shell.network.scan)
@@ -229,6 +242,7 @@ function M.init(ctx: any): NetworkState
 		copied_field = nil,
 		scanning = false,
 		panel_open = false,
+		panel_open_by_monitor = {},
 		focused_ap_index = 1,
 		prompt_ssid = nil,
 		prompt_bssid = nil,
@@ -238,6 +252,7 @@ function M.init(ctx: any): NetworkState
 		show_password = false,
 		status_message = nil,
 		stats_timer_id = nil,
+		copied_timer_id = nil,
 	}
 
 	shell.on("network.*")
@@ -247,16 +262,36 @@ function M.init(ctx: any): NetworkState
 end
 
 function M.render_bar(state: NetworkState, monitor_ctx: any): any
-	state.panel_open = monitor_ctx.panel_open == true
-	if not state.panel_open then
-		stop_stats_timer(state)
+	-- Track panel_open per monitor so multi-monitor renders never thrash stats_timer_id
+	local mon_open = false
+	if type(monitor_ctx) == "table" and type(monitor_ctx.panel_open) == "boolean" then
+		mon_open = monitor_ctx.panel_open
+		local mon_key = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+			then monitor_ctx.monitor_name
+			else "default"
+		state.panel_open_by_monitor[mon_key] = mon_open
+		local any_open = false
+		for _, is_open in pairs(state.panel_open_by_monitor) do
+			if is_open then
+				any_open = true
+				break
+			end
+		end
+		if state.panel_open ~= any_open then
+			state.panel_open = any_open
+			if any_open then
+				start_stats_timer(state)
+			else
+				stop_stats_timer(state)
+			end
+		end
 	end
 	local glyph, color, opacity = Panel.status_glyph(state)
 	return ui.bar_icon_button({
 		key = "network_bar_btn",
 		glyph = glyph,
 		slot = "icon",
-		active = state.panel_open,
+		active = mon_open,
 		color = color,
 		opacity = opacity,
 		tooltip = Panel.bar_tooltip(state),
@@ -271,8 +306,15 @@ end
 
 function M.on_action(state: NetworkState, action_id: string, payload: any)
 	if action_id == "toggle_panel" then
-		local monitor = if type(payload) == "table" then payload.monitor else nil
+		local monitor = if type(payload) == "table" and type(payload.monitor) == "string" and payload.monitor ~= ""
+			then payload.monitor
+			else nil
 		state.panel_open = not state.panel_open
+		if monitor ~= nil then
+			state.panel_open_by_monitor[monitor] = state.panel_open
+		elseif not state.panel_open then
+			state.panel_open_by_monitor = {}
+		end
 		shell.ui.toggle_panel("omarchy.network", monitor)
 		if state.panel_open then
 			trigger_scan(state)
@@ -308,7 +350,11 @@ function M.on_action(state: NetworkState, action_id: string, payload: any)
 		if type(payload) == "table" and type(payload.text) == "string" and payload.text ~= "" then
 			pcall(shell.clipboard.copy, payload.text)
 			state.copied_field = payload.field
-			pcall(shell.timer.after_ms, 1500, "network.clear_copied")
+			cancel_copied_timer(state)
+			local ok, tid = pcall(shell.timer.after_ms, 1500, "network.clear_copied")
+			if ok and type(tid) == "string" then
+				state.copied_timer_id = tid
+			end
 		end
 	elseif action_id == "set_band" then
 		local band = if type(payload) == "table" then payload.band else payload
@@ -462,8 +508,7 @@ function M.on_action(state: NetworkState, action_id: string, payload: any)
 				state.prompt_password = ""
 				state.show_password = false
 			else
-				state.panel_open = false
-				stop_stats_timer(state)
+				close_panel_state(state)
 				shell.ui.close_panel("omarchy.network")
 			end
 		end
@@ -475,6 +520,7 @@ function M.on_event(state: NetworkState, topic: string, payload: any)
 		state.meta_index += 1
 		refresh_stats(state)
 	elseif topic == "network.clear_copied" then
+		state.copied_timer_id = nil
 		state.copied_field = nil
 	elseif topic == "network.connectivity" then
 		if type(payload) == "string" then
@@ -508,15 +554,15 @@ function M.on_ipc(state: NetworkState, action: string, args: { any }): any
 			dns = state.selected_dns,
 		}
 	elseif action == "toggle" then
-		state.panel_open = not state.panel_open
-		shell.ui.toggle_panel("omarchy.network")
 		if state.panel_open then
+			close_panel_state(state)
+		else
+			state.panel_open = true
 			trigger_scan(state)
 			refresh_stats(state)
 			start_stats_timer(state)
-		else
-			stop_stats_timer(state)
 		end
+		shell.ui.toggle_panel("omarchy.network")
 		return { open = state.panel_open }
 	elseif action == "scan" then
 		trigger_scan(state)
@@ -562,7 +608,8 @@ function M.on_config_changed(state: NetworkState, new_config: { [string]: any })
 end
 
 function M.destroy(state: NetworkState)
-	stop_stats_timer(state)
+	close_panel_state(state)
+	cancel_copied_timer(state)
 end
 
 return M

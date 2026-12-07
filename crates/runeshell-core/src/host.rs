@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use rune::{
@@ -850,11 +850,8 @@ impl ShellController {
                 bar_hidden,
                 under_fullscreen,
                 active_popout_owner,
-                elapsed_secs: 0.0,
             },
             dispatcher,
-            animation_waker: None,
-            animation_armed: AtomicBool::new(false),
         };
 
         let handle = self.app.overlay(move || {
@@ -863,8 +860,6 @@ impl ShellController {
                 .wayland_layer(wayland_layer)
                 .exclusive_zone(exclusive_zone)
                 .span_edge(span_edge)
-                .setup(setup_surface)
-                .poll(poll_surface)
                 .on_key(handle_surface_key);
             if fit_height {
                 configured = configured.fit_content_height();
@@ -2666,8 +2661,7 @@ impl ShellController {
                 }
             }
 
-            surface.handle.update(move |host, tx| {
-                let prev_anim = host.component.needs_animation(&host.ctx);
+            surface.handle.update(move |host, _tx| {
                 host.ctx.snapshot = next_snap;
                 host.ctx.prefs = next_prefs;
                 host.ctx.visible_surfaces = next_visible;
@@ -2678,10 +2672,6 @@ impl ShellController {
                 host.ctx.bar_hidden = bar_hidden;
                 host.ctx.under_fullscreen = under_fullscreen;
                 host.ctx.active_popout_owner = next_popout;
-                let next_anim = host.component.needs_animation(&host.ctx);
-                if next_anim && !prev_anim {
-                    tx.wake_after(Duration::from_millis(16));
-                }
             });
         }
     }
@@ -5372,8 +5362,6 @@ impl ShellHost {
                 .wayland_layer(wayland_layer)
                 .exclusive_zone(exclusive_zone)
                 .span_edge(span_edge)
-                .setup(setup_surface)
-                .poll(poll_surface)
                 .on_key(handle_surface_key);
             if spec.fit_height {
                 configured = configured.fit_content_height();
@@ -5396,11 +5384,8 @@ impl ShellHost {
                     bar_hidden: initial_bar_hidden,
                     under_fullscreen: false,
                     active_popout_owner: None,
-                    elapsed_secs: 0.0,
                 },
                 dispatcher: dispatcher.clone(),
-                animation_waker: None,
-                animation_armed: AtomicBool::new(false),
             };
 
             let handle = app.overlay(configured, host_state);
@@ -5770,33 +5755,8 @@ impl ShellHost {
     }
 }
 
-fn setup_surface(host: &mut SurfaceHost, waker: rune::Waker) {
-    host.animation_waker = Some(waker);
-}
-
-pub(crate) fn poll_surface(host: &mut SurfaceHost, clock: f64, tx: &mut Tx) -> bool {
-    if host.component.needs_animation(&host.ctx) {
-        host.animation_armed.store(true, Ordering::Relaxed);
-        host.ctx.elapsed_secs = if clock.is_finite() { clock as f32 } else { 0.0 };
-        tx.wake_after(Duration::from_millis(16));
-        true
-    } else {
-        host.animation_armed.store(false, Ordering::Relaxed);
-        false
-    }
-}
-
 pub(crate) fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
-    let el = host.component.view(&host.ctx, cx);
-    let needs = host.component.needs_animation(&host.ctx);
-    let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);
-    if needs
-        && !was_armed
-        && let Some(wake) = &host.animation_waker
-    {
-        wake();
-    }
-    el
+    host.component.view(&host.ctx, cx)
 }
 
 fn handle_surface_key(host: &mut SurfaceHost, key: &KeyEvent, tx: &mut Tx) -> bool {
@@ -6038,9 +5998,7 @@ impl ShellController {
                 .options(options)
                 .wayland_layer(wayland_layer)
                 .exclusive_zone(exclusive_zone)
-                .span_edge(span_edge)
-                .setup(setup_surface)
-                .poll(poll_surface);
+                .span_edge(span_edge);
             let wants_clock_ticks = component.wants_clock_ticks();
             let host_state = SurfaceHost {
                 component,
@@ -6058,11 +6016,8 @@ impl ShellController {
                     bar_hidden: false,
                     under_fullscreen: false,
                     active_popout_owner: None,
-                    elapsed_secs: 0.0,
                 },
                 dispatcher: dispatcher.clone(),
-                animation_waker: None,
-                animation_armed: AtomicBool::new(false),
             };
             let handle = app.overlay(configured, host_state);
             controller

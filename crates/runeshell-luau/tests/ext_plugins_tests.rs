@@ -1715,6 +1715,27 @@ fn key_visualizer_combo_mode_scoring_and_multiplier_progression() {
     collect_texts(&overlay, &mut texts);
     assert!(texts.iter().any(|s| s == "COMBO 1 · 35"), "got {texts:?}");
     assert!(texts.iter().any(|s| s == "+25"), "got {texts:?}");
+    // Tier 0-2 uses re-keyed declarative shake sequence and pop-up sequence (zero animation timers)
+    let ViewNode::Box {
+        props: shake_props, ..
+    } = find_node_by_key(&overlay, "kv-shake-1").expect("re-keyed kv-shake-1 container")
+    else {
+        panic!("expected Box for kv-shake-1");
+    };
+    assert_eq!(
+        shake_props.style.effect_sequence.map(|s| s.preset),
+        Some(runeshell_luau::EffectSequencePreset::Shake)
+    );
+    let ViewNode::Text {
+        props: pop_props, ..
+    } = find_node_by_key(&overlay, "kv-score-pop-2").expect("re-keyed pop-up node")
+    else {
+        panic!("expected Text for kv-score-pop-2");
+    };
+    assert_eq!(
+        pop_props.style.effect_sequence.map(|s| s.preset),
+        Some(runeshell_luau::EffectSequencePreset::PopUp)
+    );
 
     // 4. 2-mod 3-key COMBO ["Super", "Shift", "K"] -> (20 + 15 + 10) * 1 = +45 -> COMBO 2 · 80
     send_chord(&mut mgr, &["Super", "Shift", "K"], &mut now_ms);
@@ -1750,18 +1771,59 @@ fn key_visualizer_combo_mode_scoring_and_multiplier_progression() {
             texts.iter().any(|s| s.starts_with(expected_prefix)),
             "at streak {target}, expected banner starting with '{expected_prefix}', got {texts:?}"
         );
+        if target >= 10 {
+            let ViewNode::Box {
+                props: banner_props,
+                ..
+            } = find_node_by_key(&ov, "kv-combo-banner").expect("combo banner")
+            else {
+                panic!("expected Box for kv-combo-banner");
+            };
+            assert_eq!(
+                banner_props.style.motion,
+                Some(runeshell_luau::SpringSpec::Preset("glide".to_owned())),
+                "combo banner must use native OKLab glide spring"
+            );
+            assert!(
+                banner_props.style.loop_opacity.is_some(),
+                "Tier 2+ combo banner must use native loop_opacity glow pulse"
+            );
+        }
+        if target >= 20 {
+            let ViewNode::Col {
+                props: group_props, ..
+            } = find_node_by_key(&ov, "kv-group").expect("kv-group")
+            else {
+                panic!("expected Col for kv-group");
+            };
+            assert_eq!(
+                group_props.style.effect_sequence.map(|s| s.preset),
+                Some(runeshell_luau::EffectSequencePreset::Jitter),
+                "Tier 3 combo group must use native repeating jitter sequence"
+            );
+        }
     }
 
-    // Verify 10+ hue cycling timer and 20+ jitter timer were scheduled
+    // Verify ZERO every_ms animation timers and ZERO sub-50ms after_ms timers across the entire burst!
     let timers = host.timers();
-    assert!(timers.iter().any(|(_, t)| matches!(
-        t,
-        TimerSpec::EveryMs { topic, .. } if topic == "kv.hue_tick"
-    )));
-    assert!(timers.iter().any(|(_, t)| matches!(
-        t,
-        TimerSpec::EveryMs { topic, .. } if topic == "kv.jitter_tick"
-    )));
+    assert!(
+        !timers
+            .iter()
+            .any(|(_, t)| matches!(t, TimerSpec::EveryMs { .. })),
+        "felixzsh.key-visualizer must not schedule any every_ms timers, got {timers:?}"
+    );
+    assert!(
+        !timers
+            .iter()
+            .any(|(_, t)| matches!(t, TimerSpec::AfterMs { delay_ms, .. } if *delay_ms < 50)),
+        "felixzsh.key-visualizer must not schedule any after_ms < 50ms timers, got {timers:?}"
+    );
+    assert!(
+        timers.iter().any(
+            |(_, t)| matches!(t, TimerSpec::AfterMs { topic, .. } if topic == "kv.history_tick")
+        ),
+        "exact-deadline history expiry must use one-shot after_ms"
+    );
 
     // 6. Combo streak window expiry resets count/multiplier while preserving score
     mgr.on_event("kv.combo_window", json!({}));

@@ -882,7 +882,6 @@ mod tests {
             bar_hidden: false,
             under_fullscreen: false,
             active_popout_owner: active_owner.map(str::to_owned),
-            elapsed_secs: 0.0,
         }
     }
 

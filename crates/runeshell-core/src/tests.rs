@@ -3531,7 +3531,6 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,
-        elapsed_secs: 0.0,
     };
 
     // Fullscreen `luau-panel` surface rewrites `ShowTooltip` -> `ShowPanelTooltip`.
@@ -3550,8 +3549,6 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         }),
         ctx: make_ctx(crate::LUAU_PANEL_SURFACE_ID),
         dispatcher: dispatcher.clone(),
-        animation_waker: None,
-        animation_armed: std::sync::atomic::AtomicBool::new(false),
     };
     panel_host.dispatch(ShellAction::ShowTooltip {
         owner_id: "omarchy.weather:refresh_btn".to_owned(),
@@ -3581,8 +3578,6 @@ fn surface_host_rewrites_non_bar_show_tooltip_to_show_panel_tooltip() {
         }),
         ctx: make_ctx("status-bar"),
         dispatcher,
-        animation_waker: None,
-        animation_armed: std::sync::atomic::AtomicBool::new(false),
     };
     bar_host.dispatch(ShellAction::ShowTooltip {
         owner_id: "omarchy.weather:bar_btn".to_owned(),
@@ -4729,195 +4724,218 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
 }
 
 #[test]
-fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+fn real_host_bridge_timer_floors_cap_ownership_and_lifecycle_reaping() {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use crate::host::{poll_surface, render_surface};
-    use crate::surface::{
-        ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfaceSpec,
+    use runeshell_luau::{
+        ExtensionManager, HostBridge, MAX_TIMERS_PER_EXT, MIN_AFTER_MS, MIN_EVERY_MS,
+        MIN_WALL_CLOCK_MS, ManifestSource, TimerSpec,
     };
+    use runeshell_services::{ServiceHub, ThemeSource};
 
-    // Mirrors `LuauStatusBar`: `view()` updates `rendered_animating` from the latest state,
-    // which means `needs_animation` flips `false -> true` during `render_surface` (after `poll`).
-    struct AnimatedBar {
-        desired_animating: Arc<AtomicBool>,
-        rendered_animating: AtomicBool,
-    }
-
-    impl ShellComponent for AnimatedBar {
-        fn spec(&self) -> SurfaceSpec {
-            SurfaceSpec {
-                id: "status-bar",
-                namespace: "runeshell-bar",
-                placement: SurfacePlacement::Bar {
-                    edge: ScreenEdge::Top,
-                    height: 30.0,
-                    floating_margin_x: 12.0,
-                    floating_margin_y: 8.0,
-                },
-                level: OverlayLevel::Status,
-                keys: KeyPolicy::None,
-                input: OverlayInput::All,
-                visible_on_start: true,
-                fit_height: false,
-            }
-        }
-
-        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
-            let next = self.desired_animating.load(Ordering::Relaxed);
-            self.rendered_animating.store(next, Ordering::Relaxed);
-            rune::el().size(1440.0, 30.0)
-        }
-
-        fn needs_animation(&self, ctx: &SurfaceContext) -> bool {
-            self.rendered_animating.load(Ordering::Relaxed)
-                && ctx.snapshot.geometry.animations_enabled
-                && !ctx.bar_hidden
-                && !ctx.under_fullscreen
-        }
-    }
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let hub = runeshell_services::ServiceHub::with_explicit_paths(
-        runeshell_services::ThemeSource::Bundled {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
             id: "catppuccin-mocha".to_owned(),
         },
         false,
-        dir.path().join("shell.json"),
-        dir.path().join("shell.toml"),
-        dir.path().join("theme"),
+        tmp.path().join("shell.json"),
+        tmp.path().join("shell.toml"),
+        tmp.path().join("theme"),
     );
-    let snap = hub.snapshot();
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+
+    // 1. TimerSpec::clamp_with_warn clamps sub-floor durations cleanly.
+    assert_eq!(
+        TimerSpec::EveryMs {
+            interval_ms: 16,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::EveryMs {
+            interval_ms: MIN_EVERY_MS,
+            topic: "t".to_owned(),
+        }
+    );
+    assert_eq!(
+        TimerSpec::WallClock {
+            step_ms: 100,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::WallClock {
+            step_ms: MIN_WALL_CLOCK_MS,
+            topic: "t".to_owned(),
+        }
+    );
+    assert_eq!(
+        TimerSpec::AfterMs {
+            delay_ms: 10,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::AfterMs {
+            delay_ms: MIN_AFTER_MS,
+            topic: "t".to_owned(),
+        }
+    );
+
+    // 2. Per-extension cap: 8 simultaneous timers succeed, 9th fails, while another extension can still schedule.
+    let mut ext_a_ids = Vec::new();
+    for i in 0..MAX_TIMERS_PER_EXT {
+        let id = bridge
+            .timer_schedule(
+                "ext.a",
+                TimerSpec::EveryMs {
+                    interval_ms: 60_000,
+                    topic: format!("topic.{i}"),
+                },
+            )
+            .expect("within per-ext cap");
+        ext_a_ids.push(id);
+    }
+    assert_eq!(bridge.active_timer_count_for("ext.a"), MAX_TIMERS_PER_EXT);
+    let err = bridge
+        .timer_schedule(
+            "ext.a",
+            TimerSpec::EveryMs {
+                interval_ms: 60_000,
+                topic: "topic.overflow".to_owned(),
+            },
+        )
+        .expect_err("9th simultaneous timer for ext.a must be rejected");
+    assert!(err.to_string().contains("maximum active timers"), "{err}");
+
+    let ext_b_id = bridge
+        .timer_schedule(
+            "ext.b",
+            TimerSpec::EveryMs {
+                interval_ms: 60_000,
+                topic: "topic.b".to_owned(),
+            },
+        )
+        .expect("ext.b has its own quota");
+    assert_eq!(bridge.active_timer_count_for("ext.b"), 1);
+
+    // 3. Cross-extension cancel is blocked; owner cancel succeeds.
+    assert!(
+        !bridge
+            .timer_cancel("ext.a", &ext_b_id)
+            .expect("cross-ext cancel returns Ok(false)"),
+        "ext.a must not cancel ext.b's timer"
+    );
+    assert_eq!(bridge.active_timer_count_for("ext.b"), 1);
+    assert!(
+        bridge
+            .timer_cancel("ext.b", &ext_b_id)
+            .expect("owner cancel succeeds")
+    );
+    assert_eq!(bridge.active_timer_count_for("ext.b"), 0);
+
+    // 4. Completed one-shot after_ms frees its slot automatically.
+    assert!(bridge.timer_cancel("ext.a", &ext_a_ids[0]).expect("cancel"));
+    let _oneshot = bridge
+        .timer_schedule(
+            "ext.a",
+            TimerSpec::AfterMs {
+                delay_ms: 50,
+                topic: "oneshot".to_owned(),
+            },
+        )
+        .expect("schedule 8th timer as one-shot");
+    assert_eq!(bridge.active_timer_count_for("ext.a"), MAX_TIMERS_PER_EXT);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while bridge.active_timer_count_for("ext.a") == MAX_TIMERS_PER_EXT && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        bridge.active_timer_count_for("ext.a"),
+        MAX_TIMERS_PER_EXT - 1,
+        "completed one-shot after_ms must free its cap slot"
+    );
+
+    // 5. timer_cancel_all cancels only ext.a's remaining timers.
+    let reaped = bridge.timer_cancel_all("ext.a").expect("cancel all");
+    assert_eq!(reaped, MAX_TIMERS_PER_EXT - 1);
+    assert_eq!(bridge.active_timer_count_for("ext.a"), 0);
+
+    // 6. Lifecycle reaping via ExtensionManager::set_enabled(_, false) and reload_extension.
+    let ext_dir = tmp.path().join("timer_ext");
+    fs::create_dir_all(&ext_dir).expect("mkdir");
+    fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.timer_reap"
+name = "Timer Reap"
+version = "0.1.0"
+kind = "bar_widget"
+entry = "init.luau"
+capabilities = ["timer"]
+"#,
+    )
+    .expect("manifest");
+    fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    -- Intentionally do NOT implement destroy() to verify host auto-reaps leaked timers!
+    shell.timer.every_ms(10, "leaked.tick")
+    shell.timer.after_ms(5, "leaked.after")
+    return {}
+end
+function M.render_bar()
+    return ui.text("ok")
+end
+return M
+"#,
+    )
+    .expect("init.luau");
+
+    let ext_mgr = Arc::new(Mutex::new(ExtensionManager::new(bridge.clone())));
+    bridge.attach_extensions(Arc::downgrade(&ext_mgr));
+    {
+        let mut mgr = ext_mgr.lock().expect("lock");
+        mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+            .expect("load timer_reap");
+    }
+    assert!(
+        bridge.active_timer_count_for("test.timer_reap") >= 1,
+        "extension must have active timers after init"
+    );
+
+    // Disable -> host automatically reaps all timers even without M.destroy().
+    {
+        let mut mgr = ext_mgr.lock().expect("lock");
+        mgr.set_enabled("test.timer_reap", false)
+            .expect("disable ext");
+    }
+    assert_eq!(
+        bridge.active_timer_count_for("test.timer_reap"),
+        0,
+        "set_enabled(false) must reap all extension timers"
+    );
+
+    // Re-enable and reload -> old timers reaped and replaced cleanly without accumulating.
+    {
+        let mut mgr = ext_mgr.lock().expect("lock");
+        mgr.set_enabled("test.timer_reap", true).expect("enable");
+        mgr.reload_extension("test.timer_reap").expect("reload 1");
+        mgr.reload_extension("test.timer_reap").expect("reload 2");
+        mgr.reload_extension("test.timer_reap").expect("reload 3");
+    }
+    assert!(
+        bridge.active_timer_count_for("test.timer_reap") <= 2,
+        "repeated reload_extension must reap prior timers instead of leaking (got {})",
+        bridge.active_timer_count_for("test.timer_reap")
+    );
+
+    bridge.shutdown();
+    assert_eq!(bridge.active_timer_count(), 0);
     hub.stop();
-
-    let desired_animating = Arc::new(AtomicBool::new(false));
-    let wake_count = Arc::new(AtomicUsize::new(0));
-    let wake_counter = Arc::clone(&wake_count);
-    let host = SurfaceHost {
-        component: Box::new(AnimatedBar {
-            desired_animating: Arc::clone(&desired_animating),
-            rendered_animating: AtomicBool::new(false),
-        }),
-        ctx: SurfaceContext {
-            surface_id: "status-bar",
-            snapshot: snap,
-            prefs: ShellPrefs::default(),
-            visible_surfaces: Default::default(),
-            preview_mode: true,
-            socket_label: "test.sock".to_owned(),
-            monitor_name: Some("DP-1".to_owned()),
-            monitor_global_id: Some(1),
-            monitor_size: (1440.0, 900.0),
-            floating_margins: (10.0, 8.0),
-            bar_hidden: false,
-            under_fullscreen: false,
-            active_popout_owner: None,
-            elapsed_secs: 0.0,
-        },
-        dispatcher: ShellDispatcher::noop(),
-        animation_waker: Some(Arc::new(move || {
-            wake_counter.fetch_add(1, Ordering::Relaxed);
-        })),
-        animation_armed: AtomicBool::new(false),
-    };
-
-    let mut rt = rune::Runtime::new(
-        host,
-        render_surface,
-        (1440.0, 30.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt.poll = Some(poll_surface);
-
-    // 1. Idle (needs_animation == false): poll returns false, elapsed_secs stays 0.0, zero wakes.
-    rt.frame(1.5);
-    assert_eq!(rt.state.ctx.elapsed_secs, 0.0);
-    assert_eq!(rt.wake_deadline(), None);
-    assert_eq!(wake_count.load(Ordering::Relaxed), 0);
-
-    // 2. View itself flips needs_animation from false -> true (matching playback start in view):
-    //    `poll_surface` runs before `view()` (still false), then `render_surface` observes
-    //    `needs && !was_armed` and fires `animation_waker` exactly once.
-    desired_animating.store(true, Ordering::Relaxed);
-    rt.update(|_, _| {});
-    rt.frame(0.5);
-    assert_eq!(
-        wake_count.load(Ordering::Relaxed),
-        1,
-        "render_surface must fire animation_waker once on false -> true transition"
-    );
-
-    // 3. Steady-state animating frames: `poll_surface` updates elapsed_secs and schedules 16ms
-    //    wakes while keeping `animation_armed = true` so `animation_waker` never busy-loops.
-    rt.frame(0.25);
-    assert!(
-        (rt.state.ctx.elapsed_secs - 2.25).abs() < 1e-4,
-        "expected elapsed_secs=2.25, got {}",
-        rt.state.ctx.elapsed_secs
-    );
-    let next_wake = rt
-        .wake_deadline()
-        .expect("active animation must schedule next 16ms frame wake");
-    assert!(
-        (next_wake - (2.25 + 0.016)).abs() < 1e-3,
-        "expected wake at ~2.266s, got {next_wake}"
-    );
-    assert_eq!(
-        wake_count.load(Ordering::Relaxed),
-        1,
-        "steady-state animating frame must not re-fire animation_waker"
-    );
-
-    // Advance two more 16ms frames -> elapsed_secs keeps moving smoothly, wake_count stays 1.
-    rt.frame(0.016);
-    assert!(
-        (rt.state.ctx.elapsed_secs - 2.266).abs() < 1e-3,
-        "expected elapsed_secs=2.266, got {}",
-        rt.state.ctx.elapsed_secs
-    );
-    assert!(rt.wake_deadline().is_some());
-    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
-
-    rt.frame(0.016);
-    assert!(
-        (rt.state.ctx.elapsed_secs - 2.282).abs() < 1e-3,
-        "expected elapsed_secs=2.282, got {}",
-        rt.state.ctx.elapsed_secs
-    );
-    assert!(rt.wake_deadline().is_some());
-    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
-
-    // 4. Animation turns off inside view -> clears `animation_armed` and settles completely idle.
-    desired_animating.store(false, Ordering::Relaxed);
-    rt.update(|_, _| {});
-    rt.frame(0.016);
-    let frozen_at = rt.state.ctx.elapsed_secs;
-    rt.frame(1.0);
-    assert_eq!(rt.state.ctx.elapsed_secs, frozen_at);
-    assert_eq!(rt.wake_deadline(), None);
-    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
-
-    // 5. After going idle, a subsequent false -> true transition inside view wakes once again.
-    desired_animating.store(true, Ordering::Relaxed);
-    rt.update(|_, _| {});
-    rt.frame(0.25);
-    assert_eq!(
-        wake_count.load(Ordering::Relaxed),
-        2,
-        "subsequent false -> true transition after idle must fire animation_waker once"
-    );
-    rt.frame(0.016);
-    assert!(
-        rt.state.ctx.elapsed_secs > frozen_at,
-        "polling must resume advancing elapsed_secs after re-arming"
-    );
-    assert!(rt.wake_deadline().is_some());
-    assert_eq!(
-        wake_count.load(Ordering::Relaxed),
-        2,
-        "steady-state frames after re-arm must not re-fire animation_waker"
-    );
 }
 
 #[test]
