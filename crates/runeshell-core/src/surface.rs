@@ -52,6 +52,43 @@ pub enum OutputChangeEvent {
     },
 }
 
+/// Builds an [`OutputInfo`] from resolved Wayland display metadata (`global_name`, optional
+/// connector name, physical `(width, height)`, effective `scale`, and `native_bounds`).
+#[must_use]
+pub fn output_info_from_wayland_parts(
+    global_name: u32,
+    name: Option<&str>,
+    physical_size: (u32, u32),
+    scale: f64,
+    native_bounds: [f64; 4],
+) -> OutputInfo {
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale as f32
+    } else {
+        1.0
+    };
+    let logical_width = if native_bounds[2].is_finite() && native_bounds[2] > 0.0 {
+        native_bounds[2] as f32
+    } else {
+        (physical_size.0 as f32) / eff_scale
+    };
+    let logical_height = if native_bounds[3].is_finite() && native_bounds[3] > 0.0 {
+        native_bounds[3] as f32
+    } else {
+        (physical_size.1 as f32) / eff_scale
+    };
+    let connector_name = name
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| format!("wl-output-{global_name}"), str::to_owned);
+    OutputInfo {
+        global_name,
+        connector_name,
+        logical_width,
+        logical_height,
+        scale: eff_scale,
+    }
+}
+
 /// Converts a Rune [`Display`] into a Wayland [`OutputInfo`], returning `None` for non-Wayland
 /// displays (or headless virtual displays without a Wayland global ID).
 #[must_use]
@@ -60,34 +97,13 @@ pub fn output_info_from_rune_display(display: &Display) -> Option<OutputInfo> {
         NativeDisplayId::Wayland(id) => id,
         _ => return None,
     };
-    let scale = if display.scale.is_finite() && display.scale > 0.0 {
-        display.scale as f32
-    } else {
-        1.0
-    };
-    let bounds = display.native_bounds();
-    let logical_width = if bounds[2].is_finite() && bounds[2] > 0.0 {
-        bounds[2] as f32
-    } else {
-        (display.size.0 as f32) / scale
-    };
-    let logical_height = if bounds[3].is_finite() && bounds[3] > 0.0 {
-        bounds[3] as f32
-    } else {
-        (display.size.1 as f32) / scale
-    };
-    let connector_name = display
-        .name
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .map_or_else(|| format!("wl-output-{global_name}"), str::to_owned);
-    Some(OutputInfo {
+    Some(output_info_from_wayland_parts(
         global_name,
-        connector_name,
-        logical_width,
-        logical_height,
-        scale,
-    })
+        display.name.as_deref(),
+        display.size,
+        display.scale,
+        display.native_bounds(),
+    ))
 }
 
 /// Converts a Rune [`DisplayEvent`] (from `App::on_displays`) into an [`OutputChangeEvent`].

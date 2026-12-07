@@ -78,7 +78,7 @@ pub use surface::{
     ShellAction, ShellComponent, ShellDispatcher, ShellPrefs, SurfaceContext, SurfaceHost,
     SurfacePlacement, SurfaceSpec, SurfaceSummary, compute_bar_bleed_insets, monitor_logical_size,
     monitor_logical_width, output_event_from_rune_display_event, output_info_from_rune_display,
-    wayland_layer_for_level,
+    output_info_from_wayland_parts, wayland_layer_for_level,
 };
 
 /// Wayland `app_id` registered for the shell daemon and preview host.

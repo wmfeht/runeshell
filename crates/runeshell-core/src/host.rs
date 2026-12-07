@@ -166,6 +166,7 @@ pub fn effective_bar_input_with_bleed(
 struct MountedSurface {
     id: String,
     spec: SurfaceSpec,
+    uses_dynamic_bar_thickness: bool,
     wants_clock_ticks: bool,
     handle: OverlayHandle<SurfaceHost>,
     visible: Arc<AtomicBool>,
@@ -178,6 +179,41 @@ struct MountedSurface {
     last_wayland_layer: Mutex<WaylandLayer>,
     last_exclusive_zone: Mutex<ExclusiveZone>,
     last_span_edge: Mutex<bool>,
+}
+
+fn bar_edge_from_position(pos: BarPosition) -> BarEdge {
+    match pos {
+        BarPosition::Top => BarEdge::Top,
+        BarPosition::Bottom => BarEdge::Bottom,
+        BarPosition::Left => BarEdge::Left,
+        BarPosition::Right => BarEdge::Right,
+    }
+}
+
+fn bar_default_thickness(edge: BarEdge, font_scale: f32) -> f32 {
+    if edge.is_horizontal() {
+        (30.0 * font_scale).round()
+    } else {
+        (32.0 * font_scale).round()
+    }
+}
+
+fn bar_uses_dynamic_thickness(placement: SurfacePlacement, snapshot: &ShellSnapshot) -> bool {
+    let font_scale = snapshot.style.font_scale();
+    match placement {
+        SurfacePlacement::Bar { edge, height, .. } => {
+            let bar_edge = BarEdge::from_screen_edge(edge);
+            (height - bar_default_thickness(bar_edge, font_scale)).abs() < 0.5
+                || (height - bar_default_thickness(bar_edge, 1.0)).abs() < 0.5
+        }
+        SurfacePlacement::BarEdge {
+            edge, thickness, ..
+        } => {
+            (thickness - bar_default_thickness(edge, font_scale)).abs() < 0.5
+                || (thickness - bar_default_thickness(edge, 1.0)).abs() < 0.5
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,7 +448,12 @@ impl ShellController {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let adjusted = self.adjusted_placement(surface.spec.placement, mon_name.as_deref());
+                let adjusted = self.adjusted_placement_for_snapshot(
+                    surface.spec.placement,
+                    snapshot,
+                    mon_name.as_deref(),
+                    surface.uses_dynamic_bar_thickness,
+                );
                 match adjusted {
                     SurfacePlacement::Bar { height, .. }
                         if height.is_finite() && height > 0.0 && height < 200.0 =>
@@ -764,7 +805,13 @@ impl ShellController {
             spec.input
         };
 
-        let placement = self.adjusted_placement(spec.placement, monitor_name.as_deref());
+        let uses_dynamic_bar_thickness = bar_uses_dynamic_thickness(spec.placement, &snap);
+        let placement = self.adjusted_placement_for_snapshot(
+            spec.placement,
+            &snap,
+            monitor_name.as_deref(),
+            uses_dynamic_bar_thickness,
+        );
         let (size, mut options) = spec.overlay_options_for_size(monitor_size, &prefs);
         let bleed = if placement.is_bar() { bar_bleed } else { 0.0 };
         let (adj_size, adj_place) = placement.resolve_with_bleed(monitor_size, &prefs, bleed);
@@ -836,6 +883,7 @@ impl ShellController {
         let mounted = Arc::new(MountedSurface {
             id: id.clone(),
             spec,
+            uses_dynamic_bar_thickness,
             wants_clock_ticks,
             handle,
             visible,
@@ -975,6 +1023,9 @@ impl ShellController {
 
     /// Sets global `bar-off` hidden state, optionally persisting the toggle file, updating native
     /// Wayland `ExclusiveZone` (`ExclusiveZone::None` when hidden), and hiding/showing bar surfaces.
+    ///
+    /// When unhiding, placement, size, and `ExclusiveZone` are synchronized *before* revealing bar
+    /// surfaces so bars never flash a frame with stale edge/thickness geometry.
     pub fn set_bar_hidden(&self, hidden: bool, persist: bool) {
         self.bar_hidden.store(hidden, Ordering::Release);
         if persist && let Err(err) = set_bar_off_at(&self.bar_off_path, hidden) {
@@ -985,53 +1036,40 @@ impl ShellController {
             );
         }
 
-        let prefs = self
-            .prefs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
+        let snap = self.hub.snapshot();
         let bars: Vec<Arc<MountedSurface>> = self
             .component_surfaces()
             .into_iter()
             .filter(|s| s.spec.placement.is_bar())
             .collect();
 
-        for bar in bars {
-            let show = !hidden;
+        let show = !hidden;
+        for bar in &bars {
             bar.visible.store(show, Ordering::Release);
-            let mon_name = bar
-                .monitor_name
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let adjusted = self.adjusted_placement(bar.spec.placement, mon_name.as_deref());
-            let desired_zone = bar
-                .spec
-                .wayland_exclusive_zone_for(&adjusted, &prefs, show, hidden);
-            {
+            if !show {
                 let mut last_zone = bar
                     .last_exclusive_zone
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *last_zone != desired_zone {
-                    *last_zone = desired_zone;
-                    bar.handle.set_exclusive_zone(desired_zone);
+                if *last_zone != ExclusiveZone::None {
+                    *last_zone = ExclusiveZone::None;
+                    bar.handle.set_exclusive_zone(ExclusiveZone::None);
                 }
-            }
-            if show {
-                bar.handle.show();
-            } else {
                 bar.handle.hide();
             }
         }
 
-        let snap = self.hub.snapshot();
         self.emit_extension_event(
             "bar.visibility",
-            serde_json::json!({ "visible": !hidden, "hidden": hidden }),
+            serde_json::json!({ "visible": show, "hidden": hidden }),
         );
         self.sync_all_surfaces(&snap);
+
+        if show {
+            for bar in &bars {
+                bar.handle.show();
+            }
+        }
     }
 
     /// Enqueues a reactive topic event to `.luau` extensions via the serialized FIFO bridge
@@ -1079,11 +1117,17 @@ impl ShellController {
 
                 if let Some(factory) = &self.bar_factory {
                     let bar_id = format!("bar:{gid}");
-                    let component = factory(&info);
-                    let display = DisplayTarget::Native(NativeDisplayId::Wayland(gid));
-                    if let Err(err) = self.mount_component(bar_id, component, display, Some(&info))
-                    {
-                        tracing::debug!(output = %info.connector_name, error = %err, "per-monitor bar already mounted");
+                    if self.has_component_surface(&bar_id) {
+                        let snap = self.hub.snapshot();
+                        self.sync_all_surfaces(&snap);
+                    } else {
+                        let component = factory(&info);
+                        let display = DisplayTarget::Native(NativeDisplayId::Wayland(gid));
+                        if let Err(err) =
+                            self.mount_component(bar_id, component, display, Some(&info))
+                        {
+                            tracing::debug!(output = %info.connector_name, error = %err, "per-monitor bar already mounted");
+                        }
                     }
                 } else {
                     let snap = self.hub.snapshot();
@@ -1225,40 +1269,83 @@ impl ShellController {
             .contains(connector)
     }
 
-    /// Applies live [`RuntimeShellSettings`] floating margins and (when enabled) display cutout
-    /// notch height adaptation to a [`SurfacePlacement`].
+    /// Applies live `snapshot` bar edge (`config.bar.position`), font-scale base thickness
+    /// (`style.font.base_size`), [`RuntimeShellSettings`] floating margins, and (when enabled)
+    /// display cutout notch height adaptation to a [`SurfacePlacement`].
     #[must_use]
     pub fn adjusted_placement(
         &self,
         placement: SurfacePlacement,
         monitor_name: Option<&str>,
     ) -> SurfacePlacement {
+        let snap = self.hub.snapshot();
+        self.adjusted_placement_for_snapshot(placement, &snap, monitor_name, false)
+    }
+
+    /// Snapshot-aware bar placement resolver synchronizing live `config.bar.position`, font-scale
+    /// base thickness (`30px` horizontal / `32px` vertical scaled by `snapshot.style.font_scale()`),
+    /// floating margins, and display cutout floors.
+    ///
+    /// When `dynamic_thickness` is `false` and both `font_scale == 1.0` and orientation match the
+    /// declared placement, custom non-default bar thicknesses (e.g. unit-test stubs) are preserved.
+    #[must_use]
+    pub fn adjusted_placement_for_snapshot(
+        &self,
+        placement: SurfacePlacement,
+        snapshot: &ShellSnapshot,
+        monitor_name: Option<&str>,
+        dynamic_thickness: bool,
+    ) -> SurfacePlacement {
+        let (orig_edge, orig_thickness, was_bar_variant) = match placement {
+            SurfacePlacement::Bar { edge, height, .. } => {
+                (BarEdge::from_screen_edge(edge), height, true)
+            }
+            SurfacePlacement::BarEdge {
+                edge, thickness, ..
+            } => (edge, thickness, false),
+            other => return other,
+        };
+
         let rt = self
             .runtime_settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let placement = placement.with_floating_margins(rt.floating_margin_x, rt.floating_margin_y);
-        if !rt.display_cutouts_enabled {
-            return placement;
-        }
-        let Some(connector) = monitor_name else {
-            return placement;
+
+        let live_edge = bar_edge_from_position(snapshot.config.bar.position);
+        let font_scale = snapshot.style.font_scale();
+        let orientation_changed = live_edge.is_horizontal() != orig_edge.is_horizontal();
+        let is_standard_thickness = dynamic_thickness
+            || (orig_thickness - bar_default_thickness(orig_edge, 1.0)).abs() < 0.5;
+        let base_thickness = if is_standard_thickness || orientation_changed {
+            bar_default_thickness(live_edge, font_scale)
+        } else {
+            orig_thickness
         };
-        match placement {
-            SurfacePlacement::Bar { edge, height, .. } => {
-                let raised =
-                    self.cutouts
-                        .effective_bar_size(connector, BarEdge::from(edge), height);
-                placement.with_bar_thickness(raised)
+
+        let final_thickness = if rt.display_cutouts_enabled
+            && let Some(connector) = monitor_name
+        {
+            self.cutouts
+                .effective_bar_size(connector, live_edge, base_thickness)
+        } else {
+            base_thickness
+        };
+
+        if was_bar_variant && live_edge.is_horizontal() {
+            SurfacePlacement::Bar {
+                edge: live_edge.to_screen_edge(),
+                height: final_thickness,
+                floating_margin_x: rt.floating_margin_x,
+                floating_margin_y: rt.floating_margin_y,
             }
+        } else {
             SurfacePlacement::BarEdge {
-                edge, thickness, ..
-            } => {
-                let raised = self.cutouts.effective_bar_size(connector, edge, thickness);
-                placement.with_bar_thickness(raised)
+                edge: live_edge,
+                thickness: final_thickness,
+                floating_margin_x: rt.floating_margin_x,
+                floating_margin_y: rt.floating_margin_y,
             }
-            other => other,
         }
     }
 
@@ -2440,7 +2527,12 @@ impl ShellController {
                 .as_deref()
                 .is_some_and(|name| self.is_monitor_fullscreen(name));
 
-            let adjusted = self.adjusted_placement(surface.spec.placement, monitor_name.as_deref());
+            let adjusted = self.adjusted_placement_for_snapshot(
+                surface.spec.placement,
+                snapshot,
+                monitor_name.as_deref(),
+                surface.uses_dynamic_bar_thickness,
+            );
 
             let desired_layer = surface.spec.wayland_layer();
             let layer_changed = {
@@ -5234,8 +5326,14 @@ impl ShellHost {
         let mut start_visible = Vec::new();
         for component in all_components {
             let spec = component.spec();
-            let adjusted =
-                controller.adjusted_placement(spec.placement, focused_monitor_name.as_deref());
+            let uses_dynamic_bar_thickness =
+                bar_uses_dynamic_thickness(spec.placement, &initial_snap);
+            let adjusted = controller.adjusted_placement_for_snapshot(
+                spec.placement,
+                &initial_snap,
+                focused_monitor_name.as_deref(),
+                uses_dynamic_bar_thickness,
+            );
             let (_, mut options) = spec.overlay_options_for_size(monitor_size, &self.prefs);
             // Allow dynamic `KeyPolicy::Exclusive` <-> `KeyPolicy::None` via `request_keys()` /
             // `release_keys()` on the toast overlay while keeping `spec.keys == KeyPolicy::None`
@@ -5319,6 +5417,7 @@ impl ShellHost {
                     MountedSurfaceKind::Component(Arc::new(MountedSurface {
                         id: spec.id.to_owned(),
                         spec,
+                        uses_dynamic_bar_thickness,
                         wants_clock_ticks,
                         handle,
                         visible,
@@ -5780,6 +5879,7 @@ impl ShellController {
             cutouts,
             None,
             Arc::new(Mutex::new(None)),
+            None,
         )
     }
 
@@ -5799,6 +5899,24 @@ impl ShellController {
             DisplayCutouts::default(),
             Some(extensions),
             active_modal,
+            None,
+        )
+    }
+
+    /// Headless test helper with a per-monitor `bar_factory` for testing `OutputChangeEvent::Added`
+    /// mounting and deduplication.
+    pub(crate) fn headless_for_test_with_bar_factory(
+        hub: ServiceHub,
+        factory: impl Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync + 'static,
+    ) -> (App<()>, Arc<Self>) {
+        Self::headless_for_test_full(
+            hub,
+            Vec::new(),
+            false,
+            DisplayCutouts::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            Some(Arc::new(factory)),
         )
     }
 
@@ -5809,6 +5927,7 @@ impl ShellController {
         cutouts: DisplayCutouts,
         extensions: Option<Arc<Mutex<ExtensionManager>>>,
         active_modal: ActiveModalState,
+        bar_factory: Option<BarComponentFactory>,
     ) -> (App<()>, Arc<Self>) {
         let mut app =
             App::new(AppSpec::new("TestShell", (1.0, 1.0), || (), |_, _| el())).windowless();
@@ -5820,7 +5939,7 @@ impl ShellController {
             prefs: Mutex::new(ShellPrefs::default()),
             surfaces: Mutex::new(BTreeMap::new()),
             outputs: Mutex::new(BTreeMap::new()),
-            bar_factory: None,
+            bar_factory,
             bar_hidden: AtomicBool::new(false),
             bar_off_path: PathBuf::from("/tmp/runeshell-test-bar-off"),
             fullscreen_monitors: Mutex::new(BTreeSet::new()),
@@ -5883,29 +6002,36 @@ impl ShellController {
         };
         for component in components {
             let spec = component.spec();
+            let uses_dynamic_bar_thickness =
+                bar_uses_dynamic_thickness(spec.placement, &initial_snap);
+            let adjusted = controller.adjusted_placement_for_snapshot(
+                spec.placement,
+                &initial_snap,
+                Some("DP-1"),
+                uses_dynamic_bar_thickness,
+            );
             let (_, mut options) =
                 spec.overlay_options_for_size((1920.0, 1080.0), &ShellPrefs::default());
-            let bleed = if spec.placement.is_bar() {
+            let bleed = if adjusted.is_bar() {
                 initial_bar_bleed
             } else {
                 0.0
             };
             let (size, resolved_place) =
-                spec.placement
-                    .resolve_with_bleed((1920.0, 1080.0), &ShellPrefs::default(), bleed);
-            let initial_input = if spec.placement.is_bar() {
+                adjusted.resolve_with_bleed((1920.0, 1080.0), &ShellPrefs::default(), bleed);
+            let initial_input = if adjusted.is_bar() {
                 effective_bar_input_with_bleed(spec.input, false, false, initial_bar_bleed)
             } else {
                 spec.input
             };
             let wayland_layer = spec.wayland_layer();
             let exclusive_zone = spec.wayland_exclusive_zone_for(
-                &spec.placement,
+                &adjusted,
                 &ShellPrefs::default(),
                 spec.visible_on_start,
                 false,
             );
-            let span_edge = spec.span_edge();
+            let span_edge = adjusted.span_edge();
             options.placement = Some(resolved_place);
             options.input = initial_input;
             let configured = OverlaySpec::new(spec.namespace, size, render_surface)
@@ -5948,6 +6074,7 @@ impl ShellController {
                     MountedSurfaceKind::Component(Arc::new(MountedSurface {
                         id: spec.id.to_owned(),
                         spec,
+                        uses_dynamic_bar_thickness,
                         wants_clock_ticks,
                         handle,
                         visible: Arc::new(AtomicBool::new(spec.visible_on_start)),
@@ -6022,6 +6149,15 @@ impl ShellController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(zone)
+    }
+
+    /// Returns the last applied [`OverlayPlacement`] for a mounted component surface in tests.
+    pub(crate) fn surface_last_placement_for_test(&self, id: &str) -> Option<OverlayPlacement> {
+        let surface = self.component_surface(id)?;
+        *surface
+            .last_placement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the last applied `span_edge` flag for a mounted component surface in tests.

@@ -365,14 +365,15 @@ fn shell_controller_dynamically_updates_bar_exclusive_zone_on_hide_float_and_thi
         cutouts,
     );
 
-    // Initial docked bar: WaylandLayer::Top, ExclusiveZone::Reserve(30), span_edge = true.
+    // Initial docked bar on DP-1 (38px notch cutout active by default): WaylandLayer::Top,
+    // ExclusiveZone::Reserve(38), span_edge = true.
     assert_eq!(
         ctrl.surface_last_wayland_layer_for_test("status-bar"),
         Some(WaylandLayer::Top)
     );
     assert_eq!(
         ctrl.surface_last_exclusive_zone_for_test("status-bar"),
-        Some(ExclusiveZone::Reserve(30))
+        Some(ExclusiveZone::Reserve(38))
     );
     assert_eq!(
         ctrl.surface_last_span_edge_for_test("status-bar"),
@@ -452,7 +453,75 @@ fn shell_controller_dynamically_updates_bar_exclusive_zone_on_hide_float_and_thi
 
 #[test]
 fn rune_display_conversion_handles_wayland_fractional_scale_and_non_wayland() {
-    let wayland_display = rune::Display {
+    // 1. Valid Wayland display parts with fractional scale and native_bounds.
+    let info = crate::output_info_from_wayland_parts(
+        42,
+        Some("DP-1"),
+        (3840, 2160),
+        1.5,
+        [0.0, 0.0, 2560.0, 1440.0],
+    );
+    assert_eq!(
+        info,
+        OutputInfo {
+            global_name: 42,
+            connector_name: "DP-1".to_owned(),
+            logical_width: 2560.0,
+            logical_height: 1440.0,
+            scale: 1.5,
+        }
+    );
+
+    // 2. Fallback to physical_size / scale when native_bounds width/height are 0 or NaN.
+    let fallback = crate::output_info_from_wayland_parts(
+        7,
+        Some("eDP-1"),
+        (3840, 2160),
+        2.0,
+        [0.0, 0.0, 0.0, f64::NAN],
+    );
+    assert_eq!(fallback.logical_size(), (1920.0, 1080.0));
+    assert_eq!(fallback.scale, 2.0);
+
+    // 3. Empty or None connector name falls back to `"wl-output-{gid}"`.
+    assert_eq!(
+        crate::output_info_from_wayland_parts(
+            9,
+            None,
+            (1920, 1080),
+            1.0,
+            [0.0, 0.0, 1920.0, 1080.0]
+        )
+        .connector_name,
+        "wl-output-9"
+    );
+    assert_eq!(
+        crate::output_info_from_wayland_parts(
+            10,
+            Some(""),
+            (1920, 1080),
+            1.0,
+            [0.0, 0.0, 1920.0, 1080.0]
+        )
+        .connector_name,
+        "wl-output-10"
+    );
+
+    // 4. Degenerate scale (<= 0, NaN, inf) clamps safely to 1.0.
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        let clamped = crate::output_info_from_wayland_parts(
+            11,
+            Some("HDMI-A-1"),
+            (1920, 1080),
+            bad_scale,
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        assert_eq!(clamped.scale, 1.0);
+        assert_eq!(clamped.logical_size(), (1920.0, 1080.0));
+    }
+
+    // 5. Headless / non-Wayland rune::Display without NativeDisplayId::Wayland returns None.
+    let headless_display = rune::Display {
         id: None,
         name: Some("DP-1".to_owned()),
         position: (0, 0),
@@ -460,12 +529,221 @@ fn rune_display_conversion_handles_wayland_fractional_scale_and_non_wayland() {
         scale: 1.5,
         primary: true,
     };
-    // Headless / non-Wayland displays without a Wayland NativeDisplayId return None.
-    assert!(crate::output_info_from_rune_display(&wayland_display).is_none());
+    assert!(crate::output_info_from_rune_display(&headless_display).is_none());
     assert!(
-        crate::output_event_from_rune_display_event(&rune::DisplayEvent::Added(wayland_display))
+        crate::output_event_from_rune_display_event(&rune::DisplayEvent::Added(headless_display))
             .is_none()
     );
+}
+
+#[test]
+fn shell_controller_live_syncs_bar_position_and_font_scale_onto_placement_size_and_exclusive_zone()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        dir.path().join("theme"),
+    );
+
+    let bar_component: Box<dyn crate::ShellComponent> = Box::new(StubComponent {
+        spec: SurfaceSpec {
+            id: "status-bar",
+            namespace: "runeshell-bar",
+            placement: SurfacePlacement::Bar {
+                edge: ScreenEdge::Top,
+                height: 30.0,
+                floating_margin_x: 12.0,
+                floating_margin_y: 8.0,
+            },
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::All,
+            visible_on_start: true,
+            fit_height: false,
+        },
+    });
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![bar_component], false);
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 21,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+
+    // 1. Live `config.bar.position`: Top -> Bottom -> Left -> Right -> Top.
+    let cases = [
+        (
+            runeshell_services::BarPosition::Top,
+            ScreenEdge::Top,
+            (1920.0, 30.0),
+            ExclusiveZone::Reserve(30),
+        ),
+        (
+            runeshell_services::BarPosition::Bottom,
+            ScreenEdge::Bottom,
+            (1920.0, 30.0),
+            ExclusiveZone::Reserve(30),
+        ),
+        (
+            runeshell_services::BarPosition::Left,
+            ScreenEdge::Left,
+            (32.0, 1080.0),
+            ExclusiveZone::Reserve(32),
+        ),
+        (
+            runeshell_services::BarPosition::Right,
+            ScreenEdge::Right,
+            (32.0, 1080.0),
+            ExclusiveZone::Reserve(32),
+        ),
+    ];
+    for (pos, expected_edge, expected_size, expected_zone) in cases {
+        let mut snap = hub.snapshot();
+        snap.config.bar.position = pos;
+        ctrl.sync_all_surfaces(&snap);
+        assert_eq!(
+            ctrl.surface_last_placement_for_test("status-bar"),
+            Some(OverlayPlacement::Edge {
+                edge: expected_edge,
+                margin: 0.0,
+                align: Align::Center,
+                inset: 0.0,
+            }),
+            "bar placement must follow live config.bar.position = {pos:?}"
+        );
+        assert_eq!(
+            ctrl.surface_last_size_for_test("status-bar"),
+            Some(expected_size),
+            "bar size must follow live config.bar.position = {pos:?}"
+        );
+        assert_eq!(
+            ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+            Some(expected_zone),
+            "bar exclusive_zone must follow live config.bar.position = {pos:?}"
+        );
+    }
+
+    // 2. Live `style.font.base_size` scaling: 12 -> 18 (1.5x) -> 12 (1.0x) on Top and Left.
+    let mut snap_scaled_top = hub.snapshot();
+    snap_scaled_top.config.bar.position = runeshell_services::BarPosition::Top;
+    snap_scaled_top.style.font.base_size = 18.0; // font_scale = 1.5 -> (30 * 1.5).round() = 45
+    ctrl.sync_all_surfaces(&snap_scaled_top);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1920.0, 45.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(45))
+    );
+
+    let mut snap_scaled_left = snap_scaled_top.clone();
+    snap_scaled_left.config.bar.position = runeshell_services::BarPosition::Left; // (32 * 1.5).round() = 48
+    ctrl.sync_all_surfaces(&snap_scaled_left);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((48.0, 1080.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(48))
+    );
+
+    // Shrinking font_size back to default 12px restores 30px on Top cleanly.
+    let mut snap_restored = hub.snapshot();
+    snap_restored.config.bar.position = runeshell_services::BarPosition::Top;
+    snap_restored.style.font.base_size = 12.0;
+    ctrl.sync_all_surfaces(&snap_restored);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1920.0, 30.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+
+    hub.stop();
+}
+
+#[test]
+fn handle_output_event_deduplicates_added_without_reinvoking_bar_factory() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&factory_calls);
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test_with_bar_factory(hub.clone(), move |_out| {
+            calls_clone.fetch_add(1, Ordering::AcqRel);
+            Box::new(StubComponent {
+                spec: SurfaceSpec {
+                    id: "status-bar",
+                    namespace: "runeshell-bar",
+                    placement: SurfacePlacement::Bar {
+                        edge: ScreenEdge::Top,
+                        height: 30.0,
+                        floating_margin_x: 12.0,
+                        floating_margin_y: 8.0,
+                    },
+                    level: OverlayLevel::Status,
+                    keys: KeyPolicy::None,
+                    input: OverlayInput::All,
+                    visible_on_start: true,
+                    fit_height: false,
+                },
+            })
+        });
+
+    let out = OutputInfo {
+        global_name: 55,
+        connector_name: "DP-2".to_owned(),
+        logical_width: 2560.0,
+        logical_height: 1440.0,
+        scale: 1.0,
+    };
+    ctrl.handle_output_event(OutputChangeEvent::Added(out.clone()));
+    assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("bar:55"),
+        Some((2560.0, 30.0))
+    );
+
+    // Duplicate `Added` (e.g. startup seeding + `App::on_displays` race) must NOT re-invoke factory,
+    // while still refreshing output geometry on the mounted bar.
+    let updated_out = OutputInfo {
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        ..out
+    };
+    ctrl.handle_output_event(OutputChangeEvent::Added(updated_out));
+    assert_eq!(factory_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("bar:55"),
+        Some((1920.0, 30.0))
+    );
+
+    hub.stop();
 }
 
 #[test]
@@ -4384,6 +4662,10 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
         Some((1440.0, 30.0))
     );
     assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30))
+    );
+    assert_eq!(
         ctrl.surface_last_input_for_test("status-bar"),
         Some(OverlayInput::All)
     );
@@ -4410,6 +4692,11 @@ fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset
         ctrl.surface_last_size_for_test("status-bar"),
         Some((1440.0, 72.0)),
         "bar surface must expand by 42px shadow bleed"
+    );
+    assert_eq!(
+        ctrl.surface_last_exclusive_zone_for_test("status-bar"),
+        Some(ExclusiveZone::Reserve(30)),
+        "42px shadow bleed must NOT inflate ExclusiveZone::Reserve past bar thickness"
     );
     assert_eq!(
         ctrl.surface_last_input_for_test("status-bar"),
