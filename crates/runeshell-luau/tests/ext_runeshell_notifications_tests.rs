@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    BarSlotKind, ButtonVariant, Capability, ExtensionKind, ExtensionManager, ExtensionManifest,
-    ExtensionStatus, HostBridge, HostError, HostResult, ManifestSource, MonitorCtx, NodeProps,
-    PanelCtx, SettingFieldKind, TimerSpec, UiCommand, ViewNode,
+    BarSlotKind, ButtonVariant, Capability, EdgeInsets, ExtensionKind, ExtensionManager,
+    ExtensionManifest, ExtensionStatus, HostBridge, HostError, HostResult, ManifestSource,
+    MonitorCtx, NodeProps, PanelCtx, SettingFieldKind, TimerSpec, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -589,21 +589,31 @@ local M = {}
 function M.init()
     local calls = {
         function() return shell.notifications.on_change() end,
+        function() return shell.notifications.call("status") end,
+        function() return shell.notifications.call(123) end,
         function() return shell.on("notifications.changed") end,
+        function() return shell.on("notifications.foo") end,
         function() return shell.notifications.status() end,
         function() return shell.notifications.list_active() end,
         function() return shell.notifications.list_history(10) end,
+        function() return shell.notifications.list_history("bad") end,
         function() return shell.notifications.is_dnd() end,
         function() return shell.notifications.set_dnd(true) end,
+        function() return shell.notifications.set_dnd("bad") end,
         function() return shell.notifications.toggle_dnd() end,
         function() return shell.notifications.dismiss(1) end,
+        function() return shell.notifications.dismiss("bad") end,
         function() return shell.notifications.dismiss_all() end,
         function() return shell.notifications.invoke(1) end,
+        function() return shell.notifications.invoke("bad") end,
         function() return shell.notifications.invoke_action(1, "reply") end,
+        function() return shell.notifications.invoke_action("bad", 123) end,
         function() return shell.notifications.mark_all_read() end,
         function() return shell.notifications.remove_history(1) end,
+        function() return shell.notifications.remove_history("bad") end,
         function() return shell.notifications.clear_history() end,
         function() return shell.notifications.set_app_muted("Discord", true) end,
+        function() return shell.notifications.set_app_muted(123, "bad") end,
         function() return shell.notifications.send_test() end,
         function() return shell.ui.open_settings("notifications") end,
     }
@@ -683,6 +693,115 @@ return M
         UiCommand::Custom { name, payload }
             if name == "open_settings" && payload.get("page") == Some(&json!("notifications"))
     )));
+}
+
+#[test]
+fn notifications_api_strict_validation_optional_args_and_limit_clamping() {
+    let tmp = TempDir::new().expect("tmpdir");
+    let ext = tmp.path().join("validation");
+    std::fs::create_dir_all(&ext).expect("mkdir");
+    std::fs::write(
+        ext.join("manifest.toml"),
+        r#"
+id = "test.notif_validation"
+name = "Validation"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["notifications"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    -- Omitted and explicit nil optional args succeed cleanly
+    assert(#shell.notifications.list_history() == 3)
+    assert(#shell.notifications.list_history(nil) == 3)
+    assert(shell.notifications.invoke() == true)
+    assert(shell.notifications.invoke(nil) == true)
+    assert(shell.notifications.dismiss() == true)
+    assert(shell.notifications.dismiss(nil) == true)
+
+    -- Limit upper bound is clamped to 500
+    assert(#shell.notifications.list_history(9999) == 3)
+
+    local nan = 0 / 0
+    local inf = math.huge
+    local invalid_ids = { 0, -1, 1.5, nan, inf, -inf, 4294967296, "abc", true, {} }
+    for _, bad in ipairs(invalid_ids) do
+        local ok1 = pcall(shell.notifications.dismiss, bad)
+        assert(not ok1, "dismiss must reject invalid id: " .. tostring(bad))
+        local ok2 = pcall(shell.notifications.invoke, bad)
+        assert(not ok2, "invoke must reject invalid id: " .. tostring(bad))
+        local ok3 = pcall(shell.notifications.remove_history, bad)
+        assert(not ok3, "remove_history must reject invalid id: " .. tostring(bad))
+        local ok4 = pcall(shell.notifications.invoke_action, bad, "reply")
+        assert(not ok4, "invoke_action must reject invalid id: " .. tostring(bad))
+    end
+
+    -- Invalid limits rejected
+    local invalid_limits = { 0, -5, 2.5, nan, inf, -inf, "10", false }
+    for _, bad in ipairs(invalid_limits) do
+        local ok = pcall(shell.notifications.list_history, bad)
+        assert(not ok, "list_history must reject invalid limit: " .. tostring(bad))
+    end
+
+    -- Empty / whitespace-only key and app_name rejected
+    local blank_strings = { "", "   ", "\t\n ", 123, nil }
+    for _, bad in ipairs(blank_strings) do
+        local ok_key = pcall(shell.notifications.invoke_action, 3, bad)
+        assert(not ok_key, "invoke_action must reject blank/non-string key: " .. tostring(bad))
+        local ok_app = pcall(shell.notifications.set_app_muted, bad, true)
+        assert(not ok_app, "set_app_muted must reject blank/non-string app_name: " .. tostring(bad))
+    end
+
+    -- Non-boolean muted / dnd rejected
+    assert(not pcall(shell.notifications.set_app_muted, "Discord", "yes"))
+    assert(not pcall(shell.notifications.set_dnd, 1))
+    assert(not pcall(shell.notifications.call, "   "))
+
+    return {}
+end
+return M
+"#,
+    )
+    .expect("write init");
+
+    let host = MockNotificationsHost::new_populated();
+    let mut mgr = ExtensionManager::new(host.clone());
+    mgr.load_extension_dir(&ext, ManifestSource::User)
+        .expect("validation script should pass all assertions");
+
+    // Verify clamped limit = 500 was passed to HostBridge::notifications_list_history
+    let list_history_limits: Vec<Value> = host
+        .calls()
+        .into_iter()
+        .filter(|(m, _)| m == "list_history")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(
+        list_history_limits,
+        vec![Value::Null, Value::Null, json!(500)]
+    );
+
+    // Verify optional omitted/nil dismiss & invoke forwarded None
+    let dismiss_args: Vec<Value> = host
+        .calls()
+        .into_iter()
+        .filter(|(m, _)| m == "dismiss")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(dismiss_args, vec![Value::Null, Value::Null]);
+
+    let invoke_args: Vec<Value> = host
+        .calls()
+        .into_iter()
+        .filter(|(m, _)| m == "invoke")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(invoke_args, vec![Value::Null, Value::Null]);
 }
 
 // ============================================================================
@@ -893,11 +1012,12 @@ fn panel_layout_hygiene_grouping_filters_and_standby_banner() {
     assert_eq!(node_props(root).style.padding, None);
     assert_eq!(node_props(root).style.width, Some(352.0));
 
-    // Scroll container geometry: inner_width, max_height = 560 - 104 = 456, clip = true, padding right=16 bottom=4
+    // Scroll container geometry: inner_width, max_height = 560 - 164 = 396 (when owned_dbus = true),
+    // clip = true, padding right=16 bottom=4
     let scroll = find_by_key(&tree, "notif_panel_scroll").expect("panel scroll");
     let sp = &node_props(scroll).style;
     assert_eq!(sp.width, Some(352.0));
-    assert_eq!(sp.max_height, Some(456.0));
+    assert_eq!(sp.max_height, Some(396.0));
     assert!(sp.clip);
     let pad = sp.padding.expect("scroll padding");
     assert_eq!(pad.right, 16.0);
@@ -951,12 +1071,41 @@ fn panel_layout_hygiene_grouping_filters_and_standby_banner() {
     assert!(find_by_key(&tree, "notif_group_header:github.com").is_some());
     assert_eq!(collect_keys_with_prefix(&tree, "notif_card:").len(), 3);
 
-    // Card width == inner_width - 16 == 336
+    // Card width == inner_width - 16 == 336; inner_card_w == 336 - 22 == 314
     let card3 = find_by_key(&tree, "notif_card:3").expect("card 3");
     assert_eq!(node_props(card3).style.width, Some(336.0));
-    // Live action buttons present (excluding "default")
-    assert!(find_by_key(&tree, "notif_action:3:reply").is_some());
-    assert!(find_by_key(&tree, "notif_action:3:mark_read").is_some());
+    let meta3 = find_by_key(&tree, "notif_card_meta:3").expect("card meta 3");
+    assert_eq!(node_props(meta3).style.width, Some(314.0));
+
+    // Compact dismiss buttons use icon "󰅖" with zero padding/gap so they never clip at 24×24
+    for btn_key in ["notif_remove:3", "notif_group_dismiss:discord"] {
+        match find_by_key(&tree, btn_key) {
+            Some(ViewNode::Button {
+                label, icon, props, ..
+            }) => {
+                assert_eq!(label, "", "{btn_key} should use icon-only dismiss");
+                assert_eq!(icon.as_deref(), Some("󰅖"));
+                assert_eq!(props.style.width, Some(24.0));
+                assert_eq!(props.style.height, Some(24.0));
+                assert_eq!(props.style.padding, Some(EdgeInsets::all(0.0)));
+                assert_eq!(props.style.gap, Some(0.0));
+            }
+            other => panic!("expected icon-only dismiss button {btn_key}, got {other:?}"),
+        }
+    }
+
+    // Live action buttons present (excluding "default"), clipped & bounded inside inner_card_w (314)
+    let actions_row = find_by_key(&tree, "notif_actions:3").expect("actions row 3");
+    assert_eq!(node_props(actions_row).style.width, Some(314.0));
+    assert!(node_props(actions_row).style.clip);
+    for act_key in ["notif_action:3:reply", "notif_action:3:mark_read"] {
+        let btn = find_by_key(&tree, act_key).expect(act_key);
+        let style = &node_props(btn).style;
+        assert_eq!(style.flex, Some(1.0));
+        assert_eq!(style.min_width, Some(0.0));
+        assert_eq!(style.max_width, Some(154.0));
+        assert!(style.ellipsize);
+    }
     assert!(find_by_key(&tree, "notif_action:3:default").is_none());
 
     // Collapsing "discord" group hides its 2 cards while keeping "github.com" card visible
@@ -1004,6 +1153,9 @@ fn panel_layout_hygiene_grouping_filters_and_standby_banner() {
     let dirty = mgr.on_event("notifications.changed", host.snapshot_payload());
     assert!(dirty.iter().any(|id| id == NOTIF_EXT_ID));
     let standby_tree = mgr.render_panel(NOTIF_EXT_ID, &pctx).expect("standby tree");
+    // Standby banner reserves extra chrome height: 560 - 216 = 344
+    let standby_scroll = find_by_key(&standby_tree, "notif_panel_scroll").expect("standby scroll");
+    assert_eq!(node_props(standby_scroll).style.max_height, Some(344.0));
     let banner = find_by_key(&standby_tree, "notif_standby_banner").expect("standby banner");
     let banner_texts = collect_all_texts(banner);
     assert!(
@@ -1012,6 +1164,34 @@ fn panel_layout_hygiene_grouping_filters_and_standby_banner() {
             .any(|t| t.contains("mako") && t.contains("org.freedesktop.Notifications")),
         "expected standby banner mentioning owner 'mako', got: {banner_texts:?}"
     );
+}
+
+#[test]
+fn panel_linear_trim_handles_large_whitespace_within_interrupt_budget() {
+    let host = MockNotificationsHost::new_empty();
+    let spaces = " ".repeat(16 * 1024);
+    host.with_state(|s| {
+        s.history.push(MockNotifItem {
+            id: 77,
+            app_name: format!("{spaces}ChatApp{spaces}"),
+            source_origin: None,
+            summary: format!("{spaces}Hello world{spaces}"),
+            body_plain: format!("{spaces}Body line with lots of padding{spaces}"),
+            urgency: "normal".to_owned(),
+            actions: Vec::new(),
+            created_at_ms: 1_700_000_000_000,
+            read: false,
+            silenced: false,
+            is_active: true,
+        });
+    });
+    let mut mgr = load_extension(host, NOTIF_EXT_ID);
+    let tree = mgr
+        .render_panel(NOTIF_EXT_ID, &PanelCtx::default())
+        .expect("whitespace-heavy panel must render within 50ms Luau interrupt budget");
+    let texts = collect_all_texts(&tree);
+    assert!(texts.iter().any(|t| t == "Hello world"));
+    assert!(texts.iter().any(|t| t == "Body line with lots of padding"));
 }
 
 #[test]

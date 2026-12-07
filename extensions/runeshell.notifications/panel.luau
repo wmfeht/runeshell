@@ -65,9 +65,33 @@ local MAX_VISIBLE_ACTIONS = 3
 local MAX_SUMMARY_CHARS = 96
 local MAX_BODY_PREVIEW_CHARS = 140
 
+local function is_ascii_space(b: number?): boolean
+	return b == 32 or (b ~= nil and b >= 9 and b <= 13)
+end
+
+-- Linear O(N) C-level trim: avoids both quadratic `gsub("%s+$", "")` backtracking
+-- and slow bytecode byte-by-byte loops on whitespace-heavy notification payloads.
 local function trim(s: string): string
-	local a = string.gsub(s, "^%s+", "")
-	return (string.gsub(a, "%s+$", ""))
+	local len = #s
+	if len == 0 then
+		return ""
+	end
+	local first = string.find(s, "%S")
+	if first == nil then
+		return ""
+	end
+	local last = len
+	if is_ascii_space(string.byte(s, len)) then
+		local rev_first = string.find(string.reverse(s), "%S")
+		if rev_first == nil then
+			return ""
+		end
+		last = len - rev_first + 1
+	end
+	if first == 1 and last == len then
+		return s
+	end
+	return string.sub(s, first, last)
 end
 
 local function truncate_utf8_chars(text: string, max_chars: number): string
@@ -97,21 +121,33 @@ local function collapse_whitespace(text: string): string
 end
 
 function Panel.display_source(item: NotificationEntry): string
-	if type(item.source_origin) == "string" and trim(item.source_origin) ~= "" then
-		return trim(item.source_origin)
+	if type(item.source_origin) == "string" and item.source_origin ~= "" then
+		local s = trim(item.source_origin)
+		if s ~= "" then
+			return s
+		end
 	end
-	if type(item.app_name) == "string" and trim(item.app_name) ~= "" then
-		return trim(item.app_name)
+	if type(item.app_name) == "string" and item.app_name ~= "" then
+		local s = trim(item.app_name)
+		if s ~= "" then
+			return s
+		end
 	end
-	if type(item.desktop_entry) == "string" and trim(item.desktop_entry) ~= "" then
-		return trim(item.desktop_entry)
+	if type(item.desktop_entry) == "string" and item.desktop_entry ~= "" then
+		local s = trim(item.desktop_entry)
+		if s ~= "" then
+			return s
+		end
 	end
 	return "Notification"
 end
 
 function Panel.mute_target_app(item: NotificationEntry): string
-	if type(item.app_name) == "string" and trim(item.app_name) ~= "" then
-		return trim(item.app_name)
+	if type(item.app_name) == "string" and item.app_name ~= "" then
+		local s = trim(item.app_name)
+		if s ~= "" then
+			return s
+		end
 	end
 	return Panel.display_source(item)
 end
@@ -287,7 +323,7 @@ local function build_notification_card(
 	local is_critical = item.urgency == "critical"
 	local is_unread = not item.read
 	local rel_time = Panel.format_relative_time(item.created_at_ms, now_ms)
-	local inner_card_w = math.max(120, row_w - 20)
+	local inner_card_w = math.max(120, row_w - 22)
 
 	local icon_node: any
 	if type(item.app_icon_path) == "string" and item.app_icon_path ~= "" then
@@ -343,6 +379,8 @@ local function build_notification_card(
 			variant = if muted then "danger" else "ghost",
 			width = 24,
 			height = 24,
+			padding = 0,
+			gap = 0,
 			tooltip = if muted then ("Unmute " .. mute_app) else ("Mute " .. mute_app),
 			on_press = ui.action("toggle_app_muted", {
 				app_name = mute_app,
@@ -355,10 +393,13 @@ local function build_notification_card(
 		meta_children,
 		ui.button({
 			key = "notif_remove:" .. tostring(item.id),
-			label = "×",
+			label = "",
+			icon = "󰅖",
 			variant = "ghost",
 			width = 24,
 			height = 24,
+			padding = 0,
+			gap = 0,
 			tooltip = "Remove notification",
 			on_press = ui.action("remove_history", { id = item.id }),
 		})
@@ -404,6 +445,8 @@ local function build_notification_card(
 
 	local actions = visible_actions(item)
 	if #actions > 0 then
+		local action_gap = 6
+		local action_max_w = math.max(48, math.floor((inner_card_w - action_gap * (#actions - 1)) / #actions))
 		local action_buttons: { any } = {}
 		for _, act in ipairs(actions) do
 			table.insert(
@@ -412,6 +455,10 @@ local function build_notification_card(
 					key = "notif_action:" .. tostring(item.id) .. ":" .. act.key,
 					label = truncate_utf8_chars(act.label, 24),
 					variant = "pill",
+					flex = if #actions > 1 then 1 else nil,
+					min_width = if #actions > 1 then 0 else nil,
+					max_width = action_max_w,
+					ellipsize = true,
 					padding = { h = 8, v = 3 },
 					on_press = ui.action("invoke_action", {
 						id = item.id,
@@ -425,8 +472,9 @@ local function build_notification_card(
 			ui.row({
 				key = "notif_actions:" .. tostring(item.id),
 				width = inner_card_w,
+				clip = true,
 				align = "center",
-				gap = 6,
+				gap = action_gap,
 				padding = { top = 2 },
 			}, action_buttons)
 		)
@@ -540,10 +588,13 @@ local function build_group_header(state: NotificationsState, group: AppGroup, ro
 		}),
 		ui.button({
 			key = "notif_group_dismiss:" .. group.key,
-			label = "×",
+			label = "",
+			icon = "󰅖",
 			variant = "ghost",
 			width = 24,
 			height = 24,
+			padding = 0,
+			gap = 0,
 			tooltip = "Dismiss " .. group.label .. " notifications",
 			on_press = ui.action("dismiss_group", {
 				group = group.key,
@@ -559,7 +610,8 @@ function Panel.render(state: NotificationsState, panel_ctx: any, now_ms_override
 	local raw_max_h = if panel_ctx and panel_ctx.max_height and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 560
-	local scroll_max_h = math.max(200, raw_max_h - 104)
+	local chrome_h = if state.owned_dbus then 164 else 216
+	local scroll_max_h = math.max(120, raw_max_h - chrome_h)
 	local row_width = math.max(180, inner_width - 16)
 	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
 
