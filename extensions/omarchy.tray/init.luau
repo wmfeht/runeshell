@@ -381,14 +381,22 @@ function M.render_bar(state: TrayState, monitor_ctx: MonitorCtx): ViewNode?
 		key = "tray-drawer-slot",
 		align = "center",
 		gap = 2,
+		motion = "none",
+		transition = {
+			opacity = 1.0,
+			enter_spring = { duration = 0.22, bounce = 0.0 },
+			exit_spring = { duration = 0.18, bounce = 0.0 },
+		},
 	}, drawer_nodes)
 
 	local drawer_wrapper = container_fn({
 		key = "tray-drawer",
 		align = "center",
+		justify = "end",
 		width = if (not drawer_open and not is_vertical) then 0 else nil,
 		height = if (not drawer_open and is_vertical) then 0 else nil,
-		clip = not drawer_open,
+		clip = true,
+		motion = { duration = 0.22, bounce = 0.0 },
 		opacity = if drawer_open then 1.0 else 0.0,
 	}, { drawer_slot })
 
