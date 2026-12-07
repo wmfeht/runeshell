@@ -6,10 +6,17 @@ use runeshell_core::BarEdge;
 use strata_kit::icons::{IconName, lucide};
 use strata_kit::look::Look;
 
-/// Primary Nerd Font family name for bar icon glyphs.
-pub const NERD_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
+/// Default fallback Nerd Font family name for bar icon glyphs.
+pub const NERD_FONT_FAMILY: &str = runeshell_core::DEFAULT_NERD_FONT_FAMILY;
 /// Omarchy custom icon font family name (e.g. `\u{e900}` logo glyph).
-pub const OMARCHY_ICON_FONT_FAMILY: &str = "omarchy";
+pub const OMARCHY_ICON_FONT_FAMILY: &str = runeshell_core::OMARCHY_ICON_FONT_FAMILY;
+
+/// Returns the active registered system Nerd Font family name (dynamically discovered and
+/// registered into Rune via [`runeshell_core::shell_fonts`]).
+#[must_use]
+pub fn nerd_font_family() -> &'static str {
+    runeshell_core::active_nerd_font_family()
+}
 
 /// Omarchy-scaled bar geometry metrics derived from `[font] base-size` (`font_scale = base_size / 12.0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -585,7 +592,7 @@ pub fn optical_glyph(glyph: BarGlyph<'_>, metrics: &BarMetrics, color: Color) ->
         BarGlyph::NerdFont(symbol) => text(symbol)
             .font(
                 TextStyle::new(metrics.icon_font, 400.0)
-                    .family(Family::Named(NERD_FONT_FAMILY))
+                    .family(Family::Named(nerd_font_family()))
                     .lh(1.0),
             )
             .color(color),

@@ -33,9 +33,10 @@ pub fn run_preview(
 ) -> Result<()> {
     rune::set_app_id(APP_ID);
 
+    let shell_fonts = crate::fonts::shell_fonts();
     let app = App::new(AppSpec {
         fonts: strata_kit::fonts::FONTS,
-        families: strata_kit::fonts::FAMILIES,
+        families: shell_fonts.app_families(),
         on_key: Some(on_preview_key),
         ..AppSpec::new(
             "RuneShell (Component Preview)",

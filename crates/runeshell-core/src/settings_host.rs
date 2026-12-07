@@ -166,6 +166,10 @@ fn read_extra_extension_settings<'a>(
 }
 
 impl ShellSettingsHost for ShellControllerSettingsHost {
+    fn resolve_font_families(&self, interface_font: Option<&str>) -> Option<(String, String)> {
+        Some(crate::fonts::shell_fonts().families_with_custom_ui(interface_font))
+    }
+
     fn shell_config(&self) -> ShellConfig {
         self.hub.snapshot().config
     }

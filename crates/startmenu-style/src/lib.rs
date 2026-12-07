@@ -23,6 +23,7 @@ pub use settings::{
     UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP, normalized_font_family,
     normalized_surface_transparency, normalized_unfocused_multiplier,
 };
+pub use strata_kit::fonts::FONTS as BUNDLED_FONTS;
 pub use strata_kit::look::Families;
 pub use strata_kit::theme::{Theme as BundledTheme, bundled as bundled_themes, bundled_theme};
 pub use strata_kit::transparency::Transparency;

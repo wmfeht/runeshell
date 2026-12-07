@@ -3,6 +3,7 @@
 
 pub mod cutout;
 pub mod exclusive_zone;
+pub mod fonts;
 pub mod host;
 pub mod luau_host;
 pub mod overlay_host;
@@ -17,6 +18,12 @@ pub use cutout::{DEFAULT_CUTOUTS_PATH, DisplayCutouts, NotchSpec};
 pub use exclusive_zone::{
     ExclusiveZoneManager, OutputChangeEvent, OutputInfo, StrutLayerGeometry,
     compute_output_logical_size, is_rotated_90_or_270, strut_layer_geometry,
+};
+pub use fonts::{
+    DEFAULT_NERD_FONT_FAMILY, FontCandidate, OMARCHY_ICON_FONT_FAMILY, ShellFonts,
+    active_nerd_font_family, build_shell_family_lists, is_nerd_family_name, is_nerd_font_candidate,
+    parse_fc_output, rank_nerd_font_candidates, scan_nerd_font_dirs, select_best_nerd_font,
+    select_registered_family, shell_fonts,
 };
 pub use host::{
     BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,

@@ -19,7 +19,7 @@ pub use bar_chrome::{
     BarBackgroundMode, BarChromePalette, BarGlyph, BarIconButtonSpec, BarMetrics, BarSlotKind,
     FiveZoneBarOptions, FiveZoneGeometry, FiveZoneSizes, FiveZoneSlots, NERD_FONT_FAMILY,
     OMARCHY_ICON_FONT_FAMILY, ZoneSpan, bar_icon_button, bar_icon_button_el, compose_five_zone_bar,
-    compute_five_zone_geometry, optical_glyph,
+    compute_five_zone_geometry, nerd_font_family, optical_glyph,
 };
 pub use luau_bar::{
     LUAU_STATUS_BAR_ID, LuauStatusBar, RenderedBarZones, TRAY_DRAWER_SLOT_KEY, TRAY_EXTENSION_ID,

@@ -219,7 +219,11 @@ fn icons_fonts_marquee_slider_and_wheel_accumulator_behave_deterministically() {
     );
     assert_eq!(
         resolve_font_family("nerd"),
-        rune::Family::Named("JetBrainsMono Nerd Font")
+        rune::Family::Named(crate::bar_chrome::nerd_font_family())
+    );
+    assert_eq!(
+        resolve_font_family("JetBrainsMono Nerd Font"),
+        rune::Family::Named(crate::bar_chrome::nerd_font_family())
     );
     assert_eq!(resolve_font_family("mono"), rune::Family::Mono);
     assert_eq!(
@@ -2058,4 +2062,99 @@ fn omarchy_clock_panel_layout_has_zero_overflow_centered_nav_and_equal_calendar_
             today_cell[0] + today_cell[2]
         );
     }
+}
+
+#[test]
+fn nerd_font_glyphs_render_across_bar_panel_and_mixed_text_nodes() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx::default();
+    let active_nerd = crate::bar_chrome::nerd_font_family();
+
+    // Font family aliases all resolve to the active registered Nerd Font family.
+    for alias in [
+        "nerd",
+        "nerdfont",
+        "nerd-font",
+        crate::bar_chrome::NERD_FONT_FAMILY,
+    ] {
+        assert_eq!(
+            resolve_font_family(alias),
+            rune::Family::Named(active_nerd),
+            "alias `{alias}` must resolve to active Nerd Font family"
+        );
+    }
+    assert_eq!(
+        resolve_font_family(crate::bar_chrome::OMARCHY_ICON_FONT_FAMILY),
+        rune::Family::Named(crate::bar_chrome::OMARCHY_ICON_FONT_FAMILY)
+    );
+
+    let key_props = |k: &str| NodeProps {
+        events: ActionBinding {
+            key: Some(k.to_owned()),
+            ..ActionBinding::default()
+        },
+        ..NodeProps::default()
+    };
+
+    // BarIconButton with default, explicit nerd, active nerd, and omarchy fonts
+    for (key, glyph, font_family) in [
+        ("bar-elsewhen", "\u{f01e7}", None),
+        ("bar-kbd", "\u{f030c}", Some("nerd")),
+        ("bar-weather", "\u{e30d}", Some(active_nerd)),
+        (
+            "bar-startmenu",
+            "\u{e900}",
+            Some(crate::bar_chrome::OMARCHY_ICON_FONT_FAMILY),
+        ),
+    ] {
+        let node = ViewNode::BarIconButton {
+            props: key_props(key),
+            glyph: Some(glyph.to_owned()),
+            svg: None,
+            font_family: font_family.map(str::to_owned),
+            slot: LuauBarSlotKind::Icon,
+            active: false,
+            opacity: None,
+            color: None,
+            label: None,
+        };
+        let el = render_view_node(&node, "omarchy.test", &ctx, &look, &sink);
+        assert!(el.key_ref().is_some());
+    }
+
+    // PanelHero, Icon, and mixed PUA Text nodes (weather pin, world clock pin, workspace glyph)
+    let panel = ViewNode::Col {
+        props: key_props("pua-panel"),
+        children: vec![
+            ViewNode::PanelHero {
+                props: key_props("weather-hero"),
+                icon: Some("\u{e302}".to_owned()),
+                icon_font_family: None,
+                icon_size: Some(36.0),
+                title: "11°C".to_owned(),
+                subtitle: Some("\u{f041} PILOT POINT".to_owned()),
+                trailing: None,
+            },
+            ViewNode::Icon {
+                props: key_props("forecast-icon"),
+                source: IconSource::Glyph("\u{e33d}".to_owned()),
+                size: Some(20.0),
+                font_family: None,
+                color: None,
+            },
+            ViewNode::Text {
+                props: key_props("clock-pin"),
+                text: "\u{f041} Chicago".to_owned(),
+                align: TextAlign::Center,
+            },
+            ViewNode::Text {
+                props: key_props("ws-layout"),
+                text: "󱓻".to_owned(),
+                align: TextAlign::Center,
+            },
+        ],
+    };
+    let rendered = render_view_node(&panel, "omarchy.weather", &ctx, &look, &sink);
+    assert!(rendered.key_ref().is_some());
 }

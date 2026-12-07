@@ -29,7 +29,7 @@ use strata_kit::look::Look;
 use crate::bar_chrome::{
     BarBackgroundMode, BarChromePalette, BarGlyph, BarIconButtonSpec, BarMetrics,
     BarSlotKind as ChromeBarSlotKind, NERD_FONT_FAMILY, OMARCHY_ICON_FONT_FAMILY,
-    bar_icon_button_el, optical_glyph,
+    bar_icon_button_el, nerd_font_family, optical_glyph,
 };
 use crate::panel_ui::{
     ActionTone, MenuRowSpec, SegmentOption, menu_row, normalize_slider_position,
@@ -465,7 +465,7 @@ pub fn resolve_font_family(name: &str) -> Family {
         "mono" | "monospace" => Family::Mono,
         "system-mono" => Family::SystemMono,
         OMARCHY_ICON_FONT_FAMILY => Family::Named(OMARCHY_ICON_FONT_FAMILY),
-        NERD_FONT_FAMILY | "nerd" | "nerdfont" | "nerd-font" => Family::Named(NERD_FONT_FAMILY),
+        NERD_FONT_FAMILY | "nerd" | "nerdfont" | "nerd-font" => Family::Named(nerd_font_family()),
         other => intern_font_family(other)
             .map(Family::Named)
             .unwrap_or(Family::Sans),
@@ -1558,15 +1558,16 @@ fn render_bar_icon_button(
     let has_label = label.is_some_and(|l| !l.is_empty());
 
     let resolved_svg_icon = svg.and_then(|s| resolve_named_icon(s, look));
+    let trimmed_font_family = font_family.map(str::trim);
     let uses_builtin_glyph_font = matches!(
-        font_family.map(str::trim),
+        trimmed_font_family,
         None | Some("")
             | Some(OMARCHY_ICON_FONT_FAMILY)
             | Some(NERD_FONT_FAMILY)
             | Some("nerd")
             | Some("nerdfont")
             | Some("nerd-font")
-    );
+    ) || trimmed_font_family == Some(nerd_font_family());
     let mut btn = if !has_label
         && (resolved_svg_icon.is_some() || (svg.is_none() && uses_builtin_glyph_font))
     {
@@ -1611,7 +1612,7 @@ fn render_bar_icon_button(
         } else if let Some(g) = glyph {
             let fam = font_family
                 .map(resolve_font_family)
-                .unwrap_or(Family::Named(NERD_FONT_FAMILY));
+                .unwrap_or_else(|| Family::Named(nerd_font_family()));
             content = content.child(
                 el().size(ctx.metrics.icon_canvas, ctx.metrics.icon_canvas)
                     .center()
@@ -1762,7 +1763,7 @@ fn render_icon_node(
             let fam = font_family
                 .or(props.style.font_family.as_deref())
                 .map(resolve_font_family)
-                .unwrap_or(Family::Named(NERD_FONT_FAMILY));
+                .unwrap_or_else(|| Family::Named(nerd_font_family()));
             el().size(icon_sz, icon_sz).center().child(
                 text(glyph)
                     .font(TextStyle::new(icon_sz, 400.0).family(fam).lh(1.0))

@@ -338,6 +338,13 @@ pub trait ShellSettingsHost: Send + Sync {
     fn update_extension_setting(&self, ext_id: &str, key: &str, value: Value)
     -> Result<(), String>;
 
+    /// Resolves `(sans, mono)` CSS font family lists for Rune's `Tx::set_font_families` when the
+    /// host needs to preserve additional fallback families (e.g. a registered system Nerd Font for
+    /// Private Use Area glyphs). Returning `None` uses `Look::font_families()`.
+    fn resolve_font_families(&self, _interface_font: Option<&str>) -> Option<(String, String)> {
+        None
+    }
+
     /// Reads live runtime diagnostics, paths, toggles, and monitor workspace assignments.
     fn diagnostics(&self) -> ShellDiagnostics;
 
