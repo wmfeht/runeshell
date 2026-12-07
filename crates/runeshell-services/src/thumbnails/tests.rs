@@ -439,3 +439,234 @@ fn safe_cli_paths_prevent_leading_dash_option_injection() {
         safe_out.display()
     );
 }
+
+#[test]
+fn index_tsv_matches_omarchy_symlinked_previews_basename_and_canonical_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let stock_bg_dir = dir
+        .path()
+        .join("usr/share/omarchy/themes/everforest/backgrounds");
+    fs::create_dir_all(&cache_dir).expect("mkdir cache");
+    fs::create_dir_all(&stock_bg_dir).expect("mkdir stock bg dir");
+
+    let stock_img = stock_bg_dir.join("01-forest.png");
+    fs::write(&stock_img, make_png_header(3840, 2160)).expect("write stock img");
+    let sig = FileSignature::from_path(&stock_img).expect("file signature");
+
+    // Seed an Omarchy `index.tsv` entry recorded under `~/.cache/omarchy/theme-selector/previews/everforest.png`
+    // (stock Omarchy's symlinked theme preview path), NOT the `/usr/share/omarchy/themes/...` path.
+    let indexed_preview_path = "/home/tester/.cache/omarchy/theme-selector/previews/everforest.png";
+    let preview_key = format!("{indexed_preview_path}\t{}:{}", sig.size, sig.mtime_secs);
+    let preview_hash = md5_hex(preview_key.as_bytes());
+    let preview_thumb = cache_dir.join(format!("{preview_hash}.jpg"));
+    fs::write(&preview_thumb, make_jpeg_header(0xc0, 0, 960, 540)).expect("write preview thumb");
+
+    let index_line = format!(
+        "{indexed_preview_path}\t{}:{}\t{preview_hash}\n",
+        sig.size, sig.mtime_secs
+    );
+    fs::write(cache_dir.join("index.tsv"), &index_line).expect("write index.tsv");
+
+    let gen_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&gen_calls);
+    let manager = ThumbnailManager::with_generator(
+        cache_dir.clone(),
+        Arc::new(move |_src, _tmp, _max_px| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            GenerationOutcome::Skipped
+        }),
+    );
+
+    // 1. Unique `(size, mtime)` in `index.tsv` hits cache even without slug hint.
+    assert_eq!(
+        manager.cached_path_for(&stock_img),
+        Some(preview_thumb.clone())
+    );
+    assert_eq!(
+        manager.cached_path_for_theme_preview("everforest", &stock_img),
+        Some(preview_thumb.clone())
+    );
+
+    // 2. `prefetch` skips `stock_img` because `index.tsv` already satisfied the cache lookup.
+    manager.prefetch(vec![stock_img.clone()], 1536, |_| {});
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(gen_calls.load(Ordering::Acquire), 0);
+
+    // 3. When two entries share `(size, mtime)`, prefer matching `<slug>.<ext>` or matching basename.
+    let other_path = "/home/tester/.cache/omarchy/theme-selector/previews/other-theme.png";
+    let other_hash = md5_hex(format!("{other_path}\t{}:{}", sig.size, sig.mtime_secs).as_bytes());
+    let other_thumb = cache_dir.join(format!("{other_hash}.jpg"));
+    fs::write(&other_thumb, make_jpeg_header(0xc0, 0, 960, 540)).expect("write other thumb");
+
+    let two_entries = format!(
+        "{other_path}\t{}:{}\t{other_hash}\n{indexed_preview_path}\t{}:{}\t{preview_hash}\n",
+        sig.size, sig.mtime_secs, sig.size, sig.mtime_secs
+    );
+    fs::write(cache_dir.join("index.tsv"), two_entries).expect("update index.tsv with 2 entries");
+
+    // Without slug or basename match, ambiguous `(size, mtime)` returns None rather than guessing.
+    assert_eq!(manager.cached_path_for(&stock_img), None);
+    // With theme slug hint, `<slug>.<ext>` disambiguates cleanly!
+    assert_eq!(
+        manager.cached_path_for_theme_preview("everforest", &stock_img),
+        Some(preview_thumb.clone())
+    );
+
+    // Adding a matching basename entry (`current/theme/backgrounds/01-forest.png`) wins even without slug.
+    let current_bg_path =
+        "/home/tester/.local/state/omarchy/current/theme/backgrounds/01-forest.png";
+    let current_bg_hash =
+        md5_hex(format!("{current_bg_path}\t{}:{}", sig.size, sig.mtime_secs).as_bytes());
+    let current_bg_thumb = cache_dir.join(format!("{current_bg_hash}.jpg"));
+    fs::write(&current_bg_thumb, make_jpeg_header(0xc0, 0, 960, 540))
+        .expect("write current bg thumb");
+    let three_entries = format!(
+        "{other_path}\t{}:{}\t{other_hash}\n{indexed_preview_path}\t{}:{}\t{preview_hash}\n{current_bg_path}\t{}:{}\t{current_bg_hash}\n",
+        sig.size, sig.mtime_secs, sig.size, sig.mtime_secs, sig.size, sig.mtime_secs
+    );
+    fs::write(cache_dir.join("index.tsv"), three_entries).expect("update index.tsv with basename");
+    assert_eq!(manager.cached_path_for(&stock_img), Some(current_bg_thumb));
+
+    // 4. Canonical path hash fallback matches a symlinked path when target's canonical path is cached.
+    #[cfg(unix)]
+    {
+        let canonical_src = dir.path().join("canonical-wallpaper.png");
+        let symlink_src = dir.path().join("symlink-wallpaper.png");
+        fs::write(&canonical_src, make_png_header(1920, 1080)).expect("write canonical src");
+        std::os::unix::fs::symlink(&canonical_src, &symlink_src).expect("create symlink");
+        let canon_path = fs::canonicalize(&canonical_src).expect("canonicalize");
+        let canon_hash = omarchy_thumbnail_hash(&canon_path).expect("canonical hash");
+        let canon_thumb = cache_dir.join(format!("{canon_hash}.jpg"));
+        fs::write(&canon_thumb, make_jpeg_header(0xc0, 0, 960, 540)).expect("write canon thumb");
+        assert_eq!(manager.cached_path_for(&symlink_src), Some(canon_thumb));
+    }
+
+    manager.shutdown();
+}
+
+#[test]
+fn index_tsv_cache_reloads_only_when_file_metadata_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&cache_dir).expect("mkdir cache");
+
+    let img1 = dir.path().join("one.png");
+    let img2 = dir.path().join("two.png");
+    // Distinct file sizes so `(size, mtime)` is unique for each image.
+    let mut png1 = make_png_header(1920, 1080);
+    png1.extend_from_slice(b"payload-one");
+    let mut png2 = make_png_header(2560, 1440);
+    png2.extend_from_slice(b"payload-two-longer");
+    fs::write(&img1, &png1).expect("write img1");
+    fs::write(&img2, &png2).expect("write img2");
+
+    let sig1 = FileSignature::from_path(&img1).expect("sig1");
+    let sig2 = FileSignature::from_path(&img2).expect("sig2");
+
+    let hash1 = md5_hex(format!("/alias/one.png\t{}:{}", sig1.size, sig1.mtime_secs).as_bytes());
+    let thumb1 = cache_dir.join(format!("{hash1}.jpg"));
+    fs::write(&thumb1, make_jpeg_header(0xc0, 0, 960, 540)).expect("write thumb1");
+
+    let index_path = cache_dir.join("index.tsv");
+    let initial_tsv = format!(
+        "/alias/one.png\t{}:{}\t{hash1}\n",
+        sig1.size, sig1.mtime_secs
+    );
+    fs::write(&index_path, &initial_tsv).expect("write initial index.tsv");
+
+    let manager = ThumbnailManager::with_generator(
+        cache_dir.clone(),
+        Arc::new(|_src, _tmp, _max_px| GenerationOutcome::Skipped),
+    );
+
+    assert_eq!(manager.cached_path_for(&img1), Some(thumb1.clone()));
+    assert_eq!(manager.index_parse_count(), 1);
+
+    // Repeated lookups against unchanged `index.tsv` must reuse the in-memory index without re-parsing.
+    assert_eq!(manager.cached_path_for(&img1), Some(thumb1));
+    assert_eq!(manager.cached_path_for(&img2), None);
+    assert_eq!(manager.index_parse_count(), 1);
+
+    // Appending a second line changes `(len, mtime)` and triggers exactly one reload.
+    let hash2 = md5_hex(format!("/alias/two.png\t{}:{}", sig2.size, sig2.mtime_secs).as_bytes());
+    let thumb2 = cache_dir.join(format!("{hash2}.jpg"));
+    fs::write(&thumb2, make_jpeg_header(0xc0, 0, 960, 540)).expect("write thumb2");
+    let updated_tsv = format!(
+        "{initial_tsv}/alias/two.png\t{}:{}\t{hash2}\n",
+        sig2.size, sig2.mtime_secs
+    );
+    fs::write(&index_path, updated_tsv).expect("update index.tsv");
+
+    assert_eq!(manager.cached_path_for(&img2), Some(thumb2));
+    assert_eq!(manager.index_parse_count(), 2);
+
+    manager.shutdown();
+}
+
+#[test]
+fn image_thumbnail_generation_caps_long_edge_at_960() {
+    assert_eq!(image_thumbnail_dimensions(1536), (960, 540));
+    assert_eq!(image_thumbnail_dimensions(960), (960, 540));
+    assert_eq!(image_thumbnail_dimensions(640), (640, 360));
+    assert_eq!(image_thumbnail_dimensions(2048), (960, 540));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let img_hi = dir.path().join("4k.png");
+    let img_lo = dir.path().join("small.png");
+    let vid = dir.path().join("loop.mp4");
+    fs::write(&img_hi, make_png_header(3840, 2160)).expect("write 4k");
+    fs::write(&img_lo, make_png_header(1280, 720)).expect("write small");
+    fs::write(&vid, b"fake-video").expect("write video");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(PathBuf, u32)>::new()));
+    let recorded_cb = Arc::clone(&recorded);
+    let manager = ThumbnailManager::with_generator(
+        cache_dir,
+        Arc::new(move |src, tmp, max_px| {
+            recorded_cb
+                .lock()
+                .expect("lock recorded")
+                .push((src.to_path_buf(), max_px));
+            let (w, h) = image_thumbnail_dimensions(max_px);
+            fs::write(tmp, make_jpeg_header(0xc0, 0, w as u16, h as u16)).expect("write tmp");
+            GenerationOutcome::Generated
+        }),
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let tx_hi = tx.clone();
+    manager.prefetch(vec![img_hi.clone(), vid.clone()], 1536, move |ready| {
+        let _ = tx_hi.send(ready);
+    });
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("ready event for 1536 batch");
+    }
+
+    manager.prefetch(vec![img_lo.clone()], 512, move |ready| {
+        let _ = tx.send(ready);
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("ready event for 512 batch");
+
+    let calls = recorded.lock().expect("lock recorded");
+    assert_eq!(
+        calls.iter().find(|(p, _)| p == &img_hi).map(|(_, px)| *px),
+        Some(960),
+        "image thumbnail max_px must be capped at 960"
+    );
+    assert_eq!(
+        calls.iter().find(|(p, _)| p == &img_lo).map(|(_, px)| *px),
+        Some(512),
+        "smaller image max_px must be preserved"
+    );
+    assert_eq!(
+        calls.iter().find(|(p, _)| p == &vid).map(|(_, px)| *px),
+        Some(1536),
+        "video thumbnail max_px should keep caller requested bound"
+    );
+
+    manager.shutdown();
+}

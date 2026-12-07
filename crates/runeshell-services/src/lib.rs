@@ -76,6 +76,8 @@ pub use tz::{
 mod tests;
 
 const RUNTIME_WORKER_THREADS: usize = 2;
+const RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
+const RUNTIME_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// Errors returned by service operations.
 #[derive(Debug, Error)]
@@ -344,6 +346,8 @@ impl OwnedRuntime {
     fn new() -> (Self, tokio::runtime::Handle) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(RUNTIME_WORKER_THREADS)
+            .max_blocking_threads(RUNTIME_MAX_BLOCKING_THREADS)
+            .thread_keep_alive(RUNTIME_BLOCKING_KEEP_ALIVE)
             .thread_name("runeshell-svc")
             .enable_all()
             .build()

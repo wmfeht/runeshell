@@ -4,12 +4,12 @@
 //! atomic temp-file + rename saves (like [`crate::config::ShellConfig::save_atomic`]) and symlink
 //! swaps (like Omarchy live theme switching) are detected reliably with ~0% idle CPU.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -86,13 +86,259 @@ impl WatchTarget {
     }
 }
 
+struct DispatchEntry {
+    targets: Vec<WatchTarget>,
+    tx: mpsc::UnboundedSender<Vec<PathBuf>>,
+}
+
+struct DirWatchEntry {
+    ref_count: usize,
+    identity: (u64, u64),
+}
+
+struct WatchState {
+    watcher: RecommendedWatcher,
+    dir_watches: HashMap<PathBuf, DirWatchEntry>,
+    sub_dirs: HashMap<u64, (Vec<WatchTarget>, HashSet<PathBuf>)>,
+}
+
+/// Process-wide shared `notify` multiplexer holding a single OS watcher thread and ref-counted
+/// directory watches across all active [`WatchGuard`] subscriptions.
+struct SharedNotifyMux {
+    #[cfg(test)]
+    mux_id: u64,
+    next_sub_id: AtomicU64,
+    subscribers: Arc<Mutex<HashMap<u64, DispatchEntry>>>,
+    watch_state: Mutex<WatchState>,
+}
+
+impl SharedNotifyMux {
+    fn new() -> Result<Self, ServiceError> {
+        let subscribers: Arc<Mutex<HashMap<u64, DispatchEntry>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let weak_subs = Arc::downgrade(&subscribers);
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
+            Ok(event) => {
+                if !is_actionable_event_kind(&event.kind) {
+                    return;
+                }
+                let Some(subs) = weak_subs.upgrade() else {
+                    return;
+                };
+                let guard = subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for sub in guard.values() {
+                    if event.paths.is_empty()
+                        || event
+                            .paths
+                            .iter()
+                            .any(|p| sub.targets.iter().any(|t| t.matches_path(p)))
+                    {
+                        let _ = sub.tx.send(event.paths.clone());
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "filesystem watcher reported error");
+            }
+        })
+        .map_err(|err| ServiceError::Watch(err.to_string()))?;
+
+        #[cfg(test)]
+        static NEXT_MUX_ID: AtomicU64 = AtomicU64::new(1);
+
+        Ok(Self {
+            #[cfg(test)]
+            mux_id: NEXT_MUX_ID.fetch_add(1, Ordering::Relaxed),
+            next_sub_id: AtomicU64::new(1),
+            subscribers,
+            watch_state: Mutex::new(WatchState {
+                watcher,
+                dir_watches: HashMap::new(),
+                sub_dirs: HashMap::new(),
+            }),
+        })
+    }
+
+    fn subscribe(&self, targets: Vec<WatchTarget>, tx: mpsc::UnboundedSender<Vec<PathBuf>>) -> u64 {
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.insert(
+                sub_id,
+                DispatchEntry {
+                    targets: targets.clone(),
+                    tx,
+                },
+            );
+        }
+        {
+            let mut state = self
+                .watch_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let desired = desired_dirs(&targets);
+            let mut watched = HashSet::with_capacity(desired.len());
+            for (dir, identity) in desired {
+                if acquire_dir_watch(&mut state, dir.clone(), identity) {
+                    watched.insert(dir);
+                }
+            }
+            state.sub_dirs.insert(sub_id, (targets, watched));
+        }
+        sub_id
+    }
+
+    fn unsubscribe(&self, sub_id: u64) {
+        {
+            let mut subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.remove(&sub_id);
+        }
+        {
+            let mut state = self
+                .watch_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, watched)) = state.sub_dirs.remove(&sub_id) {
+                for dir in watched {
+                    release_dir_watch(&mut state, &dir);
+                }
+            }
+        }
+    }
+
+    fn sync_subscriber(&self, sub_id: u64) {
+        let mut state = self
+            .watch_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((targets, prev_dirs)) = state.sub_dirs.remove(&sub_id) else {
+            return;
+        };
+        let desired = desired_dirs(&targets);
+        let mut next_dirs = HashSet::with_capacity(desired.len());
+
+        for old_dir in &prev_dirs {
+            if !desired.contains_key(old_dir) {
+                release_dir_watch(&mut state, old_dir);
+            }
+        }
+
+        for (dir, current_id) in desired {
+            if prev_dirs.contains(&dir) {
+                let needs_rewatch = state
+                    .dir_watches
+                    .get(&dir)
+                    .is_none_or(|entry| entry.identity != current_id);
+                if needs_rewatch {
+                    let _ = state.watcher.unwatch(&dir);
+                    match state.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        Ok(()) => {
+                            if let Some(entry) = state.dir_watches.get_mut(&dir) {
+                                entry.identity = current_id;
+                            } else {
+                                state.dir_watches.insert(
+                                    dir.clone(),
+                                    DirWatchEntry {
+                                        ref_count: 1,
+                                        identity: current_id,
+                                    },
+                                );
+                            }
+                            next_dirs.insert(dir);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                dir = %dir.display(),
+                                error = %err,
+                                "skipping unwatchable directory during resync"
+                            );
+                            release_dir_watch(&mut state, &dir);
+                        }
+                    }
+                } else {
+                    next_dirs.insert(dir);
+                }
+            } else if acquire_dir_watch(&mut state, dir.clone(), current_id) {
+                next_dirs.insert(dir);
+            }
+        }
+
+        state.sub_dirs.insert(sub_id, (targets, next_dirs));
+    }
+
+    #[cfg(test)]
+    fn dir_refcount(&self, dir: &Path) -> usize {
+        self.watch_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dir_watches
+            .get(dir)
+            .map_or(0, |entry| entry.ref_count)
+    }
+}
+
+fn shared_mux() -> Result<Arc<SharedNotifyMux>, ServiceError> {
+    static GLOBAL_MUX: Mutex<Weak<SharedNotifyMux>> = Mutex::new(Weak::new());
+    let mut slot = GLOBAL_MUX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = slot.upgrade() {
+        return Ok(existing);
+    }
+    let mux = Arc::new(SharedNotifyMux::new()?);
+    *slot = Arc::downgrade(&mux);
+    Ok(mux)
+}
+
+struct SubscriptionRegistration {
+    mux: Arc<SharedNotifyMux>,
+    id: u64,
+    cleaned: AtomicBool,
+}
+
+impl SubscriptionRegistration {
+    fn unregister(&self) {
+        if !self.cleaned.swap(true, Ordering::AcqRel) {
+            self.mux.unsubscribe(self.id);
+        }
+    }
+}
+
+impl Drop for SubscriptionRegistration {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 /// Handle keeping an active `notify` watcher alive until dropped.
 pub struct WatchGuard {
+    registration: Arc<SubscriptionRegistration>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl WatchGuard {
+    #[cfg(test)]
+    fn mux_id(&self) -> u64 {
+        self.registration.mux.mux_id
+    }
+
+    #[cfg(test)]
+    fn mux_dir_refcount(&self, dir: &Path) -> usize {
+        self.registration.mux.dir_refcount(dir)
+    }
 }
 
 impl Drop for WatchGuard {
     fn drop(&mut self) {
+        self.registration.unregister();
         self.task.abort();
     }
 }
@@ -115,37 +361,19 @@ pub fn spawn_debounced_watcher(
     running: Arc<AtomicBool>,
     on_change: impl Fn() + Send + Sync + 'static,
 ) -> Result<WatchGuard, ServiceError> {
+    let mux = shared_mux()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
-    let targets_for_cb = targets.clone();
-
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
-        Ok(event) => {
-            if !is_actionable_event_kind(&event.kind) {
-                return;
-            }
-            if event.paths.is_empty()
-                || event
-                    .paths
-                    .iter()
-                    .any(|p| targets_for_cb.iter().any(|t| t.matches_path(p)))
-            {
-                let _ = tx.send(event.paths);
-            }
-        }
-        Err(err) => {
-            tracing::debug!(error = %err, "filesystem watcher reported error");
-        }
-    })
-    .map_err(|err| ServiceError::Watch(err.to_string()))?;
-
-    let mut watched_dirs: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
-    sync_watches(&mut watcher, &targets, &mut watched_dirs);
+    let sub_id = mux.subscribe(targets, tx);
+    let registration = Arc::new(SubscriptionRegistration {
+        mux,
+        id: sub_id,
+        cleaned: AtomicBool::new(false),
+    });
 
     let on_change = Arc::new(on_change);
     let rt_for_blocking = runtime.clone();
+    let task_reg = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let mut watcher = watcher;
-        let mut watched_dirs = watched_dirs;
         let mut pending = false;
         let sleep = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(sleep);
@@ -158,8 +386,9 @@ pub fn spawn_debounced_watcher(
                 msg = rx.recv() => {
                     match msg {
                         Some(_paths) => {
-                            // Promote ancestor watches if any missing target directories appeared.
-                            sync_watches(&mut watcher, &targets, &mut watched_dirs);
+                            // Promote ancestor watches if any missing target directories appeared
+                            // or re-watch directories whose inode changed across symlink swaps.
+                            task_reg.mux.sync_subscriber(task_reg.id);
                             pending = true;
                             sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
                         }
@@ -176,10 +405,10 @@ pub fn spawn_debounced_watcher(
                 }
             }
         }
-        drop(watcher);
+        task_reg.unregister();
     });
 
-    Ok(WatchGuard { task })
+    Ok(WatchGuard { registration, task })
 }
 
 /// Resolves the watch targets for Omarchy live theming (`current/`, `current/theme/`, and
@@ -227,49 +456,76 @@ pub fn theme_catalog_watch_targets(
     ]
 }
 
-fn sync_watches(
-    watcher: &mut RecommendedWatcher,
-    targets: &[WatchTarget],
-    watched_dirs: &mut BTreeMap<PathBuf, (u64, u64)>,
-) {
-    // Prune any previously watched paths that vanished or changed inode (symlink swap / recreate).
-    let stale_paths: Vec<PathBuf> = watched_dirs
-        .iter()
-        .filter_map(|(dir, &recorded_id)| match dir_identity(dir) {
-            Some(current_id) if current_id == recorded_id => None,
-            _ => Some(dir.clone()),
-        })
-        .collect();
-    for dir in stale_paths {
-        let _ = watcher.unwatch(&dir);
-        watched_dirs.remove(&dir);
-    }
-
+fn desired_dirs(targets: &[WatchTarget]) -> HashMap<PathBuf, (u64, u64)> {
+    let mut desired = HashMap::new();
     for target in targets {
         let Some(dir) = target.watch_dir() else {
             continue;
         };
-        let Some(current_id) = dir_identity(&dir) else {
+        let Some(identity) = dir_identity(&dir) else {
             continue;
         };
-        if watched_dirs.get(&dir) == Some(&current_id) {
-            continue;
+        desired.insert(dir, identity);
+    }
+    desired
+}
+
+fn acquire_dir_watch(state: &mut WatchState, dir: PathBuf, current_id: (u64, u64)) -> bool {
+    if let Some(entry) = state.dir_watches.get_mut(&dir) {
+        if entry.identity == current_id {
+            entry.ref_count += 1;
+            return true;
         }
-        if watched_dirs.remove(&dir).is_some() {
-            let _ = watcher.unwatch(&dir);
-        }
-        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        let _ = state.watcher.unwatch(&dir);
+        match state.watcher.watch(&dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched_dirs.insert(dir, current_id);
+                entry.identity = current_id;
+                entry.ref_count += 1;
+                return true;
             }
             Err(err) => {
                 tracing::debug!(
                     dir = %dir.display(),
                     error = %err,
-                    "skipping unwatchable directory"
+                    "skipping unwatchable directory after identity change"
                 );
+                return false;
             }
         }
+    }
+
+    match state.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        Ok(()) => {
+            state.dir_watches.insert(
+                dir,
+                DirWatchEntry {
+                    ref_count: 1,
+                    identity: current_id,
+                },
+            );
+            true
+        }
+        Err(err) => {
+            tracing::debug!(
+                dir = %dir.display(),
+                error = %err,
+                "skipping unwatchable directory"
+            );
+            false
+        }
+    }
+}
+
+fn release_dir_watch(state: &mut WatchState, dir: &Path) {
+    let remove = if let Some(entry) = state.dir_watches.get_mut(dir) {
+        entry.ref_count = entry.ref_count.saturating_sub(1);
+        entry.ref_count == 0
+    } else {
+        false
+    };
+    if remove {
+        state.dir_watches.remove(dir);
+        let _ = state.watcher.unwatch(dir);
     }
 }
 

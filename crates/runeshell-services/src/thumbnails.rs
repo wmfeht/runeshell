@@ -8,7 +8,7 @@
 //! - **Header-only dimensions**: Fast zero-dependency PNG / JPEG / WebP / GIF / BMP dimension
 //!   parsing without full pixel decoding.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 #[cfg(not(unix))]
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +26,12 @@ mod tests;
 
 /// Default maximum thumbnail edge length in pixels (matches Omarchy's `1536x864` cache).
 pub const DEFAULT_THUMBNAIL_MAX_PX: u32 = 1536;
+/// Maximum long-edge size for newly generated image thumbnails via `vipsthumbnail`
+/// (`960x540` 16:9 JPEG at Q=82 uses ~2.6× less decoded RGBA RAM than `1536x864`).
+pub const MAX_IMAGE_THUMBNAIL_PX: u32 = 960;
 const MIN_THUMBNAIL_MAX_PX: u32 = 128;
 const MAX_THUMBNAIL_MAX_PX: u32 = 1536;
+const MAX_STATIC_INDEX_CACHES: usize = 16;
 const WORKER_THREADS: usize = 2;
 const MAX_QUEUE_LEN: usize = 256;
 const HEADER_READ_BYTES: usize = 64 * 1024;
@@ -527,9 +531,280 @@ struct QueueState {
     shutdown: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime_secs: i64,
+    #[cfg(unix)]
+    mtime_nanos: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+impl IndexFileStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct CachedTsvIndex {
+    stamp: Option<IndexFileStamp>,
+    entries: HashMap<(u64, i64), Vec<(String, String)>>,
+    #[cfg(test)]
+    parse_count: usize,
+}
+
+/// Mtime-cached in-memory index of Omarchy's `<cache_dir>/index.tsv`, re-parsed only when
+/// `index.tsv`'s metadata `(len, mtime)` changes.
+pub(crate) struct TsvIndexCache {
+    inner: Mutex<CachedTsvIndex>,
+}
+
+impl TsvIndexCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(CachedTsvIndex::default()),
+        }
+    }
+
+    fn lookup_candidates(
+        &self,
+        cache_dir: &Path,
+        size: u64,
+        mtime_secs: i64,
+    ) -> Vec<(String, String)> {
+        let index_path = cache_dir.join("index.tsv");
+        let current_stamp = IndexFileStamp::from_path(&index_path);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.stamp != current_stamp {
+            guard.entries.clear();
+            if current_stamp.is_some() {
+                match fs::read_to_string(&index_path) {
+                    Ok(raw) => {
+                        guard.entries = parse_index_tsv(&raw);
+                        guard.stamp = current_stamp;
+                        #[cfg(test)]
+                        {
+                            guard.parse_count += 1;
+                        }
+                    }
+                    Err(_) => {
+                        guard.stamp = None;
+                    }
+                }
+            } else {
+                guard.stamp = None;
+            }
+        }
+        guard
+            .entries
+            .get(&(size, mtime_secs))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn parse_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parse_count
+    }
+
+    pub(crate) fn cached_path_for(
+        &self,
+        cache_dir: &Path,
+        source_path: &Path,
+        slug_hint: Option<&str>,
+    ) -> Option<PathBuf> {
+        let sig = FileSignature::from_path(source_path)?;
+        self.cached_path_for_sig(cache_dir, &sig, slug_hint)
+    }
+
+    fn cached_path_for_sig(
+        &self,
+        cache_dir: &Path,
+        sig: &FileSignature,
+        slug_hint: Option<&str>,
+    ) -> Option<PathBuf> {
+        let direct_hash = sig.cache_hash();
+        let direct_candidate = thumbnail_path_for_hash(cache_dir, &direct_hash);
+        if is_failed_hash(cache_dir, &direct_hash, &direct_candidate) {
+            return None;
+        }
+        if direct_candidate.is_file() {
+            return Some(direct_candidate);
+        }
+
+        if let Ok(canon) = fs::canonicalize(&sig.path)
+            && canon != sig.path
+        {
+            let canon_sig = FileSignature {
+                path: canon,
+                size: sig.size,
+                mtime_secs: sig.mtime_secs,
+            };
+            let canon_hash = canon_sig.cache_hash();
+            if let Some(hit) = existing_cache_file(cache_dir, &canon_hash) {
+                return Some(hit);
+            }
+        }
+
+        let candidates = self.lookup_candidates(cache_dir, sig.size, sig.mtime_secs);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let valid: Vec<(&str, PathBuf)> = candidates
+            .iter()
+            .filter_map(|(indexed_path, hash)| {
+                existing_cache_file(cache_dir, hash).map(|path| (indexed_path.as_str(), path))
+            })
+            .collect();
+        if valid.is_empty() {
+            return None;
+        }
+
+        if let Some(source_name) = sig.path.file_name()
+            && let Some((_, hit)) = valid
+                .iter()
+                .find(|(indexed_path, _)| Path::new(indexed_path).file_name() == Some(source_name))
+        {
+            return Some(hit.clone());
+        }
+
+        if let Some(slug) = slug_hint {
+            let source_ext = sig.path.extension().and_then(|e| e.to_str());
+            if let Some((_, hit)) = valid.iter().find(|(indexed_path, _)| {
+                let path = Path::new(indexed_path);
+                let stem_matches = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(slug));
+                if !stem_matches {
+                    return false;
+                }
+                match (source_ext, path.extension().and_then(|e| e.to_str())) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                }
+            }) {
+                return Some(hit.clone());
+            }
+        }
+
+        if sig.size > 0 {
+            let mut unique: Option<&PathBuf> = None;
+            let mut ambiguous = false;
+            for (_, path) in &valid {
+                match unique {
+                    None => unique = Some(path),
+                    Some(prev) if prev == path => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+            if !ambiguous && let Some(hit) = unique {
+                return Some(hit.clone());
+            }
+        }
+
+        None
+    }
+}
+
+fn is_valid_md5_hash(hash: &str) -> bool {
+    hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_index_tsv(raw: &str) -> HashMap<(u64, i64), Vec<(String, String)>> {
+    let mut map: HashMap<(u64, i64), Vec<(String, String)>> = HashMap::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((rest, hash)) = line.rsplit_once('\t') else {
+            continue;
+        };
+        let Some((indexed_path, sig_part)) = rest.rsplit_once('\t') else {
+            continue;
+        };
+        let hash = hash.trim();
+        if indexed_path.is_empty() || !is_valid_md5_hash(hash) {
+            continue;
+        }
+        let Some((size_str, mtime_str)) = sig_part.split_once(':') else {
+            continue;
+        };
+        let Ok(size) = size_str.parse::<u64>() else {
+            continue;
+        };
+        let Ok(mtime) = mtime_str.parse::<i64>() else {
+            continue;
+        };
+        let normalized_hash = hash.to_ascii_lowercase();
+        let bucket = map.entry((size, mtime)).or_default();
+        if !bucket
+            .iter()
+            .any(|(p, h)| p == indexed_path && h == &normalized_hash)
+        {
+            bucket.push((indexed_path.to_owned(), normalized_hash));
+        }
+    }
+    map
+}
+
+fn shared_index_cache_for_dir(cache_dir: &Path) -> Arc<TsvIndexCache> {
+    static CACHES: OnceLock<Mutex<HashMap<PathBuf, Arc<TsvIndexCache>>>> = OnceLock::new();
+    let map = CACHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.get(cache_dir) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= MAX_STATIC_INDEX_CACHES {
+        guard.clear();
+    }
+    let cache = Arc::new(TsvIndexCache::new());
+    guard.insert(cache_dir.to_path_buf(), Arc::clone(&cache));
+    cache
+}
+
 struct ThumbnailManagerInner {
     cache_dir: PathBuf,
     generator: ThumbnailGenerator,
+    index_cache: TsvIndexCache,
     queue: Mutex<QueueState>,
     condvar: Condvar,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -739,6 +1014,7 @@ impl ThumbnailManager {
         let inner = Arc::new(ThumbnailManagerInner {
             cache_dir,
             generator,
+            index_cache: TsvIndexCache::new(),
             queue: Mutex::new(QueueState {
                 pending: VecDeque::new(),
                 in_flight: HashSet::new(),
@@ -764,26 +1040,49 @@ impl ThumbnailManager {
         &self.inner.cache_dir
     }
 
+    /// Returns `true` if an external image thumbnailer (`vipsthumbnail`) is available on `PATH`.
+    #[must_use]
+    pub fn has_external_thumbnailer(&self) -> bool {
+        vipsthumbnail_available()
+    }
+
     /// Looks up a cached thumbnail on disk inside `cache_dir` for `source_path`.
     ///
-    /// Returns `Some(path)` on a cache hit and `None` on a cache miss or when a `.failed` marker
-    /// exists for this `(path, size, mtime)` key.
+    /// Checks direct `omarchy_cache_key`, canonicalized path hash, and Omarchy's mtime-cached
+    /// `index.tsv` (`<path>\t<size>:<mtime>\t<md5_hash>`) for matching basename or unique
+    /// `(size, mtime)` entries. Returns `None` on a cache miss or when a `.failed` marker exists.
     #[must_use]
     pub fn cached_path_for_in_dir(cache_dir: &Path, source_path: &Path) -> Option<PathBuf> {
-        let hash = omarchy_thumbnail_hash(source_path)?;
-        let candidate = thumbnail_path_for_hash(cache_dir, &hash);
-        if failed_marker_path(&candidate).is_file()
-            || cache_dir.join(format!("{hash}.failed")).is_file()
-        {
-            return None;
-        }
-        candidate.is_file().then_some(candidate)
+        shared_index_cache_for_dir(cache_dir).cached_path_for(cache_dir, source_path, None)
+    }
+
+    /// Looks up a cached theme preview thumbnail on disk inside `cache_dir` for `source_path`,
+    /// preferring `<slug>.<ext>` entries in `index.tsv` (matching stock Omarchy's
+    /// `~/.cache/omarchy/theme-selector/previews/<slug>.<ext>` symlinks).
+    #[must_use]
+    pub fn cached_path_for_theme_preview_in_dir(
+        cache_dir: &Path,
+        slug: &str,
+        source_path: &Path,
+    ) -> Option<PathBuf> {
+        shared_index_cache_for_dir(cache_dir).cached_path_for(cache_dir, source_path, Some(slug))
     }
 
     /// Looks up a cached thumbnail on disk for `source_path`.
     #[must_use]
     pub fn cached_path_for(&self, source_path: &Path) -> Option<PathBuf> {
-        Self::cached_path_for_in_dir(&self.inner.cache_dir, source_path)
+        self.inner
+            .index_cache
+            .cached_path_for(&self.inner.cache_dir, source_path, None)
+    }
+
+    /// Looks up a cached theme preview thumbnail on disk for `source_path`, preferring
+    /// `<slug>.<ext>` entries in `index.tsv`.
+    #[must_use]
+    pub fn cached_path_for_theme_preview(&self, slug: &str, source_path: &Path) -> Option<PathBuf> {
+        self.inner
+            .index_cache
+            .cached_path_for(&self.inner.cache_dir, source_path, Some(slug))
     }
 
     /// Enqueues missing thumbnails in caller priority order (e.g. `active ± 4` first) onto the
@@ -798,7 +1097,8 @@ impl ThumbnailManager {
         I: IntoIterator<Item = PathBuf>,
         F: Fn(ThumbnailReady) + Send + Sync + 'static,
     {
-        let clamped_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_THUMBNAIL_MAX_PX);
+        let video_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_THUMBNAIL_MAX_PX);
+        let image_max_px = max_px.clamp(MIN_THUMBNAIL_MAX_PX, MAX_IMAGE_THUMBNAIL_PX);
         let on_ready: ReadyCallback = Arc::new(on_ready);
         let mut prepared = Vec::new();
         let mut seen_in_batch = HashSet::new();
@@ -812,20 +1112,24 @@ impl ThumbnailManager {
             }
             let hash = sig.cache_hash();
             let target = thumbnail_path_for_hash(&self.inner.cache_dir, &hash);
-            if target.is_file()
-                || failed_marker_path(&target).is_file()
+            if is_failed_hash(&self.inner.cache_dir, &hash, &target)
                 || self
                     .inner
-                    .cache_dir
-                    .join(format!("{hash}.failed"))
-                    .is_file()
+                    .index_cache
+                    .cached_path_for_sig(&self.inner.cache_dir, &sig, None)
+                    .is_some()
             {
                 continue;
             }
+            let job_max_px = if is_video_path(&sig.path) {
+                video_max_px
+            } else {
+                image_max_px
+            };
             prepared.push(ThumbnailJob {
                 sig,
                 hash,
-                max_px: clamped_px,
+                max_px: job_max_px,
                 on_ready: Arc::clone(&on_ready),
             });
         }
@@ -870,6 +1174,11 @@ impl ThumbnailManager {
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
+
+    #[cfg(test)]
+    pub(crate) fn index_parse_count(&self) -> usize {
+        self.inner.index_cache.parse_count()
+    }
 }
 
 fn thumbnail_path_for_hash(cache_dir: &Path, hash: &str) -> PathBuf {
@@ -880,6 +1189,24 @@ fn failed_marker_path(thumbnail_path: &Path) -> PathBuf {
     let mut name = thumbnail_path.as_os_str().to_os_string();
     name.push(".failed");
     PathBuf::from(name)
+}
+
+fn is_failed_hash(cache_dir: &Path, hash: &str, candidate: &Path) -> bool {
+    failed_marker_path(candidate).is_file() || cache_dir.join(format!("{hash}.failed")).is_file()
+}
+
+fn existing_cache_file(cache_dir: &Path, hash: &str) -> Option<PathBuf> {
+    let candidate = thumbnail_path_for_hash(cache_dir, hash);
+    if is_failed_hash(cache_dir, hash, &candidate) {
+        return None;
+    }
+    candidate.is_file().then_some(candidate)
+}
+
+fn image_thumbnail_dimensions(max_px: u32) -> (u32, u32) {
+    let width = max_px.clamp(1, MAX_IMAGE_THUMBNAIL_PX);
+    let height = ((u64::from(width) * 9) / 16).max(1) as u32;
+    (width, height)
 }
 
 fn has_command_on_path(cmd: &str) -> bool {
@@ -975,15 +1302,14 @@ fn generate_image_thumbnail(source_path: &Path, tmp_path: &Path, max_px: u32) ->
     if !vipsthumbnail_available() {
         return GenerationOutcome::Skipped;
     }
-    let width = max_px.max(1);
-    let height = ((u64::from(width) * 9) / 16).max(1) as u32;
+    let (width, height) = image_thumbnail_dimensions(max_px);
     let size_spec = format!("{width}x{height}");
     // Note: libvips 8.18's `vipsthumbnail` does NOT strip `--` (it treats `--` as a filename),
     // while bare `-foo.png` is parsed as GLib options. Canonicalizing (or prefixing `./`) ensures
     // positional inputs never begin with `-`, and all flags precede the positional argument.
     let safe_source = safe_cli_input_path(source_path);
     let safe_tmp = safe_cli_output_path(tmp_path);
-    let out_spec = format!("{}[Q=85,strip]", safe_tmp.to_string_lossy());
+    let out_spec = format!("{}[Q=82,strip]", safe_tmp.to_string_lossy());
 
     let status = Command::new("vipsthumbnail")
         .env("VIPS_CONCURRENCY", "1")
