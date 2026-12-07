@@ -7,6 +7,7 @@ pub mod exclusive_zone;
 pub mod fonts;
 pub mod host;
 pub mod luau_host;
+pub mod omarchy_compat;
 pub mod overlay_host;
 pub mod preview;
 pub mod settings_host;
@@ -43,6 +44,11 @@ pub use luau_host::{
     discover_xdg_paths, dispatch_tz_query, read_merged_extension_config,
     spawn_extension_hot_reload, theme_tokens_from_snapshot, wire_service_events_to_bridge,
     wire_service_events_to_extensions,
+};
+pub use omarchy_compat::{
+    BackgroundThemeTransitionRequest, ImageSelectorOpenRequest, ImageSelectorPreloadRequest,
+    LEGACY_EXTENSION_ALIASES, OmarchyCompatBackend, OmarchyCompatRouter, START_MENU_APPS_PAYLOAD,
+    dispatch_omarchy_compat, resolve_canonical_extension_id,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarHitTarget, BarSection,

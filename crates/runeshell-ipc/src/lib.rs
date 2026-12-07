@@ -10,6 +10,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod omarchy_compat;
+
+pub use omarchy_compat::{
+    DEFAULT_OMARCHY_PATH, MAX_FRAME_BYTES, OmarchyCompatClient, OmarchyCompatError,
+    OmarchyCompatReply, OmarchyCompatRequest, OmarchyCompatServer, RECORD_SEPARATOR,
+    UNIT_SEPARATOR, default_omarchy_compat_socket_path, encode_reply, encode_request, md5_digest,
+    md5_hex, omarchy_compat_socket_path, parse_reply_frame, parse_request_frame, read_frame,
+};
+
 #[cfg(test)]
 mod tests;
 
