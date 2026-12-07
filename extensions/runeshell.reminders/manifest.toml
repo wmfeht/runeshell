@@ -1,0 +1,40 @@
+id = "runeshell.reminders"
+name = "Reminders"
+version = "1.0.0"
+description = "Two-step desktop reminder modal with quick duration presets and custom timing"
+entry = "init.luau"
+kinds = ["modal"]
+capabilities = ["fs", "process", "ui", "ipc"]
+
+[modal]
+placement = "center"
+width = 420.0
+max_width_fraction = 0.90
+max_height_fraction = 0.80
+keys = "exclusive"
+backdrop_dim = true
+dismiss_on_outside_click = true
+dismiss_on_escape = false
+chrome = "card"
+preload_on_start = false
+commands = ["reminders", "reminder"]
+
+[defaults]
+command = "omarchy-reminder"
+state_file = ""
+
+[[settings_schema]]
+key = "command"
+label = "Reminder command"
+description = "Executable invoked with explicit argv (`<minutes> [message]`) when scheduling a reminder."
+section = "Behavior"
+type = "string"
+placeholder = "omarchy-reminder"
+
+[[settings_schema]]
+key = "state_file"
+label = "Reminder state file"
+description = "Optional path to write the scheduled reminder payload as JSON."
+section = "Behavior"
+type = "string"
+placeholder = ""
