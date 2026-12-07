@@ -18,6 +18,161 @@ pub enum ActionTone {
     Danger,
 }
 
+/// Minimum WCAG non-text / UI component contrast ratio enforced across rest, hover, and press
+/// states on both dark and light themes.
+const MIN_INTERACTIVE_CONTRAST: f32 = 3.0;
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Composites `fg` over opaque linear `bg` using sRGB alpha blending (matching Rune's render
+/// target compositing) and returns the resulting opaque linear [`Color`].
+#[must_use]
+pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out_srgb = linear_to_srgb(f) * a + linear_to_srgb(b) * (1.0 - a);
+        srgb_to_linear(out_srgb)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two opaque linear RGB colors.
+#[must_use]
+pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks a foreground ink for an accent-tinted control that maintains at least `3.0:1` WCAG
+/// contrast across `rest_fill`, `hover_fill`, and `press_fill` composited over `backdrop`.
+///
+/// Prefers `look.kit.c.text_accent` (preserving Strata's crisp accent ink on dark themes like
+/// Everforest and Catppuccin Mocha), and falls back to the highest-contrast readable ink
+/// (`text_strong` / `text_inverse`) on light or low-contrast themes where accent-on-accent-tint
+/// would otherwise dip below `3.0:1`.
+#[must_use]
+pub(crate) fn readable_accent_ink(
+    look: &Look,
+    backdrop: Color,
+    rest_fill: Color,
+    hover_fill: Color,
+    press_fill: Color,
+) -> Color {
+    let c = &look.kit.c;
+    let opaque_backdrop = composite_srgb_over(backdrop, Color::BLACK);
+    let surfaces = [
+        composite_srgb_over(rest_fill, opaque_backdrop),
+        composite_srgb_over(hover_fill, opaque_backdrop),
+        composite_srgb_over(press_fill, opaque_backdrop),
+    ];
+    let min_contrast = |ink: Color| -> f32 {
+        surfaces
+            .into_iter()
+            .map(|bg| linear_contrast_ratio(ink, bg))
+            .fold(f32::INFINITY, f32::min)
+    };
+
+    if min_contrast(c.text_accent) >= MIN_INTERACTIVE_CONTRAST {
+        return c.text_accent;
+    }
+
+    let mut best = c.text_strong;
+    let mut best_ratio = min_contrast(best);
+    for candidate in [c.text_inverse, Color::BLACK, Color::WHITE] {
+        let ratio = min_contrast(candidate);
+        if ratio > best_ratio {
+            best = candidate;
+            best_ratio = ratio;
+        }
+    }
+    best
+}
+
+/// Resolves a checked toggle's `(track_fill, track_border, knob_fill)` so the knob remains at
+/// least `3.0:1` contrast against the track across rest, hovered, and pressed row states on both
+/// dark and light themes.
+#[must_use]
+fn readable_checked_toggle_colors(look: &Look) -> (Color, Color, Color) {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let base_bg = composite_srgb_over(c.bg_base, Color::BLACK);
+    let row_states = [
+        base_bg,
+        composite_srgb_over(c.hover, base_bg),
+        composite_srgb_over(c.pressed, base_bg),
+    ];
+
+    let translucent_fill = kit.alpha(c.bg_accent, 0.25);
+    let translucent_border = kit.alpha(c.bg_accent, 0.65);
+    let min_over_track = |track_fill: Color, knob: Color| -> f32 {
+        row_states
+            .into_iter()
+            .map(|row_bg| linear_contrast_ratio(knob, composite_srgb_over(track_fill, row_bg)))
+            .fold(f32::INFINITY, f32::min)
+    };
+
+    // Prefer Strata's translucent accent track + accent thumb whenever it holds >= 3.0:1.
+    if min_over_track(translucent_fill, c.bg_accent) >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, c.bg_accent);
+    }
+
+    // Next keep Strata's translucent track with the highest-contrast theme ink knob (works cleanly
+    // on light themes such as omarchy-light, catppuccin-latte, and everforest-light-hard).
+    let mut best_translucent = c.text_strong;
+    let mut best_translucent_ratio = min_over_track(translucent_fill, best_translucent);
+    for candidate in [
+        c.text_inverse,
+        look.transparency.opaque(c.surface_raised),
+        Color::BLACK,
+        Color::WHITE,
+    ] {
+        let ratio = min_over_track(translucent_fill, candidate);
+        if ratio > best_translucent_ratio {
+            best_translucent = candidate;
+            best_translucent_ratio = ratio;
+        }
+    }
+    if best_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, best_translucent);
+    }
+
+    // Fallback: solid accent track with highest-contrast knob.
+    let mut best_solid = c.text_inverse;
+    let mut best_solid_ratio = min_over_track(c.bg_accent, best_solid);
+    for candidate in [c.text_strong, Color::WHITE, Color::BLACK] {
+        let ratio = min_over_track(c.bg_accent, candidate);
+        if ratio > best_solid_ratio {
+            best_solid = candidate;
+            best_solid_ratio = ratio;
+        }
+    }
+    (c.bg_accent, c.bg_accent, best_solid)
+}
+
 /// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelStyle {
@@ -296,22 +451,27 @@ pub fn toggle_switch_styled<S: 'static>(
     let knob_x = if checked { track_w - knob_d - 3.0 } else { 3.0 };
 
     let (track_fill, track_border, knob_fill) = if checked {
-        (
-            kit.alpha(c.bg_accent, 0.25),
-            kit.alpha(c.bg_accent, 0.65),
-            c.bg_accent,
-        )
+        readable_checked_toggle_colors(look)
     } else {
-        (look.fill.muted, c.border_strong, c.text_muted)
+        let base_bg = composite_srgb_over(c.bg_base, Color::BLACK);
+        let track_bg = composite_srgb_over(look.fill.muted, base_bg);
+        let knob = if linear_contrast_ratio(c.text_muted, track_bg) >= MIN_INTERACTIVE_CONTRAST {
+            c.text_muted
+        } else {
+            c.text_strong
+        };
+        (look.fill.muted, c.border_strong, knob)
     };
 
     let pill = el()
+        .key(format!("{key}-track"))
         .size(track_w, track_h)
         .radius(resolve_pill_radius(track_h * 0.5, style.corner_radius))
         .fill(track_fill)
         .border(1.0, track_border)
         .child(
-            el().absolute(knob_x, (track_h - knob_d) * 0.5)
+            el().key(format!("{key}-knob"))
+                .absolute(knob_x, (track_h - knob_d) * 0.5)
                 .size(knob_d, knob_d)
                 .radius(resolve_pill_radius(knob_d * 0.5, style.corner_radius))
                 .fill(knob_fill),
@@ -328,6 +488,7 @@ pub fn toggle_switch_styled<S: 'static>(
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .hover_fill(kit.c.hover)
+        .press_fill(kit.c.pressed)
         .cursor(Cursor::Pointer)
         .on_press(on_toggle)
         .child(
@@ -391,6 +552,12 @@ pub fn segmented_control_styled<S: 'static>(
 
     let seg_radius = resolve_panel_radius(look.round(4.0), style.corner_radius);
     let seg_font = scale_text_style(kit.ty.small_medium, style.font_scale);
+    let active_fill = kit.alpha(c.bg_accent, 0.20);
+    let active_hover = kit.alpha(c.bg_accent, 0.26);
+    let active_press = kit.alpha(c.bg_accent, 0.31);
+    let seg_backdrop = composite_srgb_over(look.fill.muted, c.bg_base);
+    let active_ink =
+        readable_accent_ink(look, seg_backdrop, active_fill, active_hover, active_press);
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
@@ -406,26 +573,18 @@ pub fn segmented_control_styled<S: 'static>(
             .center()
             .radius(seg_radius)
             .fill(if active {
-                kit.alpha(c.bg_accent, 0.20)
+                active_fill
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(if active {
-                kit.alpha(c.bg_accent, 0.26)
-            } else {
-                c.hover
-            })
-            .press_fill(if active {
-                kit.alpha(c.bg_accent, 0.31)
-            } else {
-                c.pressed
-            })
+            .hover_fill(if active { active_hover } else { c.hover })
+            .press_fill(if active { active_press } else { c.pressed })
             .cursor(Cursor::Pointer)
             .on_press(move |state: &mut S| cb(state, idx))
             .child(
                 text(opt.label)
                     .font(seg_font)
-                    .color(if active { c.text_accent } else { c.text_muted })
+                    .color(if active { active_ink } else { c.text_muted })
                     .truncate(),
             );
         bar = bar.child(seg);
@@ -604,13 +763,13 @@ pub fn panel_action_button_styled<S: 'static>(
             kit.alpha(c.std_border, c.std_border.a * 0.85),
             c.text_base,
         ),
-        ActionTone::Accent => (
-            kit.alpha(c.bg_accent, 0.20),
-            kit.alpha(c.bg_accent, 0.28),
-            kit.alpha(c.bg_accent, 0.36),
-            kit.alpha(c.bg_accent, 0.65),
-            c.text_accent,
-        ),
+        ActionTone::Accent => {
+            let fill = kit.alpha(c.bg_accent, 0.20);
+            let hover = kit.alpha(c.bg_accent, 0.28);
+            let press = kit.alpha(c.bg_accent, 0.36);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (fill, hover, press, kit.alpha(c.bg_accent, 0.65), ink)
+        }
         ActionTone::Danger => (
             c.danger.bg,
             kit.alpha(c.danger.fg, 0.22),

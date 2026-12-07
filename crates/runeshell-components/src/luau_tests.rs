@@ -3546,6 +3546,7 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
         // Key labels must render at their full natural width with zero truncation.
         for needle in [
             "Ethernet · 1000 Mbps",
+            "Wi-Fi",
             "484.9 KB/s",
             "Cloudflare",
             "Automatic",
@@ -3605,7 +3606,7 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
         }
     }
 
-    // 2. omarchy.monitor at 400px outer width (370px inner width)
+    // 2. omarchy.monitor at production 380px outer width (350px inner width)
     {
         let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
         popups.lock().expect("lock").request_popout(
@@ -3619,7 +3620,7 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
                     width: 28.0,
                     height: 26.0,
                 },
-                card_size: (400.0, 680.0),
+                card_size: (380.0, 760.0),
                 bar_edge: BarEdge::Top,
                 bar_thickness: 26.0,
                 gaps_out: 8.0,
@@ -3644,7 +3645,7 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
             .find(|(_, e)| e.key.as_deref() == Some("luau-panel-card-omarchy.monitor"))
             .expect("monitor card element");
         let card = card_el.rect;
-        assert!((card[2] - 400.0).abs() < 0.5, "card width={}", card[2]);
+        assert!((card[2] - 380.0).abs() < 0.5, "card width={}", card[2]);
 
         for (idx, elem) in elements.iter().enumerate() {
             if is_descendant_of(&elements, idx, card_idx) && elem.rect[2] > 0.0 {
@@ -3661,7 +3662,16 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
             }
         }
 
-        for needle in ["144 Hz", "1440p", "1.6×", "Extend", "Mirror"] {
+        for needle in [
+            "1 · DP-3",
+            "2 · eDP-1",
+            "1.25×",
+            "1.6×",
+            "144 Hz",
+            "1440p",
+            "Extend",
+            "Mirror",
+        ] {
             let elem = elements
                 .iter()
                 .find(|e| e.text.as_deref() == Some(needle))
@@ -3817,10 +3827,38 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
         "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nlighter_background = \"#343f44\"\nforeground = \"#d3c6aa\"\naccent = \"#a7c080\"\n",
     )
     .expect("write everforest colors");
-    let look = ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, ef_dir.path()).look;
-    let c = &look.kit.c;
-    let card_bg_color = look.kit.alpha(c.bg_base, 0.98);
-    let card_bg_srgb = composite_color_over(card_bg_color, [0.0, 0.0, 0.0]);
+
+    let themes: Vec<(&str, strata_kit::look::Look, bool)> = vec![
+        (
+            "everforest-dark",
+            ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, ef_dir.path()).look,
+            true,
+        ),
+        (
+            "omarchy-light",
+            ShellTheme::load(&ThemeSource::Bundled {
+                id: "omarchy-light".to_owned(),
+            })
+            .look,
+            false,
+        ),
+        (
+            "catppuccin-latte",
+            ShellTheme::load(&ThemeSource::Bundled {
+                id: "catppuccin-latte".to_owned(),
+            })
+            .look,
+            false,
+        ),
+        (
+            "everforest-light-hard",
+            ShellTheme::load(&ThemeSource::Bundled {
+                id: "everforest-light-hard".to_owned(),
+            })
+            .look,
+            false,
+        ),
+    ];
 
     let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
     let rctx = RenderViewCtx::default();
@@ -3892,22 +3930,56 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
                 disabled: false,
                 active: false,
             },
+            ViewNode::Button {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("active-ghost".to_owned()),
+                        on_press: Some(ActionRef::new("ghost_act")),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "Active Ghost".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Ghost,
+                disabled: false,
+                active: true,
+            },
+            ViewNode::Toggle {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("checked-toggle".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "Wi-Fi".to_owned(),
+                description: None,
+                checked: true,
+                disabled: false,
+                on_change: Some(ActionRef::new("toggle_wifi")),
+            },
+            ViewNode::Button {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("disabled-active-default".to_owned()),
+                        on_press: Some(ActionRef::new("noop")),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "Pinned".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Default,
+                disabled: true,
+                active: true,
+            },
         ],
     };
-
-    let lowered = render_view_node(&tree, "test.contrast", &rctx, &look, &sink);
-    let root = rune::col()
-        .w(360.0)
-        .h(240.0)
-        .fill(card_bg_color)
-        .child(lowered);
 
     fn view(tree: &rune::El, _cx: &mut rune::Cx<rune::El>) -> rune::El {
         tree.clone()
     }
-    let mut rt = rune::Runtime::new(root, view, (360.0, 240.0), rune::Env::new(true, 1.0));
-    let mut now = 0.0_f64;
-    rt.frame(now);
 
     let find_painted_fill = |rt: &rune::Runtime<rune::El>, rect: [f32; 4]| -> [f32; 4] {
         rt.instances
@@ -3923,119 +3995,229 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
             .fill
     };
 
-    let submit_hover_s = color_to_srgb(c.submit_hover);
-    let submit_hover_premul = [
-        submit_hover_s[0] * submit_hover_s[3],
-        submit_hover_s[1] * submit_hover_s[3],
-        submit_hover_s[2] * submit_hover_s[3],
-        submit_hover_s[3],
-    ];
+    for (theme_name, look, expect_accent_ink) in &themes {
+        let c = &look.kit.c;
+        let card_bg_color = look.kit.alpha(c.bg_base, 0.98);
+        let card_bg_srgb = composite_color_over(card_bg_color, [0.0, 0.0, 0.0]);
 
-    for (ctrl_key, label_text, backdrop_srgb) in [
-        ("test.contrast:active-pill", "4K", card_bg_srgb),
-        (
-            "test.contrast:seg-mode-extend",
-            "Extend",
-            composite_color_over(look.fill.muted, card_bg_srgb),
-        ),
-        ("test.contrast:primary-btn", "Apply", card_bg_srgb),
-    ] {
-        // Rest state (pointer outside controls)
-        rt.pointer_move(1.0, 1.0);
-        for _ in 0..3 {
-            now += 0.5;
-            rt.frame(now);
-        }
-        let rest_els = rt.elements();
-        let rest_ctrl = rest_els
-            .iter()
-            .find(|e| e.key.as_deref() == Some(ctrl_key))
-            .unwrap_or_else(|| panic!("missing control `{ctrl_key}`"));
-        let rest_txt = rest_els
-            .iter()
-            .find(|e| e.text.as_deref() == Some(label_text))
-            .unwrap_or_else(|| panic!("missing text `{label_text}`"));
-        let rest_fill = find_painted_fill(&rt, rest_ctrl.rect);
+        let lowered = render_view_node(&tree, "test.contrast", &rctx, look, &sink);
+        let root = rune::col()
+            .w(360.0)
+            .h(360.0)
+            .fill(card_bg_color)
+            .child(lowered);
 
-        let cx = rest_ctrl.rect[0] + rest_ctrl.rect[2] * 0.5;
-        let cy = rest_ctrl.rect[1] + rest_ctrl.rect[3] * 0.5;
+        let mut rt = rune::Runtime::new(root, view, (360.0, 360.0), rune::Env::new(true, 1.0));
+        let mut now = 0.0_f64;
+        rt.frame(now);
 
-        // Hover state
-        rt.pointer_move(cx, cy);
-        for _ in 0..3 {
-            now += 0.5;
-            rt.frame(now);
-        }
-        let hover_els = rt.elements();
-        let hover_ctrl = hover_els
-            .iter()
-            .find(|e| e.key.as_deref() == Some(ctrl_key))
-            .expect("hovered control");
-        let hover_txt = hover_els
-            .iter()
-            .find(|e| e.text.as_deref() == Some(label_text))
-            .expect("hovered text");
-        let hover_fill = find_painted_fill(&rt, hover_ctrl.rect);
+        let submit_hover_s = color_to_srgb(c.submit_hover);
+        let submit_hover_premul = [
+            submit_hover_s[0] * submit_hover_s[3],
+            submit_hover_s[1] * submit_hover_s[3],
+            submit_hover_s[2] * submit_hover_s[3],
+            submit_hover_s[3],
+        ];
 
-        // Press state
-        rt.pointer_down(cx, cy);
-        for _ in 0..3 {
-            now += 0.5;
-            rt.frame(now);
-        }
-        let press_els = rt.elements();
-        let press_ctrl = press_els
-            .iter()
-            .find(|e| e.key.as_deref() == Some(ctrl_key))
-            .expect("pressed control");
-        let press_txt = press_els
-            .iter()
-            .find(|e| e.text.as_deref() == Some(label_text))
-            .expect("pressed text");
-        let press_fill = find_painted_fill(&rt, press_ctrl.rect);
-        // Release outside the button bounds to cancel press without firing SurfaceHost on_press.
-        rt.pointer_move(1.0, 1.0);
-        rt.pointer_up(1.0, 1.0);
-
-        for (phase, fill, txt) in [
-            ("rest", rest_fill, rest_txt),
-            ("hover", hover_fill, hover_txt),
-            ("press", press_fill, press_txt),
+        for (ctrl_key, label_text, backdrop_srgb) in [
+            ("test.contrast:active-pill", "4K", card_bg_srgb),
+            (
+                "test.contrast:seg-mode-extend",
+                "Extend",
+                composite_color_over(look.fill.muted, card_bg_srgb),
+            ),
+            ("test.contrast:primary-btn", "Apply", card_bg_srgb),
+            ("test.contrast:active-ghost", "Active Ghost", card_bg_srgb),
         ] {
-            let fg = txt.text_color.expect("text color");
-            assert_eq!(
-                fg, c.text_accent,
-                "{ctrl_key} ({phase}) must use accent foreground ink, never dark text_inverse"
-            );
-            assert_ne!(
-                fg, c.text_inverse,
-                "{ctrl_key} ({phase}) must never pair text_inverse with translucent hover fills"
-            );
-            let is_submit_hover = (0..4).all(|i| (fill[i] - submit_hover_premul[i]).abs() < 1e-3);
+            // Rest state (pointer outside controls)
+            rt.pointer_move(1.0, 1.0);
+            for _ in 0..3 {
+                now += 0.5;
+                rt.frame(now);
+            }
+            let rest_els = rt.elements();
+            let rest_ctrl = rest_els
+                .iter()
+                .find(|e| e.key.as_deref() == Some(ctrl_key))
+                .unwrap_or_else(|| panic!("[{theme_name}] missing control `{ctrl_key}`"));
+            let rest_txt = rest_els
+                .iter()
+                .find(|e| e.text.as_deref() == Some(label_text))
+                .unwrap_or_else(|| panic!("[{theme_name}] missing text `{label_text}`"));
+            let rest_fill = find_painted_fill(&rt, rest_ctrl.rect);
+
+            let cx = rest_ctrl.rect[0] + rest_ctrl.rect[2] * 0.5;
+            let cy = rest_ctrl.rect[1] + rest_ctrl.rect[3] * 0.5;
+
+            // Hover state
+            rt.pointer_move(cx, cy);
+            for _ in 0..3 {
+                now += 0.5;
+                rt.frame(now);
+            }
+            let hover_els = rt.elements();
+            let hover_ctrl = hover_els
+                .iter()
+                .find(|e| e.key.as_deref() == Some(ctrl_key))
+                .expect("hovered control");
+            let hover_txt = hover_els
+                .iter()
+                .find(|e| e.text.as_deref() == Some(label_text))
+                .expect("hovered text");
+            let hover_fill = find_painted_fill(&rt, hover_ctrl.rect);
+
+            // Press state
+            rt.pointer_down(cx, cy);
+            for _ in 0..3 {
+                now += 0.5;
+                rt.frame(now);
+            }
+            let press_els = rt.elements();
+            let press_ctrl = press_els
+                .iter()
+                .find(|e| e.key.as_deref() == Some(ctrl_key))
+                .expect("pressed control");
+            let press_txt = press_els
+                .iter()
+                .find(|e| e.text.as_deref() == Some(label_text))
+                .expect("pressed text");
+            let press_fill = find_painted_fill(&rt, press_ctrl.rect);
+            // Release outside the button bounds to cancel press without firing SurfaceHost on_press.
+            rt.pointer_move(1.0, 1.0);
+            rt.pointer_up(1.0, 1.0);
+
+            for (phase, fill, txt) in [
+                ("rest", rest_fill, rest_txt),
+                ("hover", hover_fill, hover_txt),
+                ("press", press_fill, press_txt),
+            ] {
+                let fg = txt.text_color.expect("text color");
+                if *expect_accent_ink {
+                    assert_eq!(
+                        fg, c.text_accent,
+                        "[{theme_name}] {ctrl_key} ({phase}) should preserve accent foreground ink"
+                    );
+                }
+                assert_ne!(
+                    fg, c.text_inverse,
+                    "[{theme_name}] {ctrl_key} ({phase}) must never pair text_inverse with translucent hover fills"
+                );
+                let is_submit_hover =
+                    (0..4).all(|i| (fill[i] - submit_hover_premul[i]).abs() < 1e-3);
+                assert!(
+                    !is_submit_hover,
+                    "[{theme_name}] {ctrl_key} ({phase}) must never paint unmapped dark kit.c.submit_hover"
+                );
+                let fg_srgb = color_to_srgb(fg);
+                let effective_bg = composite_premul_srgb_over(fill, backdrop_srgb);
+                let ratio = contrast_ratio_srgb([fg_srgb[0], fg_srgb[1], fg_srgb[2]], effective_bg);
+                assert!(
+                    ratio >= 3.0,
+                    "[{theme_name}] {ctrl_key} ({phase}) contrast ratio too low ({ratio:.2}): fg_srgb={fg_srgb:?}, fill={fill:?}, effective_bg={effective_bg:?}"
+                );
+            }
+
             assert!(
-                !is_submit_hover,
-                "{ctrl_key} ({phase}) must never paint unmapped dark kit.c.submit_hover"
+                hover_fill[3] > rest_fill[3] + 0.02,
+                "[{theme_name}] {ctrl_key} hover fill alpha ({}) should visibly intensify over rest ({})",
+                hover_fill[3],
+                rest_fill[3]
             );
-            let fg_srgb = color_to_srgb(fg);
-            let effective_bg = composite_premul_srgb_over(fill, backdrop_srgb);
-            let ratio = contrast_ratio_srgb([fg_srgb[0], fg_srgb[1], fg_srgb[2]], effective_bg);
             assert!(
-                ratio >= 3.0,
-                "{ctrl_key} ({phase}) contrast ratio too low ({ratio:.2}): fg_srgb={fg_srgb:?}, fill={fill:?}, effective_bg={effective_bg:?}"
+                press_fill[3] > hover_fill[3] + 0.02,
+                "[{theme_name}] {ctrl_key} press fill alpha ({}) should visibly intensify over hover ({})",
+                press_fill[3],
+                hover_fill[3]
             );
         }
 
-        assert!(
-            hover_fill[3] > rest_fill[3] + 0.02,
-            "{ctrl_key} hover fill alpha ({}) should visibly intensify over rest ({})",
-            hover_fill[3],
-            rest_fill[3]
+        // Checked Toggle: verify row hover/press fills + knob-vs-track and label-vs-row contrast >= 3.0:1.
+        {
+            rt.pointer_move(1.0, 1.0);
+            for _ in 0..3 {
+                now += 0.5;
+                rt.frame(now);
+            }
+            let rest_els = rt.elements();
+            let toggle_row = rest_els
+                .iter()
+                .find(|e| e.key.as_deref() == Some("test.contrast:checked-toggle"))
+                .expect("checked toggle row");
+            let cx = toggle_row.rect[0] + toggle_row.rect[2] * 0.5;
+            let cy = toggle_row.rect[1] + toggle_row.rect[3] * 0.5;
+
+            for phase in ["rest", "hover", "press"] {
+                match phase {
+                    "rest" => rt.pointer_move(1.0, 1.0),
+                    "hover" => rt.pointer_move(cx, cy),
+                    "press" => rt.pointer_down(cx, cy),
+                    _ => unreachable!(),
+                }
+                for _ in 0..3 {
+                    now += 0.5;
+                    rt.frame(now);
+                }
+                let els = rt.elements();
+                let row_el = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("test.contrast:checked-toggle"))
+                    .expect("toggle row");
+                let track_el = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("test.contrast:checked-toggle-track"))
+                    .expect("toggle track");
+                let knob_el = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("test.contrast:checked-toggle-knob"))
+                    .expect("toggle knob");
+                let lbl_el = els
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some("Wi-Fi"))
+                    .expect("toggle label");
+
+                let row_bg = match phase {
+                    "rest" => card_bg_srgb,
+                    _ => {
+                        let row_fill = find_painted_fill(&rt, row_el.rect);
+                        composite_premul_srgb_over(row_fill, card_bg_srgb)
+                    }
+                };
+                let track_fill = find_painted_fill(&rt, track_el.rect);
+                let track_bg = composite_premul_srgb_over(track_fill, row_bg);
+                let knob_fill = find_painted_fill(&rt, knob_el.rect);
+                let knob_rgb = composite_premul_srgb_over(knob_fill, track_bg);
+                let knob_ratio = contrast_ratio_srgb(knob_rgb, track_bg);
+                assert!(
+                    knob_ratio >= 3.0,
+                    "[{theme_name}] checked toggle ({phase}) knob-vs-track contrast too low ({knob_ratio:.2}): knob={knob_rgb:?}, track={track_bg:?}"
+                );
+
+                let lbl_fg = color_to_srgb(lbl_el.text_color.expect("toggle label color"));
+                let lbl_ratio = contrast_ratio_srgb([lbl_fg[0], lbl_fg[1], lbl_fg[2]], row_bg);
+                assert!(
+                    lbl_ratio >= 3.0,
+                    "[{theme_name}] checked toggle ({phase}) label contrast too low ({lbl_ratio:.2})"
+                );
+            }
+            rt.pointer_move(1.0, 1.0);
+            rt.pointer_up(1.0, 1.0);
+        }
+
+        // Disabled + active ButtonVariant::Default must preserve accent styling (not neutral look.fill.muted).
+        let final_els = rt.elements();
+        let disabled_active = final_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("test.contrast:disabled-active-default"))
+            .expect("disabled active default button");
+        assert_eq!(
+            disabled_active.fill,
+            look.kit.alpha(c.bg_accent, 0.20),
+            "[{theme_name}] disabled + active Default button must preserve accent fill"
         );
-        assert!(
-            press_fill[3] > hover_fill[3] + 0.02,
-            "{ctrl_key} press fill alpha ({}) should visibly intensify over hover ({})",
-            press_fill[3],
-            hover_fill[3]
+        assert_eq!(
+            disabled_active.border_color,
+            Some(look.kit.alpha(c.bg_accent, 0.65)),
+            "[{theme_name}] disabled + active Default button must preserve accent border"
         );
     }
 }

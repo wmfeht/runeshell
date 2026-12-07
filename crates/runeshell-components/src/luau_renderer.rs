@@ -35,8 +35,8 @@ use crate::bar_chrome::{
 use crate::panel_ui::{
     ActionTone, MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
     normalize_slider_position, panel_action_button_styled, panel_hero_styled,
-    panel_section_header_styled, panel_separator, resolve_panel_radius, resolve_pill_radius,
-    scale_text_style, segmented_control_styled, toggle_switch_styled,
+    panel_section_header_styled, panel_separator, readable_accent_ink, resolve_panel_radius,
+    resolve_pill_radius, scale_text_style, segmented_control_styled, toggle_switch_styled,
 };
 
 /// Default logical pixel delta per discrete detent step on high-resolution touchpads.
@@ -2293,62 +2293,64 @@ fn render_button_node(
         }
         _ => {
             let (fill, hover, press, border, ink, radius) = match variant {
+                ButtonVariant::Ghost if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.14);
+                    let hover = kit.alpha(c.bg_accent, 0.24);
+                    let press = kit.alpha(c.bg_accent, 0.32);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.35),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Ghost => (
-                    if active {
-                        kit.alpha(c.bg_accent, 0.14)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.24)
-                    } else {
-                        c.hover
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.32)
-                    } else {
-                        c.pressed
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.35)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    if active { c.text_accent } else { c.text_base },
+                    Color::TRANSPARENT,
+                    c.hover,
+                    c.pressed,
+                    Color::TRANSPARENT,
+                    c.text_base,
                     ctx.effective_radius(look.round(6.0)),
                 ),
+                ButtonVariant::Pill if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(999.0),
+                    )
+                }
                 ButtonVariant::Pill => (
-                    if active {
-                        kit.alpha(c.bg_accent, 0.20)
-                    } else {
-                        kit.alpha(look.fill.muted, 0.75)
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.28)
-                    } else {
-                        c.hover
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.36)
-                    } else {
-                        c.pressed
-                    },
-                    if active {
-                        kit.alpha(c.bg_accent, 0.65)
-                    } else {
-                        kit.alpha(c.std_border, c.std_border.a * 0.55)
-                    },
-                    if active { c.text_accent } else { c.text_base },
+                    kit.alpha(look.fill.muted, 0.75),
+                    c.hover,
+                    c.pressed,
+                    kit.alpha(c.std_border, c.std_border.a * 0.55),
+                    c.text_base,
                     ctx.effective_radius(999.0),
                 ),
-                ButtonVariant::Primary => (
-                    kit.alpha(c.bg_accent, 0.20),
-                    kit.alpha(c.bg_accent, 0.28),
-                    kit.alpha(c.bg_accent, 0.36),
-                    kit.alpha(c.bg_accent, 0.65),
-                    c.text_accent,
-                    ctx.effective_radius(look.round(6.0)),
-                ),
+                ButtonVariant::Primary => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Danger => (
                     c.danger.bg,
                     kit.alpha(c.danger.fg, 0.22),
@@ -2357,6 +2359,20 @@ fn render_button_node(
                     c.danger.fg,
                     ctx.effective_radius(look.round(6.0)),
                 ),
+                ButtonVariant::Default if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Default => (
                     look.fill.muted,
                     c.hover,

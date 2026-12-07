@@ -463,7 +463,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 		ui.toggle({
 			key = "wifi_radio_toggle",
 			label = "Wi-Fi",
-			width = 86,
+			width = 96,
 			padding = { h = 6 },
 			gap = 4,
 			checked = state.wireless_enabled,
