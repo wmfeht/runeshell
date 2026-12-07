@@ -1396,3 +1396,556 @@ fn hero_rotation_vertical_bar_and_config_changed_lifecycle() {
         "disabling hero rotation must cancel hero timer"
     );
 }
+
+#[test]
+fn limit_scales_negative_skipping_and_expired_reset_window_zeroing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    let future_reset = iso_utc_from_now(3600);
+    let past_reset = iso_utc_from_now(-120);
+
+    // Provider mixing fractional percent/fraction, 0..100 utilization (including small 0.5 / 1.0),
+    // missing/negative limits (must be skipped), and an expired 95% window (must zero out).
+    host.write_usage_file(
+        "claude.json",
+        &json!({
+            "schemaVersion": 1,
+            "id": "claude",
+            "name": "Claude",
+            "ready": true,
+            "tierLabel": "Pro",
+            "limits": [
+                { "label": "Expired 5h", "percent": 0.95, "resetsAt": past_reset },
+                { "label": "Missing", "resetsAt": future_reset },
+                { "label": "Negative pct", "percent": -0.25, "resetsAt": future_reset },
+                { "label": "Negative util", "utilization": -10, "resetsAt": future_reset },
+                { "label": "Small util", "utilization": 1.0, "resetsAt": future_reset },
+                { "label": "Fraction win", "fraction": 0.42, "resetsAt": future_reset }
+            ],
+            "totalPrompts": 10
+        })
+        .to_string(),
+    );
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+
+    // Expired 95% window zeroes out, missing/negative skipped, utilization=1.0 stays 1% (not 100%),
+    // so max effective percent is 42% (normal/success, NOT critical/urgent!)
+    let bar = mgr
+        .render_bar(EXT_ID, &MonitorCtx::default())
+        .expect("bar ViewNode");
+    match find_by_key(&bar, "agents_bar_dot").expect("bar dot") {
+        ViewNode::Dot { fill, .. } => assert_eq!(
+            fill.as_deref(),
+            Some("success"),
+            "expired 95% limit must zero out and utilization=1.0 must stay 1%"
+        ),
+        other => panic!("expected Dot, got {other:?}"),
+    }
+    match find_by_key(&bar, "agents_bar_pct").expect("bar pct") {
+        ViewNode::Text { text, .. } => assert_eq!(text, "42%"),
+        other => panic!("expected Text, got {other:?}"),
+    }
+
+    let panel = mgr
+        .render_panel(EXT_ID, &PanelCtx::default())
+        .expect("panel ViewNode");
+
+    // Only 3 valid limits remain: Expired 5h (1), Small util (2), Fraction win (3)
+    assert!(find_by_key(&panel, "limit_bar_claude_1").is_some());
+    assert!(find_by_key(&panel, "limit_bar_claude_2").is_some());
+    assert!(find_by_key(&panel, "limit_bar_claude_3").is_some());
+    assert!(
+        find_by_key(&panel, "limit_bar_claude_4").is_none(),
+        "nil and negative limits must be skipped instead of fabricating 0%"
+    );
+
+    // Limit 1 (expired 95%) must render with fraction 0.0
+    match find_by_key(&panel, "limit_bar_claude_1").expect("expired bar") {
+        ViewNode::Progress { fraction, .. } => {
+            assert!(
+                fraction.abs() < 0.001,
+                "expired window should zero out to 0.0, got {fraction}"
+            );
+        }
+        other => panic!("expected Progress, got {other:?}"),
+    }
+    // Limit 2 (utilization: 1.0 on 0..100 scale) must render with fraction 0.01 (NOT 1.0)
+    match find_by_key(&panel, "limit_bar_claude_2").expect("small util bar") {
+        ViewNode::Progress { fraction, .. } => {
+            assert!(
+                (fraction - 0.01).abs() < 0.001,
+                "utilization=1.0 must map to 0.01 fraction, got {fraction}"
+            );
+        }
+        other => panic!("expected Progress, got {other:?}"),
+    }
+}
+
+#[test]
+fn json_lone_surrogates_emit_replacement_char_safely() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    // Raw JSON with lone high surrogate (\uD800), lone low surrogate (\uDFFF),
+    // and valid supplementary surrogate pair (\uD83D\uDE80 -> rocket emoji).
+    host.write_usage_file(
+        "claude.json",
+        r#"{"id":"claude","name":"Hi \uD800 mid \uDFFF ok \uD83D\uDE80","ready":true,"tierLabel":"Pro","limits":[{"label":"Session","percent":0.10,"resetsAt":""}]}"#,
+    );
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+    let panel = mgr
+        .render_panel(EXT_ID, &PanelCtx::default())
+        .expect("panel ViewNode");
+    let mut texts = Vec::new();
+    collect_texts(&panel, &mut texts);
+
+    let expected = "Hi \u{FFFD} mid \u{FFFD} ok \u{1F680}";
+    assert!(
+        texts.iter().any(|t| t == expected),
+        "expected lone surrogates replaced with U+FFFD and valid pair decoded; texts={texts:?}"
+    );
+}
+
+#[test]
+fn argument_injection_and_path_traversal_rejected_everywhere() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    let reset = iso_utc_from_now(3600);
+    host.write_usage_file("claude.json", &claude_fixture(0.20, 0.30, &reset));
+    host.write_order_file(r#"["--evil","../escape","claude","bad;id"]"#);
+    host.set_config(json!({
+        "providers": {
+            "--inject": { "enabled": false },
+            "../passwd": { "enabled": false },
+            "codex": { "enabled": false }
+        }
+    }));
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+    host.clear_process_spawns();
+
+    // IPC showAgent rejects leading `-`, traversal `..`, spaces, uppercase, shell metachars
+    for bad in ["-evil", "--force", "../etc", "a/b", "claude;id", "BAD", ""] {
+        let res = mgr
+            .on_ipc(EXT_ID, "showAgent", vec![json!(bad)])
+            .expect("ipc returns error object");
+        assert_eq!(res["ok"], json!(false), "showAgent must reject {bad:?}");
+    }
+
+    // Action ingress rejects unsafe provider/account/recipe IDs before process_spawn
+    mgr.on_action(EXT_ID, "launch_agent", json!({ "id": "--exec=sh" }))
+        .expect("launch_agent rejected");
+    mgr.on_action(EXT_ID, "account_add", json!({ "id": "../claude" }))
+        .expect("account_add rejected");
+    mgr.on_action(EXT_ID, "account_reauth", json!({ "id": "-flag" }))
+        .expect("account_reauth rejected");
+    mgr.on_action(
+        EXT_ID,
+        "account_use",
+        json!({ "id": "claude", "account_id": "--evil" }),
+    )
+    .expect("account_use rejected");
+    mgr.on_action(
+        EXT_ID,
+        "account_remove",
+        json!({ "id": "claude", "account_id": "../root" }),
+    )
+    .expect("account_remove rejected");
+    mgr.on_action(EXT_ID, "local_use", json!({ "recipe": "--detach=bad" }))
+        .expect("local_use rejected");
+    mgr.on_action(EXT_ID, "local_start", json!({ "recipe": "../model" }))
+        .expect("local_start rejected");
+    mgr.on_action(EXT_ID, "local_stop", json!({ "recipe": "foo;rm" }))
+        .expect("local_stop rejected");
+    mgr.on_action(EXT_ID, "local_open", json!({ "recipe": "host/--bad" }))
+        .expect("local_open bad recipe segment rejected");
+    mgr.on_action(EXT_ID, "local_open", json!({ "recipe": "a/b/c" }))
+        .expect("local_open multi-slash rejected");
+
+    assert!(
+        host.process_spawns().is_empty(),
+        "no subprocess may be spawned for rejected identifiers: {:?}",
+        host.process_spawns()
+    );
+
+    // Refresh only passes allowlisted disabled provider IDs to --except
+    mgr.on_action(EXT_ID, "refresh", json!({}))
+        .expect("refresh");
+    let spawns = host.process_spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].program, "omarchy-agent-usage-update");
+    assert_eq!(spawns[0].args, vec!["--force", "--except", "codex"]);
+}
+
+#[test]
+fn omarchy_cli_parity_cursor_opencode_providers_remove_and_signin() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    let reset = iso_utc_from_now(3600);
+    host.write_usage_file("claude.json", &claude_fixture(0.20, 0.30, &reset));
+    host.write_usage_file(
+        "cursor.json",
+        &json!({
+            "id": "cursor",
+            "name": "Cursor",
+            "ready": true,
+            "tierLabel": "Pro",
+            "limits": [{ "label": "Monthly", "percent": 0.30, "resetsAt": reset }]
+        })
+        .to_string(),
+    );
+    host.write_usage_file(
+        "fireworks.json",
+        &json!({
+            "id": "fireworks",
+            "name": "Fireworks",
+            "ready": true,
+            "spend": { "amount": 4.2, "cap": 20.0, "currency": "USD" }
+        })
+        .to_string(),
+    );
+    host.write_usage_file(
+        "copilot.json",
+        &json!({
+            "id": "copilot",
+            "name": "Copilot",
+            "ready": true,
+            "usageStatusText": "Waiting for auth",
+            "authHelpText": "Run `gh auth login`."
+        })
+        .to_string(),
+    );
+    host.write_usage_file("agy.json", &agy_fixture(0.10, &reset));
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+
+    // Copilot has limitsElsewhere=true: auth callout appears, but NO "Sign in" button
+    let panel = mgr
+        .render_panel(EXT_ID, &PanelCtx::default())
+        .expect("panel ViewNode");
+    assert!(find_by_key(&panel, "auth_callout_copilot").is_some());
+    assert!(
+        find_by_key(&panel, "reauth_copilot").is_none(),
+        "copilot must not show Sign in button"
+    );
+
+    host.clear_process_spawns();
+
+    // Unsupported provider reauth/add is ignored
+    mgr.on_action(EXT_ID, "account_reauth", json!({ "id": "copilot" }))
+        .expect("copilot reauth ignored");
+    mgr.on_action(EXT_ID, "account_add", json!({ "id": "copilot" }))
+        .expect("copilot add ignored");
+    assert!(host.process_spawns().is_empty());
+
+    // Launch parity: cursor -> --agent cursor-agent; fireworks -> --provider fireworks
+    mgr.on_action(EXT_ID, "launch_agent", json!({ "id": "cursor" }))
+        .expect("launch cursor");
+    mgr.on_action(EXT_ID, "launch_agent", json!({ "id": "fireworks" }))
+        .expect("launch fireworks");
+    // Card-level remove (no account_id): claude -> primary, agy -> no 2nd arg
+    mgr.on_action(EXT_ID, "account_remove", json!({ "id": "claude" }))
+        .expect("remove claude card");
+    mgr.on_action(EXT_ID, "account_remove", json!({ "id": "agy" }))
+        .expect("remove agy card");
+
+    let spawns = host.process_spawns();
+    assert_eq!(spawns.len(), 4);
+    assert_eq!(spawns[0].program, "omarchy-agent");
+    assert_eq!(spawns[0].args, vec!["--agent", "cursor-agent"]);
+    assert_eq!(spawns[1].program, "omarchy-agent");
+    assert_eq!(spawns[1].args, vec!["--provider", "fireworks"]);
+    assert_eq!(spawns[2].program, "omarchy-agent-account-remove");
+    assert_eq!(
+        spawns[2].args,
+        vec!["--yes", "--agent", "claude", "primary"]
+    );
+    assert_eq!(spawns[3].program, "omarchy-agent-account-remove");
+    assert_eq!(spawns[3].args, vec!["--yes", "--agent", "agy"]);
+}
+
+#[test]
+fn local_models_schema_filters_text_substate_and_network_validation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    // status.json with:
+    // - text model in "activating" (NOT running!)
+    // - music model in "active"+"running" (must be filtered out of coding panel!)
+    host.write_local_file(
+        "status.json",
+        &json!({
+            "models": {
+                "qwen3-coder": {
+                    "recipe": "qwen3-coder",
+                    "kind": "text",
+                    "name": "Qwen3 Coder",
+                    "unit": "activating",
+                    "sub_state": "start-pre",
+                    "fits": true
+                },
+                "ace-step-music": {
+                    "recipe": "ace-step-music",
+                    "kind": "music",
+                    "name": "ACE-Step",
+                    "unit": "active",
+                    "sub_state": "running",
+                    "fits": true
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // network.json with one valid paired/online/text/active entry and several filtered entries
+    host.write_local_file(
+        "network.json",
+        &json!({
+            "schema": 1,
+            "can_share": true,
+            "models": {
+                "workstation/qwen3-coder": {
+                    "id": "workstation/qwen3-coder",
+                    "host": "workstation",
+                    "recipe": "qwen3-coder",
+                    "name": "Qwen3 Remote",
+                    "kind": "text",
+                    "unit": "active",
+                    "sub_state": "running",
+                    "paired": true,
+                    "offline": ""
+                },
+                "workstation/unpaired-model": {
+                    "id": "workstation/unpaired-model",
+                    "host": "workstation",
+                    "recipe": "unpaired-model",
+                    "name": "Unpaired",
+                    "kind": "text",
+                    "unit": "active",
+                    "paired": false,
+                    "offline": ""
+                },
+                "workstation/offline-model": {
+                    "id": "workstation/offline-model",
+                    "host": "workstation",
+                    "recipe": "offline-model",
+                    "name": "Offline",
+                    "kind": "text",
+                    "unit": "active",
+                    "paired": true,
+                    "offline": "unreachable"
+                },
+                "workstation/stopped-model": {
+                    "id": "workstation/stopped-model",
+                    "host": "workstation",
+                    "recipe": "stopped-model",
+                    "name": "Stopped Remote",
+                    "kind": "text",
+                    "unit": "inactive",
+                    "paired": true,
+                    "offline": ""
+                },
+                "workstation/music-model": {
+                    "id": "workstation/music-model",
+                    "host": "workstation",
+                    "recipe": "music-model",
+                    "name": "Remote Music",
+                    "kind": "music",
+                    "unit": "active",
+                    "paired": true,
+                    "offline": ""
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+
+    // Activating text model is NOT counted as running, and music model is filtered out
+    let st = mgr.on_ipc(EXT_ID, "status", vec![]).expect("status");
+    assert_eq!(st["local_running"], json!(0));
+    assert_eq!(st["local_active"], Value::Null);
+
+    let panel = mgr
+        .render_panel(EXT_ID, &PanelCtx::default())
+        .expect("panel ViewNode");
+    assert!(find_by_key(&panel, "local_model_qwen3-coder").is_some());
+    assert!(
+        find_by_key(&panel, "local_model_ace-step-music").is_none(),
+        "non-text local models must be filtered out"
+    );
+    assert!(find_by_key(&panel, "network_model_workstation/qwen3-coder").is_some());
+    assert!(find_by_key(&panel, "network_model_workstation/unpaired-model").is_none());
+    assert!(find_by_key(&panel, "network_model_workstation/offline-model").is_none());
+    assert!(find_by_key(&panel, "network_model_workstation/stopped-model").is_none());
+    assert!(find_by_key(&panel, "network_model_workstation/music-model").is_none());
+
+    // Corrupt status.json with mismatched entry.recipe ~= id is rejected (keeps previous good state)
+    host.write_local_file(
+        "status.json",
+        &json!({
+            "models": {
+                "other-key": {
+                    "recipe": "mismatched-recipe",
+                    "kind": "text",
+                    "name": "Bad",
+                    "unit": "active",
+                    "sub_state": "running"
+                }
+            }
+        })
+        .to_string(),
+    );
+    let notified = mgr.on_event("agents.local_changed", json!({}));
+    assert!(
+        notified.is_empty(),
+        "corrupt status.json must be rejected without dirtying UI"
+    );
+}
+
+#[test]
+fn on_event_returns_false_on_noops_and_multimonitor_panel_open_is_stable() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = MockAgentsHost::new(&tmp);
+
+    let reset = iso_utc_from_now(3600);
+    host.write_usage_file(
+        "claude.json",
+        &json!({
+            "id": "claude",
+            "name": "Claude",
+            "ready": true,
+            "tierLabel": "Pro",
+            "updatedAt": "2026-12-07T01:00:00+00:00",
+            "limits": [{ "label": "Session", "percent": 0.25, "resetsAt": reset }]
+        })
+        .to_string(),
+    );
+    host.write_local_file(
+        "network.json",
+        &json!({
+            "schema": 1,
+            "updated_ms": 1000,
+            "can_share": false,
+            "models": {}
+        })
+        .to_string(),
+    );
+
+    let mut mgr = load_agents_extension(Arc::clone(&host));
+    host.clear_ui_commands();
+
+    // Volatile updatedAt-only rewrite must be a no-op (on_event returns false -> empty notified)
+    host.write_usage_file(
+        "claude.json",
+        &json!({
+            "id": "claude",
+            "name": "Claude",
+            "ready": true,
+            "tierLabel": "Pro",
+            "updatedAt": "2026-12-07T02:00:00+00:00",
+            "limits": [{ "label": "Session", "percent": 0.25, "resetsAt": reset }]
+        })
+        .to_string(),
+    );
+    assert!(
+        mgr.on_event("agents.usage_changed", json!({})).is_empty(),
+        "updatedAt-only change must return false from on_event"
+    );
+
+    // Volatile updated_ms-only rewrite in network.json must also be a no-op
+    host.write_local_file(
+        "network.json",
+        &json!({
+            "schema": 1,
+            "updated_ms": 2000,
+            "can_share": false,
+            "models": {}
+        })
+        .to_string(),
+    );
+    assert!(
+        mgr.on_event("agents.local_changed", json!({})).is_empty(),
+        "volatile network.json timestamp update must return false from on_event"
+    );
+
+    // No-op timer events when panel closed / single provider return false
+    assert!(mgr.on_event("agents.countdown_tick", json!({})).is_empty());
+    assert!(mgr.on_event("agents.hero_rotate", json!({})).is_empty());
+
+    // Actual utilization change returns notified (true) without redundant shell.ui.request_redraw
+    host.write_usage_file(
+        "claude.json",
+        &json!({
+            "id": "claude",
+            "name": "Claude",
+            "ready": true,
+            "tierLabel": "Pro",
+            "updatedAt": "2026-12-07T03:00:00+00:00",
+            "limits": [{ "label": "Session", "percent": 0.50, "resetsAt": reset }]
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        mgr.on_event("agents.usage_changed", json!({})),
+        vec![EXT_ID.to_owned()]
+    );
+    assert!(
+        !host
+            .ui_commands()
+            .iter()
+            .any(|c| matches!(c, UiCommand::RequestRedraw)),
+        "on_event should rely on return value rather than redundant RequestRedraw"
+    );
+
+    // Multi-monitor panel_open stability: DP-1 open, DP-2 closed -> no timer thrashing
+    let dp1_closed = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        panel_open: false,
+        ..MonitorCtx::default()
+    };
+    let dp2_closed = MonitorCtx {
+        monitor_name: "DP-2".to_owned(),
+        panel_open: false,
+        ..MonitorCtx::default()
+    };
+    let dp1_open = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        panel_open: true,
+        ..MonitorCtx::default()
+    };
+
+    let _ = mgr.render_bar(EXT_ID, &dp1_closed);
+    let _ = mgr.render_bar(EXT_ID, &dp2_closed);
+    assert!(host.timers_scheduled().is_empty());
+
+    // DP-1 opens -> 1 countdown timer scheduled
+    let _ = mgr.render_bar(EXT_ID, &dp1_open);
+    assert_eq!(host.timers_scheduled().len(), 1);
+    assert!(host.timers_cancelled().is_empty());
+
+    // Alternating renders across DP-2 (closed) and DP-1 (open) must NOT cancel or recreate timer
+    for _ in 0..4 {
+        let _ = mgr.render_bar(EXT_ID, &dp2_closed);
+        let _ = mgr.render_bar(EXT_ID, &dp1_open);
+    }
+    assert_eq!(
+        host.timers_scheduled().len(),
+        1,
+        "multi-monitor renders must not thrash countdown_timer_id"
+    );
+    assert!(
+        host.timers_cancelled().is_empty(),
+        "countdown timer must stay alive while DP-1 has panel open"
+    );
+
+    // DP-1 closes -> countdown timer cancels cleanly
+    let _ = mgr.render_bar(EXT_ID, &dp1_closed);
+    assert_eq!(host.timers_cancelled().len(), 1);
+}

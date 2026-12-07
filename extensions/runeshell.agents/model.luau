@@ -1,6 +1,7 @@
 --!strict
--- Data model, JSON normalization, ISO-8601 countdown formatting, filtering,
--- ordering, and severity classification for runeshell.agents.
+-- Data model, strict allowlist validators, JSON normalization, ISO-8601
+-- countdown formatting, filtering, ordering, and severity classification
+-- for runeshell.agents.
 
 local Json = require("json")
 
@@ -96,6 +97,49 @@ Model.KNOWN_PROVIDER_IDS = {
 	"local",
 }
 
+-- Matches /usr/share/omarchy/shell/plugins/agents/Panel.qml:430-454, 1417-1434.
+-- Only providers supported by `omarchy-agent-account-add` (excluding limitsElsewhere
+-- providers like copilot & kimi) get the in-panel Sign in / Re-auth action.
+local SIGN_IN_PROVIDERS: { [string]: boolean } = {
+	claude = true,
+	codex = true,
+	grok = true,
+	agy = true,
+	muse = true,
+	cursor = true,
+	fireworks = true,
+	opencode = true,
+	openrouter = true,
+	minimax = true,
+	synthetic = true,
+	zai = true,
+	deepseek = true,
+}
+
+-- Providers whose keys/plans launch in OpenCode via `omarchy-agent --provider <id>`
+-- (Panel.qml:1507).
+local OPENCODE_KEY_PROVIDERS: { [string]: boolean } = {
+	fireworks = true,
+	openrouter = true,
+	deepseek = true,
+	minimax = true,
+	synthetic = true,
+	zai = true,
+}
+
+-- Multi-account providers whose card-level `Remove` requires a 2nd account arg
+-- defaulting to "primary" (Panel.qml:46-51).
+local MULTI_ACCOUNT_PROVIDERS: { [string]: boolean } = {
+	claude = true,
+	codex = true,
+	grok = true,
+}
+
+-- Explicit CLI harness overrides (Panel.qml:1488-1499).
+local HARNESS_OVERRIDES: { [string]: string } = {
+	cursor = "cursor-agent",
+}
+
 local PROVIDER_GLYPHS: { [string]: string } = {
 	claude = "󱚣",
 	codex = "󰧑",
@@ -109,6 +153,114 @@ local PROVIDER_GLYPHS: { [string]: string } = {
 	local_models = "󰒋",
 	["local"] = "󰒋",
 }
+
+-- ============================================================================
+-- Strict Allowlist Validators
+-- ============================================================================
+
+local MAX_PROVIDER_ID_LEN = 64
+local MAX_IDENTIFIER_LEN = 128
+local MAX_LOCAL_TARGET_LEN = 256
+
+function Model.is_valid_provider_id(id: any): boolean
+	if type(id) ~= "string" then
+		return false
+	end
+	local len = #id
+	if len < 1 or len > MAX_PROVIDER_ID_LEN then
+		return false
+	end
+	if string.find(id, "..", 1, true) ~= nil then
+		return false
+	end
+	return string.match(id, "^[a-z0-9][a-z0-9._-]*$") ~= nil
+end
+
+function Model.is_valid_account_id(id: any): boolean
+	if type(id) ~= "string" then
+		return false
+	end
+	local len = #id
+	if len < 1 or len > MAX_IDENTIFIER_LEN then
+		return false
+	end
+	if string.find(id, "..", 1, true) ~= nil then
+		return false
+	end
+	return string.match(id, "^[A-Za-z0-9][A-Za-z0-9._:@-]*$") ~= nil
+end
+
+function Model.is_valid_recipe_id(id: any): boolean
+	return Model.is_valid_account_id(id)
+end
+
+-- Validates either a single recipe (`<recipe>`) or a paired target (`<host>/<recipe>`).
+function Model.is_valid_local_target(target: any): boolean
+	if type(target) ~= "string" then
+		return false
+	end
+	local len = #target
+	if len < 1 or len > MAX_LOCAL_TARGET_LEN then
+		return false
+	end
+	if string.find(target, "..", 1, true) ~= nil then
+		return false
+	end
+	local slash = string.find(target, "/", 1, true)
+	if slash == nil then
+		return Model.is_valid_recipe_id(target)
+	end
+	-- Must have exactly one slash separating valid host and valid recipe segments
+	if string.find(target, "/", slash + 1, true) ~= nil then
+		return false
+	end
+	local host = string.sub(target, 1, slash - 1)
+	local recipe = string.sub(target, slash + 1)
+	return Model.is_valid_recipe_id(host) and Model.is_valid_recipe_id(recipe)
+end
+
+-- ============================================================================
+-- Omarchy CLI Invocation Parity Helpers
+-- ============================================================================
+
+function Model.supports_sign_in(id: string): boolean
+	return SIGN_IN_PROVIDERS[id] == true
+end
+
+function Model.is_opencode_key_provider(id: string): boolean
+	return OPENCODE_KEY_PROVIDERS[id] == true
+end
+
+function Model.is_multi_account_provider(id: string): boolean
+	return MULTI_ACCOUNT_PROVIDERS[id] == true
+end
+
+function Model.launch_agent_args(id: string): { string }?
+	if not Model.is_valid_provider_id(id) then
+		return nil
+	end
+	if OPENCODE_KEY_PROVIDERS[id] then
+		return { "--provider", id }
+	end
+	local harness = HARNESS_OVERRIDES[id] or id
+	return { "--agent", harness }
+end
+
+function Model.account_remove_args(id: string, account_id: string?): { string }?
+	if not Model.is_valid_provider_id(id) then
+		return nil
+	end
+	local argv: { string } = { "--yes", "--agent", id }
+	if type(account_id) == "string" and account_id ~= "" then
+		if not Model.is_valid_account_id(account_id) then
+			return nil
+		end
+		table.insert(argv, account_id)
+	elseif MULTI_ACCOUNT_PROVIDERS[id] then
+		table.insert(argv, "primary")
+	end
+	return argv
+end
 
 function Model.provider_glyph(id: string): string
 	return PROVIDER_GLYPHS[id] or "󱚣"
@@ -225,7 +377,7 @@ function Model.format_reset_countdown(resets_at_ts: number?, now_ts: number): st
 	end
 	local diff = math.floor(resets_at_ts - now_ts)
 	if diff <= 0 then
-		return "Resetting"
+		return nil
 	end
 	if diff < 60 then
 		return "<1m"
@@ -248,17 +400,41 @@ function Model.format_reset_countdown(resets_at_ts: number?, now_ts: number): st
 	return string.format("%dm", mins)
 end
 
-local function normalize_percent(raw_val: any): (number, number)
-	local v = num_or(raw_val, 0)
-	if v < 0 then
-		return 0, 0
-	elseif v <= 1.0 then
+-- Parses a limit entry's percentage cleanly:
+-- - `percent` / `fraction` use fractional 0..1 scale (Omarchy collectors.py schema).
+-- - `utilization` uses percentage 0..100 scale.
+-- - Missing (`nil`), non-numeric, or negative (`< 0`) values are skipped instead of fabricating 0%.
+local function parse_limit_percent(entry: { [string]: any }): (number?, number?)
+	local frac_raw = entry.percent
+	if frac_raw == nil then
+		frac_raw = entry.fraction
+	end
+	if frac_raw ~= nil then
+		if not is_finite_number(frac_raw) then
+			return nil, nil
+		end
+		local v = frac_raw :: number
+		if v < 0 then
+			return nil, nil
+		end
 		local frac = math.clamp(v, 0, 1)
 		return frac * 100, frac
-	else
+	end
+
+	local util_raw = entry.utilization
+	if util_raw ~= nil then
+		if not is_finite_number(util_raw) then
+			return nil, nil
+		end
+		local v = util_raw :: number
+		if v < 0 then
+			return nil, nil
+		end
 		local pct = math.clamp(v, 0, 100)
 		return pct, pct / 100
 	end
+
+	return nil, nil
 end
 
 local function parse_limits(raw_limits: any): { RateLimit }
@@ -268,30 +444,25 @@ local function parse_limits(raw_limits: any): { RateLimit }
 	end
 	for _, entry in ipairs(raw_limits) do
 		if type(entry) == "table" then
-			local raw_pct = entry.percent
-			if raw_pct == nil then
-				raw_pct = entry.utilization
+			local pct, frac = parse_limit_percent(entry)
+			if pct ~= nil and frac ~= nil then
+				local label = str_or(entry.label, str_or(entry.title, "Limit"))
+				local title = str_or(entry.title, label)
+				local reset_val = entry.resetsAt
+				if reset_val == nil then
+					reset_val = entry.resets_at
+				end
+				local reset_raw = if type(reset_val) == "string" then reset_val else ""
+				local reset_ts = Model.parse_iso8601_utc(reset_val)
+				table.insert(out, {
+					label = label,
+					title = title,
+					percent = pct,
+					fraction = frac,
+					resets_at_raw = reset_raw,
+					resets_at_ts = reset_ts,
+				})
 			end
-			if raw_pct == nil then
-				raw_pct = entry.fraction
-			end
-			local pct, frac = normalize_percent(raw_pct)
-			local label = str_or(entry.label, str_or(entry.title, "Limit"))
-			local title = str_or(entry.title, label)
-			local reset_val = entry.resetsAt
-			if reset_val == nil then
-				reset_val = entry.resets_at
-			end
-			local reset_raw = if type(reset_val) == "string" then reset_val else ""
-			local reset_ts = Model.parse_iso8601_utc(reset_val)
-			table.insert(out, {
-				label = label,
-				title = title,
-				percent = pct,
-				fraction = frac,
-				resets_at_raw = reset_raw,
-				resets_at_ts = reset_ts,
-			})
 		end
 	end
 	return out
@@ -309,18 +480,20 @@ local function parse_accounts(raw_accounts: any): { AccountInfo }
 				then raw_id
 				elseif type(raw_id) == "number" then tostring(raw_id)
 				else tostring(idx)
-			local email = str_or(entry.email, "")
-			local label = str_or(entry.label, str_or(entry.name, if email ~= "" then email else id))
-			table.insert(out, {
-				id = id,
-				email = email,
-				label = label,
-				plan = str_or(entry.plan, ""),
-				active = entry.active == true,
-				primary = entry.primary == true,
-				usage_status_text = str_or(entry.usageStatusText, ""),
-				auth_help_text = str_or(entry.authHelpText, ""),
-			})
+			if Model.is_valid_account_id(id) then
+				local email = str_or(entry.email, "")
+				local label = str_or(entry.label, str_or(entry.name, if email ~= "" then email else id))
+				table.insert(out, {
+					id = id,
+					email = email,
+					label = label,
+					plan = str_or(entry.plan, ""),
+					active = entry.active == true,
+					primary = entry.primary == true,
+					usage_status_text = str_or(entry.usageStatusText, ""),
+					auth_help_text = str_or(entry.authHelpText, ""),
+				})
+			end
 		end
 	end
 	return out
@@ -389,12 +562,35 @@ local function classify_severity(max_pct: number?, has_error: boolean): Severity
 	return "normal"
 end
 
+-- Computes effective (percent, fraction, countdown) for a rate-limit window at `now_ts`.
+-- Expired reset windows (resets_at_ts <= now_ts) zero out cleanly to 0%.
+function Model.effective_limit(lim: RateLimit, now_ts: number): (number, number, string?)
+	local reset_ts = lim.resets_at_ts
+	if reset_ts ~= nil and reset_ts <= now_ts then
+		return 0, 0, nil
+	end
+	return lim.percent, lim.fraction, Model.format_reset_countdown(reset_ts, now_ts)
+end
+
+-- Computes effective (max_percent, severity) for a provider at `now_ts`,
+-- zeroing out expired reset windows before classifying severity.
+function Model.effective_provider_metrics(p: ProviderRecord, now_ts: number): (number?, Severity)
+	local max_pct: number? = nil
+	for _, lim in ipairs(p.limits) do
+		local eff_pct = Model.effective_limit(lim, now_ts)
+		if max_pct == nil or eff_pct > max_pct then
+			max_pct = eff_pct
+		end
+	end
+	return max_pct, classify_severity(max_pct, p.has_error)
+end
+
 function Model.parse_provider(raw: any, fallback_id: string?): ProviderRecord?
 	if type(raw) ~= "table" then
 		return nil
 	end
 	local id = str_or(raw.id, fallback_id or "")
-	if id == "" then
+	if not Model.is_valid_provider_id(id) then
 		return nil
 	end
 	local name = str_or(raw.name, id)
@@ -493,7 +689,7 @@ function Model.parse_order_json(raw_text: string): { string }
 	local out: { string } = {}
 	local seen: { [string]: boolean } = {}
 	for _, v in ipairs(parsed) do
-		if type(v) == "string" and v ~= "" and not seen[v] then
+		if type(v) == "string" and Model.is_valid_provider_id(v) and not seen[v] then
 			seen[v] = true
 			table.insert(out, v)
 		end
@@ -558,9 +754,9 @@ function Model.move_order(
 		table.insert(next_ids, to_idx, moved)
 	end
 
-	-- Preserve any additional provider IDs already stored in order.json
+	-- Preserve any additional valid provider IDs already stored in order.json
 	for _, old_id in ipairs(current_order) do
-		if not seen[old_id] then
+		if Model.is_valid_provider_id(old_id) and not seen[old_id] then
 			seen[old_id] = true
 			table.insert(next_ids, old_id)
 		end
@@ -583,7 +779,8 @@ end
 function Model.select_hero(
 	providers: { ProviderRecord },
 	hero_index: number,
-	has_rotated: boolean
+	has_rotated: boolean,
+	now_ts: number?
 ): (ProviderRecord?, number)
 	if #providers == 0 then
 		return nil, 1
@@ -593,18 +790,23 @@ function Model.select_hero(
 		return providers[idx], idx
 	end
 
-	-- Default: pick highest-severity / highest-utilization provider
+	local eval_now = now_ts or os.time()
+	-- Default: pick highest-severity / highest-utilization provider using effective limits
 	local best_idx = 1
 	local best = providers[1]
+	local best_pct, best_sev = Model.effective_provider_metrics(best, eval_now)
 	for idx = 2, #providers do
 		local cand = providers[idx]
-		local best_w = severity_weight(best.severity)
-		local cand_w = severity_weight(cand.severity)
-		local best_p = best.max_percent or -1
-		local cand_p = cand.max_percent or -1
-		if cand_w > best_w or (cand_w == best_w and cand_p > best_p) then
+		local cand_pct, cand_sev = Model.effective_provider_metrics(cand, eval_now)
+		local best_w = severity_weight(best_sev)
+		local cand_w = severity_weight(cand_sev)
+		local bp = best_pct or -1
+		local cp = cand_pct or -1
+		if cand_w > best_w or (cand_w == best_w and cp > bp) then
 			best = cand
 			best_idx = idx
+			best_pct = cand_pct
+			best_sev = cand_sev
 		end
 	end
 	return best, best_idx
@@ -616,7 +818,11 @@ function Model.disabled_provider_ids(config: { [string]: any }?): { string }
 		return out
 	end
 	for id, entry in pairs(config.providers) do
-		if type(id) == "string" and (entry == false or (type(entry) == "table" and entry.enabled == false)) then
+		if
+			type(id) == "string"
+			and Model.is_valid_provider_id(id)
+			and (entry == false or (type(entry) == "table" and entry.enabled == false))
+		then
 			table.insert(out, id)
 		end
 	end
@@ -627,9 +833,10 @@ end
 function Model.next_reset_countdown(p: ProviderRecord, now_ts: number): string?
 	local soonest_ts: number? = nil
 	for _, lim in ipairs(p.limits) do
-		if lim.resets_at_ts ~= nil and lim.resets_at_ts > now_ts then
-			if soonest_ts == nil or lim.resets_at_ts < soonest_ts then
-				soonest_ts = lim.resets_at_ts
+		local reset_ts = lim.resets_at_ts
+		if reset_ts ~= nil and reset_ts > now_ts then
+			if soonest_ts == nil or reset_ts < soonest_ts then
+				soonest_ts = reset_ts
 			end
 		end
 	end
@@ -644,8 +851,9 @@ function Model.format_tooltip(
 	local lines: { string } = {}
 	for _, p in ipairs(providers) do
 		local parts: { string } = { p.name }
-		if p.max_percent ~= nil then
-			table.insert(parts, string.format("%d%%", math.floor(p.max_percent + 0.5)))
+		local eff_pct = Model.effective_provider_metrics(p, now_ts)
+		if eff_pct ~= nil then
+			table.insert(parts, string.format("%d%%", math.floor(eff_pct + 0.5)))
 		end
 		local countdown = Model.next_reset_countdown(p, now_ts)
 		if countdown then
@@ -663,6 +871,34 @@ function Model.format_tooltip(
 		return "AI Agents"
 	end
 	return table.concat(lines, "\n")
+end
+
+-- Stable fingerprint of visible provider state, ignoring volatile timestamps
+-- like updatedAt / limitsFetchedAt so unchanged watch reloads are no-ops.
+function Model.providers_fingerprint(providers: { ProviderRecord }): string
+	local snap: { any } = {}
+	for _, p in ipairs(providers) do
+		table.insert(snap, {
+			id = p.id,
+			name = p.name,
+			ready = p.ready,
+			tier_label = p.tier_label,
+			account_name = p.account_name,
+			usage_status_text = p.usage_status_text,
+			auth_help_text = p.auth_help_text,
+			limits_stale = p.limits_stale,
+			limits = p.limits,
+			accounts = p.accounts,
+			balance = p.balance,
+			spend = p.spend,
+			today_prompts = p.today_prompts,
+			today_sessions = p.today_sessions,
+			total_prompts = p.total_prompts,
+			total_sessions = p.total_sessions,
+			active_days = p.active_days,
+		})
+	end
+	return Json.encode(snap)
 end
 
 return Model

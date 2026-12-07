@@ -17,7 +17,7 @@ export type AgentsState = {
 	provider_order: { string },
 	local_models: LocalModelsState,
 	panel_open: boolean,
-	last_monitor_panel_open: boolean?,
+	panel_open_by_monitor: { [string]: boolean },
 	expanded_id: string?,
 	focused_id: string?,
 	hero_index: number,
@@ -27,6 +27,9 @@ export type AgentsState = {
 	hero_timer_id: string?,
 	countdown_timer_id: string?,
 	watch_ids: { string },
+	providers_fingerprint: string,
+	order_fingerprint: string,
+	local_fingerprint: string,
 	destroyed: boolean,
 }
 
@@ -43,9 +46,9 @@ local function local_unit_status(m: InstalledModel, busy_kind: string?): (string
 	elseif busy_kind == "stop" then
 		return "Stopping...", "warning"
 	end
-	if m.unit == "active" then
+	if LocalModels.is_running_unit(m.unit, m.sub_state) then
 		return "Running", "success"
-	elseif m.unit == "activating" then
+	elseif m.unit == "active" or m.unit == "activating" then
 		return "Starting...", "warning"
 	elseif m.unit == "installing" then
 		return "Installing...", "accent"
@@ -61,7 +64,8 @@ end
 
 function Panel.render_bar(state: AgentsState, monitor_ctx: any, now_ts: number): any
 	local has_providers = #state.providers > 0
-	local has_local = state.local_models.has_state and (#state.local_models.models > 0 or state.local_models.pending_setup ~= nil)
+	local has_local = state.local_models.has_state
+		and (#state.local_models.models > 0 or state.local_models.pending_setup ~= nil)
 
 	if not has_providers and not has_local then
 		return nil
@@ -70,23 +74,24 @@ function Panel.render_bar(state: AgentsState, monitor_ctx: any, now_ts: number):
 	local local_summary = LocalModels.summary_text(state.local_models)
 	local tooltip = Model.format_tooltip(state.providers, local_summary, now_ts)
 
-	local hero, _ = Model.select_hero(state.providers, state.hero_index, state.hero_has_rotated)
+	local hero, _ = Model.select_hero(state.providers, state.hero_index, state.hero_has_rotated, now_ts)
 	local glyph = if hero ~= nil then Model.provider_glyph(hero.id) else "󰒋"
 	local pct_text: string? = nil
 	local dot_color = "success"
 	local accent_color: string? = nil
 
 	if hero ~= nil then
-		dot_color = Model.severity_color(hero.severity)
-		if hero.severity == "critical" then
+		local eff_pct, eff_sev = Model.effective_provider_metrics(hero, now_ts)
+		dot_color = Model.severity_color(eff_sev)
+		if eff_sev == "critical" then
 			accent_color = "urgent"
-		elseif hero.severity == "error" then
+		elseif eff_sev == "error" then
 			accent_color = "error"
-		elseif hero.severity == "warning" then
+		elseif eff_sev == "warning" then
 			accent_color = "warning"
 		end
-		if state.show_percentage and hero.max_percent ~= nil then
-			pct_text = string.format("%d%%", math.floor(hero.max_percent + 0.5))
+		if state.show_percentage and eff_pct ~= nil then
+			pct_text = string.format("%d%%", math.floor(eff_pct + 0.5))
 		end
 	else
 		-- Local models only
@@ -262,7 +267,7 @@ local function build_provider_card(
 
 	local card_children: { any } = { header_row }
 
-	-- Error / auth callout
+	-- Error / auth callout (Sign in button restricted to providers supported by omarchy-agent-account-add)
 	if p.has_error or p.usage_status_text ~= "" or p.auth_help_text ~= "" then
 		local callout_lines: { any } = {}
 		if p.usage_status_text ~= "" then
@@ -285,6 +290,20 @@ local function build_provider_card(
 				})
 			)
 		end
+		local callout_children: { any } = {
+			ui.col({ flex = 1, gap = 2 }, callout_lines),
+		}
+		if Model.supports_sign_in(p.id) then
+			table.insert(
+				callout_children,
+				ui.button({
+					key = "reauth_" .. p.id,
+					label = "Sign in",
+					variant = "primary",
+					on_press = ui.action("account_reauth", { id = p.id }),
+				})
+			)
+		end
 		table.insert(
 			card_children,
 			ui.row({
@@ -297,26 +316,18 @@ local function build_provider_card(
 				bg = "urgent.bg",
 				border_color = if p.has_error then "error" else "warning",
 				border_width = 1,
-			}, {
-				ui.col({ flex = 1, gap = 2 }, callout_lines),
-				ui.button({
-					key = "reauth_" .. p.id,
-					label = "Sign in",
-					variant = "primary",
-					on_press = ui.action("account_reauth", { id = p.id }),
-				}),
-			})
+			}, callout_children)
 		)
 	end
 
-	-- Rate-limit windows
+	-- Rate-limit windows (expired reset windows zero out cleanly)
 	for lim_idx, lim in ipairs(p.limits) do
-		local pct_rounded = math.floor(lim.percent + 0.5)
-		local countdown = Model.format_reset_countdown(lim.resets_at_ts, now_ts)
+		local eff_pct, eff_frac, countdown = Model.effective_limit(lim, now_ts)
+		local pct_rounded = math.floor(eff_pct + 0.5)
 		local right_text = if countdown ~= nil
 			then string.format("%d%% · %s", pct_rounded, countdown)
 			else string.format("%d%%", pct_rounded)
-		local bar_color = Model.limit_color(lim.percent)
+		local bar_color = Model.limit_color(eff_pct)
 
 		table.insert(
 			card_children,
@@ -333,12 +344,12 @@ local function build_provider_card(
 					ui.text(right_text, {
 						font_size = 11,
 						font_weight = "medium",
-						color = if lim.percent >= 75 then bar_color else "text.muted",
+						color = if eff_pct >= 75 then bar_color else "text.muted",
 					}),
 				}),
 				ui.progress({
 					key = "limit_bar_" .. p.id .. "_" .. tostring(lim_idx),
-					fraction = lim.fraction,
+					fraction = eff_frac,
 					height = 6,
 					color = bar_color,
 					track_color = "surface.deep",
@@ -347,9 +358,11 @@ local function build_provider_card(
 		)
 	end
 
-	-- Prepaid balance / spend summary
-	if p.balance ~= nil then
-		local bal_text = "Balance: " .. format_currency(p.balance.remaining, p.balance.currency)
+	-- Prepaid balance / spend summary (narrowed to locals for --!strict safety)
+	local bal = p.balance
+	local spend = p.spend
+	if bal ~= nil then
+		local bal_text = "Balance: " .. format_currency(bal.remaining, bal.currency)
 		table.insert(
 			card_children,
 			ui.text(bal_text, {
@@ -358,14 +371,14 @@ local function build_provider_card(
 				color = "text.muted",
 			})
 		)
-	elseif p.spend ~= nil then
-		local spend_text = if p.spend.cap > 0
+	elseif spend ~= nil then
+		local spend_text = if spend.cap > 0
 			then string.format(
 				"Spend: %s / %s",
-				format_currency(p.spend.amount, p.spend.currency),
-				format_currency(p.spend.cap, p.spend.currency)
+				format_currency(spend.amount, spend.currency),
+				format_currency(spend.cap, spend.currency)
 			)
-			else "Spend: " .. format_currency(p.spend.amount, p.spend.currency)
+			else "Spend: " .. format_currency(spend.amount, spend.currency)
 		table.insert(
 			card_children,
 			ui.text(spend_text, {
@@ -432,32 +445,42 @@ local function build_provider_card(
 			table.insert(card_children, ui.col({ gap = 4 }, acc_rows))
 		end
 
+		local action_buttons: { any } = {
+			ui.button({
+				key = "launch_agent_" .. p.id,
+				label = "Launch",
+				variant = "primary",
+				on_press = ui.action("launch_agent", { id = p.id }),
+			}),
+		}
+		if Model.supports_sign_in(p.id) then
+			table.insert(
+				action_buttons,
+				ui.button({
+					key = "add_account_" .. p.id,
+					label = "Add account",
+					variant = "default",
+					on_press = ui.action("account_add", { id = p.id }),
+				})
+			)
+		end
+		table.insert(
+			action_buttons,
+			ui.button({
+				key = "remove_account_" .. p.id,
+				label = "Remove",
+				variant = "danger",
+				on_press = ui.action("account_remove", { id = p.id }),
+			})
+		)
+
 		table.insert(
 			card_children,
 			ui.row({
 				key = "provider_actions_" .. p.id,
 				align = "center",
 				gap = 6,
-			}, {
-				ui.button({
-					key = "launch_agent_" .. p.id,
-					label = "Launch",
-					variant = "primary",
-					on_press = ui.action("launch_agent", { id = p.id }),
-				}),
-				ui.button({
-					key = "add_account_" .. p.id,
-					label = "Add account",
-					variant = "default",
-					on_press = ui.action("account_add", { id = p.id }),
-				}),
-				ui.button({
-					key = "remove_account_" .. p.id,
-					label = "Remove",
-					variant = "danger",
-					on_press = ui.action("account_remove", { id = p.id }),
-				}),
-			})
+			}, action_buttons)
 		)
 	end
 
@@ -478,10 +501,9 @@ local function build_local_models_section(state: AgentsState): any?
 		return nil
 	end
 
-	local status_label = if lm.active_model_name ~= nil
-		then "Running · " .. lm.active_model_name
-		else "Stopped"
-	local status_color = if lm.active_model_name ~= nil then "success" else "text.muted"
+	local active_name = lm.active_model_name
+	local status_label = if active_name ~= nil then "Running · " .. active_name else "Stopped"
+	local status_color = if active_name ~= nil then "success" else "text.muted"
 
 	local section_children: { any } = {
 		ui.section_header({
@@ -495,25 +517,25 @@ local function build_local_models_section(state: AgentsState): any?
 		}),
 	}
 
-	if lm.vram_total_gib ~= nil and lm.vram_free_gib ~= nil then
+	local vram_total = lm.vram_total_gib
+	local vram_free = lm.vram_free_gib
+	if vram_total ~= nil and vram_free ~= nil then
 		table.insert(
 			section_children,
-			ui.text(
-				string.format("VRAM: %.1f / %.1f GiB free", lm.vram_free_gib, lm.vram_total_gib),
-				{
-					font_size = 10,
-					color = "text.muted",
-				}
-			)
+			ui.text(string.format("VRAM: %.1f / %.1f GiB free", vram_free, vram_total), {
+				font_size = 10,
+				color = "text.muted",
+			})
 		)
 	end
 
 	-- Pending setup row if not yet reflected in status.json
-	if lm.pending_setup ~= nil and lm.models_by_recipe[lm.pending_setup] == nil then
+	local pending = lm.pending_setup
+	if pending ~= nil and lm.models_by_recipe[pending] == nil then
 		table.insert(
 			section_children,
 			ui.row({
-				key = "local_setup_pending_" .. lm.pending_setup,
+				key = "local_setup_pending_" .. pending,
 				align = "center",
 				justify = "space-between",
 				padding = 8,
@@ -523,7 +545,7 @@ local function build_local_models_section(state: AgentsState): any?
 				border_width = 1,
 			}, {
 				ui.col({ flex = 1, gap = 2 }, {
-					ui.text(lm.pending_setup, { font_size = 12, font_weight = "semibold" }),
+					ui.text(pending, { font_size = 12, font_weight = "semibold" }),
 					ui.text("Setting up...", { font_size = 10, color = "accent" }),
 				}),
 				ui.dot({ diameter = 6, fill = "accent" }),
@@ -556,12 +578,17 @@ local function build_local_models_section(state: AgentsState): any?
 		end
 	end
 
-	-- Installed models from status.json
+	-- Installed coding models from status.json
 	for _, m in ipairs(lm.models) do
 		local busy_kind = lm.busy_recipes[m.recipe]
 		local unit_label, unit_color = local_unit_status(m, busy_kind)
-		local is_running = LocalModels.is_running_unit(m.unit)
-		local is_busy = busy_kind ~= nil or m.unit == "installing" or m.unit == "removing" or lm.pending_setup == m.recipe
+		local is_running = LocalModels.is_running_unit(m.unit, m.sub_state)
+		local is_busy = busy_kind ~= nil
+			or m.unit == "installing"
+			or m.unit == "activating"
+			or m.unit == "deactivating"
+			or m.unit == "removing"
+			or pending == m.recipe
 
 		local actions: { any } = {}
 		if is_running then
@@ -662,10 +689,9 @@ local function build_local_models_section(state: AgentsState): any?
 		)
 		for i = 1, max_catalog do
 			local r = available[i]
-			local is_pending = lm.pending_setup == r.id
-			local sub = if r.memory_gib ~= nil
-				then string.format("%.0f GiB", r.memory_gib)
-				else r.vendor
+			local is_pending = pending == r.id
+			local mem_gib = r.memory_gib
+			local sub = if mem_gib ~= nil then string.format("%.0f GiB", mem_gib) else r.vendor
 			table.insert(
 				section_children,
 				ui.row({
@@ -695,9 +721,8 @@ local function build_local_models_section(state: AgentsState): any?
 		end
 	end
 
-	-- Network / tailnet models
+	-- Paired, online, active text models from network.json
 	for _, nm in ipairs(lm.network_models) do
-		local is_running = LocalModels.is_running_unit(nm.unit)
 		table.insert(
 			section_children,
 			ui.row({
@@ -715,7 +740,7 @@ local function build_local_models_section(state: AgentsState): any?
 					ui.text(nm.name, { font_size = 11, font_weight = "medium" }),
 					ui.text(nm.host .. " · " .. nm.unit, {
 						font_size = 10,
-						color = if is_running then "success" else "text.muted",
+						color = "success",
 					}),
 				}),
 				ui.button({
@@ -747,14 +772,14 @@ local function build_local_models_section(state: AgentsState): any?
 end
 
 function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number): any
-	local width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0
-		then math.min(panel_ctx.width, 360)
-		else 360
-	local max_height = if type(panel_ctx) == "table"
-			and type(panel_ctx.max_height) == "number"
-			and panel_ctx.max_height > 0
-		then math.min(panel_ctx.max_height, 560)
-		else 560
+	local ctx_width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number"
+		then panel_ctx.width
+		else 0
+	local ctx_max_height = if type(panel_ctx) == "table" and type(panel_ctx.max_height) == "number"
+		then panel_ctx.max_height
+		else 0
+	local width = if ctx_width > 0 then math.min(ctx_width, 360) else 360
+	local max_height = if ctx_max_height > 0 then math.min(ctx_max_height, 560) else 560
 
 	local subtitle_parts: { string } = {}
 	if #state.providers == 1 then

@@ -5,9 +5,11 @@
 
 local Json = {}
 
+local UTF8_REPLACEMENT = "\xEF\xBF\xBD"
+
 local function encode_utf8(codepoint: number): string
-	if codepoint < 0 or codepoint > 0x10FFFF then
-		return "?"
+	if codepoint < 0 or codepoint > 0x10FFFF or (codepoint >= 0xD800 and codepoint <= 0xDFFF) then
+		return UTF8_REPLACEMENT
 	elseif codepoint < 0x80 then
 		return string.char(codepoint)
 	elseif codepoint < 0x800 then

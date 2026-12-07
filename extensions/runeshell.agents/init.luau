@@ -23,6 +23,26 @@ local TOPIC_COUNTDOWN_TICK = "agents.countdown_tick"
 local COUNTDOWN_TICK_MS = 30000
 local DEFAULT_HERO_ROTATE_SECS = 60
 
+local function is_safe_abs_dir(path: any): boolean
+	if type(path) ~= "string" then
+		return false
+	end
+	local len = #path
+	if len < 2 or len > 1024 then
+		return false
+	end
+	if string.sub(path, 1, 1) ~= "/" then
+		return false
+	end
+	if string.find(path, "\0", 1, true) ~= nil then
+		return false
+	end
+	if string.find(path, "/../", 1, true) ~= nil or string.sub(path, -3) == "/.." then
+		return false
+	end
+	return true
+end
+
 local function resolve_state_paths(): (string, string, string)
 	local ok, xdg = pcall(shell.fs.xdg_paths)
 	local state_home = ""
@@ -33,7 +53,7 @@ local function resolve_state_paths(): (string, string, string)
 			state_home = xdg.home .. "/.local/state"
 		end
 	end
-	if state_home == "" then
+	if not is_safe_abs_dir(state_home) then
 		state_home = "/tmp/runeshell-state"
 	end
 	local usage_dir = state_home .. "/omarchy/agents/usage"
@@ -85,32 +105,49 @@ local function sync_countdown_timer(state: AgentsState)
 	end
 end
 
-local function load_order(state: AgentsState)
+local function close_panel_state(state: AgentsState)
+	state.panel_open = false
+	state.panel_open_by_monitor = {}
+	sync_countdown_timer(state)
+end
+
+local function load_order(state: AgentsState): boolean
+	local next_order: { string } = {}
 	local ok_exists, exists = pcall(shell.fs.exists, state.order_path)
-	if not ok_exists or not exists then
-		state.provider_order = {}
-		return
+	if ok_exists and exists then
+		local ok_read, raw = pcall(shell.fs.read, state.order_path)
+		if ok_read and type(raw) == "string" then
+			next_order = Model.parse_order_json(raw)
+		end
 	end
-	local ok_read, raw = pcall(shell.fs.read, state.order_path)
-	if not ok_read or type(raw) ~= "string" then
-		state.provider_order = {}
-		return
-	end
-	state.provider_order = Model.parse_order_json(raw)
+	state.provider_order = next_order
+	local next_fp = Json.encode(next_order)
+	local changed = next_fp ~= state.order_fingerprint
+	state.order_fingerprint = next_fp
+	return changed
 end
 
 local function save_order(state: AgentsState, order: { string })
-	state.provider_order = order
-	local encoded = Json.encode(order) .. "\n"
+	local clean_order: { string } = {}
+	for _, id in ipairs(order) do
+		if Model.is_valid_provider_id(id) then
+			table.insert(clean_order, id)
+		end
+	end
+	state.provider_order = clean_order
+	state.order_fingerprint = Json.encode(clean_order)
+	local encoded = state.order_fingerprint .. "\n"
 	pcall(shell.fs.write_atomic, state.order_path, encoded)
 end
 
--- Discovers candidate *.json files inside usage_dir cleanly:
+-- Discovers candidate *.json files inside usage_dir cleanly with strict ID allowlisting:
 -- 1) Uses shell.fs.list_dir when exposed by the host.
--- 2) Otherwise runs `find <usage_dir> -maxdepth 1 -name *.json -printf %f\n`
---    (matching Omarchy Main.qml) and merges with known/configured/ordered IDs
---    probed via shell.fs.exists so offline mocks work without spawning `find`.
+-- 2) Otherwise guards state.usage_dir as an absolute safe path before running `find`,
+--    and merges with known/configured/ordered IDs probed via shell.fs.exists.
 local function discover_usage_files(state: AgentsState): { { id: string, path: string } }
+	if not is_safe_abs_dir(state.usage_dir) then
+		return {}
+	end
 	local seen: { [string]: boolean } = {}
 	local entries: { { id: string, path: string } } = {}
 
@@ -122,14 +159,14 @@ local function discover_usage_files(state: AgentsState): { { id: string, path: s
 			return
 		end
 		local stem = string.sub(name, 1, #name - 5)
-		if stem == "" or string.find(stem, "/", 1, true) ~= nil then
+		if not Model.is_valid_provider_id(stem) then
 			return
 		end
 		if not seen[stem] then
 			seen[stem] = true
 			table.insert(entries, {
 				id = stem,
-				path = state.usage_dir .. "/" .. name,
+				path = state.usage_dir .. "/" .. stem .. ".json",
 			})
 		end
 	end
@@ -168,7 +205,7 @@ local function discover_usage_files(state: AgentsState): { { id: string, path: s
 	local probe_ids: { string } = {}
 	local probe_seen: { [string]: boolean } = {}
 	local function queue_probe(id: string)
-		if id ~= "" and not seen[id] and not probe_seen[id] then
+		if Model.is_valid_provider_id(id) and not seen[id] and not probe_seen[id] then
 			probe_seen[id] = true
 			table.insert(probe_ids, id)
 		end
@@ -189,10 +226,12 @@ local function discover_usage_files(state: AgentsState): { { id: string, path: s
 	end
 
 	for _, id in ipairs(probe_ids) do
-		local path = state.usage_dir .. "/" .. id .. ".json"
-		local ok_ex, exists = pcall(shell.fs.exists, path)
-		if ok_ex and exists then
-			add_filename(id .. ".json")
+		if Model.is_valid_provider_id(id) then
+			local path = state.usage_dir .. "/" .. id .. ".json"
+			local ok_ex, exists = pcall(shell.fs.exists, path)
+			if ok_ex and exists then
+				add_filename(id .. ".json")
+			end
 		end
 	end
 
@@ -202,7 +241,7 @@ local function discover_usage_files(state: AgentsState): { { id: string, path: s
 	return entries
 end
 
-local function load_providers(state: AgentsState)
+local function load_providers(state: AgentsState): boolean
 	local candidates = discover_usage_files(state)
 	local loaded: { ProviderRecord } = {}
 	local seen_ids: { [string]: boolean } = {}
@@ -229,9 +268,14 @@ local function load_providers(state: AgentsState)
 		state.hero_index = 1
 	end
 	sync_hero_timer(state)
+
+	local next_fp = Model.providers_fingerprint(state.providers)
+	local changed = next_fp ~= state.providers_fingerprint
+	state.providers_fingerprint = next_fp
+	return changed
 end
 
-local function reload_local_models(state: AgentsState)
+local function reload_local_models(state: AgentsState): boolean
 	local launchables_changed, next_setup = LocalModels.reload(state.local_models, state.local_dir)
 	if launchables_changed then
 		LocalModels.sync_launchers()
@@ -239,6 +283,10 @@ local function reload_local_models(state: AgentsState)
 	if next_setup ~= nil then
 		LocalModels.request_use(state.local_models, next_setup)
 	end
+	local next_fp = LocalModels.fingerprint(state.local_models)
+	local changed = next_fp ~= state.local_fingerprint or launchables_changed or next_setup ~= nil
+	state.local_fingerprint = next_fp
+	return changed
 end
 
 local function reload_all(state: AgentsState)
@@ -254,8 +302,10 @@ local function trigger_usage_refresh(state: AgentsState, force: boolean)
 	end
 	local disabled = Model.disabled_provider_ids(state.config)
 	for _, id in ipairs(disabled) do
-		table.insert(args, "--except")
-		table.insert(args, id)
+		if Model.is_valid_provider_id(id) then
+			table.insert(args, "--except")
+			table.insert(args, id)
+		end
 	end
 	pcall(shell.process.spawn_detached, "omarchy-agent-usage-update", args)
 end
@@ -272,10 +322,15 @@ local function apply_config(state: AgentsState, cfg: { [string]: any }?)
 end
 
 local function set_provider_enabled(state: AgentsState, provider_id: string, enabled: boolean)
+	if not Model.is_valid_provider_id(provider_id) then
+		return
+	end
 	local providers_copy: { [string]: any } = {}
 	if type(state.config.providers) == "table" then
 		for k, v in pairs(state.config.providers) do
-			providers_copy[k] = v
+			if type(k) == "string" and Model.is_valid_provider_id(k) then
+				providers_copy[k] = v
+			end
 		end
 	end
 	providers_copy[provider_id] = { enabled = enabled }
@@ -307,7 +362,7 @@ function M.init(ctx: any): AgentsState
 		provider_order = {},
 		local_models = LocalModels.new(),
 		panel_open = false,
-		last_monitor_panel_open = nil,
+		panel_open_by_monitor = {},
 		expanded_id = nil,
 		focused_id = nil,
 		hero_index = 1,
@@ -317,6 +372,9 @@ function M.init(ctx: any): AgentsState
 		hero_timer_id = nil,
 		countdown_timer_id = nil,
 		watch_ids = {},
+		providers_fingerprint = "",
+		order_fingerprint = "",
+		local_fingerprint = "",
 		destroyed = false,
 	}
 
@@ -335,12 +393,26 @@ function M.render_bar(state: AgentsState, monitor_ctx: any): any
 	if state.destroyed then
 		return nil
 	end
+	-- Track panel_open per monitor so multi-monitor renders never thrash countdown_timer_id
 	if type(monitor_ctx) == "table" and type(monitor_ctx.panel_open) == "boolean" then
-		if state.last_monitor_panel_open ~= nil and monitor_ctx.panel_open ~= state.last_monitor_panel_open then
-			state.panel_open = monitor_ctx.panel_open
-			sync_countdown_timer(state)
+		local mon_key = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
+			then monitor_ctx.monitor_name
+			else "default"
+		local prev = state.panel_open_by_monitor[mon_key]
+		state.panel_open_by_monitor[mon_key] = monitor_ctx.panel_open
+		if prev ~= nil and prev ~= monitor_ctx.panel_open then
+			local any_open = false
+			for _, is_open in pairs(state.panel_open_by_monitor) do
+				if is_open then
+					any_open = true
+					break
+				end
+			end
+			if state.panel_open ~= any_open then
+				state.panel_open = any_open
+				sync_countdown_timer(state)
+			end
 		end
-		state.last_monitor_panel_open = monitor_ctx.panel_open
 	end
 	return Panel.render_bar(state, monitor_ctx, os.time())
 end
@@ -359,8 +431,13 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 	local tbl = if type(payload) == "table" then payload else {}
 
 	if action_id == "toggle_panel" then
-		local monitor = if type(tbl.monitor) == "string" then tbl.monitor else nil
+		local monitor = if type(tbl.monitor) == "string" and tbl.monitor ~= "" then tbl.monitor else nil
 		state.panel_open = not state.panel_open
+		if monitor ~= nil then
+			state.panel_open_by_monitor[monitor] = state.panel_open
+		elseif not state.panel_open then
+			state.panel_open_by_monitor = {}
+		end
 		sync_countdown_timer(state)
 		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 		if state.panel_open then
@@ -374,7 +451,7 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 		pcall(shell.process.spawn_detached, "omarchy-agent", {})
 	elseif action_id == "toggle_expand" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
-		if id ~= "" then
+		if Model.is_valid_provider_id(id) then
 			if state.expanded_id == id then
 				state.expanded_id = nil
 			else
@@ -386,7 +463,7 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 	elseif action_id == "move_provider" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
 		local delta = if type(tbl.delta) == "number" then tbl.delta else 0
-		if id ~= "" and delta ~= 0 then
+		if Model.is_valid_provider_id(id) and delta ~= 0 then
 			local visible_ids: { string } = {}
 			for _, p in ipairs(state.providers) do
 				table.insert(visible_ids, p.id)
@@ -395,67 +472,65 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 			if changed then
 				save_order(state, next_order)
 				state.providers = Model.order_providers(state.providers, state.provider_order)
+				state.providers_fingerprint = Model.providers_fingerprint(state.providers)
 				pcall(shell.ui.request_redraw)
 			end
 		end
 	elseif action_id == "launch_agent" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
-		if id ~= "" then
-			pcall(shell.process.spawn_detached, "omarchy-agent", { "--agent", id })
-			state.panel_open = false
-			sync_countdown_timer(state)
+		local argv = Model.launch_agent_args(id)
+		if argv ~= nil then
+			pcall(shell.process.spawn_detached, "omarchy-agent", argv)
+			close_panel_state(state)
 			pcall(shell.ui.close_panel, EXT_ID)
 		end
 	elseif action_id == "account_add" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
-		if id ~= "" then
+		if Model.is_valid_provider_id(id) and Model.supports_sign_in(id) then
 			pcall(shell.process.spawn_detached, "omarchy-agent-account-add", { id })
 		end
 	elseif action_id == "account_reauth" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
-		if id ~= "" then
+		if Model.is_valid_provider_id(id) and Model.supports_sign_in(id) then
 			pcall(shell.process.spawn_detached, "omarchy-agent-account-add", { "--reauth", ":primary", id })
 		end
 	elseif action_id == "account_use" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
 		local account_id = if type(tbl.account_id) == "string" then tbl.account_id else ""
-		if id ~= "" and account_id ~= "" then
+		if Model.is_valid_provider_id(id) and Model.is_valid_account_id(account_id) then
 			pcall(shell.process.spawn_detached, "omarchy-agent-account-use", { id, account_id })
 		end
 	elseif action_id == "account_remove" then
 		local id = if type(tbl.id) == "string" then tbl.id else ""
-		local account_id = if type(tbl.account_id) == "string" then tbl.account_id else ""
-		if id ~= "" then
-			local argv: { string } = { "--yes", "--agent", id }
-			if account_id ~= "" then
-				table.insert(argv, account_id)
-			end
+		local account_id = if type(tbl.account_id) == "string" then tbl.account_id else nil
+		local argv = Model.account_remove_args(id, account_id)
+		if argv ~= nil then
 			pcall(shell.process.spawn_detached, "omarchy-agent-account-remove", argv)
 		end
 	elseif action_id == "local_use" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if recipe ~= "" then
+		if Model.is_valid_recipe_id(recipe) then
 			local status = LocalModels.request_use(state.local_models, recipe)
 			if status == "started" or status == "queued" then
+				state.local_fingerprint = LocalModels.fingerprint(state.local_models)
 				pcall(shell.ui.request_redraw)
 			end
 		end
 	elseif action_id == "local_start" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if recipe ~= "" and LocalModels.request_start(state.local_models, recipe) then
+		if Model.is_valid_recipe_id(recipe) and LocalModels.request_start(state.local_models, recipe) then
 			pcall(shell.ui.request_redraw)
 		end
 	elseif action_id == "local_stop" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if recipe ~= "" and LocalModels.request_stop(state.local_models, recipe) then
+		if Model.is_valid_recipe_id(recipe) and LocalModels.request_stop(state.local_models, recipe) then
 			pcall(shell.ui.request_redraw)
 		end
 	elseif action_id == "local_open" then
 		local recipe = if type(tbl.recipe) == "string" then tbl.recipe else ""
-		if recipe ~= "" then
+		if Model.is_valid_local_target(recipe) then
 			pcall(shell.process.spawn_detached, "omarchy-agent", { "--local-model", recipe })
-			state.panel_open = false
-			sync_countdown_timer(state)
+			close_panel_state(state)
 			pcall(shell.ui.close_panel, EXT_ID)
 		end
 	elseif action_id == "local_sync_launchers" then
@@ -463,8 +538,7 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(tbl.key) == "string" then tbl.key else tostring(payload or "")
 		if key == "Escape" then
-			state.panel_open = false
-			sync_countdown_timer(state)
+			close_panel_state(state)
 			pcall(shell.ui.close_panel, EXT_ID)
 		elseif key == "r" or key == "R" then
 			trigger_usage_refresh(state, true)
@@ -474,35 +548,39 @@ function M.on_action(state: AgentsState, action_id: string, payload: any)
 	end
 end
 
-function M.on_event(state: AgentsState, topic: string, _payload: any)
+-- Returns `true` ONLY when visible state changed; returns `false` on no-ops so
+-- ExtensionManager avoids unnecessary dirty marks, cache clears, and redraws.
+function M.on_event(state: AgentsState, topic: string, _payload: any): boolean
 	if state.destroyed then
-		return
+		return false
 	end
 	if topic == TOPIC_USAGE_WATCH then
-		load_providers(state)
-		pcall(shell.ui.request_redraw)
+		return load_providers(state)
 	elseif topic == TOPIC_ORDER_WATCH then
-		load_order(state)
+		local order_changed = load_order(state)
 		state.providers = Model.order_providers(state.providers, state.provider_order)
-		pcall(shell.ui.request_redraw)
+		local next_fp = Model.providers_fingerprint(state.providers)
+		local providers_changed = next_fp ~= state.providers_fingerprint
+		state.providers_fingerprint = next_fp
+		return order_changed or providers_changed
 	elseif topic == TOPIC_LOCAL_WATCH then
-		reload_local_models(state)
-		pcall(shell.ui.request_redraw)
+		return reload_local_models(state)
 	elseif topic == TOPIC_HERO_ROTATE then
 		if #state.providers > 1 then
 			state.hero_has_rotated = true
 			state.hero_index = (state.hero_index % #state.providers) + 1
-			pcall(shell.ui.request_redraw)
-		else
-			state.hero_timer_id = cancel_timer(state.hero_timer_id)
+			return true
 		end
+		state.hero_timer_id = cancel_timer(state.hero_timer_id)
+		return false
 	elseif topic == TOPIC_COUNTDOWN_TICK then
 		if state.panel_open then
-			pcall(shell.ui.request_redraw)
-		else
-			state.countdown_timer_id = cancel_timer(state.countdown_timer_id)
+			return true
 		end
+		state.countdown_timer_id = cancel_timer(state.countdown_timer_id)
+		return false
 	end
+	return false
 end
 
 function M.on_ipc(state: AgentsState, action: string, args: { any }): any
@@ -517,13 +595,16 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 		pcall(shell.ui.open_panel, EXT_ID)
 		return { ok = true, open = true }
 	elseif action == "close" or action == "hide" then
-		state.panel_open = false
-		sync_countdown_timer(state)
+		close_panel_state(state)
 		pcall(shell.ui.close_panel, EXT_ID)
 		return { ok = true, open = false }
 	elseif action == "toggle" then
-		state.panel_open = not state.panel_open
-		sync_countdown_timer(state)
+		if state.panel_open then
+			close_panel_state(state)
+		else
+			state.panel_open = true
+			sync_countdown_timer(state)
+		end
 		pcall(shell.ui.toggle_panel, EXT_ID)
 		if state.panel_open then
 			reload_all(state)
@@ -536,8 +617,8 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 		return { ok = true, refreshing = true }
 	elseif action == "showAgent" then
 		local provider_id = if type(args) == "table" and type(args[1]) == "string" then args[1] else ""
-		if provider_id == "" then
-			return { ok = false, error = "missing provider_id" }
+		if not Model.is_valid_provider_id(provider_id) then
+			return { ok = false, error = "invalid provider_id" }
 		end
 		local shown_arg = if type(args) == "table" then args[2] else nil
 		if shown_arg == false or shown_arg == "false" then
@@ -569,7 +650,7 @@ function M.on_ipc(state: AgentsState, action: string, args: { any }): any
 		for _, p in ipairs(state.providers) do
 			table.insert(ids, p.id)
 		end
-		local hero, _ = Model.select_hero(state.providers, state.hero_index, state.hero_has_rotated)
+		local hero, _ = Model.select_hero(state.providers, state.hero_index, state.hero_has_rotated, os.time())
 		return {
 			ok = true,
 			open = state.panel_open,
@@ -600,6 +681,8 @@ end
 
 function M.destroy(state: AgentsState)
 	state.destroyed = true
+	state.panel_open = false
+	state.panel_open_by_monitor = {}
 	state.hero_timer_id = cancel_timer(state.hero_timer_id)
 	state.countdown_timer_id = cancel_timer(state.countdown_timer_id)
 

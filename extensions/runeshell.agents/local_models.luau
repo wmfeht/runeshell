@@ -3,6 +3,7 @@
 -- for runeshell.agents (replaces omarchy.local-models service).
 
 local Json = require("json")
+local Model = require("model")
 
 export type InstalledModel = {
 	recipe: string,
@@ -114,8 +115,10 @@ function LocalModels.new(): LocalModelsState
 	}
 end
 
-function LocalModels.is_running_unit(unit: string): boolean
-	return unit == "active" or unit == "activating"
+-- Matches Models.qml: a model is running only when unit is "active" AND sub_state is "running"
+-- (never treat "activating" as running).
+function LocalModels.is_running_unit(unit: string, sub_state: string?): boolean
+	return unit == "active" and sub_state == "running"
 end
 
 local function compute_launchable_key(models: { InstalledModel }): string
@@ -148,10 +151,16 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 			local parsed = Json.decode(raw)
 			if type(parsed) == "table" and type(parsed.models) == "table" then
 				local valid = true
-				local models: { InstalledModel } = {}
+				local all_models: { InstalledModel } = {}
+				local text_models: { InstalledModel } = {}
 				local by_recipe: { [string]: InstalledModel } = {}
 				for id, entry in pairs(parsed.models) do
-					if type(id) ~= "string" or id == "" or type(entry) ~= "table" then
+					if type(id) ~= "string" or not Model.is_valid_recipe_id(id) or type(entry) ~= "table" then
+						valid = false
+						break
+					end
+					-- Reject mismatched or missing entry.recipe (half-written or corrupt status.json)
+					if entry.recipe ~= id then
 						valid = false
 						break
 					end
@@ -160,12 +169,12 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 						valid = false
 						break
 					end
-					local recipe = str_or(entry.recipe, id)
+					local kind = str_or(entry.kind, "")
 					local m: InstalledModel = {
-						recipe = recipe,
-						name = str_or(entry.name, recipe),
+						recipe = id,
+						name = str_or(entry.name, id),
 						vendor = str_or(entry.vendor, ""),
-						kind = str_or(entry.kind, "text"),
+						kind = kind,
 						unit = unit,
 						sub_state = str_or(entry.sub_state, ""),
 						error = str_or(entry.error, ""),
@@ -176,24 +185,29 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 						endpoint = str_or(entry.endpoint, ""),
 						ctx = num_opt(entry.ctx),
 					}
-					table.insert(models, m)
-					by_recipe[recipe] = m
+					table.insert(all_models, m)
+					-- Coding panel only surfaces text models (image/video/music managed elsewhere)
+					if kind == "text" then
+						table.insert(text_models, m)
+						by_recipe[id] = m
+					end
 				end
 
 				if valid then
 					any_loaded = true
-					table.sort(models, function(a: InstalledModel, b: InstalledModel): boolean
-						local a_run = LocalModels.is_running_unit(a.unit)
-						local b_run = LocalModels.is_running_unit(b.unit)
+					table.sort(text_models, function(a: InstalledModel, b: InstalledModel): boolean
+						local a_run = LocalModels.is_running_unit(a.unit, a.sub_state)
+						local b_run = LocalModels.is_running_unit(b.unit, b.sub_state)
 						if a_run ~= b_run then
 							return a_run
 						end
 						return a.recipe < b.recipe
 					end)
 
-					lm.models = models
+					lm.models = text_models
 					lm.models_by_recipe = by_recipe
-					lm.last_recipe = str_or(parsed.last, "")
+					local last_raw = str_or(parsed.last, "")
+					lm.last_recipe = if Model.is_valid_recipe_id(last_raw) then last_raw else ""
 					lm.ram_total_gib = num_opt(parsed.ram_total_gib)
 					lm.vram_total_gib = num_opt(parsed.vram_total_gib)
 					lm.vram_free_gib = num_opt(parsed.vram_free_gib)
@@ -201,17 +215,17 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 					local active_name: string? = nil
 					local active_recipe: string? = nil
 					local running_count = 0
-					for _, m in ipairs(models) do
-						if LocalModels.is_running_unit(m.unit) then
+					for _, m in ipairs(text_models) do
+						if LocalModels.is_running_unit(m.unit, m.sub_state) then
 							running_count += 1
 							if active_name == nil then
 								active_name = m.name
 								active_recipe = m.recipe
 							end
 						end
-						-- Clear per-recipe busy guard once unit settles into a matching state
+						-- Clear per-recipe busy guard once unit settles
 						local busy_kind = lm.busy_recipes[m.recipe]
-						if busy_kind == "start" and (m.unit == "active" or m.unit == "failed") then
+						if busy_kind == "start" and (LocalModels.is_running_unit(m.unit, m.sub_state) or m.unit == "failed") then
 							lm.busy_recipes[m.recipe] = nil
 						elseif busy_kind == "stop" and (m.unit == "inactive" or m.unit == "failed") then
 							lm.busy_recipes[m.recipe] = nil
@@ -222,15 +236,27 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 					lm.running_count = running_count
 
 					-- If the pending setup now appears in status.json, hand off & pop next queued
-					if lm.pending_setup ~= nil and by_recipe[lm.pending_setup] ~= nil then
-						lm.pending_setup = nil
-						if #lm.setup_queue > 0 then
-							next_setup = table.remove(lm.setup_queue, 1)
+					local pending = lm.pending_setup
+					if pending ~= nil then
+						local appeared = by_recipe[pending] ~= nil
+						if not appeared then
+							for _, m in ipairs(all_models) do
+								if m.recipe == pending then
+									appeared = true
+									break
+								end
+							end
+						end
+						if appeared then
+							lm.pending_setup = nil
+							if #lm.setup_queue > 0 then
+								next_setup = table.remove(lm.setup_queue, 1)
+							end
 						end
 					end
 
-					-- Detect launchable set changes (matching omarchy.local-models noteLaunchableModels)
-					local next_key = compute_launchable_key(models)
+					-- Detect launchable set changes across all installed models (Models.qml:349-356)
+					local next_key = compute_launchable_key(all_models)
 					if lm.last_launchable_key ~= nil and lm.last_launchable_key ~= next_key then
 						launchables_changed = true
 					end
@@ -249,12 +275,13 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 			if type(parsed) == "table" then
 				local recipes: { CatalogRecipe } = {}
 				for _, entry in ipairs(parsed) do
-					if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+					if type(entry) == "table" and Model.is_valid_recipe_id(entry.id) then
+						local recipe_id = entry.id :: string
 						table.insert(recipes, {
-							id = entry.id,
-							name = str_or(entry.name, entry.id),
+							id = recipe_id,
+							name = str_or(entry.name, recipe_id),
 							vendor = str_or(entry.vendor, ""),
-							kind = str_or(entry.kind, "text"),
+							kind = str_or(entry.kind, ""),
 							installed = entry.installed == true,
 							available = entry.available == true,
 							best = entry.best == true,
@@ -271,39 +298,59 @@ function LocalModels.reload(lm: LocalModelsState, local_dir: string): (boolean, 
 		end
 	end
 
-	-- 3. network.json
+	-- 3. network.json (strictly matching Models.qml:277-297 + paired/online/text/active filter)
 	local ok_net_exists, net_exists = pcall(shell.fs.exists, network_path)
 	if ok_net_exists and net_exists then
 		local ok_read, raw = pcall(shell.fs.read, network_path)
 		if ok_read and type(raw) == "string" and raw ~= "" then
 			local parsed = Json.decode(raw)
-			if type(parsed) == "table" then
-				any_loaded = true
-				lm.can_share = parsed.can_share == true
+			if type(parsed) == "table" and type(parsed.models) == "table" then
+				local net_valid = true
 				local net_models: { NetworkModel } = {}
-				if type(parsed.models) == "table" then
-					for id, entry in pairs(parsed.models) do
-						if type(id) == "string" and type(entry) == "table" then
-							local unit = str_or(entry.unit, "")
-							if VALID_UNITS[unit] then
-								table.insert(net_models, {
-									id = id,
-									host = str_or(entry.host, ""),
-									dns = str_or(entry.dns, ""),
-									recipe = str_or(entry.recipe, id),
-									name = str_or(entry.name, str_or(entry.recipe, id)),
-									kind = str_or(entry.kind, "text"),
-									unit = unit,
-									sub_state = str_or(entry.sub_state, ""),
-								})
-							end
-						end
+				for id, entry in pairs(parsed.models) do
+					if type(id) ~= "string" or type(entry) ~= "table" then
+						net_valid = false
+						break
+					end
+					local host = str_or(entry.host, "")
+					local recipe = str_or(entry.recipe, "")
+					local unit = str_or(entry.unit, "")
+					if
+						entry.id ~= id
+						or host == ""
+						or recipe == ""
+						or id ~= (host .. "/" .. recipe)
+						or not Model.is_valid_local_target(id)
+						or not VALID_UNITS[unit]
+					then
+						net_valid = false
+						break
+					end
+
+					local kind = str_or(entry.kind, "")
+					local offline = str_or(entry.offline, "")
+					if entry.paired == true and offline == "" and kind == "text" and unit == "active" then
+						table.insert(net_models, {
+							id = id,
+							host = host,
+							dns = str_or(entry.dns, ""),
+							recipe = recipe,
+							name = str_or(entry.name, recipe),
+							kind = kind,
+							unit = unit,
+							sub_state = str_or(entry.sub_state, ""),
+						})
 					end
 				end
-				table.sort(net_models, function(a: NetworkModel, b: NetworkModel): boolean
-					return a.id < b.id
-				end)
-				lm.network_models = net_models
+
+				if net_valid then
+					any_loaded = true
+					lm.can_share = parsed.can_share == true
+					table.sort(net_models, function(a: NetworkModel, b: NetworkModel): boolean
+						return a.id < b.id
+					end)
+					lm.network_models = net_models
+				end
 			end
 		end
 	end
@@ -318,7 +365,7 @@ end
 -- Serialized `omarchy-models use --detach <recipe>` invocation.
 -- Returns "started" | "queued" | "duplicate" | "invalid".
 function LocalModels.request_use(lm: LocalModelsState, recipe: string): string
-	if type(recipe) ~= "string" or recipe == "" then
+	if not Model.is_valid_recipe_id(recipe) then
 		return "invalid"
 	end
 	if lm.pending_setup == recipe then
@@ -342,7 +389,7 @@ end
 
 -- Serialized `omarchy-models start <recipe>` invocation.
 function LocalModels.request_start(lm: LocalModelsState, recipe: string): boolean
-	if type(recipe) ~= "string" or recipe == "" then
+	if not Model.is_valid_recipe_id(recipe) then
 		return false
 	end
 	if lm.busy_recipes[recipe] ~= nil then
@@ -355,7 +402,7 @@ end
 
 -- Serialized `omarchy-models stop <recipe>` invocation.
 function LocalModels.request_stop(lm: LocalModelsState, recipe: string): boolean
-	if type(recipe) ~= "string" or recipe == "" then
+	if not Model.is_valid_recipe_id(recipe) then
 		return false
 	end
 	if lm.busy_recipes[recipe] ~= nil then
@@ -374,11 +421,12 @@ function LocalModels.summary_text(lm: LocalModelsState): string?
 	if not lm.has_state then
 		return nil
 	end
-	if lm.active_model_name ~= nil then
+	local active_name = lm.active_model_name
+	if active_name ~= nil then
 		if lm.running_count > 1 then
-			return string.format("%s (+%d running)", lm.active_model_name, lm.running_count - 1)
+			return string.format("%s (+%d running)", active_name, lm.running_count - 1)
 		end
-		return lm.active_model_name .. " (running)"
+		return active_name .. " (running)"
 	end
 	if #lm.models > 0 then
 		return string.format("%d installed · stopped", #lm.models)
@@ -400,6 +448,22 @@ function LocalModels.available_text_recipes(lm: LocalModelsState): { CatalogReci
 		return a.name < b.name
 	end)
 	return out
+end
+
+-- Stable fingerprint of visible local model state (ignores volatile last_seen_ms / updated_ms).
+function LocalModels.fingerprint(lm: LocalModelsState): string
+	return Json.encode({
+		has_state = lm.has_state,
+		models = lm.models,
+		recipes = lm.recipes,
+		network_models = lm.network_models,
+		last_recipe = lm.last_recipe,
+		vram_total_gib = lm.vram_total_gib,
+		vram_free_gib = lm.vram_free_gib,
+		can_share = lm.can_share,
+		pending_setup = lm.pending_setup,
+		setup_queue = lm.setup_queue,
+	})
 end
 
 return LocalModels
