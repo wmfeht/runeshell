@@ -791,6 +791,8 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local field_radius = math.min(radius, 8)
+	-- `LuauModalSurface` wraps `chrome = "card"` in a 420px `panel_card_frame` (14px padding + 1px border each side).
+	local inner_width = 390
 	local has_error = state.error_text ~= ""
 	local is_drive = state.mode == "drive_unlock"
 
@@ -824,6 +826,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	local header = ui.row({
 		key = "polkit-header",
+		width = inner_width,
 		align = "center",
 		gap = 12,
 	}, {
@@ -832,22 +835,23 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 			width = 40,
 			height = 40,
 			radius = field_radius,
-			bg = "surface.raised",
-			border_color = if has_error then "danger" else "border",
+			bg = if has_error then "urgent.bg" else "accent.bg",
+			border_color = if has_error then "danger" else "accent",
 			border_width = 1,
 			align = "center",
 			justify = "center",
 		}, {
-			ui.text(header_icon, {
+			ui.icon({
 				key = "polkit-icon",
-				color = if has_error then "danger" else "accent",
-				font_size = 20,
-				align = "center",
+				glyph = header_icon,
+				size = 18,
+				color = if has_error then "danger" else "accent.fg",
 			}),
 		}),
 		ui.col({
 			key = "polkit-header-text",
 			flex = 1,
+			min_width = 0,
 			gap = 3,
 		}, header_children),
 	})
@@ -861,16 +865,18 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				body_children,
 				ui.row({
 					key = "polkit-single-identity",
+					width = inner_width,
 					align = "center",
 					gap = 6,
-					padding = { v = 4, h = 8 },
+					padding = { v = 5, h = 10 },
 					radius = field_radius,
 					bg = "surface.raised",
 				}, {
-					ui.text("󰀄", {
+					ui.icon({
 						key = "polkit-user-icon",
+						glyph = "󰀄",
+						size = 13,
 						color = "text.muted",
-						font_size = 13,
 					}),
 					ui.text(state.selected_identity, {
 						key = "polkit-user-name",
@@ -902,6 +908,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				body_children,
 				ui.row({
 					key = "polkit-identity-selector",
+					width = inner_width,
 					align = "center",
 					justify = "space-between",
 					gap = 8,
@@ -911,6 +918,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 						align = "center",
 						gap = 6,
 						flex = 1,
+						min_width = 0,
 					}, pills),
 					ui.text("Tab", {
 						key = "polkit-identity-tab-hint",
@@ -933,22 +941,25 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	local password_box = ui.row({
 		key = "polkit-password-field",
+		width = inner_width,
 		bg = "surface.raised",
 		border_color = if has_error then "danger" elseif state.authenticating then "border" else "accent",
 		border_width = 1.5,
 		radius = field_radius,
 		padding = { v = 10, h = 12 },
-		gap = 8,
+		gap = 10,
 		align = "center",
 	}, {
-		ui.text(if is_drive then "󰌋" else "󰟵", {
+		ui.icon({
 			key = "polkit-password-icon",
+			glyph = if is_drive then "󰌋" else "󰌆",
+			size = 14,
 			color = if has_error then "danger" elseif has_input then "accent" else "text.muted",
-			font_size = 14,
 		}),
 		ui.text(if has_input then masked else placeholder, {
 			key = "polkit-password-display",
 			flex = 1,
+			min_width = 0,
 			color = if has_input then "text.strong" else "text.muted",
 			font_size = if has_input then 16 else 13,
 			ellipsize = true,
@@ -962,10 +973,12 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 			body_children,
 			ui.col({
 				key = "polkit-verifying-banner",
+				width = inner_width,
 				gap = 6,
 			}, {
 				ui.progress({
 					key = "polkit-verifying-progress",
+					width = inner_width,
 					fraction = 0.65,
 					pulsing = true,
 					height = 4,
@@ -986,7 +999,8 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 			body_children,
 			ui.row({
 				key = "polkit-error-banner",
-				bg = "surface.raised",
+				width = inner_width,
+				bg = "urgent.bg",
 				border_color = "danger",
 				border_width = 1,
 				radius = field_radius,
@@ -994,14 +1008,16 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				gap = 8,
 				align = "center",
 			}, {
-				ui.text("󰀪", {
+				ui.icon({
 					key = "polkit-error-icon",
+					glyph = "󰀪",
+					size = 14,
 					color = "danger",
-					font_size = 14,
 				}),
 				ui.text(state.error_text, {
 					key = "polkit-error-text",
 					flex = 1,
+					min_width = 0,
 					color = "danger",
 					font_size = 12,
 					wrap = true,
@@ -1010,7 +1026,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		)
 	end
 
-	table.insert(body_children, ui.separator({ key = "polkit-footer-sep" }))
+	table.insert(body_children, ui.separator({ key = "polkit-footer-sep", width = inner_width }))
 
 	-- Action buttons + keyboard hint
 	local submit_label = if state.authenticating
@@ -1024,15 +1040,17 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	local footer = ui.row({
 		key = "polkit-footer",
+		width = inner_width,
 		align = "center",
 		justify = "space-between",
-		gap = 8,
+		gap = 12,
 	}, {
 		ui.text(hint_text, {
 			key = "polkit-footer-hint",
 			color = "text.muted",
 			font_size = 11,
 			flex = 1,
+			min_width = 0,
 			ellipsize = true,
 		}),
 		ui.row({
@@ -1063,8 +1081,7 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 
 	return ui.col({
 		key = "runeshell-polkit-modal",
-		width = 412,
-		padding = 16,
+		width = inner_width,
 		gap = 12,
 	}, body_children)
 end

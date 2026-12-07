@@ -857,7 +857,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 	local header = ui.row({
 		key = "clipboard-header",
-		width = 640,
+		width = 650,
 		align = "center",
 		gap = 8,
 	}, header_children)
@@ -962,7 +962,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 				row_nodes,
 				ui.row({
 					key = "clipboard-row:" .. tostring(idx) .. ":" .. entry.id,
-					width = 348,
+					width = 358,
 					align = "center",
 					gap = 10,
 					padding = { v = 8, h = 10 },
@@ -978,7 +978,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 		local list_pane = ui.scroll({
 			key = "clipboard-list-scroll",
-			width = 364,
+			width = 374,
 			axis = "vertical",
 			max_height = 380,
 			clip = true,
@@ -1067,7 +1067,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 		body = ui.row({
 			key = "clipboard-split",
-			width = 640,
+			width = 650,
 			gap = 12,
 			align = "stretch",
 		}, {
@@ -1083,7 +1083,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 	local footer = ui.row({
 		key = "clipboard-footer",
-		width = 640,
+		width = 650,
 		align = "center",
 		justify = "space-between",
 		padding = { top = 4 },
@@ -1109,13 +1109,12 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 	return ui.col({
 		key = "runeshell-clipboard-modal",
-		width = 668,
-		padding = 14,
+		width = 650,
 		gap = 10,
 	}, {
 		header,
 		body,
-		ui.separator({ key = "clipboard-footer-sep", width = 640 }),
+		ui.separator({ key = "clipboard-footer-sep", width = 650 }),
 		footer,
 	})
 end
