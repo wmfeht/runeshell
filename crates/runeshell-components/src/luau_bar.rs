@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use rune::{Cx, El, KeyPolicy, OverlayInput, OverlayLevel, col, row};
+use rune::{Cx, El, ImageCache, KeyPolicy, OverlayInput, OverlayLevel, col, row};
 use runeshell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, DisplayCutouts, LogicalRect,
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
@@ -21,7 +21,9 @@ use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
 use crate::bar_chrome::{
     BarBackgroundMode, BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar,
 };
-use crate::luau_renderer::{LuauActionSink, RenderViewCtx, WheelAccumulator, render_view_node};
+use crate::luau_renderer::{
+    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, render_view_node,
+};
 
 /// Stable surface & IPC ID for the Luau-driven status bar.
 pub const LUAU_STATUS_BAR_ID: &str = "status-bar";
@@ -59,6 +61,7 @@ pub struct LuauStatusBar {
     bar_anchors: Arc<BarAnchorRegistry>,
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+    image_cache: Arc<ImageCache>,
 }
 
 impl LuauStatusBar {
@@ -75,7 +78,21 @@ impl LuauStatusBar {
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
+            image_cache: default_image_cache(),
         }
+    }
+
+    /// Replaces the persistent [`ImageCache`] used to decode local tray icons and images.
+    #[must_use]
+    pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
+        self.image_cache = image_cache;
+        self
+    }
+
+    /// Returns a shared handle to the persistent [`ImageCache`] owned by this bar.
+    #[must_use]
+    pub fn image_cache(&self) -> Arc<ImageCache> {
+        Arc::clone(&self.image_cache)
     }
 
     /// Attaches a shared [`BarAnchorRegistry`] so rendered widget bounding boxes are published
@@ -247,12 +264,13 @@ impl LuauStatusBar {
         let rendered = self.collect_zone_nodes(ctx);
         let tray_nodes = rendered.tray;
 
-        let mut render_ctx = RenderViewCtx::from_surface_context(
+        let mut render_ctx = RenderViewCtx::from_surface_context_with_cache(
             ctx,
             rendered.edge,
             rendered.metrics,
             Arc::clone(&self.layout_rects),
             Arc::clone(&self.wheel_accum),
+            Arc::clone(&self.image_cache),
         );
         if !tray_nodes.is_empty() {
             render_ctx

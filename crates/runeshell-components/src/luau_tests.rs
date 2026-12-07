@@ -2158,3 +2158,1048 @@ fn nerd_font_glyphs_render_across_bar_panel_and_mixed_text_nodes() {
     let rendered = render_view_node(&panel, "omarchy.weather", &ctx, &look, &sink);
     assert!(rendered.key_ref().is_some());
 }
+
+const VALID_1X1_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
+    5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[test]
+fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::luau_renderer::{create_image_cache, default_image_cache, resolve_local_image_path};
+
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    // 1. Default, from_surface_context, and surface constructors all reuse the shared lazily
+    //    initialized fallback ImageCache (zero extra thread pools per call).
+    let shared_fallback = default_image_cache();
+    assert!(
+        Arc::ptr_eq(
+            RenderViewCtx::default()
+                .image_cache
+                .as_ref()
+                .expect("default image_cache"),
+            &shared_fallback
+        ),
+        "RenderViewCtx::default() must reuse shared default_image_cache()"
+    );
+    let sctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    let from_ctx = RenderViewCtx::from_surface_context(
+        &sctx,
+        BarEdge::Top,
+        crate::BarMetrics::default(),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+    );
+    assert!(
+        Arc::ptr_eq(
+            from_ctx
+                .image_cache
+                .as_ref()
+                .expect("from_surface_context image_cache"),
+            &shared_fallback
+        ),
+        "RenderViewCtx::from_surface_context() must reuse shared default_image_cache()"
+    );
+
+    // 2. file:// URI normalization (empty authority, localhost authority, percent-encoding, query).
+    let tmp = TempDir::new().expect("tempdir");
+    let png_path = tmp.path().join("steam.png");
+    let spaced_png_path = tmp.path().join("my album cover.png");
+    let svg_path = tmp.path().join("badge.svg");
+    let corrupt_path = tmp.path().join("corrupt.png");
+    fs::write(&png_path, VALID_1X1_PNG).expect("write png");
+    fs::write(&spaced_png_path, VALID_1X1_PNG).expect("write spaced png");
+    fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>"##,
+    )
+    .expect("write svg");
+    fs::write(&corrupt_path, b"not a valid png file").expect("write corrupt png");
+
+    let png_str = png_path.to_string_lossy().into_owned();
+    let encoded_spaced_uri = format!(
+        "file://{}",
+        spaced_png_path.to_string_lossy().replace(' ', "%20")
+    );
+    let localhost_spaced_uri = format!(
+        "file://localhost{}?v=2",
+        spaced_png_path.to_string_lossy().replace(' ', "%20")
+    );
+    assert_eq!(
+        resolve_local_image_path(&encoded_spaced_uri),
+        Some(spaced_png_path.clone())
+    );
+    assert_eq!(
+        resolve_local_image_path(&localhost_spaced_uri),
+        Some(spaced_png_path.clone())
+    );
+    assert_eq!(
+        resolve_local_image_path("file://LOCALHOST/tmp/caf%C3%A9%20art.png"),
+        Some(std::path::PathBuf::from("/tmp/café art.png"))
+    );
+    assert_eq!(
+        resolve_local_image_path("file://remote-host/share/cover.png"),
+        None
+    );
+    // Multi-byte UTF-8 inputs straddling byte offsets 7 and 9 must never panic.
+    assert_eq!(
+        resolve_local_image_path("🎵🎶"),
+        Some(std::path::PathBuf::from("🎵🎶"))
+    );
+    assert_eq!(resolve_local_image_path("file://höstnameé/a.png"), None);
+
+    let svg_str = svg_path.to_string_lossy().into_owned();
+    let corrupt_str = corrupt_path.to_string_lossy().into_owned();
+    let missing_str = tmp
+        .path()
+        .join("does-not-exist.png")
+        .to_string_lossy()
+        .into_owned();
+
+    // 3. Dedicated redraw-wired cache via create_image_cache: verify waker fires and valid local
+    //    PNG, %20-encoded file:// & file://localhost/ URIs, and SVG render without placeholder.
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let live_cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let live_ctx = from_ctx.clone().with_image_cache(Arc::clone(&live_cache));
+
+    let image_node = |key: &str, source: String| ViewNode::Image {
+        props: NodeProps {
+            events: ActionBinding {
+                key: Some(key.to_owned()),
+                ..ActionBinding::default()
+            },
+            ..NodeProps::default()
+        },
+        source,
+        width: Some(18.0),
+        height: Some(18.0),
+        symbolic_tint: false,
+        fit: ImageFit::Contain,
+    };
+
+    let valid_tree = ViewNode::Row {
+        props: NodeProps::default(),
+        children: vec![
+            image_node("real-png", png_str.clone()),
+            image_node("file-uri-png", format!("file://{png_str}")),
+            image_node("percent-uri-png", encoded_spaced_uri),
+            image_node("localhost-uri-png", localhost_spaced_uri),
+            image_node("real-svg", svg_str),
+            image_node("missing-png", missing_str),
+        ],
+    };
+    let lowered_valid = render_view_node(&valid_tree, "omarchy.tray", &live_ctx, &look, &sink);
+    let valid_elements = layout_elements(
+        rune::col().w(300.0).h(60.0).child(lowered_valid),
+        (300.0, 60.0),
+    );
+    fn find_in<'a>(elements: &'a [rune::ElementInfo], key: &str) -> (usize, &'a rune::ElementInfo) {
+        elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+    }
+
+    for key in [
+        "omarchy.tray:real-png",
+        "omarchy.tray:file-uri-png",
+        "omarchy.tray:percent-uri-png",
+        "omarchy.tray:localhost-uri-png",
+        "omarchy.tray:real-svg",
+    ] {
+        let (idx, info) = find_in(&valid_elements, key);
+        let child_count = valid_elements
+            .iter()
+            .filter(|e| e.parent == Some(idx))
+            .count();
+        assert!(
+            info.border_color.is_none() && child_count == 0,
+            "{key} should render decoded image pixels directly, not the bordered FileImage placeholder (border={:?}, children={child_count})",
+            info.border_color
+        );
+    }
+
+    let (missing_idx, missing_info) = find_in(&valid_elements, "omarchy.tray:missing-png");
+    let missing_children = valid_elements
+        .iter()
+        .filter(|e| e.parent == Some(missing_idx))
+        .count();
+    assert!(
+        missing_info.border_color.is_some() && missing_children == 1,
+        "missing PNG should render bordered FileImage placeholder"
+    );
+
+    // 4. Corrupt-file lifecycle WITHOUT holding an external Image handle alive:
+    //    Pass 1 queues decode -> waker fires on failure -> Pass 2 records failure and falls back ->
+    //    Pass 1 El is dropped (evicting Weak<State>) -> Pass 3 STILL renders fallback immediately
+    //    with zero blank flash and zero re-decode wake!
+    while wake_rx.try_recv().is_ok() {}
+    let corrupt_node = image_node("corrupt-png", corrupt_str);
+
+    // Pass 1: mount initial element (keeps Weak<State> alive until Pass 2, matching Rune's runtime).
+    let corrupt_el_pass1 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("image cache waker must notify when corrupt file decode finishes");
+
+    // Pass 2: rebuild while Pass 1 El is still alive -> records failed fingerprint & returns placeholder.
+    let corrupt_el_pass2 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    drop(corrupt_el_pass1); // Evict Weak<State> from ImageCache::entries (no external Image handle!).
+    let pass2_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(corrupt_el_pass2),
+        (80.0, 40.0),
+    );
+    let (p2_idx, p2_info) = find_in(&pass2_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        p2_info.border_color.is_some()
+            && pass2_elements
+                .iter()
+                .filter(|e| e.parent == Some(p2_idx))
+                .count()
+                == 1,
+        "pass 2 must fall back to bordered FileImage placeholder after async decode failure"
+    );
+
+    // Pass 3: with zero live Image handles, corrupt file stays on placeholder with NO re-decode!
+    while wake_rx.try_recv().is_ok() {}
+    let corrupt_el_pass3 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    let pass3_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(corrupt_el_pass3),
+        (80.0, 40.0),
+    );
+    let (p3_idx, p3_info) = find_in(&pass3_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        p3_info.border_color.is_some()
+            && pass3_elements
+                .iter()
+                .filter(|e| e.parent == Some(p3_idx))
+                .count()
+                == 1,
+        "pass 3 must stay on bordered FileImage placeholder without flashing blank or re-decoding"
+    );
+    assert!(
+        wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "corrupt file must not trigger a re-decode wake loop on subsequent frames"
+    );
+
+    // Replacing the corrupt file with a valid PNG invalidates the cached failure fingerprint.
+    fs::write(&corrupt_path, VALID_1X1_PNG).expect("overwrite with valid png");
+    let recovered_el = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    let recovered_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(recovered_el),
+        (80.0, 40.0),
+    );
+    let (rec_idx, rec_info) = find_in(&recovered_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        rec_info.border_color.is_none()
+            && recovered_elements
+                .iter()
+                .filter(|e| e.parent == Some(rec_idx))
+                .count()
+                == 0,
+        "replacing corrupt file on disk must invalidate failed-file cache and decode valid PNG"
+    );
+
+    // 5. End-to-end verification through LuauStatusBar, LuauPanelSurface, and LuauHudSurface
+    //    sharing one ImageCache (and defaulting to the shared fallback cache).
+    let ext_root = TempDir::new().expect("ext tempdir");
+    let escaped_png = png_str.replace('\\', "\\\\").replace('"', "\\\"");
+    write_ext(
+        ext_root.path(),
+        "tray_img",
+        r#"
+id = "test.tray_img"
+name = "Tray Image"
+version = "0.1.0"
+kinds = ["bar-widget", "panel", "overlay"]
+"#,
+        &format!(
+            r#"
+local M = {{}}
+function M.init(_ctx) return {{}} end
+function M.render_bar(_state, _mon)
+    return ui.image({{ key = "bar-steam", source = "{escaped_png}", width = 16, height = 16 }})
+end
+function M.render_panel(_state, _panel)
+    return ui.image({{ key = "panel-art", source = "{escaped_png}", width = 32, height = 32 }})
+end
+function M.render_overlay(_state, _ov)
+    return ui.image({{ key = "hud-img", source = "{escaped_png}", width = 20, height = 20 }})
+end
+return M
+"#
+        ),
+    );
+    let mut manager = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(manager.discover_and_load().is_empty());
+    let extensions = Arc::new(Mutex::new(manager));
+
+    let bar = LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink));
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let panel = LuauPanelSurface::new(Arc::clone(&extensions), Arc::clone(&sink), popups);
+    let hud = LuauHudSurface::new(Arc::clone(&extensions), Arc::clone(&sink));
+    assert!(Arc::ptr_eq(&bar.image_cache(), &shared_fallback));
+    assert!(Arc::ptr_eq(&panel.image_cache(), &shared_fallback));
+    assert!(Arc::ptr_eq(&hud.image_cache(), &shared_fallback));
+
+    let bar = bar.with_image_cache(Arc::clone(&live_cache));
+    let panel = panel.with_image_cache(Arc::clone(&live_cache));
+    let hud = hud.with_image_cache(Arc::clone(&live_cache));
+    assert!(Arc::ptr_eq(&bar.image_cache(), &live_cache));
+    assert!(Arc::ptr_eq(&panel.image_cache(), &live_cache));
+    assert!(Arc::ptr_eq(&hud.image_cache(), &live_cache));
+
+    let mut cfg = ShellConfig::default();
+    cfg.bar.layout.right.push(WidgetEntry::new("test.tray_img"));
+    let mut bar_ctx = make_surface_ctx(cfg, ShellStyleConfig::default());
+    bar_ctx.active_popout_owner = Some("test.tray_img".to_owned());
+
+    let bar_elements = layout_elements(bar.compose_bar_el(&bar_ctx), (1280.0, 26.0));
+    let (bar_img_idx, bar_img) = find_in(&bar_elements, "test.tray_img:bar-steam");
+    assert!(
+        bar_img.border_color.is_none()
+            && bar_elements
+                .iter()
+                .filter(|e| e.parent == Some(bar_img_idx))
+                .count()
+                == 0,
+        "LuauStatusBar must render real local PNG via its shared ImageCache"
+    );
+
+    let panel_elements = layout_elements(panel.compose_panel_el(&bar_ctx), (1280.0, 720.0));
+    let (panel_img_idx, panel_img) = find_in(&panel_elements, "test.tray_img:panel-art");
+    assert!(
+        panel_img.border_color.is_none()
+            && panel_elements
+                .iter()
+                .filter(|e| e.parent == Some(panel_img_idx))
+                .count()
+                == 0,
+        "LuauPanelSurface must render real local PNG via its shared ImageCache"
+    );
+
+    let hud_elements = layout_elements(hud.compose_hud_el(&bar_ctx), (1280.0, 720.0));
+    let (hud_img_idx, hud_img) = find_in(&hud_elements, "test.tray_img:hud-img");
+    assert!(
+        hud_img.border_color.is_none()
+            && hud_elements
+                .iter()
+                .filter(|e| e.parent == Some(hud_img_idx))
+                .count()
+                == 0,
+        "LuauHudSurface must render real local PNG via its shared ImageCache"
+    );
+}
+
+#[test]
+fn square_corners_setting_zeroes_all_panel_controls_and_preserves_dot_and_rounded_mode() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    // 1. Direct helper checks
+    let square_ctx = RenderViewCtx {
+        corner_radius: 0.0,
+        ..RenderViewCtx::default()
+    };
+    assert_eq!(square_ctx.effective_radius(4.0), 0.0);
+    assert_eq!(square_ctx.effective_radius(6.0), 0.0);
+    assert_eq!(square_ctx.effective_radius(999.0), 0.0);
+    assert_eq!(square_ctx.effective_pill_radius(9.0), 0.0);
+
+    let rounded_ctx = RenderViewCtx {
+        corner_radius: 8.0,
+        ..RenderViewCtx::default()
+    };
+    assert_eq!(rounded_ctx.effective_radius(4.0), 4.0);
+    assert_eq!(rounded_ctx.effective_radius(6.0), 6.0);
+    assert_eq!(rounded_ctx.effective_radius(12.0), 8.0);
+    assert_eq!(rounded_ctx.effective_radius(999.0), 999.0);
+    assert_eq!(rounded_ctx.effective_pill_radius(9.0), 9.0);
+
+    // 2. Full panel tree containing all controls + an explicit circular Dot
+    let key_props = |k: &str, r: Option<f32>| NodeProps {
+        style: NodeStyle {
+            radius: r,
+            ..NodeStyle::default()
+        },
+        events: ActionBinding {
+            key: Some(k.to_owned()),
+            ..ActionBinding::default()
+        },
+    };
+
+    let controls_tree = ViewNode::Col {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(360.0),
+                gap: Some(6.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("panel-root".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![
+            ViewNode::PanelHero {
+                props: key_props("hero-default", None),
+                icon: Some("wifi".to_owned()),
+                icon_font_family: None,
+                icon_size: None,
+                title: "Ethernet".to_owned(),
+                subtitle: Some("1000 Mbps".to_owned()),
+                trailing: None,
+            },
+            ViewNode::PanelHero {
+                props: key_props("hero-custom", None),
+                icon: Some("monitor".to_owned()),
+                icon_font_family: None,
+                icon_size: Some(28.0),
+                title: "DP-3".to_owned(),
+                subtitle: Some("3840x2160".to_owned()),
+                trailing: None,
+            },
+            ViewNode::Box {
+                props: NodeProps {
+                    style: NodeStyle {
+                        width: Some(80.0),
+                        height: Some(36.0),
+                        bg: Some("surface".to_owned()),
+                        radius: Some(6.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("metric-tile".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                children: vec![],
+            },
+            ViewNode::Button {
+                props: key_props("btn-default", None),
+                label: "Apply".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Default,
+                disabled: false,
+                active: false,
+            },
+            ViewNode::Button {
+                props: key_props("btn-pill", None),
+                label: "Automatic".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Pill,
+                disabled: false,
+                active: true,
+            },
+            ViewNode::Button {
+                props: key_props("btn-ghost", None),
+                label: "Ghost".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Ghost,
+                disabled: false,
+                active: true,
+            },
+            ViewNode::Toggle {
+                props: key_props("toggle-wifi", None),
+                label: "Wi-Fi".to_owned(),
+                description: Some("Wireless radio".to_owned()),
+                checked: true,
+                disabled: false,
+                on_change: Some(ActionRef::new("toggle")),
+            },
+            ViewNode::Slider {
+                props: key_props("slider-bright", None),
+                label: Some("Brightness".to_owned()),
+                min: 0.0,
+                max: 100.0,
+                step: Some(10.0),
+                value: 70.0,
+                unit: Some("%".to_owned()),
+                ticks: vec![
+                    SliderTick {
+                        value: 0.0,
+                        label: None,
+                    },
+                    SliderTick {
+                        value: 100.0,
+                        label: None,
+                    },
+                ],
+                disabled: false,
+                on_change: Some(ActionRef::new("bright")),
+                on_commit: None,
+            },
+            ViewNode::Dropdown {
+                props: key_props("dropdown-pos", None),
+                label: Some("Position".to_owned()),
+                selected: Some("bottom".to_owned()),
+                options: vec![ChoiceOption {
+                    value: "bottom".to_owned(),
+                    label: "Bottom center".to_owned(),
+                    icon: None,
+                    disabled: false,
+                }],
+                placeholder: None,
+                disabled: false,
+                on_change: Some(ActionRef::new("pos")),
+            },
+            ViewNode::Segmented {
+                props: key_props("seg-filter", None),
+                selected: Some("all".to_owned()),
+                options: vec![
+                    ChoiceOption {
+                        value: "all".to_owned(),
+                        label: "All keys".to_owned(),
+                        icon: None,
+                        disabled: false,
+                    },
+                    ChoiceOption {
+                        value: "bindings".to_owned(),
+                        label: "Bindings".to_owned(),
+                        icon: None,
+                        disabled: false,
+                    },
+                ],
+                disabled: false,
+                on_change: Some(ActionRef::new("filter")),
+            },
+            ViewNode::TextField {
+                props: key_props("tf-pass", None),
+                value: "secret".to_owned(),
+                placeholder: Some("Password".to_owned()),
+                secret: false,
+                autofocus: false,
+                disabled: false,
+                on_change: None,
+                on_submit: None,
+            },
+            ViewNode::NumberField {
+                props: key_props("nf-linger", None),
+                label: Some("Linger".to_owned()),
+                value: 2.0,
+                min: Some(1.0),
+                max: Some(10.0),
+                step: Some(1.0),
+                unit: Some("s".to_owned()),
+                disabled: false,
+                on_change: Some(ActionRef::new("linger")),
+                on_commit: None,
+            },
+            ViewNode::Progress {
+                props: key_props("prog-year", Some(4.0)),
+                fraction: 0.5,
+                tick: Some(0.8),
+                pulsing: false,
+                height: Some(6.0),
+                color: Some("accent".to_owned()),
+                track_color: None,
+            },
+            ViewNode::MenuRow {
+                props: key_props("menu-std", None),
+                label: "Known Network".to_owned(),
+                subtitle: None,
+                icon: None,
+                trailing_text: Some("5GHz".to_owned()),
+                checked: true,
+                has_submenu: false,
+                disabled: false,
+                danger: false,
+            },
+            ViewNode::MenuRow {
+                props: key_props("menu-danger", None),
+                label: "Forget".to_owned(),
+                subtitle: Some("Remove credentials".to_owned()),
+                icon: None,
+                trailing_text: None,
+                checked: false,
+                has_submenu: false,
+                disabled: false,
+                danger: true,
+            },
+            ViewNode::Image {
+                props: key_props("img-fallback", Some(6.0)),
+                source: "/nonexistent/square-corner-check.png".to_owned(),
+                width: Some(24.0),
+                height: Some(24.0),
+                symbolic_tint: false,
+                fit: ImageFit::Contain,
+            },
+            ViewNode::Marquee {
+                props: key_props("marquee-track", Some(6.0)),
+                text: "Track Title — Artist Name".to_owned(),
+                max_width: Some(160.0),
+                speed_px_per_sec: Some(24.0),
+                paused: true,
+                gap: Some(16.0),
+            },
+            ViewNode::Canvas {
+                props: key_props("layout-canvas", Some(6.0)),
+                width: 120.0,
+                height: 60.0,
+                ops: vec![CanvasOp::Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 112.0,
+                    height: 52.0,
+                    fill: Some("surface".to_owned()),
+                    stroke: Some("border".to_owned()),
+                    stroke_width: Some(1.0),
+                    radius: Some(4.0),
+                }],
+            },
+            ViewNode::Dot {
+                props: key_props("rgb-dot", None),
+                diameter: 10.0,
+                fill: Some("#ff5555".to_owned()),
+                border_color: None,
+                border_width: None,
+            },
+        ],
+    };
+
+    // Render with snapshot.geometry.corner_radius == 0.0 -> EVERY element except Dot has radius 0.0.
+    let mut square_surface = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    square_surface.snapshot.geometry.corner_radius = 0.0;
+    let square_rctx = RenderViewCtx::from_surface_context(
+        &square_surface,
+        BarEdge::Top,
+        crate::BarMetrics::default().with_corner_radius(0.0),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+    );
+    let square_el = render_view_node(&controls_tree, "test.sq", &square_rctx, &look, &sink);
+    let square_elements = layout_elements(
+        rune::col().w(400.0).h(900.0).child(square_el),
+        (400.0, 900.0),
+    );
+
+    let mut saw_dot = false;
+    for elem in &square_elements {
+        if elem.key.as_deref() == Some("test.sq:rgb-dot") {
+            saw_dot = true;
+            assert!(
+                (elem.radius - 5.0).abs() < 1e-4,
+                "ViewNode::Dot must remain circular (radius=5.0) even with square corners, got {}",
+                elem.radius
+            );
+        } else {
+            assert!(
+                elem.radius.abs() < 1e-4,
+                "element `{:?}` (role={}, path={}) must have 0px square corners when corner_radius == 0.0, got radius={}",
+                elem.key,
+                elem.role,
+                elem.path,
+                elem.radius
+            );
+        }
+    }
+    assert!(saw_dot, "must find ViewNode::Dot in laid-out elements");
+
+    // Render with snapshot.geometry.corner_radius == 8.0 -> controls retain rounded corners!
+    let mut rounded_surface = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    rounded_surface.snapshot.geometry.corner_radius = 8.0;
+    let rounded_rctx = RenderViewCtx::from_surface_context(
+        &rounded_surface,
+        BarEdge::Top,
+        crate::BarMetrics::default().with_corner_radius(8.0),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+    );
+    let rounded_el = render_view_node(&controls_tree, "test.rd", &rounded_rctx, &look, &sink);
+    let rounded_elements = layout_elements(
+        rune::col().w(400.0).h(900.0).child(rounded_el),
+        (400.0, 900.0),
+    );
+
+    for expected_rounded_key in [
+        "test.rd:metric-tile",
+        "test.rd:btn-default",
+        "test.rd:btn-pill",
+        "test.rd:btn-ghost",
+        "test.rd:seg-filter",
+        "test.rd:dropdown-pos-trigger",
+        "test.rd:tf-pass",
+        "test.rd:nf-linger-dec",
+        "test.rd:prog-year",
+        "test.rd:menu-std",
+        "test.rd:menu-danger",
+        "test.rd:img-fallback",
+        "test.rd:marquee-track",
+        "test.rd:layout-canvas",
+    ] {
+        let info = rounded_elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(expected_rounded_key))
+            .unwrap_or_else(|| panic!("missing `{expected_rounded_key}`"));
+        assert!(
+            info.radius > 0.0,
+            "{expected_rounded_key} should remain rounded when corner_radius == 8.0, got {}",
+            info.radius
+        );
+    }
+
+    // 3. End-to-end LuauPanelSurface::compose_panel_el (panel_card_frame + inner controls)
+    //    verifying square corners (0.0) vs rounded corners (8.0).
+    let ext_root = TempDir::new().expect("panel corners tempdir");
+    write_ext(
+        ext_root.path(),
+        "corner_panel",
+        r#"
+id = "test.corners"
+name = "Corner Test Panel"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_panel(_state, _p)
+    return ui.col({
+        key = "root",
+        gap = 6,
+        children = {
+            ui.panel_hero({ key = "hero", icon = "wifi", title = "Network", subtitle = "Connected" }),
+            ui.button({ key = "pill", label = "Auto", variant = "pill", active = true }),
+            ui.toggle({ key = "sw", label = "Wi-Fi", checked = true }),
+            ui.segmented({
+                key = "seg",
+                selected = "a",
+                options = { { value = "a", label = "A" }, { value = "b", label = "B" } },
+            }),
+            ui.marquee({ key = "mq", text = "Now Playing", max_width = 160, paused = true, radius = 4 }),
+            ui.canvas({
+                key = "cv",
+                width = 120,
+                height = 48,
+                radius = 4,
+                ops = {
+                    { op = "rect", x = 2, y = 2, width = 116, height = 44, fill = "surface", stroke = "border", radius = 4 },
+                },
+            }),
+        },
+    })
+end
+return M
+"#,
+    );
+    let mut manager = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(manager.discover_and_load().is_empty());
+    let panel_surface = LuauPanelSurface::new(
+        Arc::new(Mutex::new(manager)),
+        Arc::clone(&sink),
+        Arc::new(Mutex::new(PopupCoordinator::new())),
+    );
+
+    let mut sq_ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    sq_ctx.active_popout_owner = Some("test.corners".to_owned());
+    sq_ctx.snapshot.geometry.corner_radius = 0.0;
+    let sq_panel_elements =
+        layout_elements(panel_surface.compose_panel_el(&sq_ctx), (1280.0, 800.0));
+    let sq_card = sq_panel_elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("luau-panel-card-test.corners"))
+        .expect("panel_card_frame element");
+    assert!(
+        sq_card.radius.abs() < 1e-4,
+        "panel_card_frame must have 0px square corners, got {}",
+        sq_card.radius
+    );
+    for elem in &sq_panel_elements {
+        assert!(
+            elem.radius.abs() < 1e-4,
+            "LuauPanelSurface element `{:?}` (role={}, path={}) must have 0px square corners, got {}",
+            elem.key,
+            elem.role,
+            elem.path,
+            elem.radius
+        );
+    }
+
+    let mut rd_ctx = sq_ctx;
+    rd_ctx.snapshot.geometry.corner_radius = 8.0;
+    let rd_panel_elements =
+        layout_elements(panel_surface.compose_panel_el(&rd_ctx), (1280.0, 800.0));
+    let rd_card = rd_panel_elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("luau-panel-card-test.corners"))
+        .expect("rounded panel_card_frame element");
+    assert!(
+        (rd_card.radius - 8.0).abs() < 1e-4,
+        "panel_card_frame must retain 8px rounding when corner_radius == 8.0, got {}",
+        rd_card.radius
+    );
+    for key in [
+        "test.corners:pill",
+        "test.corners:seg",
+        "test.corners:mq",
+        "test.corners:cv",
+    ] {
+        let info = rd_panel_elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing `{key}`"));
+        assert!(
+            info.radius > 0.0,
+            "{key} inside LuauPanelSurface should be rounded when corner_radius == 8.0, got {}",
+            info.radius
+        );
+    }
+}
+
+#[test]
+fn luau_panel_text_scales_with_font_scale_across_explicit_and_default_controls() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    let panel_tree = ViewNode::Col {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(360.0),
+                gap: Some(6.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        children: vec![
+            ViewNode::Text {
+                props: NodeProps {
+                    style: NodeStyle {
+                        font_size: Some(12.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("txt-explicit".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                text: "Explicit 12px".to_owned(),
+                align: TextAlign::Left,
+            },
+            ViewNode::Text {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("txt-default".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                text: "Default size".to_owned(),
+                align: TextAlign::Left,
+            },
+            ViewNode::Button {
+                props: NodeProps {
+                    style: NodeStyle {
+                        font_size: Some(14.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("btn-ghost".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                label: "ActionBtn".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Ghost,
+                disabled: false,
+                active: false,
+            },
+            ViewNode::PanelHero {
+                props: NodeProps::default(),
+                icon: None,
+                icon_font_family: None,
+                icon_size: None,
+                title: "HeroTitle".to_owned(),
+                subtitle: Some("HeroSub".to_owned()),
+                trailing: None,
+            },
+            ViewNode::SectionHeader {
+                props: NodeProps::default(),
+                title: "SectionHdr".to_owned(),
+                trailing: None,
+            },
+            ViewNode::Toggle {
+                props: NodeProps::default(),
+                label: "ToggleLbl".to_owned(),
+                description: Some("ToggleDesc".to_owned()),
+                checked: true,
+                disabled: false,
+                on_change: None,
+            },
+            ViewNode::Slider {
+                props: NodeProps::default(),
+                label: Some("SliderLbl".to_owned()),
+                min: 0.0,
+                max: 100.0,
+                step: Some(1.0),
+                value: 50.0,
+                unit: Some("%".to_owned()),
+                ticks: vec![],
+                disabled: false,
+                on_change: None,
+                on_commit: None,
+            },
+            ViewNode::Dropdown {
+                props: NodeProps::default(),
+                label: Some("DropLbl".to_owned()),
+                selected: Some("a".to_owned()),
+                options: vec![ChoiceOption {
+                    value: "a".to_owned(),
+                    label: "DropVal".to_owned(),
+                    icon: None,
+                    disabled: false,
+                }],
+                placeholder: None,
+                disabled: false,
+                on_change: None,
+            },
+            ViewNode::Segmented {
+                props: NodeProps::default(),
+                selected: Some("x".to_owned()),
+                options: vec![ChoiceOption {
+                    value: "x".to_owned(),
+                    label: "SegOpt".to_owned(),
+                    icon: None,
+                    disabled: false,
+                }],
+                disabled: false,
+                on_change: None,
+            },
+            ViewNode::TextField {
+                props: NodeProps::default(),
+                value: "FieldVal".to_owned(),
+                placeholder: None,
+                secret: false,
+                autofocus: false,
+                disabled: false,
+                on_change: None,
+                on_submit: None,
+            },
+            ViewNode::NumberField {
+                props: NodeProps::default(),
+                label: Some("NumLbl".to_owned()),
+                value: 42.0,
+                min: Some(0.0),
+                max: Some(100.0),
+                step: Some(1.0),
+                unit: Some("px".to_owned()),
+                disabled: false,
+                on_change: None,
+                on_commit: None,
+            },
+            ViewNode::MenuRow {
+                props: NodeProps::default(),
+                label: "MenuLbl".to_owned(),
+                subtitle: None,
+                icon: None,
+                trailing_text: Some("MenuTrail".to_owned()),
+                checked: false,
+                has_submenu: false,
+                disabled: false,
+                danger: false,
+            },
+            ViewNode::Marquee {
+                props: NodeProps {
+                    style: NodeStyle {
+                        font_size: Some(11.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding::default(),
+                },
+                text: "MarqueeTxt".to_owned(),
+                max_width: Some(200.0),
+                speed_px_per_sec: None,
+                paused: true,
+                gap: None,
+            },
+            ViewNode::Canvas {
+                props: NodeProps::default(),
+                width: 120.0,
+                height: 40.0,
+                ops: vec![CanvasOp::Text {
+                    x: 10.0,
+                    y: 10.0,
+                    text: "CanvasTxt".to_owned(),
+                    color: None,
+                    font_size: Some(10.0),
+                    font_family: None,
+                    align: TextAlign::Left,
+                }],
+            },
+        ],
+    };
+
+    let render_at_base = |base_size: f32| {
+        let ctx = RenderViewCtx {
+            metrics: crate::BarMetrics::from_base_size(base_size),
+            ..RenderViewCtx::default()
+        };
+        let el = render_view_node(&panel_tree, "test.scale", &ctx, &look, &sink);
+        layout_elements(rune::col().w(400.0).h(1200.0).child(el), (400.0, 1200.0))
+    };
+
+    let els_1x = render_at_base(12.0);
+    let els_1_5x = render_at_base(18.0);
+
+    let font_size_for_text = |elements: &[rune::ElementInfo], needle: &str| -> f32 {
+        elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(needle))
+            .and_then(|e| e.text_style.as_ref())
+            .map(|ts| ts.size)
+            .unwrap_or_else(|| panic!("missing text element `{needle}` with text_style"))
+    };
+
+    // Exact expected sizes for explicit font_size nodes
+    assert!((font_size_for_text(&els_1x, "Explicit 12px") - 12.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1_5x, "Explicit 12px") - 18.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1x, "ActionBtn") - 14.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1_5x, "ActionBtn") - 21.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1x, "MarqueeTxt") - 11.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1_5x, "MarqueeTxt") - 16.5).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1x, "CanvasTxt") - 10.0).abs() < 1e-3);
+    assert!((font_size_for_text(&els_1_5x, "CanvasTxt") - 15.0).abs() < 1e-3);
+
+    // Every single control text element scales cleanly by 1.5x (never unscaled or double-scaled)
+    for label in [
+        "Default size",
+        "HeroTitle",
+        "HeroSub",
+        "SECTIONHDR",
+        "ToggleLbl",
+        "ToggleDesc",
+        "SliderLbl",
+        "50%",
+        "DropLbl",
+        "DropVal",
+        "SegOpt",
+        "FieldVal",
+        "NumLbl",
+        "42px",
+        "MenuLbl",
+        "MenuTrail",
+    ] {
+        let s1 = font_size_for_text(&els_1x, label);
+        let s15 = font_size_for_text(&els_1_5x, label);
+        assert!(
+            (s15 - s1 * 1.5).abs() < 0.05,
+            "text `{label}` must scale 1.5x with font_scale (1x={s1}, 1.5x={s15})"
+        );
+    }
+}

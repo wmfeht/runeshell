@@ -7,8 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use rune::el::{Phase, PointerPress, ScrollSpec};
 use rune::{
@@ -32,15 +33,148 @@ use crate::bar_chrome::{
     bar_icon_button_el, nerd_font_family, optical_glyph,
 };
 use crate::panel_ui::{
-    ActionTone, MenuRowSpec, SegmentOption, menu_row, normalize_slider_position,
-    panel_action_button, panel_hero, panel_section_header, panel_separator, segmented_control,
-    toggle_switch,
+    ActionTone, MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
+    normalize_slider_position, panel_action_button_styled, panel_hero_styled,
+    panel_section_header_styled, panel_separator, resolve_panel_radius, resolve_pill_radius,
+    scale_text_style, segmented_control_styled, toggle_switch_styled,
 };
 
 /// Default logical pixel delta per discrete detent step on high-resolution touchpads.
 pub const DEFAULT_WHEEL_STEP_THRESHOLD: f32 = 24.0;
 /// Maximum number of distinct dynamic font family strings cached in the bounded interner.
 const MAX_INTERNED_FONT_FAMILIES: usize = 64;
+/// Maximum number of failed local image fingerprints retained to avoid corrupt-file re-decode loops.
+const MAX_FAILED_IMAGE_ENTRIES: usize = 256;
+
+/// Returns a process-wide lazily initialized fallback [`ImageCache`].
+///
+/// Using a shared fallback avoids spawning fresh `"rune-images"` decoder threads per render or
+/// surface construction. Live daemon surfaces should prefer [`create_image_cache`] wired to the
+/// host's redraw trigger so completed decodes and corrupt-file fallbacks request a redraw promptly.
+#[must_use]
+pub fn default_image_cache() -> Arc<ImageCache> {
+    static FALLBACK_CACHE: OnceLock<Arc<ImageCache>> = OnceLock::new();
+    Arc::clone(FALLBACK_CACHE.get_or_init(|| Arc::new(ImageCache::new(Arc::new(|| {})))))
+}
+
+/// Creates a shared [`ImageCache`] whose waker invokes `on_ready` whenever an image decode
+/// finishes (succeeding or failing).
+#[must_use]
+pub fn create_image_cache(on_ready: impl Fn() + Send + Sync + 'static) -> Arc<ImageCache> {
+    Arc::new(ImageCache::new(Arc::new(on_ready)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedImageFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn failed_image_cache() -> &'static Mutex<HashMap<PathBuf, FailedImageFingerprint>> {
+    static FAILED_IMAGES: OnceLock<Mutex<HashMap<PathBuf, FailedImageFingerprint>>> =
+        OnceLock::new();
+    FAILED_IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn image_file_key_and_fingerprint(path: &Path) -> Option<(PathBuf, FailedImageFingerprint)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some((
+        key,
+        FailedImageFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        },
+    ))
+}
+
+fn is_known_failed_image(key: &Path, fp: FailedImageFingerprint) -> bool {
+    let mut cache = failed_image_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match cache.get(key).copied() {
+        Some(cached) if cached == fp => true,
+        Some(_) => {
+            cache.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_failed_image(key: PathBuf, fp: FailedImageFingerprint) {
+    let mut cache = failed_image_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains_key(&key) && cache.len() >= MAX_FAILED_IMAGE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, fp);
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolves a local image source string (plain filesystem path or RFC 8089 `file://` /
+/// `file://localhost/` URI with `%XX` UTF-8 percent-encoding) into a local [`PathBuf`].
+#[must_use]
+pub fn resolve_local_image_path(source: &str) -> Option<PathBuf> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        let rest = &trimmed[7..];
+        let uri_path = if rest.starts_with('/') {
+            rest
+        } else if rest.as_bytes().get(..10).is_some_and(|prefix| {
+            prefix[..9].eq_ignore_ascii_case(b"localhost") && prefix[9] == b'/'
+        }) {
+            &rest[9..]
+        } else {
+            return None;
+        };
+        let path_part = uri_path.split(['?', '#']).next().unwrap_or(uri_path);
+        let decoded = percent_decode_utf8(path_part)?;
+        return (!decoded.is_empty()).then(|| PathBuf::from(decoded));
+    }
+    Some(PathBuf::from(trimmed))
+}
 
 /// Action dispatch & layout/tooltip callback sink for lowered Luau [`ViewNode`] trees.
 pub trait LuauActionSink: Send + Sync + 'static {
@@ -211,6 +345,8 @@ pub struct RenderViewCtx {
     pub monitor_global_id: Option<u32>,
     pub monitor_size: (f32, f32),
     pub scale: f32,
+    /// Effective Hyprland / surface corner radius (`0.0` forces strict square corners).
+    pub corner_radius: f32,
     pub reduce_motion: bool,
     /// Monotonic animation phase clock in seconds (drives marquee offset and pulsing progress).
     pub elapsed_secs: f32,
@@ -236,11 +372,12 @@ impl Default for RenderViewCtx {
             monitor_global_id: None,
             monitor_size: (1920.0, 1080.0),
             scale: 1.0,
+            corner_radius: 8.0,
             reduce_motion: false,
             elapsed_secs: 0.0,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
-            image_cache: None,
+            image_cache: Some(default_image_cache()),
             default_slider_width: 240.0,
             slot_nodes: HashMap::new(),
         }
@@ -248,7 +385,9 @@ impl Default for RenderViewCtx {
 }
 
 impl RenderViewCtx {
-    /// Builds a [`RenderViewCtx`] synchronized to a live [`SurfaceContext`].
+    /// Builds a [`RenderViewCtx`] synchronized to a live [`SurfaceContext`] backed by the shared
+    /// lazily initialized fallback [`ImageCache`]. Long-lived daemon surfaces should prefer
+    /// [`Self::from_surface_context_with_cache`] with a redraw-wired `Arc<ImageCache>`.
     #[must_use]
     pub fn from_surface_context(
         ctx: &SurfaceContext,
@@ -256,6 +395,27 @@ impl RenderViewCtx {
         metrics: BarMetrics,
         layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
         wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+    ) -> Self {
+        Self::from_surface_context_with_cache(
+            ctx,
+            bar_edge,
+            metrics,
+            layout_rects,
+            wheel_accum,
+            default_image_cache(),
+        )
+    }
+
+    /// Builds a [`RenderViewCtx`] synchronized to a live [`SurfaceContext`] backed by a persistent
+    /// [`ImageCache`].
+    #[must_use]
+    pub fn from_surface_context_with_cache(
+        ctx: &SurfaceContext,
+        bar_edge: BarEdge,
+        metrics: BarMetrics,
+        layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
+        wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+        image_cache: Arc<ImageCache>,
     ) -> Self {
         let scale = ctx
             .monitor_name
@@ -270,6 +430,11 @@ impl RenderViewCtx {
             })
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0);
+        let corner_radius = if ctx.snapshot.geometry.corner_radius.is_finite() {
+            ctx.snapshot.geometry.corner_radius.max(0.0)
+        } else {
+            0.0
+        };
 
         Self {
             bar_edge,
@@ -279,13 +444,69 @@ impl RenderViewCtx {
             monitor_global_id: ctx.monitor_global_id,
             monitor_size: (ctx.monitor_width(), ctx.monitor_height()),
             scale,
+            corner_radius,
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
             elapsed_secs: 0.0,
             layout_rects,
             wheel_accum,
-            image_cache: None,
+            image_cache: Some(image_cache),
             default_slider_width: 260.0,
             slot_nodes: HashMap::new(),
+        }
+    }
+
+    /// Replaces the [`ImageCache`] attached to this render context.
+    #[must_use]
+    pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
+        self.image_cache = Some(image_cache);
+        self
+    }
+
+    /// Returns the clamped typography scale factor (`[0.5, 2.5]`, defaulting to `1.0`).
+    #[must_use]
+    pub fn font_scale(&self) -> f32 {
+        clamp_font_scale(self.metrics.font_scale)
+    }
+
+    /// Scales a base font size (in logical points) by [`Self::font_scale`].
+    #[must_use]
+    pub fn effective_font_size(&self, base_size: f32) -> f32 {
+        let sz = if base_size.is_finite() && base_size > 0.0 {
+            base_size
+        } else {
+            12.0
+        };
+        (sz * self.font_scale()).max(1.0)
+    }
+
+    /// Scales a Rune [`TextStyle`] by [`Self::font_scale`].
+    #[must_use]
+    pub fn scale_text_style(&self, style: TextStyle) -> TextStyle {
+        scale_text_style(style, self.metrics.font_scale)
+    }
+
+    /// Resolves a requested corner radius against [`Self::corner_radius`].
+    ///
+    /// When `self.corner_radius <= 0.0` (e.g. Hyprland `decoration:rounding = 0`), returns `0.0`
+    /// for strict square corners everywhere.
+    #[must_use]
+    pub fn effective_radius(&self, requested: f32) -> f32 {
+        resolve_panel_radius(requested, self.corner_radius)
+    }
+
+    /// Resolves a pill/circular control radius (such as toggle tracks/knobs, slider tracks/thumbs,
+    /// or progress rails) against [`Self::corner_radius`]. Returns `0.0` when `corner_radius <= 0.0`.
+    #[must_use]
+    pub fn effective_pill_radius(&self, pill_radius: f32) -> f32 {
+        resolve_pill_radius(pill_radius, self.corner_radius)
+    }
+
+    /// Builds a [`PanelStyle`] matching this render context's `corner_radius` and `font_scale`.
+    #[must_use]
+    pub fn panel_style(&self) -> PanelStyle {
+        PanelStyle {
+            corner_radius: self.corner_radius,
+            font_scale: self.font_scale(),
         }
     }
 }
@@ -599,6 +820,16 @@ fn format_numeric_value(value: f64, step: Option<f64>, unit: Option<&str>) -> St
 /// a Rune [`Shape`] sized to `view_box(width, height)`.
 #[must_use]
 pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look) -> Shape {
+    build_canvas_shape_with_corner_radius(width, height, ops, look, 100.0)
+}
+
+fn build_canvas_shape_with_corner_radius(
+    width: f32,
+    height: f32,
+    ops: &[CanvasOp],
+    look: &Look,
+    corner_radius: f32,
+) -> Shape {
     let w = if width.is_finite() {
         width.max(1.0)
     } else {
@@ -633,7 +864,10 @@ pub fn build_canvas_shape(width: f32, height: f32, ops: &[CanvasOp], look: &Look
                 {
                     continue;
                 }
-                let r = radius.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+                let r = resolve_panel_radius(
+                    radius.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0),
+                    corner_radius,
+                );
                 if let Some(fill_tok) = fill
                     && let Some(c) = resolve_color(fill_tok, look)
                 {
@@ -1061,7 +1295,7 @@ fn render_node_at(
                 .grid_columns(&tracks)
                 .gaps(r_gap, c_gap)
                 .children(rendered);
-            let mut styled = apply_node_style(grid_el, &props.style, look, true, true);
+            let mut styled = apply_node_style(grid_el, &props.style, ctx, look, true, true, true);
             if row_gap.is_some() || col_gap.is_some() {
                 styled = styled.gaps(r_gap, c_gap);
             }
@@ -1113,7 +1347,7 @@ fn render_node_at(
                 ctx,
                 look,
             );
-            let element = apply_node_style(element, &props.style, look, true, true);
+            let element = apply_node_style(element, &props.style, ctx, look, true, true, true);
             apply_action_binding(
                 element,
                 &props.events,
@@ -1213,7 +1447,7 @@ fn render_node_at(
                     .unwrap_or(look.kit.c.border_base);
                 dot = dot.border(if bw > 0.0 { bw } else { 1.0 }, bc);
             }
-            let dot = apply_node_style(dot, &props.style, look, false, false);
+            let dot = apply_node_style(dot, &props.style, ctx, look, false, false, false);
             apply_action_binding(
                 dot,
                 &props.events,
@@ -1408,8 +1642,15 @@ fn render_node_at(
                 ctx,
                 look,
             );
-            let element =
-                apply_node_style(element, &props.style, look, track_color.is_none(), true);
+            let element = apply_node_style(
+                element,
+                &props.style,
+                ctx,
+                look,
+                track_color.is_none(),
+                true,
+                true,
+            );
             apply_action_binding(
                 element,
                 &props.events,
@@ -1440,6 +1681,7 @@ fn render_node_at(
                 subtitle.as_deref(),
                 trailing_el,
                 &node_key,
+                ctx,
                 look,
             );
             finish_element(element, props, &node_key, ext_id, ctx, look, dispatch)
@@ -1452,7 +1694,8 @@ fn render_node_at(
             let trailing_el = trailing.as_deref().map(|t| {
                 render_node_at(t, ext_id, &format!("{path}.trailing"), ctx, look, dispatch)
             });
-            let header = panel_section_header(&node_key, title, trailing_el, look);
+            let header =
+                panel_section_header_styled(&node_key, title, trailing_el, look, ctx.panel_style());
             finish_element(header, props, &node_key, ext_id, ctx, look, dispatch)
         }
         ViewNode::Separator { props, vertical } => {
@@ -1472,7 +1715,7 @@ fn render_node_at(
             } else {
                 panel_separator(look)
             };
-            let sep = apply_node_style(sep, &props.style, look, false, true);
+            let sep = apply_node_style(sep, &props.style, ctx, look, false, true, true);
             apply_action_binding(
                 sep,
                 &props.events,
@@ -1517,7 +1760,7 @@ fn render_node_at(
             height,
             ops,
         } => {
-            let element = render_canvas_node(props, *width, *height, ops, &node_key, look);
+            let element = render_canvas_node(props, *width, *height, ops, &node_key, ctx, look);
             finish_element(element, props, &node_key, ext_id, ctx, look, dispatch)
         }
     }
@@ -1633,7 +1876,7 @@ fn render_bar_icon_button(
             content = content.child(
                 text(lbl)
                     .font(TextStyle::new(
-                        look.kit.ty.small_medium.size * ctx.metrics.font_scale,
+                        ctx.effective_font_size(look.kit.ty.small_medium.size),
                         500.0,
                     ))
                     .color(fg)
@@ -1646,7 +1889,7 @@ fn render_bar_icon_button(
             .role("button")
             .label(a11y_label)
             .center()
-            .radius(ctx.metrics.corner_radius)
+            .radius(ctx.effective_radius(ctx.metrics.corner_radius))
             .fill(if is_active {
                 palette.hover_subtle
             } else {
@@ -1708,10 +1951,12 @@ fn render_text_node(
     ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
-    let base_size = props
+    let raw_size = props
         .style
         .font_size
-        .unwrap_or(look.kit.ty.ui_compact.size * ctx.metrics.font_scale);
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(look.kit.ty.ui_compact.size);
+    let base_size = ctx.effective_font_size(raw_size);
     let weight = props.style.font_weight.map_or(400.0, font_weight_to_f32);
     let mut style = TextStyle::new(base_size.max(1.0), weight);
     if let Some(fam) = props.style.font_family.as_deref() {
@@ -1790,10 +2035,12 @@ fn render_raw_svg_el(raw: &str, size: f32, color: Color, ctx: &RenderViewCtx) ->
     if trimmed.starts_with('<') {
         if let Some(cache) = &ctx.image_cache {
             let img = cache.svg(trimmed.as_bytes().to_vec(), size, ctx.scale);
-            return el()
-                .size(size, size)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                .pixels_tint(color);
+            if img.error().is_none() {
+                return el()
+                    .size(size, size)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                    .pixels_tint(color);
+            }
         }
         // Headless/fallback path: extract SVG path `d="..."` commands into Rune vector Shape.
         let mut shape = Shape::new().view_box(24.0, 24.0);
@@ -1846,10 +2093,12 @@ fn render_marquee_node(
     ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
-    let font_size = props
+    let raw_font_size = props
         .style
         .font_size
-        .unwrap_or(look.kit.ty.small_medium.size * ctx.metrics.font_scale);
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(look.kit.ty.small_medium.size);
+    let font_size = ctx.effective_font_size(raw_font_size);
     let weight = props.style.font_weight.map_or(500.0, font_weight_to_f32);
     let mut ts = TextStyle::new(font_size.max(1.0), weight);
     if let Some(fam) = props.style.font_family.as_deref() {
@@ -1878,7 +2127,7 @@ fn render_marquee_node(
         ctx.reduce_motion,
     );
 
-    let clip_r = props.style.radius.unwrap_or(0.0);
+    let clip_r = ctx.effective_radius(props.style.radius.unwrap_or(0.0));
     let mut track = row()
         .items_center()
         .offset(-scroll_x, 0.0)
@@ -1906,8 +2155,16 @@ fn render_image_node(
     ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
-    let w = width.or(props.style.width).unwrap_or(24.0).max(1.0);
-    let h = height.or(props.style.height).unwrap_or(w).max(1.0);
+    let w = width
+        .or(props.style.width)
+        .filter(|v| v.is_finite())
+        .unwrap_or(24.0)
+        .max(1.0);
+    let h = height
+        .or(props.style.height)
+        .filter(|v| v.is_finite())
+        .unwrap_or(w)
+        .max(1.0);
     let surface_fit = match fit {
         ImageFit::Cover | ImageFit::Fill => SurfaceFit::Fill,
         ImageFit::Contain | ImageFit::None => SurfaceFit::Fit,
@@ -1927,17 +2184,20 @@ fn render_image_node(
         return img_el;
     }
 
-    let local_path = source.strip_prefix("file://").unwrap_or(source);
     if let Some(cache) = &ctx.image_cache
-        && !local_path.is_empty()
-        && Path::new(local_path).is_file()
+        && let Some(local_path) = resolve_local_image_path(source)
+        && let Some((canonical_key, fp)) = image_file_key_and_fingerprint(&local_path)
+        && !is_known_failed_image(&canonical_key, fp)
     {
-        let img = cache.file(local_path, w.max(h), ctx.scale);
-        let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
-        if symbolic_tint {
-            img_el = img_el.pixels_tint(tint_color);
+        let img = cache.file(&local_path, w.max(h), ctx.scale);
+        if img.error().is_none() {
+            let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
+            if symbolic_tint {
+                img_el = img_el.pixels_tint(tint_color);
+            }
+            return img_el;
         }
-        return img_el;
+        record_failed_image(canonical_key, fp);
     }
 
     if let Some(named) = resolve_named_icon(source, look) {
@@ -1951,7 +2211,7 @@ fn render_image_node(
     let fallback_icon = (lucide::SET.icon)(IconName::FileImage);
     el().size(w, h)
         .center()
-        .radius(props.style.radius.unwrap_or(look.round(4.0)))
+        .radius(ctx.effective_radius(props.style.radius.unwrap_or(look.round(4.0))))
         .fill(look.kit.c.layer_01)
         .border(1.0, look.kit.c.border_muted)
         .child(
@@ -2001,12 +2261,13 @@ fn render_button_node(
                 ButtonVariant::Default if active => ActionTone::Accent,
                 _ => ActionTone::Neutral,
             };
-            panel_action_button(
+            panel_action_button_styled(
                 node_key,
                 label,
                 glyph,
                 tone,
                 look,
+                ctx.panel_style(),
                 move |_host: &mut SurfaceHost| {
                     if let Some(act) = &press_action {
                         sink.dispatch_action(
@@ -2037,7 +2298,7 @@ fn render_button_node(
                     } else {
                         kit.c.text_base
                     },
-                    look.round(6.0),
+                    ctx.effective_radius(look.round(6.0)),
                 ),
                 ButtonVariant::Pill => (
                     if active {
@@ -2060,28 +2321,28 @@ fn render_button_node(
                     } else {
                         kit.c.text_base
                     },
-                    999.0,
+                    ctx.effective_radius(999.0),
                 ),
                 ButtonVariant::Primary => (
                     kit.c.bg_accent,
                     kit.c.submit_hover,
                     kit.c.bg_accent,
                     kit.c.text_inverse,
-                    look.round(6.0),
+                    ctx.effective_radius(look.round(6.0)),
                 ),
                 ButtonVariant::Danger => (
                     kit.c.danger.bg,
                     kit.alpha(kit.c.danger.fg, 0.22),
                     kit.c.danger.border,
                     kit.c.danger.fg,
-                    look.round(6.0),
+                    ctx.effective_radius(look.round(6.0)),
                 ),
                 ButtonVariant::Default => (
                     kit.c.layer_01,
                     kit.c.hover,
                     kit.c.border_muted,
                     kit.c.text_base,
-                    look.round(6.0),
+                    ctx.effective_radius(look.round(6.0)),
                 ),
             };
 
@@ -2112,13 +2373,13 @@ fn render_button_node(
                 .as_deref()
                 .and_then(|tok| resolve_color(tok, look))
                 .unwrap_or(ink);
-            let mut btn_font = kit.ty.ui_compact;
+            let mut btn_font = ctx.scale_text_style(kit.ty.ui_compact);
             if let Some(sz) = props.style.font_size.filter(|v| v.is_finite() && *v > 0.0) {
                 let weight = props
                     .style
                     .font_weight
                     .map_or(btn_font.weight, font_weight_to_f32);
-                btn_font = TextStyle::new(sz, weight);
+                btn_font = TextStyle::new(ctx.effective_font_size(sz), weight);
             } else if let Some(weight) = props.style.font_weight {
                 btn_font = TextStyle::new(btn_font.size, font_weight_to_f32(weight));
             }
@@ -2152,7 +2413,7 @@ fn render_button_node(
         }
     };
 
-    btn = apply_node_style(btn, &props.style, look, true, true);
+    btn = apply_node_style(btn, &props.style, ctx, look, true, true, true);
     // Attach non-press events (secondary/middle/wheel/hover/tooltip/hit_region) without duplicating on_press.
     apply_action_binding(
         btn,
@@ -2187,11 +2448,12 @@ fn render_toggle_node(
     let ext = ext_id.to_owned();
     let next_checked = !checked;
 
-    let mut sw = toggle_switch(
+    let mut sw = toggle_switch_styled(
         node_key,
         label,
         checked,
         look,
+        ctx.panel_style(),
         move |_host: &mut SurfaceHost| {
             if disabled {
                 return;
@@ -2215,7 +2477,7 @@ fn render_toggle_node(
     {
         col().w_full().gap(2.0).child(sw).child(
             text(desc)
-                .font(look.kit.ty.small)
+                .font(ctx.scale_text_style(look.kit.ty.small))
                 .color(look.kit.c.text_muted)
                 .pl(8.0)
                 .wrap(),
@@ -2224,7 +2486,7 @@ fn render_toggle_node(
         sw
     };
 
-    let root = apply_node_style(root, &props.style, look, true, true);
+    let root = apply_node_style(root, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         root,
         &props.events,
@@ -2270,17 +2532,26 @@ fn render_slider_node(
     let knob_d = 12.0;
     let fill_w = (track_w * clamped).clamp(0.0, track_w);
     let knob_x = (fill_w - knob_d * 0.5).clamp(0.0, (track_w - knob_d).max(0.0));
+    let track_r = ctx.effective_pill_radius(track_h * 0.5);
+    let tick_r = ctx.effective_pill_radius(1.0);
+    let knob_r = ctx.effective_pill_radius(knob_d * 0.5);
     let val_label = format_numeric_value(value, step, unit);
 
     let mut container = col().key(node_key).w_full().gap(4.0);
     if label.is_some() || unit.is_some() {
         let mut header = row().w_full().items_center();
         if let Some(lbl) = label {
-            header = header.child(text(lbl).font(kit.ty.small_medium).color(kit.c.text_base));
+            header = header.child(
+                text(lbl)
+                    .font(ctx.scale_text_style(kit.ty.small_medium))
+                    .color(kit.c.text_base),
+            );
         }
-        header = header
-            .child(spacer())
-            .child(text(&val_label).font(kit.ty.small).color(kit.c.text_muted));
+        header = header.child(spacer()).child(
+            text(&val_label)
+                .font(ctx.scale_text_style(kit.ty.small))
+                .color(kit.c.text_muted),
+        );
         container = container.child(header);
     }
 
@@ -2299,13 +2570,13 @@ fn render_slider_node(
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
-                .radius(track_h * 0.5)
+                .radius(track_r)
                 .fill(kit.c.layer_02),
         )
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(fill_w, track_h)
-                .radius(track_h * 0.5)
+                .radius(track_r)
                 .fill(kit.c.bg_accent),
         );
 
@@ -2315,7 +2586,7 @@ fn render_slider_node(
         track = track.child(
             el().absolute(tx_pos, (hit_h - 4.0) * 0.5)
                 .size(2.0, 4.0)
-                .radius(1.0)
+                .radius(tick_r)
                 .fill(kit.alpha(kit.c.text_muted, 0.65)),
         );
     }
@@ -2323,7 +2594,7 @@ fn render_slider_node(
     track = track.child(
         el().absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
-            .radius(knob_d * 0.5)
+            .radius(knob_r)
             .fill(kit.c.knob_on)
             .border(1.0, kit.c.border_strong),
     );
@@ -2364,7 +2635,7 @@ fn render_slider_node(
     }
 
     container = container.child(track);
-    let container = apply_node_style(container, &props.style, look, true, true);
+    let container = apply_node_style(container, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         container,
         &props.events,
@@ -2420,12 +2691,12 @@ fn render_dropdown_node(
         .px(10.0)
         .gap(8.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(ctx.effective_radius(look.round(6.0)))
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_muted)
         .child(
             text(display_text)
-                .font(kit.ty.ui_compact)
+                .font(ctx.scale_text_style(kit.ty.ui_compact))
                 .color(if is_placeholder {
                     kit.c.text_faint
                 } else {
@@ -2484,13 +2755,17 @@ fn render_dropdown_node(
             .key(node_key)
             .w_full()
             .gap(4.0)
-            .child(text(lbl).font(kit.ty.small_medium).color(kit.c.text_muted))
+            .child(
+                text(lbl)
+                    .font(ctx.scale_text_style(kit.ty.small_medium))
+                    .color(kit.c.text_muted),
+            )
             .child(trigger)
     } else {
         trigger
     };
 
-    let root = apply_node_style(root, &props.style, look, true, true);
+    let root = apply_node_style(root, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         root,
         &props.events,
@@ -2573,11 +2848,12 @@ fn render_segmented_node(
     let sink = Arc::clone(dispatch);
     let ext = ext_id.to_owned();
 
-    let mut seg = segmented_control(
+    let mut seg = segmented_control_styled(
         node_key,
         &seg_options,
         selected_idx,
         look,
+        ctx.panel_style(),
         move |_host: &mut SurfaceHost, idx: usize| {
             if disabled {
                 return;
@@ -2598,7 +2874,7 @@ fn render_segmented_node(
         seg = seg.disabled(true).opacity(0.45);
     }
 
-    let seg = apply_node_style(seg, &props.style, look, true, true);
+    let seg = apply_node_style(seg, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         seg,
         &props.events,
@@ -2652,7 +2928,7 @@ fn render_text_field_node(
         .h(30.0)
         .px(10.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(ctx.effective_radius(look.round(6.0)))
         .fill(kit.c.layer_01)
         .border(
             1.0,
@@ -2665,7 +2941,7 @@ fn render_text_field_node(
         .focus_border(kit.c.border_focus)
         .child(
             text(&display_text)
-                .font(kit.ty.ui_compact)
+                .font(ctx.scale_text_style(kit.ty.ui_compact))
                 .color(ink)
                 .truncate(),
         );
@@ -2731,7 +3007,7 @@ fn render_text_field_node(
         );
     }
 
-    let field = apply_node_style(field, &props.style, look, true, true);
+    let field = apply_node_style(field, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         field,
         &props.events,
@@ -2793,10 +3069,14 @@ fn render_number_field_node(
             })
             .size(26.0, 26.0)
             .center()
-            .radius(look.round(5.0))
+            .radius(ctx.effective_radius(look.round(5.0)))
             .fill(kit.c.layer_02)
             .border(1.0, kit.c.border_muted)
-            .child(text(sym).font(kit.ty.ui_medium).color(kit.c.text_strong));
+            .child(
+                text(sym)
+                    .font(ctx.scale_text_style(kit.ty.ui_medium))
+                    .color(kit.c.text_strong),
+            );
         if disabled {
             b = b.disabled(true).opacity(0.45);
         } else {
@@ -2828,12 +3108,12 @@ fn render_number_field_node(
                 .h(26.0)
                 .px(8.0)
                 .center()
-                .radius(look.round(5.0))
+                .radius(ctx.effective_radius(look.round(5.0)))
                 .fill(kit.c.layer_01)
                 .border(1.0, kit.c.border_muted)
                 .child(
                     text(&readout)
-                        .font(kit.ty.small_medium)
+                        .font(ctx.scale_text_style(kit.ty.small_medium))
                         .color(kit.c.text_strong),
                 ),
         )
@@ -2846,7 +3126,7 @@ fn render_number_field_node(
         container = container
             .child(
                 text(lbl)
-                    .font(kit.ty.ui_compact)
+                    .font(ctx.scale_text_style(kit.ty.ui_compact))
                     .color(kit.c.text_base)
                     .truncate(),
             )
@@ -2889,7 +3169,7 @@ fn render_number_field_node(
         );
     }
 
-    let container = apply_node_style(container, &props.style, look, true, true);
+    let container = apply_node_style(container, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         container,
         &props.events,
@@ -2931,12 +3211,10 @@ fn render_progress_node(
         .filter(|h| h.is_finite())
         .unwrap_or(6.0)
         .max(2.0);
-    let rail_radius = props
-        .style
-        .radius
-        .filter(|r| r.is_finite())
-        .unwrap_or(rail_h * 0.5)
-        .max(0.0);
+    let rail_radius = match props.style.radius.filter(|r| r.is_finite()) {
+        Some(r) => ctx.effective_radius(r),
+        None => ctx.effective_pill_radius(rail_h * 0.5),
+    };
     let bar_fill = color
         .or(props.style.color.as_deref())
         .and_then(|tok| resolve_color(tok, look))
@@ -2994,7 +3272,7 @@ fn render_progress_node(
         tick_overlay = tick_overlay.child(
             el().w(2.0)
                 .h(rail_h + 4.0)
-                .radius(1.0)
+                .radius(ctx.effective_pill_radius(1.0))
                 .fill(kit.c.text_strong),
         );
         if t < 1.0 {
@@ -3018,6 +3296,7 @@ fn render_panel_hero_node(
     subtitle: Option<&str>,
     trailing: Option<El>,
     node_key: &str,
+    ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
     let glyph = icon_opt.map(|ic| {
@@ -3043,7 +3322,7 @@ fn render_panel_hero_node(
         };
         let mut text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
             text(title)
-                .font(look.ty.title)
+                .font(ctx.scale_text_style(look.ty.title))
                 .color(kit.c.text_strong)
                 .truncate(),
         );
@@ -3052,7 +3331,7 @@ fn render_panel_hero_node(
         {
             text_col = text_col.child(
                 text(sub)
-                    .font(kit.ty.small)
+                    .font(ctx.scale_text_style(kit.ty.small))
                     .color(kit.c.text_muted)
                     .truncate(),
             );
@@ -3066,7 +3345,7 @@ fn render_panel_hero_node(
             .child(
                 el().size(box_sz, box_sz)
                     .center()
-                    .radius(look.round(6.0))
+                    .radius(ctx.effective_radius(look.round(6.0)))
                     .fill(kit.alpha(kit.c.bg_accent, 0.14))
                     .border(1.0, kit.alpha(kit.c.bg_accent, 0.28))
                     .child(optical_glyph(g, &hero_metrics, kit.c.text_accent)),
@@ -3078,7 +3357,15 @@ fn render_panel_hero_node(
         return hero;
     }
 
-    panel_hero(node_key, glyph, title, subtitle, trailing, look)
+    panel_hero_styled(
+        node_key,
+        glyph,
+        title,
+        subtitle,
+        trailing,
+        look,
+        ctx.panel_style(),
+    )
 }
 
 #[expect(
@@ -3121,7 +3408,7 @@ fn render_menu_row_node(
     let ext = ext_id.to_owned();
 
     let mut item = if subtitle.is_none() && !danger {
-        menu_row(
+        menu_row_styled(
             MenuRowSpec {
                 key: node_key,
                 label,
@@ -3131,6 +3418,7 @@ fn render_menu_row_node(
                 disabled,
             },
             look,
+            ctx.panel_style(),
             move |_host: &mut SurfaceHost| {
                 if let Some(act) = &press_act {
                     sink.dispatch_action(
@@ -3158,15 +3446,18 @@ fn render_menu_row_node(
             Color::TRANSPARENT
         };
 
-        let mut text_col = col()
-            .gap(1.0)
-            .child(text(label).font(kit.ty.ui_compact).color(fg).truncate());
+        let mut text_col = col().gap(1.0).child(
+            text(label)
+                .font(ctx.scale_text_style(kit.ty.ui_compact))
+                .color(fg)
+                .truncate(),
+        );
         if let Some(sub) = subtitle
             && !sub.is_empty()
         {
             text_col = text_col.child(
                 text(sub)
-                    .font(kit.ty.small)
+                    .font(ctx.scale_text_style(kit.ty.small))
                     .color(kit.c.text_muted)
                     .truncate(),
             );
@@ -3182,7 +3473,7 @@ fn render_menu_row_node(
             .py(4.0)
             .gap(8.0)
             .items_center()
-            .radius(look.round(5.0))
+            .radius(ctx.effective_radius(look.round(5.0)))
             .fill(fill);
 
         if let Some(g) = glyph.or_else(|| checked.then_some(BarGlyph::Lucide(IconName::Check))) {
@@ -3190,13 +3481,17 @@ fn render_menu_row_node(
         }
         r = r.child(text_col).child(spacer());
         if let Some(right_txt) = composed_trailing.as_deref() {
-            r = r.child(text(right_txt).font(kit.ty.small).color(if danger {
-                kit.c.danger.fg
-            } else if checked {
-                kit.c.text_accent
-            } else {
-                kit.c.text_muted
-            }));
+            r = r.child(
+                text(right_txt)
+                    .font(ctx.scale_text_style(kit.ty.small))
+                    .color(if danger {
+                        kit.c.danger.fg
+                    } else if checked {
+                        kit.c.text_accent
+                    } else {
+                        kit.c.text_muted
+                    }),
+            );
         }
 
         if disabled {
@@ -3223,7 +3518,7 @@ fn render_menu_row_node(
         r
     };
 
-    item = apply_node_style(item, &props.style, look, true, true);
+    item = apply_node_style(item, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         item,
         &props.events,
@@ -3241,6 +3536,7 @@ fn render_canvas_node(
     height: f32,
     ops: &[CanvasOp],
     node_key: &str,
+    ctx: &RenderViewCtx,
     look: &Look,
 ) -> El {
     let w = if width.is_finite() {
@@ -3253,12 +3549,14 @@ fn render_canvas_node(
     } else {
         1.0
     };
-    let clip_r = props
-        .style
-        .radius
-        .filter(|r| r.is_finite())
-        .unwrap_or(0.0)
-        .max(0.0);
+    let clip_r = ctx.effective_radius(
+        props
+            .style
+            .radius
+            .filter(|r| r.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0),
+    );
 
     let mut root = el().key(node_key).size(w, h).clip_rounded(clip_r);
 
@@ -3267,7 +3565,13 @@ fn render_canvas_node(
     for (layer_idx, layer) in partition_canvas_layers(ops).into_iter().enumerate() {
         match layer {
             CanvasLayerKind::VectorBatch { start, end } => {
-                let shape = build_canvas_shape(w, h, &ops[start..end], look);
+                let shape = build_canvas_shape_with_corner_radius(
+                    w,
+                    h,
+                    &ops[start..end],
+                    look,
+                    ctx.corner_radius,
+                );
                 if !shape.is_empty() {
                     root = root.child(
                         el().key(format!("{node_key}-vec-{layer_idx}"))
@@ -3291,7 +3595,10 @@ fn render_canvas_node(
                     if !x.is_finite() || !y.is_finite() {
                         continue;
                     }
-                    let sz = font_size.filter(|v| v.is_finite()).unwrap_or(11.0).max(1.0);
+                    let raw_sz = font_size
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(11.0);
+                    let sz = ctx.effective_font_size(raw_sz);
                     let mut ts = TextStyle::new(sz, 400.0);
                     if let Some(fam) = font_family.as_deref() {
                         ts = ts.family(resolve_font_family(fam));
@@ -3484,7 +3791,7 @@ fn finish_element(
     look: &Look,
     dispatch: &Arc<dyn LuauActionSink>,
 ) -> El {
-    let styled = apply_node_style(element, &props.style, look, true, true);
+    let styled = apply_node_style(element, &props.style, ctx, look, true, true, true);
     apply_action_binding(
         styled,
         &props.events,
@@ -3499,9 +3806,11 @@ fn finish_element(
 fn apply_node_style(
     mut element: El,
     style: &NodeStyle,
+    ctx: &RenderViewCtx,
     look: &Look,
     apply_bg: bool,
     apply_border: bool,
+    apply_radius: bool,
 ) -> El {
     if let Some(w) = style.width {
         element = element.w(w);
@@ -3568,11 +3877,11 @@ fn apply_node_style(
             Justify::SpaceEvenly => element.justify_evenly(),
         };
     }
-    if let Some(radius) = style.radius {
-        element = element.radius(radius);
+    if apply_radius && let Some(radius) = style.radius {
+        element = element.radius(ctx.effective_radius(radius));
     }
     if style.clip {
-        element = element.clip_rounded(style.radius.unwrap_or(0.0));
+        element = element.clip_rounded(ctx.effective_radius(style.radius.unwrap_or(0.0)));
     }
     if let Some(opacity) = style.opacity {
         element = element.opacity(opacity.clamp(0.0, 1.0));
