@@ -3425,7 +3425,10 @@ dependencies = [
  "toml",
  "tracing",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
