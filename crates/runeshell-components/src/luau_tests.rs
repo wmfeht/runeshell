@@ -2247,6 +2247,12 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         resolve_local_image_path("file://remote-host/share/cover.png"),
         None
     );
+    // Multi-byte UTF-8 inputs straddling byte offsets 7 and 9 must never panic.
+    assert_eq!(
+        resolve_local_image_path("🎵🎶"),
+        Some(std::path::PathBuf::from("🎵🎶"))
+    );
+    assert_eq!(resolve_local_image_path("file://höstnameé/a.png"), None);
 
     let svg_str = svg_path.to_string_lossy().into_owned();
     let corrupt_str = corrupt_path.to_string_lossy().into_owned();

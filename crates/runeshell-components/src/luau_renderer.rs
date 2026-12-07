@@ -154,14 +154,17 @@ pub fn resolve_local_image_path(source: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
         let rest = &trimmed[7..];
         let uri_path = if rest.starts_with('/') {
             rest
-        } else if rest.len() >= 10
-            && rest[..9].eq_ignore_ascii_case("localhost")
-            && rest.as_bytes()[9] == b'/'
-        {
+        } else if rest.as_bytes().get(..10).is_some_and(|prefix| {
+            prefix[..9].eq_ignore_ascii_case(b"localhost") && prefix[9] == b'/'
+        }) {
             &rest[9..]
         } else {
             return None;
