@@ -3364,6 +3364,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "chrono",
+ "image",
  "rune",
  "rune-kit",
  "runeshell-ipc",
@@ -3375,12 +3376,16 @@ dependencies = [
  "startmenu-omarchy",
  "startmenu-style",
  "strata-kit",
+ "swash",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tracing",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "wgpu",
+ "xkbcommon",
 ]
 
 [[package]]
@@ -3414,6 +3419,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-util",
+ "libc",
  "notify",
  "serde",
  "serde_json",
