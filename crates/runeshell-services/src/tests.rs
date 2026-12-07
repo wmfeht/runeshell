@@ -440,3 +440,159 @@ fn service_hub_offline_mode_skips_live_dbus_and_dispatches_all_domains() {
 
     hub.stop();
 }
+
+#[test]
+fn service_hub_theme_preview_applies_and_reverts_without_mutating_disk_and_watches_catalog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("cfg/shell.json");
+    let shell_toml = dir.path().join("cfg/shell.toml");
+    let catalog_paths = ThemeCatalogPaths {
+        system_themes_dir: dir.path().join("system-themes"),
+        user_themes_dir: dir.path().join("user-themes"),
+        user_backgrounds_dir: dir.path().join("user-backgrounds"),
+        current_dir: dir.path().join("current"),
+        thumbnail_cache_dir: dir.path().join("thumb-cache"),
+    };
+    fs::create_dir_all(catalog_paths.system_themes_dir.join("mirai")).expect("mkdir mirai");
+    fs::create_dir_all(catalog_paths.system_themes_dir.join("everforest"))
+        .expect("mkdir everforest");
+    fs::create_dir_all(&catalog_paths.user_themes_dir).expect("mkdir user themes");
+    fs::create_dir_all(&catalog_paths.user_backgrounds_dir).expect("mkdir user bgs");
+    fs::create_dir_all(catalog_paths.current_dir.join("theme")).expect("mkdir current");
+
+    let mirai_colors = r##"
+mode = "dark"
+background = "#071114"
+dark_background = "#050c0f"
+foreground = "#cde3e0"
+accent = "#3ee0e8"
+hyprland_active_border = "#3ee0e8 #f2751a 45deg"
+"##;
+    let everforest_colors = r##"
+mode = "dark"
+background = "#2d353b"
+dark_background = "#21272c"
+foreground = "#d3c6aa"
+accent = "#a7c080"
+hyprland_active_border = "#a7c080 #83c092 90deg"
+"##;
+
+    fs::write(
+        catalog_paths.system_themes_dir.join("mirai/colors.toml"),
+        mirai_colors,
+    )
+    .expect("write mirai");
+    fs::write(
+        catalog_paths
+            .system_themes_dir
+            .join("everforest/colors.toml"),
+        everforest_colors,
+    )
+    .expect("write everforest");
+    fs::write(catalog_paths.current_dir.join("theme.name"), "mirai\n").expect("write active");
+    fs::write(
+        catalog_paths.current_dir.join("theme/colors.toml"),
+        mirai_colors,
+    )
+    .expect("write current colors");
+
+    let hub = ServiceHub::with_explicit_paths_and_catalog(
+        ThemeSource::OmarchyLive,
+        true,
+        shell_json,
+        shell_toml,
+        None,
+        catalog_paths.clone(),
+    );
+
+    assert_eq!(hub.snapshot().theme.id, "mirai");
+    assert_eq!(hub.preview_theme_slug(), None);
+
+    let (theme_tx, theme_rx) = mpsc::channel();
+    hub.subscribe_slices(&[ServiceSlice::Theme], move |snap| {
+        let _ = theme_tx.send(snap.theme.id.clone());
+    });
+
+    // Apply transient in-memory preview for `everforest`.
+    hub.set_theme_preview(Some("everforest"))
+        .expect("set_theme_preview");
+    assert_eq!(hub.preview_theme_slug().as_deref(), Some("everforest"));
+    assert_eq!(hub.snapshot().theme.id, "everforest");
+    assert_eq!(
+        theme_rx
+            .recv_timeout(Duration::from_secs(1))
+            .ok()
+            .as_deref(),
+        Some("everforest")
+    );
+    let preview_border = hub
+        .snapshot()
+        .theme
+        .hyprland_border
+        .expect("preview border");
+    assert!(preview_border.is_gradient());
+    assert!((preview_border.angle_deg - 90.0).abs() < 0.001);
+
+    // Disk state MUST remain completely untouched during preview.
+    assert_eq!(
+        fs::read_to_string(catalog_paths.current_dir.join("theme.name"))
+            .expect("read disk theme.name")
+            .trim(),
+        "mirai"
+    );
+
+    // Query domain `theme.list` and `theme.current` work cleanly.
+    let listed = hub
+        .query_domain("theme", "list", serde_json::Value::Null)
+        .expect("theme.list");
+    assert_eq!(listed.as_array().map(Vec::len), Some(2));
+    let current = hub
+        .query_domain("theme", "current", serde_json::Value::Null)
+        .expect("theme.current");
+    assert_eq!(current.get("slug"), Some(&json!("mirai")));
+
+    // Invalid preview slug fails cleanly without disturbing active preview.
+    assert!(hub.set_theme_preview(Some("../nope")).is_err());
+    assert!(hub.set_theme_preview(Some("nonexistent")).is_err());
+
+    // Clearing preview (`None`) immediately restores `mirai` and publishes snapshot update.
+    hub.set_theme_preview(None).expect("clear preview");
+    assert_eq!(hub.preview_theme_slug(), None);
+    assert_eq!(hub.snapshot().theme.id, "mirai");
+    assert_eq!(
+        theme_rx
+            .recv_timeout(Duration::from_secs(1))
+            .ok()
+            .as_deref(),
+        Some("mirai")
+    );
+
+    // Watched theme catalog directory changes invalidate catalog and emit a refresh.
+    let rev_before = hub.theme_catalog().catalog_revision();
+    let (cat_tx, cat_rx) = mpsc::channel();
+    hub.theme_catalog().subscribe_changes(move |rev| {
+        let _ = cat_tx.send(rev);
+    });
+    hub.start();
+
+    let new_user_theme = catalog_paths.user_themes_dir.join("solar-dusk");
+    fs::create_dir_all(&new_user_theme).expect("mkdir solar-dusk");
+    fs::write(
+        new_user_theme.join("colors.toml"),
+        "mode = \"dark\"\nbackground = \"#12121a\"\nforeground = \"#e0e0e0\"\naccent = \"#ffaa33\"\n",
+    )
+    .expect("write solar-dusk colors");
+
+    let rev_after = cat_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("catalog watcher fired");
+    assert!(rev_after > rev_before);
+    assert!(
+        hub.theme_catalog()
+            .list_themes()
+            .iter()
+            .any(|t| t.slug == "solar-dusk" && t.deletable)
+    );
+
+    hub.stop();
+}

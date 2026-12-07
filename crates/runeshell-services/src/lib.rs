@@ -14,6 +14,8 @@ pub mod network;
 pub mod pipewire;
 pub mod power;
 pub mod theme;
+pub mod theme_catalog;
+pub mod thumbnails;
 pub mod tray;
 pub mod tz;
 
@@ -55,10 +57,15 @@ pub use power::{
     PowerProfileSnapshot, PowerService, PowerSnapshot,
 };
 pub use startmenu_style::{
-    CornerRoundness, LauncherSettings, ScrollBar, ScrollBarLook, ScrollBarMode,
+    CornerRoundness, HyprlandBorder, LauncherSettings, ScrollBar, ScrollBarLook, ScrollBarMode,
     ScrollbarHoverWidth, SurfaceEffects, TransparencySettings, bounded_scroll_with_bar, scrollbar,
 };
 pub use theme::{LiveOmarchyDisk, ShellTheme, ThemeSource};
+pub use theme_catalog::{
+    BackgroundEntry, CurrentThemeInfo, ThemeCatalogPaths, ThemeCatalogService, ThemeEntry,
+    ThemePalette,
+};
+pub use thumbnails::{ThumbnailManager, ThumbnailReady};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};
 pub use tz::{
     DaylightKind, DaylightTimes, LunarPhase, LunarPhaseName, SolarPosition, TimezoneInfo,
@@ -497,6 +504,9 @@ struct ServiceHubInner {
     pipewire: PipeWireService,
     idle: IdleService,
     fcitx5: Fcitx5Service,
+    theme_catalog: ThemeCatalogService,
+    thumbnails: ThumbnailManager,
+    preview_theme_slug: Mutex<Option<String>>,
     offline_mode: bool,
     running: Arc<AtomicBool>,
     runtime_handle: tokio::runtime::Handle,
@@ -523,6 +533,7 @@ impl ServiceHubInner {
             .clear();
         self.idle.stop();
         self.fcitx5.stop();
+        self.thumbnails.shutdown();
     }
 
     fn snapshot(&self) -> ShellSnapshot {
@@ -659,6 +670,10 @@ impl ServiceHubInner {
     }
 
     fn reload_theme(&self) {
+        *self
+            .preview_theme_slug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let source = self.snapshot().theme_source;
         let next = self.config_paths.load_theme(&source);
         self.sync_hokum_theme_if_enabled(&next, "reload");
@@ -721,6 +736,9 @@ impl ServiceHub {
         let pipewire = PipeWireService::offline();
         let idle = IdleService::offline();
         let fcitx5 = Fcitx5Service::offline();
+        let catalog_paths = ThemeCatalogPaths::live();
+        let thumbnails = ThumbnailManager::new(catalog_paths.thumbnail_cache_dir.clone());
+        let theme_catalog = ThemeCatalogService::new(catalog_paths);
         let mut initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
         initial.power = power.snapshot();
         initial.idle = idle.snapshot();
@@ -741,6 +759,9 @@ impl ServiceHub {
             pipewire,
             idle,
             fcitx5,
+            theme_catalog,
+            thumbnails,
+            preview_theme_slug: Mutex::new(None),
             offline_mode: false,
             running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
@@ -797,6 +818,31 @@ impl ServiceHub {
             theme_dir,
             settings_path,
             None,
+            None,
+        )
+    }
+
+    /// Creates an offline [`ServiceHub`] with explicit config, theme, optional launcher settings,
+    /// and explicit [`ThemeCatalogPaths`] (for deterministic tests of theme catalog & preview).
+    #[must_use]
+    pub fn with_explicit_paths_and_catalog(
+        theme_source: ThemeSource,
+        demo_if_disconnected: bool,
+        shell_json: PathBuf,
+        shell_toml: PathBuf,
+        settings_path: Option<PathBuf>,
+        catalog_paths: ThemeCatalogPaths,
+    ) -> Self {
+        let theme_dir = catalog_paths.current_dir.clone();
+        Self::with_explicit_paths_inner(
+            theme_source,
+            demo_if_disconnected,
+            shell_json,
+            shell_toml,
+            theme_dir,
+            settings_path,
+            None,
+            Some(catalog_paths),
         )
     }
 
@@ -818,9 +864,11 @@ impl ServiceHub {
             theme_dir,
             settings_path,
             hokum_config_home,
+            None,
         )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal test-isolation builder")]
     fn with_explicit_paths_inner(
         theme_source: ThemeSource,
         demo_if_disconnected: bool,
@@ -829,6 +877,7 @@ impl ServiceHub {
         theme_dir: PathBuf,
         settings_path: Option<PathBuf>,
         hokum_config_home: Option<PathBuf>,
+        explicit_catalog: Option<ThemeCatalogPaths>,
     ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
         let launcher = LauncherClient::from_paths(None, false, None);
@@ -844,6 +893,10 @@ impl ServiceHub {
         let pipewire = PipeWireService::offline();
         let idle = IdleService::with_flag_path(state_root.join("indicators/stay-awake"));
         let fcitx5 = Fcitx5Service::with_profile_path(state_root.join("fcitx5/profile"));
+        let catalog_paths = explicit_catalog
+            .unwrap_or_else(|| ThemeCatalogPaths::isolated(&state_root, theme_dir.clone()));
+        let thumbnails = ThumbnailManager::new(catalog_paths.thumbnail_cache_dir.clone());
+        let theme_catalog = ThemeCatalogService::new(catalog_paths);
         let hypr_snap = if demo_if_disconnected {
             HyprlandSnapshot::preview_demo()
         } else {
@@ -900,6 +953,9 @@ impl ServiceHub {
             pipewire,
             idle,
             fcitx5,
+            theme_catalog,
+            thumbnails,
+            preview_theme_slug: Mutex::new(None),
             offline_mode: true,
             running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
@@ -1029,6 +1085,7 @@ impl ServiceHub {
             let theme_dir = self.inner.config_paths.resolved_theme_dir();
             let settings_path = self.inner.config_paths.watched_launcher_settings_path();
             let last_disk = Arc::new(Mutex::new(LiveOmarchyDisk::read_from(&theme_dir)));
+            let last_background = Arc::new(Mutex::new(inner.theme_catalog.current_background()));
             let last_settings = Arc::new(Mutex::new(
                 settings_path
                     .as_deref()
@@ -1086,14 +1143,54 @@ impl ServiceHub {
                             false
                         };
 
+                    let background_changed = {
+                        let current_bg = inner.theme_catalog.current_background();
+                        let mut guard = last_background
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard != current_bg {
+                            *guard = current_bg;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+
                     if settings_changed || disk_changed {
+                        if disk_changed {
+                            inner.theme_catalog.invalidate_cache();
+                        }
                         inner.reload_theme();
+                    } else if background_changed {
+                        inner.theme_catalog.invalidate_cache();
+                        inner.mutate_slice(ServiceSlice::Theme, |_| true);
                     }
                 },
             ) {
                 Ok(guard) => self.record_watcher(guard),
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to start inotify theme watcher");
+                }
+            }
+        }
+
+        // 3b. Theme & background catalog directory watcher (`user_themes`, `system_themes`, `user_backgrounds`)
+        {
+            let inner = Arc::clone(&self.inner);
+            let targets = fs_watch::theme_catalog_watch_targets(self.inner.theme_catalog.paths());
+            match fs_watch::spawn_debounced_watcher(
+                &rt,
+                targets,
+                fs_watch::DEFAULT_DEBOUNCE,
+                Arc::clone(&self.inner.running),
+                move || {
+                    inner.theme_catalog.invalidate_cache();
+                    inner.mutate_slice(ServiceSlice::Theme, |_| true);
+                },
+            ) {
+                Ok(guard) => self.record_watcher(guard),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start inotify theme catalog watcher");
                 }
             }
         }
@@ -1389,6 +1486,11 @@ impl ServiceHub {
 
     /// Switches to a new [`ThemeSource`] and broadcasts immediately across all surfaces.
     pub fn set_theme_source(&self, source: ThemeSource) {
+        *self
+            .inner
+            .preview_theme_slug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let next = self.inner.config_paths.load_theme(&source);
         self.inner.sync_hokum_theme_if_enabled(&next, "switch");
         self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
@@ -1396,6 +1498,76 @@ impl ServiceHub {
             snap.theme = next;
             true
         });
+    }
+
+    /// Applies or clears a transient in-memory theme preview without mutating any files on disk
+    /// (nor writing Hokum's theme file).
+    ///
+    /// - `Some(slug)` loads the previewed theme's `colors.toml` from [`ThemeCatalogService`] into
+    ///   [`ShellTheme`] and publishes a [`ServiceSlice::Theme`] update.
+    /// - `None` clears the preview, immediately restores the real active theme, and publishes a
+    ///   [`ServiceSlice::Theme`] update.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if `slug` is invalid or cannot be loaded/parsed.
+    pub fn set_theme_preview(&self, slug: Option<&str>) -> Result<(), ServiceError> {
+        match slug {
+            Some(raw_slug) => {
+                let valid_slug = theme_catalog::validate_theme_slug(raw_slug)?;
+                let colors_toml = self
+                    .inner
+                    .theme_catalog
+                    .read_theme_colors_toml(valid_slug)
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(format!(
+                            "theme `{valid_slug}` has no readable colors.toml"
+                        ))
+                    })?;
+                let settings = self.inner.config_paths.load_launcher_settings();
+                let preview_theme =
+                    ShellTheme::from_omarchy_colors_toml(valid_slug, &colors_toml, &settings, None)
+                        .ok_or_else(|| {
+                            ServiceError::InvalidArgs(format!(
+                                "failed to parse colors.toml for preview theme `{valid_slug}`"
+                            ))
+                        })?;
+                *self
+                    .inner
+                    .preview_theme_slug
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(valid_slug.to_owned());
+                self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
+                    snap.theme = preview_theme;
+                    true
+                });
+                Ok(())
+            }
+            None => {
+                *self
+                    .inner
+                    .preview_theme_slug
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                let source = self.snapshot().theme_source;
+                let restored = self.inner.config_paths.load_theme(&source);
+                self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
+                    snap.theme = restored;
+                    true
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the currently previewed theme slug if a transient in-memory preview is active.
+    #[must_use]
+    pub fn preview_theme_slug(&self) -> Option<String> {
+        self.inner
+            .preview_theme_slug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Cycles to the next theme source (`OmarchyLive` -> bundled Strata themes -> `OmarchyLive`).
@@ -1600,6 +1772,18 @@ impl ServiceHub {
         &self.inner.fcitx5
     }
 
+    /// Returns a handle to the native Rust [`ThemeCatalogService`].
+    #[must_use]
+    pub fn theme_catalog(&self) -> &ThemeCatalogService {
+        &self.inner.theme_catalog
+    }
+
+    /// Returns a handle to the 3-tier [`ThumbnailManager`].
+    #[must_use]
+    pub fn thumbnail_manager(&self) -> &ThumbnailManager {
+        &self.inner.thumbnails
+    }
+
     fn run_async<F, T>(&self, fut: F) -> T
     where
         F: Future<Output = T> + Send,
@@ -1641,6 +1825,7 @@ impl ServiceHub {
             "pipewire" => self.query_pipewire(method, &args),
             "idle" => self.query_idle(method, &args),
             "fcitx5" => self.query_fcitx5(method, &args),
+            "theme" => self.query_theme(method, &args),
             _ => Err(ServiceError::Unsupported(format!(
                 "unknown service domain: {domain_name}"
             ))),
@@ -2142,6 +2327,87 @@ impl ServiceHub {
                 Ok(serde_json::to_value(next)?)
             }
             _ => Err(ServiceError::Unsupported(format!("fcitx5.{method}"))),
+        }
+    }
+
+    fn query_theme(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "list" => Ok(serde_json::to_value(
+                self.inner.theme_catalog.list_themes(),
+            )?),
+            "current" => Ok(serde_json::to_value(
+                self.inner.theme_catalog.current_info(),
+            )?),
+            "backgrounds" => {
+                let theme = arg_str(args, 0, "theme");
+                let all_themes = arg_bool(args, 1, "all_themes").unwrap_or(false);
+                Ok(serde_json::to_value(
+                    self.inner
+                        .theme_catalog
+                        .list_backgrounds(theme.as_deref(), all_themes),
+                )?)
+            }
+            "current_background" => Ok(serde_json::to_value(
+                self.inner.theme_catalog.current_background(),
+            )?),
+            "preview_colors" => {
+                let slug = arg_str(args, 0, "slug").filter(|s| !s.trim().is_empty());
+                self.set_theme_preview(slug.as_deref())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "apply" => {
+                let slug = arg_str(args, 0, "slug").ok_or_else(|| {
+                    ServiceError::InvalidArgs("theme.apply requires slug".to_owned())
+                })?;
+                self.run_async(self.inner.theme_catalog.apply_theme(&slug))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "set_background" => {
+                let path = arg_str(args, 0, "path").ok_or_else(|| {
+                    ServiceError::InvalidArgs("theme.set_background requires path".to_owned())
+                })?;
+                self.run_async(
+                    self.inner
+                        .theme_catalog
+                        .set_background(std::path::Path::new(&path)),
+                )?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "next_background" => {
+                self.run_async(self.inner.theme_catalog.next_background())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "remove" => {
+                let slug = arg_str(args, 0, "slug").ok_or_else(|| {
+                    ServiceError::InvalidArgs("theme.remove requires slug".to_owned())
+                })?;
+                self.run_async(self.inner.theme_catalog.remove_theme(&slug))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "install_prompt" => {
+                self.run_async(self.inner.theme_catalog.install_theme_prompt())?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "prefetch_thumbnails" => {
+                let paths: Vec<PathBuf> = match arg_value(args, 0, "paths") {
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(PathBuf::from)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let max_px = arg_i32(args, 1, "max_px")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(thumbnails::DEFAULT_THUMBNAIL_MAX_PX);
+                self.inner.thumbnails.prefetch(paths, max_px, |_| {});
+                Ok(serde_json::Value::Bool(true))
+            }
+            _ => Err(ServiceError::Unsupported(format!("theme.{method}"))),
         }
     }
 

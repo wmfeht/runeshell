@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use startmenu_style::{
     CornerRoundness, HyprlandBorder, LauncherSettings, LiveHyprlandBorder, OmarchyTheme,
-    OmarchyVariant, SurfaceEffects, ThemeMode, read_live_hyprland_border_raw,
+    OmarchyVariant, SurfaceEffects, ThemeMode, color::Rgba8, read_live_hyprland_border_raw,
 };
 use strata_kit::look::Look;
 use strata_kit::theme::{self, Theme, omarchy};
@@ -81,6 +81,11 @@ pub struct ShellTheme {
     pub from_omarchy: bool,
     pub look: Look,
     pub effects: SurfaceEffects,
+    /// Full resolved Hyprland active border (preserving multi-stop angled gradients) when
+    /// `panel_border && hyprland_border` is enabled; `None` when disabled.
+    pub hyprland_border: Option<HyprlandBorder>,
+    /// Modal / menu fullscreen backdrop dim percentage (`0..=100`) from [`LauncherSettings`].
+    pub menu_backdrop_dim: u8,
 }
 
 /// Default shell corner roundness percentage (`85%`) used when no `settings.toml` exists yet,
@@ -196,6 +201,34 @@ impl ShellTheme {
         }
     }
 
+    /// Resolves a [`ShellTheme`] directly from an in-memory Omarchy `(slug, colors_toml)` pair
+    /// with explicit [`LauncherSettings`] and optional live Hyprland border snapshot (used for
+    /// transient live theme preview without mutating disk).
+    #[must_use]
+    pub fn from_omarchy_colors_toml(
+        slug: &str,
+        colors_toml: &str,
+        settings: &LauncherSettings,
+        live_hyprland_border: Option<&LiveHyprlandBorder>,
+    ) -> Option<Self> {
+        let settings = settings.clone().normalized();
+        let parsed = omarchy::theme(
+            slug,
+            colors_toml,
+            map_variant(settings.omarchy_variant(Some(slug))),
+        )?;
+        let omarchy_border =
+            OmarchyTheme::parse(slug, colors_toml, settings.omarchy_variant(Some(slug)))
+                .and_then(|t| t.hyprland_border);
+        Some(Self::from_strata_theme_with_settings(
+            &parsed,
+            true,
+            &settings,
+            live_hyprland_border,
+            omarchy_border.as_ref(),
+        ))
+    }
+
     fn from_bundled_id_with_settings(
         id: &str,
         settings: &LauncherSettings,
@@ -208,7 +241,7 @@ impl ShellTheme {
             Self::from_strata_theme_with_settings(t, false, settings, live_hyprland_border, None)
         } else {
             let mut look = Look::fallback(true);
-            let effects =
+            let (effects, hyprland_border) =
                 apply_settings_to_look(&mut look, false, settings, live_hyprland_border, None);
             Self {
                 id: "fallback-dark".to_owned(),
@@ -217,6 +250,8 @@ impl ShellTheme {
                 from_omarchy: false,
                 look,
                 effects,
+                hyprland_border,
+                menu_backdrop_dim: settings.menu_backdrop_dim,
             }
         }
     }
@@ -230,7 +265,7 @@ impl ShellTheme {
     ) -> Self {
         let mut look = theme.look();
         let is_light = theme.is_light();
-        let effects = apply_settings_to_look(
+        let (effects, hyprland_border) = apply_settings_to_look(
             &mut look,
             is_light,
             settings,
@@ -244,6 +279,8 @@ impl ShellTheme {
             from_omarchy,
             look,
             effects,
+            hyprland_border,
+            menu_backdrop_dim: settings.menu_backdrop_dim,
         }
     }
 }
@@ -262,7 +299,7 @@ fn apply_settings_to_look(
     settings: &LauncherSettings,
     live_hyprland_border: Option<&LiveHyprlandBorder>,
     omarchy_hyprland_border: Option<&HyprlandBorder>,
-) -> SurfaceEffects {
+) -> (SurfaceEffects, Option<HyprlandBorder>) {
     let roundness = settings.corner_roundness.factor();
     look.roundness = roundness;
     look.kit.radius.xs =
@@ -302,19 +339,54 @@ fn apply_settings_to_look(
 
     let mut effects =
         SurfaceEffects::from_settings(settings, look.glow.color, look.glow.opacity, is_light);
-    if settings.panel_border && settings.hyprland_border {
+    let hyprland_border = if settings.panel_border && settings.hyprland_border {
         let resolved_border = live_hyprland_border
             .and_then(|live| live.resolve(omarchy_hyprland_border))
             .or_else(|| omarchy_hyprland_border.cloned());
         if let Some(border) = resolved_border {
             effects = effects.with_panel_border(Some(border.solid_color()), Some(border.width));
+            Some(border)
         } else {
-            effects = effects.with_panel_border(Some(look.kit.c.border_active), Some(2.0));
+            let fallback = look.kit.c.border_active;
+            effects = effects.with_panel_border(Some(fallback), Some(2.0));
+            Some(HyprlandBorder::solid(
+                rgba8_from_linear_color(fallback.r, fallback.g, fallback.b, fallback.a),
+                2.0,
+            ))
         }
-    }
+    } else {
+        None
+    };
     look.glow.on = effects.glow_on;
     look.glow.radius = effects.glow_blur;
-    effects
+    (effects, hyprland_border)
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let c = v.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn rgba8_from_linear_color(r: f32, g: f32, b: f32, a: f32) -> Rgba8 {
+    let alpha = if a.is_finite() {
+        (a.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        255
+    };
+    Rgba8::rgba(
+        linear_to_srgb_u8(r),
+        linear_to_srgb_u8(g),
+        linear_to_srgb_u8(b),
+        alpha,
+    )
 }
 
 /// Cycles `OmarchyLive` -> each bundled `strata-kit` theme -> back to `OmarchyLive`.

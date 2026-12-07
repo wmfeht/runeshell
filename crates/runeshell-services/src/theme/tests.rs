@@ -345,4 +345,102 @@ fn shell_theme_reflects_panel_border_modes_and_scrollbar_hover_width() {
     assert!(!disabled_theme.effects.panel_border);
     assert!(disabled_theme.effects.panel_border_color.is_none());
     assert!(disabled_theme.effects.panel_border_width.is_none());
+    assert!(disabled_theme.hyprland_border.is_none());
+}
+
+#[test]
+fn shell_theme_preserves_multi_stop_hyprland_border_and_menu_backdrop_dim() {
+    use startmenu_style::{LiveHyprlandBorder, color::Rgba8};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    let theme_dir = current.join("theme");
+    fs::create_dir_all(&theme_dir).expect("mkdir");
+    fs::write(current.join("theme.name"), "mirai\n").expect("write slug");
+    let colors = r##"
+mode = "dark"
+background = "#071114"
+dark_background = "#050c0f"
+foreground = "#cde3e0"
+accent = "#3ee0e8"
+hyprland_active_border = "#3ee0e8 #27b2b9 #108389 #914208 #c25c11 #f2751a 45deg"
+"##;
+    fs::write(theme_dir.join("colors.toml"), colors).expect("write colors");
+
+    // 1. Multi-stop angled gradient preserved from colors.toml + clamped menu_backdrop_dim.
+    let settings = LauncherSettings {
+        panel_border: true,
+        hyprland_border: true,
+        menu_backdrop_dim: 150, // clamps to 100
+        ..LauncherSettings::default()
+    };
+    let theme =
+        ShellTheme::load_from_dir_with_settings(&ThemeSource::OmarchyLive, &current, &settings);
+    assert_eq!(theme.menu_backdrop_dim, 100);
+    let border = theme
+        .hyprland_border
+        .as_ref()
+        .expect("multi-stop hyprland_border");
+    assert!(border.is_gradient());
+    assert_eq!(border.colors.len(), 6);
+    assert_eq!(border.colors[0], Rgba8::rgb(0x3e, 0xe0, 0xe8));
+    assert_eq!(border.colors[5], Rgba8::rgb(0xf2, 0x75, 0x1a));
+    assert!((border.angle_deg - 45.0).abs() < 0.001);
+
+    // 2. Live Hyprland multi-stop gradient overrides colors.toml and preserves stops/angle/width.
+    let live = LiveHyprlandBorder {
+        gradient: Some("ff112233 ff445566 ff778899 120deg".to_owned()),
+        int_color: None,
+        border_size: Some(4),
+    };
+    let dim_settings = LauncherSettings {
+        panel_border: true,
+        hyprland_border: true,
+        menu_backdrop_dim: 42,
+        ..LauncherSettings::default()
+    };
+    let with_live = ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &dim_settings,
+        Some(&live),
+    );
+    assert_eq!(with_live.menu_backdrop_dim, 42);
+    let live_border = with_live
+        .hyprland_border
+        .as_ref()
+        .expect("live multi-stop border");
+    assert!(live_border.is_gradient());
+    assert_eq!(live_border.colors.len(), 3);
+    assert_eq!(live_border.colors[0], Rgba8::rgb(0x11, 0x22, 0x33));
+    assert_eq!(live_border.colors[2], Rgba8::rgb(0x77, 0x88, 0x99));
+    assert!((live_border.angle_deg - 120.0).abs() < 0.001);
+    assert!((live_border.width - 4.0).abs() < 0.001);
+
+    // 3. Disabling hyprland_border yields None while preserving menu_backdrop_dim.
+    let no_hypr = LauncherSettings {
+        panel_border: true,
+        hyprland_border: false,
+        menu_backdrop_dim: 25,
+        ..LauncherSettings::default()
+    };
+    let subtle = ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &no_hypr,
+        Some(&live),
+    );
+    assert!(subtle.hyprland_border.is_none());
+    assert_eq!(subtle.menu_backdrop_dim, 25);
+
+    // 4. In-memory preview constructor preserves full multi-stop gradient without disk access.
+    let preview = ShellTheme::from_omarchy_colors_toml("mirai", colors, &dim_settings, None)
+        .expect("preview theme");
+    assert_eq!(preview.id, "mirai");
+    assert_eq!(preview.menu_backdrop_dim, 42);
+    let preview_border = preview
+        .hyprland_border
+        .as_ref()
+        .expect("preview multi-stop border");
+    assert_eq!(preview_border.colors.len(), 6);
 }

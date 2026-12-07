@@ -214,6 +214,19 @@ pub fn config_watch_targets(paths: &[PathBuf]) -> Vec<WatchTarget> {
     paths.iter().cloned().map(WatchTarget::file).collect()
 }
 
+/// Resolves the watch targets for theme & background catalog directories (`user_themes_dir`,
+/// `system_themes_dir`, and `user_backgrounds_dir`).
+#[must_use]
+pub fn theme_catalog_watch_targets(
+    paths: &crate::theme_catalog::ThemeCatalogPaths,
+) -> Vec<WatchTarget> {
+    vec![
+        WatchTarget::dir(paths.user_themes_dir.clone()),
+        WatchTarget::dir(paths.system_themes_dir.clone()),
+        WatchTarget::dir(paths.user_backgrounds_dir.clone()),
+    ]
+}
+
 fn sync_watches(
     watcher: &mut RecommendedWatcher,
     targets: &[WatchTarget],
