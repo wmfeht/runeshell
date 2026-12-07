@@ -391,6 +391,7 @@ fn lowers_all_26_view_node_variants_and_all_8_canvas_ops_headless() {
             wrap: false,
             ellipsize: true,
             z_index: Some(1),
+            ..NodeStyle::default()
         },
         events: ActionBinding {
             key: Some("k".to_owned()),
@@ -595,6 +596,10 @@ fn lowers_all_26_view_node_variants_and_all_8_canvas_ops_headless() {
             height: Some(24.0),
             symbolic_tint: true,
             fit: ImageFit::Cover,
+            decode_width: None,
+            decode_height: None,
+            placeholder_bg: None,
+            anchor: None,
         },
         // 13. Dot
         ViewNode::Dot {
@@ -2350,6 +2355,10 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         height: Some(18.0),
         symbolic_tint: false,
         fit: ImageFit::Contain,
+        decode_width: None,
+        decode_height: None,
+        placeholder_bg: None,
+        anchor: None,
     };
 
     let valid_tree = ViewNode::Row {
@@ -2803,6 +2812,10 @@ fn square_corners_setting_zeroes_all_panel_controls_and_preserves_dot_and_rounde
                 height: Some(24.0),
                 symbolic_tint: false,
                 fit: ImageFit::Contain,
+                decode_width: None,
+                decode_height: None,
+                placeholder_bg: None,
+                anchor: None,
             },
             ViewNode::Marquee {
                 props: key_props("marquee-track", Some(6.0)),

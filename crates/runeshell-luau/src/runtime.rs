@@ -13,7 +13,7 @@ use crate::api::{
 };
 use crate::error::LuauError;
 use crate::host_bridge::HostBridge;
-use crate::manifest::{ExtensionManifest, ManifestSource};
+use crate::manifest::{ExtensionKind, ExtensionManifest, ManifestSource, ModalSpec};
 use crate::view_node::{ViewNode, register_ui_module};
 
 const MODULE_KEY: &str = "__runeshell_ext_module";
@@ -106,6 +106,49 @@ impl Default for OverlayCtx {
     }
 }
 
+/// Standalone modal surface context passed to `on_open(state, args, modal_ctx)`
+/// and `render_modal(state, modal_ctx)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModalCtx {
+    pub monitor_name: String,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+    pub scale: f64,
+    pub font_scale: f32,
+    pub corner_radius: f32,
+    pub reduce_motion: bool,
+    pub is_light: bool,
+    pub open_generation: u64,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+impl Default for ModalCtx {
+    fn default() -> Self {
+        Self {
+            monitor_name: "primary".to_owned(),
+            monitor_width: 1920,
+            monitor_height: 1080,
+            scale: 1.0,
+            font_scale: 1.0,
+            corner_radius: 12.0,
+            reduce_motion: false,
+            is_light: false,
+            open_generation: 0,
+            args: serde_json::Value::Null,
+        }
+    }
+}
+
+/// Outcome returned by a modal extension's optional `on_open(state, args, modal_ctx)` hook.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModalOpenOutcome {
+    #[serde(default)]
+    pub cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+}
+
 /// Health status of a loaded `.luau` extension (surfaced in `WI-08` Settings → Widgets & Extensions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -122,6 +165,8 @@ pub struct ExtensionDiagnostics {
     pub bar_cache_hits: u64,
     pub panel_renders: u64,
     pub overlay_renders: u64,
+    #[serde(default)]
+    pub modal_renders: u64,
     pub last_render_us: u64,
     pub reloads: u64,
     pub errors: u64,
@@ -451,6 +496,7 @@ impl ExtensionManager {
     ) -> Result<String, LuauError> {
         let manifest_path = dir.join("manifest.toml");
         let manifest = ExtensionManifest::from_file(&manifest_path)?;
+        self.validate_modal_command_uniqueness(&manifest)?;
         let ext_id = manifest.id.clone();
 
         let previous_reloads = self
@@ -482,7 +528,9 @@ impl ExtensionManager {
         self.destroy_extension(ext_id);
 
         let manifest_path = target_dir.join("manifest.toml");
-        let manifest = match ExtensionManifest::from_file(&manifest_path) {
+        let manifest = match ExtensionManifest::from_file(&manifest_path)
+            .and_then(|m| self.validate_modal_command_uniqueness(&m).map(|()| m))
+        {
             Ok(m) => m,
             Err(err) => {
                 if let Some(existing) = self.extensions.get_mut(ext_id) {
@@ -723,6 +771,269 @@ impl ExtensionManager {
             Err((message, traceback)) => {
                 record_extension_error(ext, &message, &traceback);
                 Some(ViewNode::error_badge(ext_id, &message))
+            }
+        }
+    }
+
+    /// Resolves a modal extension ID or `[modal].commands` alias to its canonical extension ID.
+    #[must_use]
+    pub fn resolve_modal_id(&self, id_or_command: &str) -> Option<String> {
+        let needle = id_or_command.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(ext) = self.extensions.get(needle)
+            && ext.manifest.has_kind(ExtensionKind::Modal)
+        {
+            return Some(ext.manifest.id.clone());
+        }
+        for (id, ext) in &self.extensions {
+            if let Some(spec) = ext.manifest.effective_modal_spec()
+                && spec.commands.iter().any(|cmd| cmd == needle)
+            {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns the effective [`ModalSpec`] for a loaded modal extension, if any.
+    #[must_use]
+    pub fn modal_spec(&self, ext_id: &str) -> Option<ModalSpec> {
+        self.extensions
+            .get(ext_id)
+            .and_then(|ext| ext.manifest.effective_modal_spec())
+    }
+
+    /// Invokes a modal extension's optional `on_open(state, args, modal_ctx)` hook.
+    ///
+    /// Returns `None` if the extension does not exist, is not active, or threw an error;
+    /// returns `Some(ModalOpenOutcome)` on normal completion (with `cancel = false` if `on_open`
+    /// is omitted or returns `nil`).
+    pub fn on_modal_open(
+        &mut self,
+        ext_id: &str,
+        args: serde_json::Value,
+        ctx: &ModalCtx,
+    ) -> Option<ModalOpenOutcome> {
+        let budget = self.interrupt_budget;
+        let ext = self.extensions.get_mut(ext_id)?;
+
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            return None;
+        }
+        let lua = ext.lua.as_ref()?;
+
+        let call_res = (|| -> Result<ModalOpenOutcome, (bool, String, String)> {
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let Some(on_open_fn) = module
+                .get::<Option<Function>>("on_open")
+                .map_err(|e| split_lua_error(&e, false))?
+            else {
+                return Ok(ModalOpenOutcome::default());
+            };
+            let lua_args = to_lua_value(lua, &args).map_err(|e| split_lua_error(&e, false))?;
+            let lua_ctx = to_lua_value(lua, ctx).map_err(|e| split_lua_error(&e, false))?;
+
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+            let ret: Value = on_open_fn
+                .call::<Value>((state, lua_args, lua_ctx))
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(budget)?;
+
+            match ret {
+                Value::Nil => Ok(ModalOpenOutcome::default()),
+                Value::Boolean(allowed) => Ok(ModalOpenOutcome {
+                    cancel: !allowed,
+                    notify: None,
+                }),
+                Value::Table(t) => {
+                    let cancel = match t
+                        .raw_get::<Value>("cancel")
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                    {
+                        Value::Nil => false,
+                        Value::Boolean(b) => b,
+                        other => {
+                            return Err((
+                                false,
+                                format!(
+                                    "on_open().cancel must be a boolean, got {}",
+                                    other.type_name()
+                                ),
+                                String::new(),
+                            ));
+                        }
+                    };
+                    let notify = match t
+                        .raw_get::<Value>("notify")
+                        .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                    {
+                        Value::Nil => None,
+                        Value::String(s) => Some(
+                            s.to_str()
+                                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
+                                .to_owned(),
+                        ),
+                        other => {
+                            return Err((
+                                false,
+                                format!(
+                                    "on_open().notify must be a string, got {}",
+                                    other.type_name()
+                                ),
+                                String::new(),
+                            ));
+                        }
+                    };
+                    Ok(ModalOpenOutcome { cancel, notify })
+                }
+                other => Err((
+                    false,
+                    format!(
+                        "on_open() must return nil, boolean, or {{ cancel?, notify? }} table, got {}",
+                        other.type_name()
+                    ),
+                    String::new(),
+                )),
+            }
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        match call_res {
+            Ok(outcome) => Some(outcome),
+            Err((_, message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                None
+            }
+        }
+    }
+
+    /// Invokes a modal extension's optional `on_close(state, reason)` hook.
+    pub fn on_modal_close(&mut self, ext_id: &str, reason: &str) {
+        let budget = self.interrupt_budget;
+        let Some(ext) = self.extensions.get_mut(ext_id) else {
+            return;
+        };
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            return;
+        }
+        let Some(lua) = ext.lua.as_ref() else {
+            return;
+        };
+
+        let call_res = (|| -> Result<(), (bool, String, String)> {
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let Some(on_close_fn) = module
+                .get::<Option<Function>>("on_close")
+                .map_err(|e| split_lua_error(&e, false))?
+            else {
+                return Ok(());
+            };
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+            on_close_fn
+                .call::<()>((state, reason))
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(budget)?;
+            Ok(())
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        if let Err((_, message, traceback)) = call_res {
+            record_extension_error(ext, &message, &traceback);
+        }
+    }
+
+    /// Renders a standalone modal extension's declarative `ViewNode` tree via `render_modal`.
+    pub fn render_modal(&mut self, ext_id: &str, ctx: &ModalCtx) -> Option<ViewNode> {
+        let budget = self.interrupt_budget;
+        let ext = self.extensions.get_mut(ext_id)?;
+
+        match &ext.status {
+            ExtensionStatus::Disabled => return None,
+            ExtensionStatus::Error { message, .. } => {
+                return Some(ViewNode::error_badge(ext_id, message));
+            }
+            ExtensionStatus::Active => {}
+        }
+
+        let started = Instant::now();
+        let result = invoke_render(ext, "render_modal", ctx, budget);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+
+        match result {
+            Ok(node) => {
+                ext.diagnostics.modal_renders += 1;
+                ext.diagnostics.last_render_us = elapsed_us;
+                node
+            }
+            Err((message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                Some(ViewNode::error_badge(ext_id, &message))
+            }
+        }
+    }
+
+    /// Dispatches a keyboard event to a modal extension's optional `on_key(state, key_event) -> boolean?`.
+    ///
+    /// Returns `true` if the extension consumed the key event, `false` otherwise.
+    pub fn on_modal_key(&mut self, ext_id: &str, key_event: serde_json::Value) -> bool {
+        let budget = self.interrupt_budget;
+        let Some(ext) = self.extensions.get_mut(ext_id) else {
+            return false;
+        };
+        if !matches!(ext.status, ExtensionStatus::Active) {
+            return false;
+        }
+        let Some(lua) = ext.lua.as_ref() else {
+            return false;
+        };
+
+        let call_res = (|| -> Result<bool, (bool, String, String)> {
+            let module: Table = lua
+                .named_registry_value(MODULE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let state: Value = lua
+                .named_registry_value(STATE_KEY)
+                .map_err(|e| split_lua_error(&e, false))?;
+            let Some(on_key_fn) = module
+                .get::<Option<Function>>("on_key")
+                .map_err(|e| split_lua_error(&e, false))?
+            else {
+                return Ok(false);
+            };
+            let lua_event =
+                to_lua_value(lua, &key_event).map_err(|e| split_lua_error(&e, false))?;
+            let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+            let ret: Value = on_key_fn
+                .call::<Value>((state, lua_event))
+                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            guard.check_timeout(budget)?;
+            Ok(matches!(ret, Value::Boolean(true)))
+        })();
+
+        ext.dirty = true;
+        ext.bar_cache.clear();
+
+        match call_res {
+            Ok(consumed) => consumed,
+            Err((_, message, traceback)) => {
+                record_extension_error(ext, &message, &traceback);
+                false
             }
         }
     }
@@ -1082,6 +1393,43 @@ impl ExtensionManager {
             }
         }
         None
+    }
+
+    fn validate_modal_command_uniqueness(
+        &self,
+        manifest: &ExtensionManifest,
+    ) -> Result<(), LuauError> {
+        let Some(spec) = manifest.effective_modal_spec() else {
+            return Ok(());
+        };
+        for (other_id, other_ext) in &self.extensions {
+            if other_id == &manifest.id {
+                continue;
+            }
+            let Some(other_spec) = other_ext.manifest.effective_modal_spec() else {
+                continue;
+            };
+            if other_spec.commands.iter().any(|cmd| cmd == &manifest.id) {
+                return Err(LuauError::ManifestValidation {
+                    extension_id: manifest.id.clone(),
+                    message: format!(
+                        "modal extension id '{}' collides with a modal command registered by '{}'",
+                        manifest.id, other_id
+                    ),
+                });
+            }
+            for cmd in &spec.commands {
+                if cmd == other_id || other_spec.commands.iter().any(|existing| existing == cmd) {
+                    return Err(LuauError::ManifestValidation {
+                        extension_id: manifest.id.clone(),
+                        message: format!(
+                            "modal command '{cmd}' is already registered by extension '{other_id}'"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn destroy_extension(&mut self, ext_id: &str) {

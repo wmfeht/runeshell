@@ -33,9 +33,76 @@ export type ScrollAxis = "vertical" | "horizontal" | "both"
 export type FontWeight = "thin" | "light" | "normal" | "medium" | "semibold" | "bold" | "extrabold"
 export type TextAlign = "left" | "center" | "right"
 export type ImageFit = "contain" | "cover" | "fill" | "none"
+export type ImageAnchor =
+	"center"
+	| "top"
+	| "bottom"
+	| "left"
+	| "right"
+	| "top-left"
+	| "top-right"
+	| "bottom-left"
+	| "bottom-right"
+	| { Align }
 export type BarSlotKind = "icon" | "status"
 export type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "pill"
 export type OverlayInputMode = "none" | "regions" | "all"
+export type SurfaceEffectsRole = "none" | "panel" | "card"
+
+export type SpringPreset =
+	"instant"
+	| "snap"
+	| "settle"
+	| "reflow"
+	| "glide"
+	| "morph"
+	| "pop"
+	| "drift"
+	| "none"
+
+export type SpringSpec = SpringPreset | {
+	duration: number,
+	bounce: number?,
+}
+
+export type TransitionSpec = {
+	opacity: number?,
+	scale: number?,
+	offset_x: number?,
+	offset_y: number?,
+	blur: number?,
+	enter_spring: SpringSpec?,
+	exit_spring: SpringSpec?,
+	enter_in_instant: boolean?,
+}
+
+export type BoxShadowSpec = {
+	x: number?,
+	y: number?,
+	blur: number?,
+	spread: number?,
+	color: string,
+	inset: boolean?,
+}
+
+export type LinearGradientStop = {
+	pos: number,
+	color: string,
+}
+
+export type LinearGradientSpec = {
+	angle_deg: number?,
+	stops: { LinearGradientStop },
+}
+
+export type Origin2D = { number } | { x: number, y: number }
+
+export type ClipFade = number | { number } | {
+	left: number?,
+	top: number?,
+	right: number?,
+	bottom: number?,
+}
 
 export type NodeStyleBase = {
 	width: number?,
@@ -63,6 +130,28 @@ export type NodeStyleBase = {
 	wrap: boolean?,
 	ellipsize: boolean?,
 	z_index: number?,
+	x: number?,
+	y: number?,
+	translate_x: number?,
+	translate_y: number?,
+	scale: number?,
+	rotate_deg: number?,
+	origin: Origin2D?,
+	press_scale: number?,
+	motion: SpringSpec?,
+	transition: TransitionSpec?,
+	matched_id: string?,
+	matched_in_place: boolean?,
+	enter_delay: number?,
+	clip_fade: ClipFade?,
+	backdrop_blur: number?,
+	gradient: LinearGradientSpec?,
+	shadow: (BoxShadowSpec | { BoxShadowSpec })?,
+	surface_effects: SurfaceEffectsRole?,
+	hover_bg: string?,
+	hover_border: string?,
+	raise: boolean?,
+	cache: boolean?,
 }
 
 export type NodeStyle = NodeStyleBase & {
@@ -257,7 +346,13 @@ export type ImageProps = NodeStyle & EventProps & {
 	height: number?,
 	symbolic_tint: boolean?,
 	fit: ImageFit?,
+	decode_width: number?,
+	decode_height: number?,
+	placeholder_bg: string?,
+	anchor: ImageAnchor?,
 }
+
+export type ImageOpts = ImageProps
 
 export type DotProps = NodeStyle & EventProps & {
 	diameter: number?,
@@ -526,11 +621,45 @@ export type OverlayCtx = {
 	reduce_motion: boolean,
 }
 
+export type ModalCloseReason = "escape" | "outside-click" | "apply" | "replaced" | "ipc" | string
+
+export type ModalCtx = {
+	monitor_name: string,
+	monitor_width: number,
+	monitor_height: number,
+	scale: number,
+	font_scale: number,
+	corner_radius: number,
+	reduce_motion: boolean,
+	is_light: boolean,
+	open_generation: number,
+	args: JsonValue,
+}
+
+export type ModalOpenOutcome = {
+	cancel: boolean?,
+	notify: string?,
+}
+
+export type ModalKeyEvent = {
+	key: string,
+	text: string?,
+	shift: boolean,
+	ctrl: boolean,
+	alt: boolean,
+	super: boolean,
+	["repeat"]: boolean,
+}
+
 export type ExtensionModule<State = any> = {
 	init: ((ctx: InitCtx) -> State)?,
 	render_bar: ((state: State, monitor_ctx: MonitorCtx) -> ViewNode?)?,
 	render_panel: ((state: State, panel_ctx: PanelCtx) -> ViewNode?)?,
 	render_overlay: ((state: State, overlay_ctx: OverlayCtx) -> ViewNode?)?,
+	on_open: ((state: State, args: JsonValue, modal_ctx: ModalCtx) -> (ModalOpenOutcome | boolean)?)?,
+	on_close: ((state: State, reason: ModalCloseReason) -> ())?,
+	render_modal: ((state: State, modal_ctx: ModalCtx) -> ViewNode?)?,
+	on_key: ((state: State, key_event: ModalKeyEvent) -> boolean?)?,
 	on_action: ((state: State, action_id: string, payload: JsonValue) -> ())?,
 	on_event: ((state: State, topic: string, payload: JsonValue) -> ())?,
 	on_ipc: ((state: State, action: string, args: { JsonValue }) -> JsonValue)?,
@@ -602,9 +731,72 @@ export type ShellConfigModule = {
 	update_self: (patch: JsonObject) -> JsonObject,
 }
 
+export type ThemePalette = {
+	background: string?,
+	foreground: string?,
+	accent: string?,
+	cursor: string?,
+	selection_background: string?,
+	selection_foreground: string?,
+	[string]: string,
+}
+
+export type ThemeEntry = {
+	slug: string,
+	name: string,
+	dir: string,
+	is_user: boolean,
+	is_stock: boolean,
+	deletable: boolean,
+	is_active: boolean,
+	is_light: boolean,
+	preview_path: string?,
+	thumbnail_path: string?,
+	background_count: number,
+	palette: ThemePalette,
+}
+
+export type ThemeCurrent = {
+	slug: string,
+	name: string,
+	is_light: boolean,
+	background: string?,
+}
+
+export type BackgroundsOpts = {
+	theme: string?,
+	all_themes: boolean?,
+}
+
+export type BackgroundEntry = {
+	path: string,
+	filename: string,
+	label: string,
+	theme_slug: string,
+	is_user: boolean,
+	is_video: boolean,
+	is_active: boolean,
+	thumbnail_path: string?,
+	width: number?,
+	height: number?,
+	file_size: number?,
+}
+
 export type ShellThemeModule = {
 	tokens: () -> JsonObject,
 	on_change: (cb: TopicCallback?) -> (),
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	list: () -> { ThemeEntry },
+	current: () -> ThemeCurrent,
+	backgrounds: (opts: BackgroundsOpts?) -> { BackgroundEntry },
+	current_background: () -> string?,
+	apply: (slug: string) -> JsonValue,
+	preview_colors: (slug: string?) -> JsonValue,
+	set_background: (path: string) -> JsonValue,
+	next_background: () -> JsonValue,
+	remove: (slug: string) -> JsonValue,
+	install_prompt: () -> JsonValue,
+	prefetch_thumbnails: (paths: { string }, max_px: number?) -> JsonValue,
 }
 
 export type ShellUiModule = {
@@ -614,6 +806,9 @@ export type ShellUiModule = {
 	toggle_popup: (popup_id: string?, monitor: string?) -> JsonValue,
 	open_popup: (popup_id: string?, monitor: string?) -> JsonValue,
 	close_popup: (popup_id: string?) -> JsonValue,
+	open_modal: (modal_id: string, args: JsonValue?, monitor: string?) -> JsonValue,
+	toggle_modal: (modal_id: string, args: JsonValue?, monitor: string?) -> JsonValue,
+	close_modal: (modal_id: string?, reason: string?) -> JsonValue,
 	set_overlay: (visible: boolean, monitor: string?) -> JsonValue,
 	set_input_mode: (mode: OverlayInputMode) -> JsonValue,
 	request_redraw: () -> JsonValue,

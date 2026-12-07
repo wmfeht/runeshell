@@ -53,6 +53,26 @@ pub enum UiCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         popup_id: Option<String>,
     },
+    OpenModal {
+        modal_id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    ToggleModal {
+        modal_id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+    },
+    CloseModal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     SetOverlay {
         visible: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +196,7 @@ pub enum ServiceDomain {
     PipeWire,
     Idle,
     Fcitx5,
+    Theme,
 }
 
 impl ServiceDomain {
@@ -194,6 +215,7 @@ impl ServiceDomain {
             Self::PipeWire => Capability::PipeWire,
             Self::Idle => Capability::Idle,
             Self::Fcitx5 => Capability::Fcitx5,
+            Self::Theme => Capability::Theme,
         }
     }
 
@@ -510,6 +532,15 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Fcitx5, method, params)
+    }
+
+    fn theme_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Theme, method, params)
     }
 }
 

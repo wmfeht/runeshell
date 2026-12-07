@@ -29,6 +29,14 @@ pub enum ExtensionKind {
     /// Renders a fullscreen HUD overlay.
     #[serde(alias = "Overlay")]
     Overlay,
+    /// Renders a standalone, bar-independent command/picker modal surface.
+    #[serde(
+        alias = "Modal",
+        alias = "picker",
+        alias = "command_surface",
+        alias = "command-surface"
+    )]
+    Modal,
 }
 
 /// Host capabilities declared in `manifest.toml` and enforced at runtime.
@@ -91,6 +99,8 @@ pub enum Capability {
     Timer,
     #[serde(rename = "ui", alias = "Ui")]
     Ui,
+    #[serde(rename = "theme", alias = "Theme")]
+    Theme,
 }
 
 impl Capability {
@@ -119,6 +129,7 @@ impl Capability {
             Self::Ipc => "ipc",
             Self::Timer => "timer",
             Self::Ui => "ui",
+            Self::Theme => "theme",
         }
     }
 }
@@ -204,6 +215,79 @@ pub struct SettingFieldSchema {
     pub kind: SettingFieldKind,
 }
 
+/// Placement strategy for a standalone [`ExtensionKind::Modal`] surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModalPlacement {
+    #[default]
+    Center,
+    #[serde(alias = "bottom_dock")]
+    BottomDock,
+    #[serde(alias = "top_dock")]
+    TopDock,
+    Fullscreen,
+}
+
+/// Keyboard grab policy for a standalone [`ExtensionKind::Modal`] surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModalKeyPolicy {
+    #[default]
+    Exclusive,
+    #[serde(alias = "on_demand")]
+    OnDemand,
+    None,
+}
+
+/// Outer chrome styling applied by the host around a [`ExtensionKind::Modal`] surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModalChrome {
+    #[default]
+    Frameless,
+    Card,
+}
+
+/// Optional `[modal]` table in `manifest.toml` configuring [`ExtensionKind::Modal`] surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModalSpec {
+    pub placement: ModalPlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    pub max_width_fraction: f32,
+    pub max_height_fraction: f32,
+    pub keys: ModalKeyPolicy,
+    pub backdrop_dim: bool,
+    pub dismiss_on_outside_click: bool,
+    pub dismiss_on_escape: bool,
+    pub chrome: ModalChrome,
+    pub preload_on_start: bool,
+    /// IPC/CLI command aliases resolving to this modal extension (must be non-empty and unique).
+    pub commands: Vec<String>,
+}
+
+impl Default for ModalSpec {
+    fn default() -> Self {
+        Self {
+            placement: ModalPlacement::Center,
+            width: None,
+            height: None,
+            max_width_fraction: 0.92,
+            max_height_fraction: 0.85,
+            keys: ModalKeyPolicy::Exclusive,
+            backdrop_dim: true,
+            dismiss_on_outside_click: true,
+            dismiss_on_escape: true,
+            chrome: ModalChrome::Frameless,
+            preload_on_start: false,
+            commands: Vec::new(),
+        }
+    }
+}
+
 fn default_entry() -> String {
     "init.luau".to_owned()
 }
@@ -235,6 +319,9 @@ pub struct ExtensionManifest {
     /// Declarative schema used by the Unified Settings UI (`WI-08`) to render native controls.
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
+    /// Optional modal surface configuration for [`ExtensionKind::Modal`] extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal: Option<ModalSpec>,
 }
 
 impl ExtensionManifest {
@@ -267,6 +354,17 @@ impl ExtensionManifest {
     #[must_use]
     pub fn has_kind(&self, kind: ExtensionKind) -> bool {
         self.kinds.contains(&kind)
+    }
+
+    /// Returns the effective [`ModalSpec`] when this manifest declares [`ExtensionKind::Modal`],
+    /// falling back to [`ModalSpec::default()`] when `[modal]` is omitted.
+    #[must_use]
+    pub fn effective_modal_spec(&self) -> Option<ModalSpec> {
+        if self.has_kind(ExtensionKind::Modal) {
+            Some(self.modal.clone().unwrap_or_default())
+        } else {
+            None
+        }
     }
 
     /// Validates structural invariants of the manifest.
@@ -305,6 +403,9 @@ impl ExtensionManifest {
 
         validate_entry_path(&self.id, &self.entry)?;
         validate_schema_fields(&self.id, &self.settings_schema)?;
+        if let Some(modal) = &self.modal {
+            validate_modal_spec(&self.id, modal)?;
+        }
 
         Ok(())
     }
@@ -450,6 +551,68 @@ fn validate_schema_fields(
                 validate_schema_fields(extension_id, item_fields)?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_modal_spec(extension_id: &str, spec: &ModalSpec) -> Result<(), LuauError> {
+    if let Some(width) = spec.width
+        && (!width.is_finite() || width <= 0.0)
+    {
+        return Err(LuauError::ManifestValidation {
+            extension_id: extension_id.to_owned(),
+            message: format!("modal 'width' must be finite and > 0.0, got {width}"),
+        });
+    }
+    if let Some(height) = spec.height
+        && (!height.is_finite() || height <= 0.0)
+    {
+        return Err(LuauError::ManifestValidation {
+            extension_id: extension_id.to_owned(),
+            message: format!("modal 'height' must be finite and > 0.0, got {height}"),
+        });
+    }
+    if !spec.max_width_fraction.is_finite()
+        || spec.max_width_fraction <= 0.0
+        || spec.max_width_fraction > 1.0
+    {
+        return Err(LuauError::ManifestValidation {
+            extension_id: extension_id.to_owned(),
+            message: format!(
+                "modal 'max_width_fraction' must be finite and in (0.0, 1.0], got {}",
+                spec.max_width_fraction
+            ),
+        });
+    }
+    if !spec.max_height_fraction.is_finite()
+        || spec.max_height_fraction <= 0.0
+        || spec.max_height_fraction > 1.0
+    {
+        return Err(LuauError::ManifestValidation {
+            extension_id: extension_id.to_owned(),
+            message: format!(
+                "modal 'max_height_fraction' must be finite and in (0.0, 1.0], got {}",
+                spec.max_height_fraction
+            ),
+        });
+    }
+    let mut seen_commands = HashSet::new();
+    for cmd in &spec.commands {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() || trimmed != cmd || trimmed.chars().any(char::is_whitespace) {
+            return Err(LuauError::ManifestValidation {
+                extension_id: extension_id.to_owned(),
+                message: format!(
+                    "modal command alias '{cmd}' must be non-empty without whitespace"
+                ),
+            });
+        }
+        if !seen_commands.insert(trimmed) {
+            return Err(LuauError::ManifestValidation {
+                extension_id: extension_id.to_owned(),
+                message: format!("duplicate modal command alias '{cmd}'"),
+            });
         }
     }
     Ok(())
