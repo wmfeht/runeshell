@@ -81,7 +81,8 @@ local function strip_status_icon_suffix(raw: string): (string, boolean)
 	return prefix, true
 end
 
-local function is_raw_status_icon_id(raw: string): boolean
+--- Returns true when `raw` matches a raw Chromium/Electron `*_status_icon(_N)` identifier.
+function Menu.is_raw_status_icon_id(raw: string): boolean
 	local _, stripped = strip_status_icon_suffix(raw)
 	return stripped
 end
@@ -106,12 +107,12 @@ end
 --- and cleans fallback `*_status_icon_*` identifiers when no human-readable title is provided.
 function Menu.display_name(item: TrayItem): string
 	local title = trim(item.title)
-	if title ~= "" and not is_raw_status_icon_id(title) then
+	if title ~= "" and not Menu.is_raw_status_icon_id(title) then
 		return title
 	end
 
 	local tooltip = trim(item.tooltip_title)
-	if tooltip ~= "" and not is_raw_status_icon_id(tooltip) then
+	if tooltip ~= "" and not Menu.is_raw_status_icon_id(tooltip) then
 		return tooltip
 	end
 
@@ -444,7 +445,7 @@ function Menu.render_manage(
 			key = "tray-manage-scroll",
 			width = inner_width,
 			axis = "vertical",
-			max_height = math.max(120, inner_max_height - 44),
+			max_height = math.max(40, inner_max_height - 44),
 			clip = true,
 			gap = 2,
 		}, rows),

@@ -908,8 +908,13 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
         UiCommand::OpenPopup { popup_id: Some(id), .. } if id == "dbusmenu"
     )));
 
+    let dbusmenu_ctx = PanelCtx {
+        width: 202.0,
+        max_height: 390.0,
+        ..PanelCtx::default()
+    };
     let menu_panel = mgr
-        .render_panel("omarchy.tray", &PanelCtx::default())
+        .render_panel("omarchy.tray", &dbusmenu_ctx)
         .expect("dbusmenu popup");
     match &menu_panel {
         ViewNode::Col { props, .. } => {
@@ -1001,8 +1006,13 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
     // Chevron opens Manage Tray PopupCard body sized to inner card bounds (270px, max 390px) with Hide/Show (\u{f06e}) and Pin/Unpin (\u{f08d}).
     mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
         .expect("open manage tray");
+    let manage_ctx = PanelCtx {
+        width: 270.0,
+        max_height: 390.0,
+        ..PanelCtx::default()
+    };
     let manage = mgr
-        .render_panel("omarchy.tray", &PanelCtx::default())
+        .render_panel("omarchy.tray", &manage_ctx)
         .expect("manage tray popup");
     match &manage {
         ViewNode::Col { props, .. } => {
@@ -2015,8 +2025,13 @@ fn tray_manage_panel_has_no_double_card_frame_centers_icon_buttons_and_prefers_h
     mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
         .expect("open manage tray");
 
+    let manage_ctx = PanelCtx {
+        width: 270.0,
+        max_height: 390.0,
+        ..PanelCtx::default()
+    };
     let manage = mgr
-        .render_panel("omarchy.tray", &PanelCtx::default())
+        .render_panel("omarchy.tray", &manage_ctx)
         .expect("manage tray panel");
 
     // 1. Root column has no redundant outer card bg/border/padding and fits inner width (270px).
@@ -2118,116 +2133,269 @@ fn tray_manage_panel_has_no_double_card_frame_centers_icon_buttons_and_prefers_h
 }
 
 #[test]
-fn tray_menu_module_respects_panel_ctx_width_and_max_height_directly() {
-    let tmp = tempfile::tempdir().expect("temp dir");
-    let ext_dir = tmp.path().join("test.tray-menu-ctx");
-    std::fs::create_dir_all(&ext_dir).expect("create test ext dir");
-    std::fs::copy(
-        extensions_dir().join("omarchy.tray/menu.luau"),
-        ext_dir.join("menu.luau"),
-    )
-    .expect("copy tray menu.luau");
-    std::fs::write(
-        ext_dir.join("manifest.toml"),
-        r#"id = "test.tray-menu-ctx"
-name = "Tray Menu Ctx Harness"
-version = "0.1.0"
-entry = "init.luau"
-kinds = ["panel"]
-"#,
-    )
-    .expect("write manifest.toml");
-    std::fs::write(
-        ext_dir.join("init.luau"),
-        r#"--!strict
-local Menu = require("menu")
-
-local M = {}
-
-function M.init(_ctx: InitCtx)
-	return {}
-end
-
-function M.render_panel(_state: any, panel_ctx: PanelCtx): ViewNode?
-	if panel_ctx.panel_id == "dbusmenu" then
-		return Menu.render_dbusmenu("Steam", {
-			children = {
-				{ id = 1, label = "_Open", enabled = true, visible = true },
-			},
-		}, {}, panel_ctx)
-	end
-	return Menu.render_manage({
-		{ id = "Cider_status_icon_1", title = "", tooltip_title = "Cider", status = "active" },
-	}, {}, {}, panel_ctx)
-end
-
-return M
-"#,
-    )
-    .expect("write init.luau");
-
+fn tray_panel_ctx_forwarding_clamped_bounds_fallbacks_and_cleaned_titles_tooltips() {
     let host = ExtMockBridge::new();
-    let mut mgr = ExtensionManager::with_dirs(host, None, None);
-    mgr.load_extension_dir(&ext_dir, ManifestSource::User)
-        .expect("load tray menu harness");
+    host.set_tray_items(vec![
+        json!({
+            "service_key": ":1.40/StatusNotifierItem",
+            "id": "hokum",
+            "title": "Hokum Notifications",
+            "tooltip_title": "Hokum",
+            "status": "active",
+            "menu_path": "/MenuBar"
+        }),
+        json!({
+            "service_key": ":1.41/StatusNotifierItem",
+            "id": "discord_status_icon_1",
+            "title": "Discord",
+            "tooltip_title": "discord_status_icon_1",
+            "status": "active",
+            "menu_path": "/MenuBar"
+        }),
+        json!({
+            "service_key": ":1.42/StatusNotifierItem",
+            "id": "Cider_status_icon_1",
+            "title": "",
+            "tooltip_title": null,
+            "status": "active",
+            "menu_path": "/MenuBar"
+        }),
+    ]);
+    host.set_dbusmenu(
+        ":1.41/StatusNotifierItem",
+        json!({
+            "id": 0,
+            "children": [
+                { "id": 1, "label": "_Open Discord", "enabled": true, "visible": true }
+            ]
+        }),
+    );
+    host.set_dbusmenu(
+        ":1.42/StatusNotifierItem",
+        json!({
+            "id": 0,
+            "children": [
+                { "id": 2, "label": "_Show Cider", "enabled": true, "visible": true }
+            ]
+        }),
+    );
 
-    // Manage Tray directly adopts panel_ctx.width (e.g. 336px) and caps height to panel_ctx.max_height (260px).
-    let manage_ctx = PanelCtx {
-        panel_id: Some("manage".to_owned()),
-        width: 336.0,
-        max_height: 260.0,
-        ..PanelCtx::default()
-    };
-    let manage = mgr
-        .render_panel("test.tray-menu-ctx", &manage_ctx)
-        .expect("manage panel with panel_ctx");
-    match &manage {
-        ViewNode::Col { props, .. } => {
-            assert_eq!(props.style.width, Some(336.0));
-            assert_eq!(props.style.max_height, Some(260.0));
-            assert_eq!(props.style.bg, None);
-            assert_eq!(props.style.border_width, None);
-            assert_eq!(props.style.padding, None);
+    let mut mgr = load_manager(Arc::clone(&host));
+
+    // 1. Bar tooltips preserve human-readable `tooltip_title` first, and fall back to cleaned
+    //    `Menu.display_name(item)` when `tooltip_title` is empty or a raw `*_status_icon_*` ID.
+    mgr.on_action("omarchy.tray", "hover_change", json!({ "hovered": true }))
+        .expect("expand drawer");
+    let bar = mgr
+        .render_bar("omarchy.tray", &MonitorCtx::default())
+        .expect("tray bar");
+
+    match find_by_key(&bar, "tray-item:hokum").expect("hokum slot") {
+        ViewNode::Box { props, .. } => {
+            assert_eq!(props.events.tooltip.as_deref(), Some("Hokum"));
         }
-        other => panic!("expected manage Col, got {other:?}"),
-    }
-    match find_by_key(&manage, "tray-manage-scroll").expect("manage scroll") {
-        ViewNode::Scroll { props, .. } => {
-            assert_eq!(props.style.width, Some(336.0));
-            assert_eq!(props.style.max_height, Some(216.0));
-        }
-        other => panic!("expected manage Scroll, got {other:?}"),
-    }
-    match find_by_key(&manage, "tray-manage-row:Cider_status_icon_1").expect("manage row") {
-        ViewNode::Row { props, .. } => assert_eq!(props.style.width, Some(336.0)),
-        other => panic!("expected manage Row, got {other:?}"),
+        other => panic!("expected hokum Box, got {other:?}"),
     }
 
-    // DBusMenu directly adopts panel_ctx.width (e.g. 248px) and caps height to panel_ctx.max_height (280px).
-    let dbusmenu_ctx = PanelCtx {
-        panel_id: Some("dbusmenu".to_owned()),
-        width: 248.0,
-        max_height: 280.0,
-        ..PanelCtx::default()
-    };
-    let dbusmenu = mgr
-        .render_panel("test.tray-menu-ctx", &dbusmenu_ctx)
-        .expect("dbusmenu panel with panel_ctx");
-    match &dbusmenu {
-        ViewNode::Col { props, .. } => {
-            assert_eq!(props.style.width, Some(248.0));
-            assert_eq!(props.style.max_height, Some(280.0));
-            assert_eq!(props.style.bg, None);
-            assert_eq!(props.style.border_width, None);
-            assert_eq!(props.style.padding, None);
+    let discord_ctx_payload =
+        match find_by_key(&bar, "tray-item:discord_status_icon_1").expect("discord slot") {
+            ViewNode::Box { props, .. } => {
+                assert_eq!(
+                    props.events.tooltip.as_deref(),
+                    Some("Discord"),
+                    "raw *_status_icon_* tooltip_title must fall back to cleaned display_name"
+                );
+                props
+                    .events
+                    .on_secondary_press
+                    .as_ref()
+                    .and_then(|act| act.payload.clone())
+                    .expect("discord context menu payload")
+            }
+            other => panic!("expected discord Box, got {other:?}"),
+        };
+    assert_eq!(
+        discord_ctx_payload.get("title").and_then(Value::as_str),
+        Some("Discord")
+    );
+
+    let cider_ctx_payload =
+        match find_by_key(&bar, "tray-item:Cider_status_icon_1").expect("cider slot") {
+            ViewNode::Box { props, .. } => {
+                assert_eq!(
+                    props.events.tooltip.as_deref(),
+                    Some("Cider"),
+                    "empty title/tooltip_title must fall back to cleaned display_name"
+                );
+                props
+                    .events
+                    .on_secondary_press
+                    .as_ref()
+                    .and_then(|act| act.payload.clone())
+                    .expect("cider context menu payload")
+            }
+            other => panic!("expected cider Box, got {other:?}"),
+        };
+    assert_eq!(
+        cider_ctx_payload.get("title").and_then(Value::as_str),
+        Some("Cider")
+    );
+
+    // 2. DBusMenu popup header uses cleaned display title and forwards `panel_ctx` directly:
+    //    realistic (202x390), narrow/clamped (198x280), and zero-width fallback (0x0 -> 202x390).
+    mgr.on_action("omarchy.tray", "item_context_menu", discord_ctx_payload)
+        .expect("open discord dbusmenu");
+
+    for (ctx, expected_w, expected_h) in [
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 202.0,
+                max_height: 390.0,
+                ..PanelCtx::default()
+            },
+            202.0,
+            390.0,
+        ),
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 198.0,
+                max_height: 280.0,
+                ..PanelCtx::default()
+            },
+            198.0,
+            280.0,
+        ),
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 0.0,
+                max_height: 0.0,
+                ..PanelCtx::default()
+            },
+            202.0,
+            390.0,
+        ),
+    ] {
+        let panel = mgr
+            .render_panel("omarchy.tray", &ctx)
+            .expect("dbusmenu panel");
+        match &panel {
+            ViewNode::Col { props, .. } => {
+                assert_eq!(props.style.width, Some(expected_w));
+                assert_eq!(props.style.max_height, Some(expected_h));
+                assert_eq!(props.style.bg, None);
+                assert_eq!(props.style.border_width, None);
+                assert_eq!(props.style.padding, None);
+            }
+            other => panic!("expected dbusmenu Col, got {other:?}"),
         }
-        other => panic!("expected dbusmenu Col, got {other:?}"),
+        match find_by_key(&panel, "tray-dbusmenu-scroll").expect("dbusmenu scroll") {
+            ViewNode::Scroll { props, .. } => {
+                assert_eq!(props.style.width, Some(expected_w));
+                assert_eq!(props.style.max_height, Some(expected_h));
+            }
+            other => panic!("expected dbusmenu Scroll, got {other:?}"),
+        }
+        match find_by_key(&panel, "tray-menu-title").expect("dbusmenu title") {
+            ViewNode::SectionHeader { title, .. } => assert_eq!(title, "Discord"),
+            other => panic!("expected SectionHeader title, got {other:?}"),
+        }
     }
-    match find_by_key(&dbusmenu, "tray-dbusmenu-scroll").expect("dbusmenu scroll") {
-        ViewNode::Scroll { props, .. } => {
-            assert_eq!(props.style.width, Some(248.0));
-            assert_eq!(props.style.max_height, Some(280.0));
+
+    // Also verify Cider's cleaned DBusMenu header when title/tooltip_title were empty.
+    mgr.on_action("omarchy.tray", "item_context_menu", cider_ctx_payload)
+        .expect("open cider dbusmenu");
+    let cider_menu = mgr
+        .render_panel(
+            "omarchy.tray",
+            &PanelCtx {
+                width: 202.0,
+                max_height: 390.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("cider dbusmenu");
+    match find_by_key(&cider_menu, "tray-menu-title").expect("cider menu title") {
+        ViewNode::SectionHeader { title, .. } => assert_eq!(title, "Cider"),
+        other => panic!("expected SectionHeader title, got {other:?}"),
+    }
+
+    // 3. Manage Tray forwards `panel_ctx` directly across realistic (270x390), narrow/clamped
+    //    (266x260), extreme-clamped (266x120 -> scroll max_height=76 <= 120-44), and zero fallback.
+    mgr.on_action("omarchy.tray", "toggle_manage", Value::Null)
+        .expect("open manage tray");
+
+    for (ctx, expected_w, expected_h, expected_scroll_h) in [
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 270.0,
+                max_height: 390.0,
+                ..PanelCtx::default()
+            },
+            270.0,
+            390.0,
+            346.0,
+        ),
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 266.0,
+                max_height: 260.0,
+                ..PanelCtx::default()
+            },
+            266.0,
+            260.0,
+            216.0,
+        ),
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 266.0,
+                max_height: 120.0,
+                ..PanelCtx::default()
+            },
+            266.0,
+            120.0,
+            76.0,
+        ),
+        (
+            PanelCtx {
+                panel_id: Some("omarchy.tray".to_owned()),
+                width: 0.0,
+                max_height: 0.0,
+                ..PanelCtx::default()
+            },
+            270.0,
+            390.0,
+            346.0,
+        ),
+    ] {
+        let manage = mgr
+            .render_panel("omarchy.tray", &ctx)
+            .expect("manage tray panel");
+        match &manage {
+            ViewNode::Col { props, .. } => {
+                assert_eq!(props.style.width, Some(expected_w));
+                assert_eq!(props.style.max_height, Some(expected_h));
+                assert_eq!(props.style.bg, None);
+                assert_eq!(props.style.border_width, None);
+                assert_eq!(props.style.padding, None);
+            }
+            other => panic!("expected manage Col, got {other:?}"),
         }
-        other => panic!("expected dbusmenu Scroll, got {other:?}"),
+        match find_by_key(&manage, "tray-manage-scroll").expect("manage scroll") {
+            ViewNode::Scroll { props, .. } => {
+                assert_eq!(props.style.width, Some(expected_w));
+                assert_eq!(props.style.max_height, Some(expected_scroll_h));
+            }
+            other => panic!("expected manage Scroll, got {other:?}"),
+        }
+        match find_by_key(&manage, "tray-manage-row:Cider_status_icon_1").expect("cider row") {
+            ViewNode::Row { props, .. } => assert_eq!(props.style.width, Some(expected_w)),
+            other => panic!("expected manage Row, got {other:?}"),
+        }
     }
 }
