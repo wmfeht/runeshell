@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Hover-reveal status indicators cluster for security, recording, remote sessions, reminders, night light, DND, and stay awake"
 entry = "init.luau"
 kinds = ["bar-widget"]
-capabilities = ["process", "fs", "timer", "ipc", "hyprland", "hokum", "idle", "pipewire"]
+capabilities = ["process", "fs", "timer", "ipc", "hyprland", "notifications", "hokum", "idle", "pipewire"]
 
 [defaults]
 alwaysShow = false

@@ -814,6 +814,7 @@ export type ShellUiModule = {
 	request_redraw: () -> JsonValue,
 	show_tooltip: (text: string) -> JsonValue,
 	hide_tooltip: () -> JsonValue,
+	open_settings: (page: string?) -> JsonValue,
 	command: (name: string, payload: JsonValue?) -> JsonValue,
 }
 
@@ -952,6 +953,77 @@ export type ShellHokumModule = {
 	toggle_dnd: () -> JsonValue,
 	notify: (payload: JsonValue) -> JsonValue,
 	on_change: (cb: TopicCallback?) -> (),
+}
+
+export type NotificationStatus = {
+	owned_dbus: boolean,
+	dbus_owned: boolean?,
+	owner_name: string?,
+	dnd: boolean,
+	fullscreen_quiet_active: boolean?,
+	active_count: number,
+	history_count: number,
+	unread_count: number,
+	muted_apps: { string }?,
+}
+
+export type NotificationActionItem = {
+	key: string,
+	label: string,
+	icon_name: string?,
+}
+
+export type NotificationOverlayHint = {
+	value: number?,
+	omarchy_glyph: string?,
+	omarchy_sticky: boolean?,
+	action_icons: boolean?,
+	transient: boolean?,
+	resident: boolean?,
+	sync_tag: string?,
+}
+
+export type NotificationItem = {
+	id: number,
+	app_name: string,
+	desktop_entry: string?,
+	source_origin: string?,
+	category: string?,
+	app_icon: string?,
+	app_icon_path: string?,
+	app_icon_symbolic: boolean?,
+	image_path: string?,
+	summary: string,
+	body_plain: string,
+	body: string?,
+	urgency: "low" | "normal" | "critical" | string,
+	actions: { NotificationActionItem },
+	overlay: NotificationOverlayHint?,
+	sender_pid: number?,
+	created_at_ms: number,
+	silenced: boolean,
+	read: boolean,
+	is_active: boolean?,
+}
+
+export type NotificationsApi = {
+	call: (method: string, params: JsonValue?) -> JsonValue,
+	on_change: (cb: TopicCallback?) -> (),
+	status: () -> NotificationStatus,
+	list_active: () -> { NotificationItem },
+	list_history: (limit: number?) -> { NotificationItem },
+	is_dnd: () -> boolean,
+	set_dnd: (enabled: boolean) -> boolean,
+	toggle_dnd: () -> boolean,
+	dismiss: (id: number?) -> boolean,
+	dismiss_all: () -> number,
+	invoke: (id: number?) -> boolean,
+	invoke_action: (id: number, key: string) -> boolean,
+	mark_all_read: () -> (),
+	remove_history: (id: number) -> boolean,
+	clear_history: () -> (),
+	set_app_muted: (app_name: string, muted: boolean) -> (),
+	send_test: () -> number,
 }
 
 export type ShellTrayModule = {
@@ -1192,6 +1264,7 @@ export type ShellModule = {
 	hyprland: ShellHyprlandModule,
 	launcher: ShellLauncherModule,
 	hokum: ShellHokumModule,
+	notifications: NotificationsApi,
 	tray: ShellTrayModule,
 	mpris: ShellMprisModule,
 	network: ShellNetworkModule,

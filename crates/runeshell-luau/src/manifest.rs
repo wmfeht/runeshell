@@ -63,6 +63,8 @@ pub enum Capability {
     PipeWire,
     #[serde(rename = "hokum", alias = "Hokum")]
     Hokum,
+    #[serde(rename = "notifications", alias = "Notifications")]
+    Notifications,
     #[serde(rename = "idle", alias = "Idle")]
     Idle,
     #[serde(rename = "fcitx5", alias = "Fcitx5")]
@@ -124,6 +126,7 @@ impl Capability {
             Self::PowerProfiles => "power_profiles",
             Self::PipeWire => "pipewire",
             Self::Hokum => "hokum",
+            Self::Notifications => "notifications",
             Self::Idle => "idle",
             Self::Fcitx5 => "fcitx5",
             Self::Launcher => "launcher",
