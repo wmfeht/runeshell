@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use startmenu_style::{
     CornerRoundness, HyprlandBorder, LauncherSettings, LiveHyprlandBorder, OmarchyTheme,
-    OmarchyVariant, SurfaceEffects, ThemeMode, color::Rgba8, read_live_hyprland_border_raw,
+    OmarchyVariant, PresetNamespace, SurfaceEffects, ThemeMode, color::Rgba8,
+    read_live_hyprland_border_raw, resolve_effective_atmosphere, resolve_theme_preset,
 };
 use strata_kit::look::Look;
 use strata_kit::theme::{self, Theme, omarchy};
@@ -116,7 +117,22 @@ pub(crate) fn load_live_shell_settings() -> LauncherSettings {
     {
         return LauncherSettings::parse_tolerant(&raw);
     }
-    default_shell_settings()
+    LauncherSettings {
+        theme_effect_presets: true,
+        ..default_shell_settings()
+    }
+}
+
+/// Returns `true` when `settings` allow Hyprland's active border to be used for panels/popouts,
+/// accounting for both manual settings and curated theme atmosphere presets + overrides.
+#[must_use]
+pub(crate) fn may_use_hyprland_border(settings: &LauncherSettings) -> bool {
+    if settings.theme_effect_presets {
+        settings.atmosphere_overrides.panel_border != Some(false)
+            && settings.atmosphere_overrides.hyprland_border != Some(false)
+    } else {
+        settings.panel_border && settings.hyprland_border
+    }
 }
 
 impl ShellTheme {
@@ -124,7 +140,7 @@ impl ShellTheme {
     #[must_use]
     pub fn load(source: &ThemeSource) -> Self {
         let settings = load_live_shell_settings();
-        let live_hyprland_border = (settings.panel_border && settings.hyprland_border)
+        let live_hyprland_border = may_use_hyprland_border(&settings)
             .then(read_live_hyprland_border_raw)
             .flatten();
         Self::load_from_dir_with_settings_and_hyprland(
@@ -241,8 +257,29 @@ impl ShellTheme {
             Self::from_strata_theme_with_settings(t, false, settings, live_hyprland_border, None)
         } else {
             let mut look = Look::fallback(true);
-            let (effects, hyprland_border) =
-                apply_settings_to_look(&mut look, false, settings, live_hyprland_border, None);
+            let bg = rgba8_from_linear_color(
+                look.kit.c.bg_base.r,
+                look.kit.c.bg_base.g,
+                look.kit.c.bg_base.b,
+                look.kit.c.bg_base.a,
+            );
+            let acc = rgba8_from_linear_color(
+                look.glow.color.r,
+                look.glow.color.g,
+                look.glow.color.b,
+                look.glow.color.a,
+            );
+            let (effects, hyprland_border, menu_backdrop_dim) = apply_settings_to_look(
+                &mut look,
+                PresetNamespace::Strata,
+                "fallback-dark",
+                false,
+                bg,
+                acc,
+                settings,
+                live_hyprland_border,
+                None,
+            );
             Self {
                 id: "fallback-dark".to_owned(),
                 name: "Fallback Dark".to_owned(),
@@ -251,7 +288,7 @@ impl ShellTheme {
                 look,
                 effects,
                 hyprland_border,
-                menu_backdrop_dim: settings.menu_backdrop_dim,
+                menu_backdrop_dim,
             }
         }
     }
@@ -265,9 +302,30 @@ impl ShellTheme {
     ) -> Self {
         let mut look = theme.look();
         let is_light = theme.is_light();
-        let (effects, hyprland_border) = apply_settings_to_look(
+        let namespace = if from_omarchy {
+            PresetNamespace::Omarchy
+        } else {
+            PresetNamespace::Strata
+        };
+        let bg = Rgba8::rgba(
+            theme.colors.background.r,
+            theme.colors.background.g,
+            theme.colors.background.b,
+            theme.colors.background.a,
+        );
+        let acc = Rgba8::rgba(
+            theme.colors.accent.r,
+            theme.colors.accent.g,
+            theme.colors.accent.b,
+            theme.colors.accent.a,
+        );
+        let (effects, hyprland_border, menu_backdrop_dim) = apply_settings_to_look(
             &mut look,
+            namespace,
+            &theme.id,
             is_light,
+            bg,
+            acc,
             settings,
             live_hyprland_border,
             omarchy_hyprland_border,
@@ -280,7 +338,7 @@ impl ShellTheme {
             look,
             effects,
             hyprland_border,
-            menu_backdrop_dim: settings.menu_backdrop_dim,
+            menu_backdrop_dim,
         }
     }
 }
@@ -293,13 +351,21 @@ fn map_variant(variant: OmarchyVariant) -> omarchy::Variant {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit theme palette & border inputs avoid intermediate wrapper structs"
+)]
 fn apply_settings_to_look(
     look: &mut Look,
+    namespace: PresetNamespace,
+    slug: &str,
     is_light: bool,
+    background: Rgba8,
+    accent: Rgba8,
     settings: &LauncherSettings,
     live_hyprland_border: Option<&LiveHyprlandBorder>,
     omarchy_hyprland_border: Option<&HyprlandBorder>,
-) -> (SurfaceEffects, Option<HyprlandBorder>) {
+) -> (SurfaceEffects, Option<HyprlandBorder>, u8) {
     let roundness = settings.corner_roundness.factor();
     look.roundness = roundness;
     look.kit.radius.xs =
@@ -337,9 +403,10 @@ fn apply_settings_to_look(
         p.layer_01.a = (p.layer_01.a * resolved.overlay_alpha).clamp(0.0, 1.0);
     }
 
-    let mut effects =
-        SurfaceEffects::from_settings(settings, look.glow.color, look.glow.opacity, is_light);
-    let hyprland_border = if settings.panel_border && settings.hyprland_border {
+    let (preset, _is_curated) = resolve_theme_preset(namespace, slug, is_light, background, accent);
+    let atmosphere = resolve_effective_atmosphere(settings, preset, look.glow.color, is_light);
+    let mut effects = atmosphere.effects;
+    let hyprland_border = if atmosphere.panel_border && atmosphere.hyprland_border {
         let resolved_border = live_hyprland_border
             .and_then(|live| live.resolve(omarchy_hyprland_border))
             .or_else(|| omarchy_hyprland_border.cloned());
@@ -358,8 +425,10 @@ fn apply_settings_to_look(
         None
     };
     look.glow.on = effects.glow_on;
+    look.glow.color = effects.glow_color;
+    look.glow.opacity = effects.glow_opacity;
     look.glow.radius = effects.glow_blur;
-    (effects, hyprland_border)
+    (effects, hyprland_border, atmosphere.menu_backdrop_dim)
 }
 
 fn linear_to_srgb_u8(v: f32) -> u8 {

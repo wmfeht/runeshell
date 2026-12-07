@@ -14,6 +14,7 @@ use strata_kit::transparency::TransparencyParams;
 
 use crate::look::FileIconColors;
 use crate::omarchy::OmarchyVariant;
+use crate::presets::AtmosphereOverrides;
 
 /// Minimum Start Menu backdrop dimming percentage (`0` = no darkening).
 pub const MIN_MENU_BACKDROP_DIM: u8 = 0;
@@ -80,6 +81,31 @@ pub const DEFAULT_SHADOW_OFFSET_Y: f32 = 6.0;
 
 const OS_RELEASE_PATH: &str = "/etc/os-release";
 const SYSTEM_OMARCHY_VERSION_PATH: &str = "/usr/share/omarchy/version";
+
+const LEGACY_ATMOSPHERE_KEYS: &[&str] = &[
+    "element_glow",
+    "glow_blur",
+    "glow_spread",
+    "glow_offset_x",
+    "glow_offset_y",
+    "bar_glow",
+    "element_shadow",
+    "shadow_blur",
+    "shadow_spread",
+    "shadow_offset_x",
+    "shadow_offset_y",
+    "bar_shadow",
+    "panel_border",
+    "hyprland_border",
+    "bar_border",
+    "menu_backdrop_dim",
+];
+
+fn has_legacy_atmosphere_key(table: &toml::Table) -> bool {
+    LEGACY_ATMOSPHERE_KEYS
+        .iter()
+        .any(|key| table.contains_key(*key))
+}
 
 /// Theme source mode matching Strata's Appearance settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +550,12 @@ pub struct LauncherSettings {
     /// Draw a 1px border along the bar's inner edge when docked, or all sides when floating.
     #[serde(default)]
     pub bar_border: bool,
+    /// Follow each theme's curated surface atmosphere preset (glow, shadow, borders, backdrop dim).
+    #[serde(default)]
+    pub theme_effect_presets: bool,
+    /// Sparse manual overrides applied on top of the active theme preset without detaching from presets.
+    #[serde(default, skip_serializing_if = "AtmosphereOverrides::is_empty")]
+    pub atmosphere_overrides: AtmosphereOverrides,
     /// Surface transparency and frosted glass settings (flattened at top-level in TOML).
     #[serde(default, flatten)]
     pub transparency: TransparencySettings,
@@ -558,12 +590,22 @@ impl Default for LauncherSettings {
             shadow_offset_y: DEFAULT_SHADOW_OFFSET_Y,
             bar_shadow: false,
             bar_border: false,
+            theme_effect_presets: false,
+            atmosphere_overrides: AtmosphereOverrides::default(),
             transparency: TransparencySettings::default(),
         }
     }
 }
 
 impl LauncherSettings {
+    /// Returns fresh-install user defaults with curated per-theme surface atmosphere presets enabled.
+    #[must_use]
+    pub fn fresh_user_defaults() -> Self {
+        Self {
+            theme_effect_presets: true,
+            ..Self::default()
+        }
+    }
     /// Resolves `$XDG_CONFIG_HOME/omarchy-startmenu/settings.toml` (or `~/.config/omarchy-startmenu/settings.toml`).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
@@ -598,7 +640,7 @@ impl LauncherSettings {
         {
             return Self::parse_tolerant(&raw);
         }
-        Self::default()
+        Self::fresh_user_defaults()
     }
 
     /// Loads settings from an explicit path, returning defaults if missing or unreadable.
@@ -612,15 +654,39 @@ impl LauncherSettings {
 
     /// Parses settings from a TOML string, clamping numeric fields and tolerating unknown or
     /// malformed individual keys so a partial edit never discards valid preferences.
+    ///
+    /// Upgrade migration: when `theme_effect_presets` is omitted, configs containing any legacy
+    /// atmosphere key default to `false` (preserving exact existing appearance), whereas fresh
+    /// configs without legacy atmosphere keys default to `true`.
     #[must_use]
     pub fn parse_tolerant(raw: &str) -> Self {
-        if let Ok(parsed) = toml::from_str::<Self>(raw) {
-            return parsed.normalized();
-        }
         let Ok(table) = toml::from_str::<toml::Table>(raw) else {
             return Self::default();
         };
+        let has_presets_key = table.contains_key("theme_effect_presets");
+        let inferred_presets = !has_presets_key && !has_legacy_atmosphere_key(&table);
+
+        if let Ok(mut parsed) = toml::from_str::<Self>(raw) {
+            if !has_presets_key {
+                parsed.theme_effect_presets = inferred_presets;
+            }
+            return parsed.normalized();
+        }
         let mut settings = Self::default();
+        if let Some(presets) = table
+            .get("theme_effect_presets")
+            .and_then(toml::Value::as_bool)
+        {
+            settings.theme_effect_presets = presets;
+        } else {
+            settings.theme_effect_presets = inferred_presets;
+        }
+        if let Some(overrides_table) = table
+            .get("atmosphere_overrides")
+            .and_then(toml::Value::as_table)
+        {
+            settings.atmosphere_overrides = parse_atmosphere_overrides(overrides_table);
+        }
 
         if let Some(mode) = table.get("mode").and_then(toml::Value::as_str) {
             settings.mode = match mode.trim().to_ascii_lowercase().as_str() {
@@ -794,6 +860,7 @@ impl LauncherSettings {
             normalized_effect_offset(self.shadow_offset_x, DEFAULT_SHADOW_OFFSET_X);
         self.shadow_offset_y =
             normalized_effect_offset(self.shadow_offset_y, DEFAULT_SHADOW_OFFSET_Y);
+        self.atmosphere_overrides = self.atmosphere_overrides.normalized();
         self.transparency.normalize();
         if self.theme.trim().is_empty() {
             self.theme = default_theme_id();
@@ -822,6 +889,15 @@ impl LauncherSettings {
         true
     }
 
+    /// Serializes a normalized copy of these settings to pretty TOML.
+    ///
+    /// # Errors
+    /// Returns a [`toml::ser::Error`] if serialization fails.
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        let normalized = self.clone().normalized();
+        toml::to_string_pretty(&normalized)
+    }
+
     /// Saves settings atomically to `path`.
     ///
     /// # Errors
@@ -830,8 +906,8 @@ impl LauncherSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let normalized = self.clone().normalized();
-        let body = toml::to_string_pretty(&normalized)
+        let body = self
+            .to_toml()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let tmp_path = temp_sibling(path);
         fs::write(&tmp_path, body)?;
@@ -862,6 +938,59 @@ fn toml_as_f32(value: &toml::Value) -> Option<f32> {
         .as_float()
         .or_else(|| value.as_integer().map(|v| v as f64))
         .map(|v| v as f32)
+}
+
+fn parse_atmosphere_overrides(table: &toml::Table) -> AtmosphereOverrides {
+    AtmosphereOverrides {
+        element_glow: table.get("element_glow").and_then(toml::Value::as_bool),
+        glow_blur: table
+            .get("glow_blur")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_blur(v, DEFAULT_GLOW_BLUR)),
+        glow_spread: table
+            .get("glow_spread")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_spread(v, DEFAULT_GLOW_SPREAD)),
+        glow_offset_x: table
+            .get("glow_offset_x")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_offset(v, DEFAULT_GLOW_OFFSET_X)),
+        glow_offset_y: table
+            .get("glow_offset_y")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_offset(v, DEFAULT_GLOW_OFFSET_Y)),
+        bar_glow: table.get("bar_glow").and_then(toml::Value::as_bool),
+        element_shadow: table.get("element_shadow").and_then(toml::Value::as_bool),
+        shadow_blur: table
+            .get("shadow_blur")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_blur(v, DEFAULT_SHADOW_BLUR)),
+        shadow_spread: table
+            .get("shadow_spread")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_spread(v, DEFAULT_SHADOW_SPREAD)),
+        shadow_offset_x: table
+            .get("shadow_offset_x")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_offset(v, DEFAULT_SHADOW_OFFSET_X)),
+        shadow_offset_y: table
+            .get("shadow_offset_y")
+            .and_then(toml_as_f32)
+            .map(|v| normalized_effect_offset(v, DEFAULT_SHADOW_OFFSET_Y)),
+        bar_shadow: table.get("bar_shadow").and_then(toml::Value::as_bool),
+        panel_border: table.get("panel_border").and_then(toml::Value::as_bool),
+        hyprland_border: table.get("hyprland_border").and_then(toml::Value::as_bool),
+        bar_border: table.get("bar_border").and_then(toml::Value::as_bool),
+        menu_backdrop_dim: table
+            .get("menu_backdrop_dim")
+            .and_then(toml::Value::as_integer)
+            .map(|v| {
+                v.clamp(
+                    i64::from(MIN_MENU_BACKDROP_DIM),
+                    i64::from(MAX_MENU_BACKDROP_DIM),
+                ) as u8
+            }),
+    }
 }
 
 pub(crate) fn parse_omarchy_variant(raw: &str) -> Option<OmarchyVariant> {
@@ -1115,5 +1244,85 @@ scrollbar_hover_width = 2
         );
         assert_eq!(fast.menu_backdrop_dim, 100);
         assert_eq!(fast.scrollbar_hover_width.get(), MAX_SCROLLBAR_HOVER_WIDTH);
+    }
+
+    #[test]
+    fn theme_effect_presets_migration_and_sparse_overrides_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+
+        // 1. Legacy config with an atmosphere key and no `theme_effect_presets` stays manual (false).
+        let legacy =
+            LauncherSettings::parse_tolerant("element_glow = false\nmenu_backdrop_dim = 20\n");
+        assert!(!legacy.theme_effect_presets);
+        assert!(!legacy.element_glow);
+        assert_eq!(legacy.menu_backdrop_dim, 20);
+        assert!(legacy.atmosphere_overrides.is_empty());
+
+        // 2. Clean config / Strata seed without legacy atmosphere keys defaults to presets enabled (true).
+        let fresh_seed = LauncherSettings::parse_tolerant(
+            "mode = \"omarchy\"\ncorner_roundness = 80\ntransparency_enabled = true\n",
+        );
+        assert!(fresh_seed.theme_effect_presets);
+        assert!(fresh_seed.atmosphere_overrides.is_empty());
+
+        let empty = LauncherSettings::parse_tolerant("");
+        assert!(empty.theme_effect_presets);
+
+        // 3. Explicit `theme_effect_presets = true` with empty overrides omits `[atmosphere_overrides]` table.
+        let presets_clean = LauncherSettings::fresh_user_defaults();
+        let serialized_clean = presets_clean.to_toml().expect("serialize clean presets");
+        assert!(serialized_clean.contains("theme_effect_presets = true"));
+        assert!(!serialized_clean.contains("atmosphere_overrides"));
+
+        // 4. Explicit `theme_effect_presets = true` + sparse overrides roundtrip cleanly.
+        let presets_custom = LauncherSettings {
+            theme_effect_presets: true,
+            atmosphere_overrides: AtmosphereOverrides {
+                glow_blur: Some(26.0),
+                panel_border: Some(false),
+                menu_backdrop_dim: Some(12),
+                ..AtmosphereOverrides::default()
+            },
+            ..LauncherSettings::default()
+        };
+        presets_custom.save_to(&path).expect("save presets_custom");
+        let raw = fs::read_to_string(&path).expect("read saved toml");
+        assert!(raw.contains("[atmosphere_overrides]"));
+        assert!(raw.contains("glow_blur = 26.0"));
+        assert!(raw.contains("panel_border = false"));
+        assert!(raw.contains("menu_backdrop_dim = 12"));
+        assert!(!raw.contains("shadow_blur = 26")); // sparse: unset overrides not serialized
+        let loaded = LauncherSettings::load_from(&path);
+        assert_eq!(loaded, presets_custom);
+
+        // 5. Fallback parser path (triggered by invalid sibling key) preserves & clamps atmosphere_overrides.
+        let fallback = LauncherSettings::parse_tolerant(
+            r#"
+raised_surface_transparency = -5
+theme_effect_presets = true
+
+[atmosphere_overrides]
+glow_blur = 120.0
+shadow_spread = -99.0
+menu_backdrop_dim = 200
+panel_border = false
+"#,
+        );
+        assert!(fallback.theme_effect_presets);
+        assert_eq!(
+            fallback.atmosphere_overrides.glow_blur,
+            Some(MAX_EFFECT_BLUR)
+        );
+        assert_eq!(
+            fallback.atmosphere_overrides.shadow_spread,
+            Some(MIN_EFFECT_SPREAD)
+        );
+        assert_eq!(
+            fallback.atmosphere_overrides.menu_backdrop_dim,
+            Some(MAX_MENU_BACKDROP_DIM)
+        );
+        assert_eq!(fallback.atmosphere_overrides.panel_border, Some(false));
+        assert_eq!(fallback.atmosphere_overrides.override_count(), 4);
     }
 }

@@ -244,16 +244,22 @@ fn placement_section(
     }
 
     if matches("bar border chrome edge outline docked floating") {
+        let overridden = state.settings.theme_effect_presets
+            && state.settings.atmosphere_overrides.bar_border.is_some();
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
                 "bar-border",
                 "Bar border",
                 "Draw a 1px border along the bar's inner edge when docked, or all sides when floating.",
-            ),
-            state.settings.bar_border,
+            )
+            .overridden(overridden),
+            look.effects.bar_border,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.bar_border = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_bar_border(on, preset),
+                    |cfg| cfg.bar_border = on,
+                );
             },
         )));
     }

@@ -459,10 +459,9 @@ impl ConfigPaths {
         let theme_dir = self.resolved_theme_dir();
         let settings = self.load_launcher_settings();
         let live_hyprland = (matches!(self.launcher_settings, LauncherSettingsSource::Live)
-            && settings.panel_border
-            && settings.hyprland_border)
-            .then(startmenu_style::read_live_hyprland_border_raw)
-            .flatten();
+            && theme::may_use_hyprland_border(&settings))
+        .then(startmenu_style::read_live_hyprland_border_raw)
+        .flatten();
         ShellTheme::load_from_dir_with_settings_and_hyprland(
             source,
             &theme_dir,

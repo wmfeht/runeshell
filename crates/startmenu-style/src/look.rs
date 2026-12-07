@@ -15,11 +15,14 @@ use crate::icons::{self, IconName, IconSet};
 use crate::omarchy::{
     OmarchyTheme, OmarchyVariant, PaletteColors, omarchy_current_dir, read_omarchy_raw_from,
 };
+use crate::presets::{
+    PresetNamespace, ThemeAtmospherePreset, resolve_effective_atmosphere, resolve_theme_preset,
+};
 use crate::settings::{
     DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X, DEFAULT_GLOW_OFFSET_Y, DEFAULT_GLOW_SPREAD,
     DEFAULT_SHADOW_BLUR, DEFAULT_SHADOW_OFFSET_X, DEFAULT_SHADOW_OFFSET_Y, DEFAULT_SHADOW_SPREAD,
     LauncherLayout, LauncherSettings, PinnedLayout, ThemeMode, normalized_effect_blur,
-    normalized_effect_offset, normalized_effect_spread, normalized_menu_backdrop_dim,
+    normalized_effect_offset, normalized_effect_spread,
 };
 
 /// Strata's base corner radii at 100% roundness.
@@ -125,7 +128,7 @@ impl LiveThemeSnapshot {
         } else if let Some(seed) = self.strata_seed_toml.as_deref() {
             LauncherSettings::parse_tolerant(seed)
         } else {
-            LauncherSettings::default()
+            LauncherSettings::fresh_user_defaults()
         }
     }
 }
@@ -351,7 +354,11 @@ pub struct Look {
     pub pinned_layout: PinnedLayout,
     pub launcher_layout: LauncherLayout,
     pub panel_border: bool,
+    pub hyprland_border_enabled: bool,
     pub hyprland_border: Option<HyprlandBorder>,
+    pub menu_backdrop_dim: u8,
+    pub active_preset: ThemeAtmospherePreset,
+    pub preset_is_curated: bool,
     pub scrollbar_hover_width: Option<f32>,
     pub ty: Ramp,
     pub space: Space,
@@ -425,7 +432,7 @@ impl Look {
         default_variant: OmarchyVariant,
         window_active: bool,
     ) -> Option<Self> {
-        let theme = match settings.mode {
+        let (theme, namespace) = match settings.mode {
             ThemeMode::Omarchy => {
                 if let Some((slug, colors_toml)) = omarchy_raw {
                     let variant = settings
@@ -433,15 +440,25 @@ impl Look {
                         .get(slug)
                         .copied()
                         .unwrap_or(default_variant);
-                    OmarchyTheme::parse(slug, colors_toml, variant)?
+                    (
+                        OmarchyTheme::parse(slug, colors_toml, variant)?,
+                        PresetNamespace::Omarchy,
+                    )
                 } else {
-                    resolve_bundled_theme(&settings.theme)
+                    (
+                        resolve_bundled_theme(&settings.theme),
+                        PresetNamespace::Strata,
+                    )
                 }
             }
-            ThemeMode::Theme => resolve_bundled_theme(&settings.theme),
+            ThemeMode::Theme => (
+                resolve_bundled_theme(&settings.theme),
+                PresetNamespace::Strata,
+            ),
         };
-        Some(Self::from_theme_and_settings_with_hyprland(
+        Some(Self::from_theme_and_settings_with_hyprland_and_namespace(
             &theme,
+            namespace,
             settings,
             live_hyprland_border,
             window_active,
@@ -475,8 +492,9 @@ impl Look {
             window_active,
         )
         .unwrap_or_else(|| {
-            Self::from_theme_and_settings_with_hyprland(
+            Self::from_theme_and_settings_with_hyprland_and_namespace(
                 &resolve_bundled_theme(&settings.theme),
+                PresetNamespace::Strata,
                 settings,
                 live_hyprland_border,
                 window_active,
@@ -504,6 +522,25 @@ impl Look {
     #[must_use]
     pub fn from_theme_and_settings_with_hyprland(
         theme: &OmarchyTheme,
+        settings: &LauncherSettings,
+        live_hyprland_border: Option<&LiveHyprlandBorder>,
+        window_active: bool,
+    ) -> Self {
+        Self::from_theme_and_settings_with_hyprland_and_namespace(
+            theme,
+            PresetNamespace::Omarchy,
+            settings,
+            live_hyprland_border,
+            window_active,
+        )
+    }
+
+    /// Maps an [`OmarchyTheme`] belonging to `namespace`, [`LauncherSettings`], and optional live
+    /// Hyprland border into a complete [`Look`] with curated surface atmosphere preset resolution.
+    #[must_use]
+    pub fn from_theme_and_settings_with_hyprland_and_namespace(
+        theme: &OmarchyTheme,
+        namespace: PresetNamespace,
         settings: &LauncherSettings,
         live_hyprland_border: Option<&LiveHyprlandBorder>,
         window_active: bool,
@@ -546,11 +583,25 @@ impl Look {
             .lh(16.0),
         };
 
+        let (active_preset, preset_is_curated) = resolve_theme_preset(
+            namespace,
+            &theme.slug,
+            colors.is_light,
+            colors.background,
+            colors.accent,
+        );
+        let atmosphere = resolve_effective_atmosphere(
+            settings,
+            active_preset,
+            colors.accent.color(),
+            colors.is_light,
+        );
+
         let panel_scrim = Color {
             r: 0.0,
             g: 0.0,
             b: 0.0,
-            a: f32::from(normalized_menu_backdrop_dim(settings.menu_backdrop_dim)) / 100.0,
+            a: f32::from(atmosphere.menu_backdrop_dim) / 100.0,
         };
 
         let tile_alpha = if transparency.enabled {
@@ -560,7 +611,7 @@ impl Look {
         };
         let tile = kit.alpha(colors.muted.color(), tile_alpha);
         let folder_header = kit.alpha(colors.accent.color(), 0.11);
-        let hyprland_border = if settings.panel_border && settings.hyprland_border {
+        let hyprland_border = if atmosphere.panel_border && atmosphere.hyprland_border {
             live_hyprland_border
                 .and_then(|live| live.resolve(theme.hyprland_border.as_ref()))
                 .or_else(|| theme.hyprland_border.clone())
@@ -574,13 +625,7 @@ impl Look {
             None
         };
 
-        let effects = SurfaceEffects::from_settings(
-            settings,
-            colors.accent.color(),
-            SurfaceEffects::DEFAULT_GLOW_OPACITY,
-            colors.is_light,
-        )
-        .with_panel_border(
+        let effects = atmosphere.effects.with_panel_border(
             hyprland_border.as_ref().map(HyprlandBorder::solid_color),
             hyprland_border.as_ref().map(|b| b.width),
         );
@@ -599,8 +644,12 @@ impl Look {
             file_icon_colors: settings.file_icon_colors,
             pinned_layout: settings.pinned_layout,
             launcher_layout: settings.launcher_layout,
-            panel_border: settings.panel_border,
+            panel_border: atmosphere.panel_border,
+            hyprland_border_enabled: atmosphere.hyprland_border,
             hyprland_border,
+            menu_backdrop_dim: atmosphere.menu_backdrop_dim,
+            active_preset,
+            preset_is_curated,
             scrollbar_hover_width,
             ty,
             space: Space {
@@ -1146,5 +1195,76 @@ mod tests {
         assert!(look_subtle.effects.panel_border_width.is_none());
         assert_eq!(look_subtle.fill.panel_scrim.a, 1.0);
         assert_eq!(look_subtle.scrollbar_hover_width, Some(16.0));
+    }
+
+    #[test]
+    fn look_resolves_curated_atmosphere_presets_by_namespace_and_overrides() {
+        use crate::presets::{AtmosphereArchetype, AtmosphereOverrides};
+
+        let presets_on = LauncherSettings::fresh_user_defaults();
+
+        // 1. Omarchy Mirai: Signature Rain Glow (cyan glow + deep shadow + 42% dim + bar glow)
+        let mirai_toml = "mode = \"dark\"\nbackground = \"#071114\"\ndark_background = \"#050c0f\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\n";
+        let mirai_look = Look::resolve(&presets_on, Some(("mirai", mirai_toml)), true);
+        assert!(mirai_look.preset_is_curated);
+        assert_eq!(
+            mirai_look.active_preset.archetype,
+            AtmosphereArchetype::SignatureMirai
+        );
+        assert!(mirai_look.effects.glow_on);
+        assert!(mirai_look.effects.bar_glow);
+        assert!(mirai_look.effects.shadow_on);
+        assert!(mirai_look.effects.bar_border);
+        assert_eq!(mirai_look.menu_backdrop_dim, 42);
+        assert!((mirai_look.fill.panel_scrim.a - 0.42).abs() < 0.001);
+
+        // 2. Omarchy Lumon uses fixed phosphor glow color #6fb8e3 rather than accent #8bc9eb
+        let lumon_toml = "mode = \"dark\"\nbackground = \"#16242d\"\nforeground = \"#d6e2ee\"\naccent = \"#8bc9eb\"\n";
+        let lumon_look = Look::resolve(&presets_on, Some(("lumon", lumon_toml)), true);
+        assert!(lumon_look.preset_is_curated);
+        assert_eq!(
+            lumon_look.effects.glow_color,
+            Rgba8::rgb(0x6f, 0xb8, 0xe3).color()
+        );
+        assert_eq!(lumon_look.glow.color, Rgba8::rgb(0x6f, 0xb8, 0xe3).color());
+
+        // 3. Namespace separation: Omarchy `rose-pine` (light) vs Strata `rose-pine` (dark)
+        let omarchy_rp_toml = "mode = \"light\"\nbackground = \"#faf4ed\"\nforeground = \"#575279\"\naccent = \"#56949f\"\n";
+        let omarchy_rp = Look::resolve(&presets_on, Some(("rose-pine", omarchy_rp_toml)), true);
+        assert!(omarchy_rp.preset_is_curated);
+        assert!(omarchy_rp.is_light);
+        assert!(!omarchy_rp.effects.glow_on);
+        assert!(omarchy_rp.effects.shadow_on);
+        assert!(!omarchy_rp.hyprland_border_enabled);
+        assert!(omarchy_rp.hyprland_border.is_none());
+        assert_eq!(omarchy_rp.menu_backdrop_dim, 16);
+
+        let strata_rp_settings = LauncherSettings {
+            mode: ThemeMode::Theme,
+            theme: "rose-pine".to_owned(),
+            ..LauncherSettings::fresh_user_defaults()
+        };
+        let strata_rp = Look::resolve(&strata_rp_settings, None, true);
+        assert!(strata_rp.preset_is_curated);
+        assert!(!strata_rp.is_light);
+        assert!(strata_rp.effects.glow_on);
+        assert!(strata_rp.hyprland_border_enabled);
+        assert_eq!(strata_rp.menu_backdrop_dim, 36);
+
+        // 4. Sparse override on top of Mirai disables panel_border while keeping Mirai's glow/dim
+        let overridden = LauncherSettings {
+            theme_effect_presets: true,
+            atmosphere_overrides: AtmosphereOverrides {
+                panel_border: Some(false),
+                glow_blur: Some(30.0),
+                ..AtmosphereOverrides::default()
+            },
+            ..LauncherSettings::default()
+        };
+        let mirai_ov = Look::resolve(&overridden, Some(("mirai", mirai_toml)), true);
+        assert!(!mirai_ov.panel_border);
+        assert!(mirai_ov.hyprland_border.is_none());
+        assert!((mirai_ov.effects.glow_blur - 30.0).abs() < f32::EPSILON);
+        assert_eq!(mirai_ov.menu_backdrop_dim, 42);
     }
 }
