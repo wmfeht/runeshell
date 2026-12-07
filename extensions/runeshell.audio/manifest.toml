@@ -1,0 +1,22 @@
+id = "runeshell.audio"
+name = "Sound"
+version = "1.0.0"
+description = "PipeWire volume bar widget and popup mixer panel for outputs, microphones, and per-app audio streams"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["pipewire", "ui", "ipc", "timer"]
+
+[panel]
+kind = "popup_card"
+width = 360
+max_height = 520
+
+[defaults]
+showPercentage = false
+
+[[settings_schema]]
+key = "showPercentage"
+label = "Show volume percentage"
+description = "Display the active output volume percentage next to the bar icon"
+section = "Bar"
+type = "bool"
