@@ -22,7 +22,7 @@ use crate::quick_panel::QUICK_PANEL_ID;
 /// Stable surface & IPC id for the top status bar.
 pub const STATUS_BAR_ID: &str = "status-bar";
 /// Default logical height of the horizontal bar in Wayland points (`base_size = 12.0`).
-pub const BAR_HEIGHT: f32 = 26.0;
+pub const BAR_HEIGHT: f32 = 30.0;
 
 const MIN_WORKSPACE_SLOTS: i32 = 5;
 
@@ -45,7 +45,7 @@ impl Default for StatusBar {
 
 impl StatusBar {
     /// Creates a new top-edge [`StatusBar`] showing at least `1..=5` workspace slots with Omarchy
-    /// `base_size = 12` (`26px`) metrics.
+    /// `base_size = 12` (`30px`) metrics.
     #[must_use]
     pub fn new() -> Self {
         Self {

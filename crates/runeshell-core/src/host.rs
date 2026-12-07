@@ -44,8 +44,9 @@ use crate::luau_host::{
 };
 use crate::overlay_host::{
     BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
-    LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TooltipManager, TooltipRequest,
-    bar_zone_to_section, display_target_for_output, fallback_anchor_for_section,
+    LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TOOLTIP_BORDER_WIDTH, TooltipManager,
+    TooltipRequest, bar_surface_origin, bar_zone_to_section, display_target_for_output,
+    fallback_anchor_for_section, translate_bar_rect_to_monitor,
 };
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
@@ -390,7 +391,7 @@ impl ShellController {
                 }
             }
         }
-        (26.0 * snapshot.style.font_scale()).round()
+        (30.0 * snapshot.style.font_scale()).round()
     }
 
     /// Synchronizes all surfaces and the embedded launcher after a Unified Settings mutation.
@@ -520,6 +521,8 @@ impl ShellController {
     fn dismiss_overlays_for_settings(&self) {
         self.hide_embedded_launcher_only();
         self.dismiss_popouts_and_panels();
+        let snap = self.hub.snapshot();
+        self.sync_all_surfaces(&snap);
     }
 
     /// Dismisses any open `QuickPanel`, `PopupCoordinator` popout, and floating tooltip so the
@@ -1284,9 +1287,9 @@ impl ShellController {
         };
         let font_scale = snap.style.font_scale();
         let base_thickness = if bar_edge.is_horizontal() {
-            (26.0 * font_scale).round()
+            (30.0 * font_scale).round()
         } else {
-            (28.0 * font_scale).round()
+            (32.0 * font_scale).round()
         };
         let rt = self
             .runtime_settings
@@ -1561,6 +1564,14 @@ impl ShellController {
         }
     }
 
+    fn active_bar_exclusive_zone(&self, bar_clearance: f32) -> f32 {
+        if !self.is_bar_hidden() && self.strut_configured.load(Ordering::Acquire) {
+            bar_clearance.ceil().max(0.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Requests a floating bar tooltip on behalf of a `.luau` extension.
     pub fn show_extension_tooltip(&self, owner_id: &str, text: String) {
         let Some(tt) = self.tooltip_manager() else {
@@ -1568,8 +1579,9 @@ impl ShellController {
         };
         let snap = self.hub.snapshot();
         let resolved = self.resolve_target_monitor(&snap, None, None, Some(owner_id));
-        let (bar_edge, bar_thickness, _, floating, fx, fy, gaps_out) =
+        let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
             self.effective_bar_geometry(&snap, resolved.name.as_deref());
+        let floating_margins = floating.then_some((fx, fy));
         let section = snap
             .config
             .bar
@@ -1580,13 +1592,21 @@ impl ShellController {
         let anchor_rect = self
             .bar_anchors
             .get(resolved.name.as_deref(), resolved.global_id, owner_id)
-            .map(|a| a.rect)
+            .map(|a| {
+                align_tooltip_anchor_to_bar(
+                    a.rect,
+                    bar_edge,
+                    bar_thickness,
+                    floating_margins,
+                    resolved.size,
+                )
+            })
             .unwrap_or_else(|| {
                 fallback_anchor_for_section(
                     section,
                     bar_edge,
                     bar_thickness,
-                    floating.then_some((fx, fy)),
+                    floating_margins,
                     gaps_out,
                     resolved.size,
                 )
@@ -1597,6 +1617,8 @@ impl ShellController {
                 text,
                 anchor_rect,
                 bar_edge,
+                bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                is_panel: false,
                 monitor_size: resolved.size,
                 monitor_global_id: resolved.global_id,
             },
@@ -1923,6 +1945,8 @@ impl ShellController {
                 if self.toggle_launcher_route(&route).is_none() {
                     // Fallback when embedded launcher is explicitly disabled.
                     self.dismiss_popouts_and_panels();
+                    let snap = self.hub.snapshot();
+                    self.sync_all_surfaces(&snap);
                     if let Err(err) = self.hub.toggle_launcher(&route) {
                         tracing::warn!(route = %route, error = %err, "failed to toggle startmenu launcher");
                     }
@@ -2077,18 +2101,119 @@ impl ShellController {
                 anchor_rect,
                 monitor_global_id,
             } => {
-                let monitor_size = monitor_global_id
-                    .and_then(|gid| self.outputs().get(&gid).map(OutputInfo::logical_size))
-                    .unwrap_or_else(|| monitor_logical_size(&self.hub.snapshot().hyprland));
                 if let Some(tt) = self.tooltip_manager() {
+                    let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
+                    let resolved = self.resolve_target_monitor(
+                        &snap,
+                        None,
+                        monitor_global_id,
+                        Some(lookup_owner),
+                    );
+                    let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+                        self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                    let floating_margins = floating.then_some((fx, fy));
+                    let bar_local = LogicalRect::from_array(anchor_rect);
+                    let resolved_anchor = if bar_local.width > 0.0 && bar_local.height > 0.0 {
+                        let translated = translate_bar_rect_to_monitor(
+                            bar_local,
+                            bar_edge,
+                            bar_thickness,
+                            floating_margins,
+                            resolved.size,
+                        );
+                        align_tooltip_anchor_to_bar(
+                            translated,
+                            bar_edge,
+                            bar_thickness,
+                            floating_margins,
+                            resolved.size,
+                        )
+                    } else {
+                        let section = snap
+                            .config
+                            .bar
+                            .layout
+                            .find_entry(lookup_owner)
+                            .map(|(z, _)| bar_zone_to_section(z))
+                            .unwrap_or(BarSection::Center);
+                        self.bar_anchors
+                            .get(resolved.name.as_deref(), resolved.global_id, lookup_owner)
+                            .map(|a| {
+                                align_tooltip_anchor_to_bar(
+                                    a.rect,
+                                    bar_edge,
+                                    bar_thickness,
+                                    floating_margins,
+                                    resolved.size,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                fallback_anchor_for_section(
+                                    section,
+                                    bar_edge,
+                                    bar_thickness,
+                                    floating_margins,
+                                    gaps_out,
+                                    resolved.size,
+                                )
+                            })
+                    };
                     let _ = tt.hover_enter(
                         TooltipRequest {
                             owner_id,
                             text,
-                            anchor_rect: LogicalRect::from_array(anchor_rect),
-                            bar_edge: BarEdge::Top,
-                            monitor_size,
-                            monitor_global_id,
+                            anchor_rect: resolved_anchor,
+                            bar_edge,
+                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: false,
+                            monitor_size: resolved.size,
+                            monitor_global_id: monitor_global_id.or(resolved.global_id),
+                        },
+                        Instant::now(),
+                    );
+                }
+            }
+            ShellAction::ShowPanelTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            } => {
+                if let Some(tt) = self.tooltip_manager() {
+                    let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
+                    let resolved = self.resolve_target_monitor(
+                        &snap,
+                        None,
+                        monitor_global_id,
+                        Some(lookup_owner),
+                    );
+                    let (bar_edge, _, bar_clearance, _, _, _, _) =
+                        self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                    let panel_anchor = LogicalRect::from_array(anchor_rect);
+                    let resolved_anchor = if panel_anchor.width > 0.0 && panel_anchor.height > 0.0 {
+                        panel_anchor
+                    } else if let Some(card) = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .active_rect()
+                    {
+                        card
+                    } else {
+                        return;
+                    };
+                    let _ = tt.hover_enter(
+                        TooltipRequest {
+                            owner_id,
+                            text,
+                            anchor_rect: resolved_anchor,
+                            bar_edge,
+                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: true,
+                            monitor_size: resolved.size,
+                            monitor_global_id: monitor_global_id.or(resolved.global_id),
                         },
                         Instant::now(),
                     );
@@ -2314,6 +2439,8 @@ impl ShellController {
                         Response::ok(if now_visible { "opened" } else { "closed" })
                     } else {
                         self.dismiss_popouts_and_panels();
+                        let snap = self.hub.snapshot();
+                        self.sync_all_surfaces(&snap);
                         match self.hub.toggle_launcher(&route) {
                             Ok(msg) => Response::ok(msg),
                             Err(err) => Response::err(err.to_string()),
@@ -2525,7 +2652,36 @@ impl ShellController {
     }
 }
 
-fn preferred_luau_panel_size(owner_id: &str, panel_id: Option<&str>, is_card: bool) -> (f32, f32) {
+fn align_tooltip_anchor_to_bar(
+    monitor_rect: LogicalRect,
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+) -> LogicalRect {
+    let (ox, oy) = bar_surface_origin(bar_edge, bar_thickness, floating_margins, monitor_size);
+    if bar_edge.is_horizontal() {
+        LogicalRect {
+            x: monitor_rect.x,
+            y: oy,
+            width: monitor_rect.width,
+            height: bar_thickness,
+        }
+    } else {
+        LogicalRect {
+            x: ox,
+            y: monitor_rect.y,
+            width: bar_thickness,
+            height: monitor_rect.height,
+        }
+    }
+}
+
+pub(crate) fn preferred_luau_panel_size(
+    owner_id: &str,
+    panel_id: Option<&str>,
+    is_card: bool,
+) -> (f32, f32) {
     match (owner_id, panel_id) {
         ("omarchy.clock", _) => (560.0, 560.0),
         ("omarchy.weather", _) => (480.0, 460.0),
@@ -2535,6 +2691,7 @@ fn preferred_luau_panel_size(owner_id: &str, panel_id: Option<&str>, is_card: bo
         ("omarchy.tray", _) => (300.0, 420.0),
         ("io.github.ilkaydnc.omargb", _) => (400.0, 640.0),
         ("felixzsh.key-visualizer", _) => (250.0, 480.0),
+        ("omarchy.network", _) => (440.0, 680.0),
         ("omarchy.monitor", _) => (380.0, 760.0),
         ("omarchy.mv7plus", _) => (380.0, 740.0),
         _ if is_card => (320.0, 380.0),
@@ -2685,6 +2842,15 @@ impl ShellHost {
         let bar_anchors = self
             .bar_anchors
             .unwrap_or_else(|| Arc::new(BarAnchorRegistry::new()));
+        let tooltip_manager = Arc::new(TooltipManager::mount(
+            &app_handle,
+            Some(initial_snap.theme.look.clone()),
+        ));
+        tooltip_manager.set_style(
+            initial_snap.theme.look.clone(),
+            TOOLTIP_BORDER_WIDTH,
+            initial_snap.geometry.corner_radius.max(0.0),
+        );
         let controller = Arc::new(ShellController {
             app: app_handle.clone(),
             hub: self.hub.clone(),
@@ -2702,10 +2868,7 @@ impl ShellHost {
             cutouts,
             socket_label: socket_label.clone(),
             socket_path_display,
-            tooltips: Mutex::new(Some(Arc::new(TooltipManager::mount(
-                &app_handle,
-                Some(initial_snap.theme.look.clone()),
-            )))),
+            tooltips: Mutex::new(Some(tooltip_manager)),
             popups,
             bar_anchors,
             dispatcher: Mutex::new(None),
@@ -2906,7 +3069,11 @@ impl ShellHost {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe(move |snapshot| {
                 if let Some(tt) = ctrl.tooltip_manager() {
-                    tt.set_style(snapshot.theme.look.clone(), 1.0, 0.0);
+                    tt.set_style(
+                        snapshot.theme.look.clone(),
+                        TOOLTIP_BORDER_WIDTH,
+                        snapshot.geometry.corner_radius.max(0.0),
+                    );
                 }
                 if snapshot.hyprland.connected {
                     let fs_mons: BTreeSet<String> = snapshot
@@ -3225,6 +3392,17 @@ impl ShellController {
     /// Exposes `execute_action` for headless unit tests.
     pub(crate) fn execute_action_for_test(self: &Arc<Self>, action: ShellAction) {
         self.execute_action(action);
+    }
+
+    /// Returns the pending or visible [`TooltipRequest`] stored by [`TooltipManager`].
+    pub(crate) fn latest_tooltip_request_for_test(&self) -> Option<TooltipRequest> {
+        self.tooltip_manager()
+            .and_then(|tt| tt.pending_or_visible_request())
+    }
+
+    /// Simulates Wayland strut configuration state for exclusive-zone tooltip tests.
+    pub(crate) fn set_strut_configured_for_test(&self, configured: bool) {
+        self.strut_configured.store(configured, Ordering::Release);
     }
 }
 

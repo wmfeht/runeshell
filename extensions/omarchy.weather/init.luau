@@ -517,12 +517,17 @@ function Weather.render_bar(state: WeatherState, monitor_ctx: any): any
 	if not state.current then
 		return nil
 	end
-	local panel_open = state.panel_open or (type(monitor_ctx) == "table" and monitor_ctx.panel_open == true)
+	if type(monitor_ctx) == "table" then
+		state.panel_open = monitor_ctx.panel_open == true
+		if not state.panel_open then
+			state.editing_location = false
+		end
+	end
 	return ui.bar_icon_button({
 		key = "omarchy-weather-bar",
 		glyph = state.current.icon,
 		slot = "status",
-		active = panel_open,
+		active = state.panel_open,
 		on_press = "toggle_panel",
 		on_secondary_press = "send_notification",
 		on_middle_press = "refresh",

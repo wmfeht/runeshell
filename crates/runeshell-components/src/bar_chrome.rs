@@ -23,19 +23,19 @@ pub fn nerd_font_family() -> &'static str {
 pub struct BarMetrics {
     pub base_size: f32,
     pub font_scale: f32,
-    /// Bar height when docked horizontally (`Top` / `Bottom`): `26.0 * font_scale`.
+    /// Bar height when docked horizontally (`Top` / `Bottom`): `30.0 * font_scale`.
     pub size_horizontal: f32,
-    /// Bar width when docked vertically (`Left` / `Right`): `28.0 * font_scale`.
+    /// Bar width when docked vertically (`Left` / `Right`): `32.0 * font_scale`.
     pub size_vertical: f32,
-    /// Standard interactive icon button width: `27.0 * font_scale`.
+    /// Standard interactive icon button width: `30.0 * font_scale`.
     pub icon_slot: f32,
-    /// Compact status indicator slot width: `21.0 * font_scale`.
+    /// Compact status indicator slot width: `24.0 * font_scale`.
     pub status_slot: f32,
-    /// Square optical ink box inside each icon slot: `16.0 * font_scale`.
+    /// Square optical ink box inside each icon slot: `18.0 * font_scale`.
     pub icon_canvas: f32,
-    /// Vector SVG icon point size: `12.0 * font_scale`.
+    /// Vector SVG icon point size: `14.0 * font_scale`.
     pub icon_size: f32,
-    /// Font-based glyph (Nerd Font / `omarchy`) point size: `13.0 * font_scale`.
+    /// Font-based glyph (Nerd Font / `omarchy`) point size: `14.5 * font_scale`.
     pub icon_font: f32,
     /// Outer margin at start/end edges of the bar: `8.0 * font_scale`.
     pub edge_margin: f32,
@@ -66,13 +66,13 @@ impl BarMetrics {
         Self {
             base_size: base,
             font_scale: scale,
-            size_horizontal: 26.0 * scale,
-            size_vertical: 28.0 * scale,
-            icon_slot: 27.0 * scale,
-            status_slot: 21.0 * scale,
-            icon_canvas: 16.0 * scale,
-            icon_size: 12.0 * scale,
-            icon_font: 13.0 * scale,
+            size_horizontal: 30.0 * scale,
+            size_vertical: 32.0 * scale,
+            icon_slot: 30.0 * scale,
+            status_slot: 24.0 * scale,
+            icon_canvas: 18.0 * scale,
+            icon_size: 14.0 * scale,
+            icon_font: 14.5 * scale,
             edge_margin: 8.0 * scale,
             border_width: 1.0,
             corner_radius: 0.0,
@@ -575,17 +575,17 @@ pub enum BarGlyph<'a> {
 /// Slot sizing mode for [`bar_icon_button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BarSlotKind {
-    /// Standard `27px * font_scale` bar icon slot.
+    /// Standard `30px * font_scale` bar icon slot.
     #[default]
     Icon,
-    /// Compact `21px * font_scale` status indicator slot.
+    /// Compact `24px * font_scale` status indicator slot.
     Status,
     /// Intrinsic width with horizontal padding.
     Auto,
 }
 
 /// Renders a Nerd Font glyph, `"omarchy"` icon font glyph, or Lucide/custom SVG icon inside a
-/// uniform `icon_canvas × icon_canvas` (`16px * scale`) optical alignment box.
+/// uniform `icon_canvas × icon_canvas` (`18px * scale`) optical alignment box.
 #[must_use]
 pub fn optical_glyph(glyph: BarGlyph<'_>, metrics: &BarMetrics, color: Color) -> El {
     let inner = match glyph {

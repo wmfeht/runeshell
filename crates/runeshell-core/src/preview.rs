@@ -122,6 +122,7 @@ pub fn run_preview(
             | ShellAction::RequestPopout { .. }
             | ShellAction::DismissPopout
             | ShellAction::ShowTooltip { .. }
+            | ShellAction::ShowPanelTooltip { .. }
             | ShellAction::HideTooltip { .. } => {}
             ShellAction::ToggleLauncher { route } => {
                 let _ = hub_c.toggle_launcher(&route);

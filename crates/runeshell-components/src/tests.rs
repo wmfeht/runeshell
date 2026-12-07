@@ -23,17 +23,17 @@ fn status_bar_spec_is_top_non_activating_layer_surface() {
     assert_eq!(spec.keys, KeyPolicy::None);
     assert_eq!(spec.input, OverlayInput::All);
     assert!(spec.visible_on_start);
-    assert_eq!(BAR_HEIGHT, 26.0);
+    assert_eq!(BAR_HEIGHT, 30.0);
     assert!(matches!(
         spec.placement,
         SurfacePlacement::Bar {
             edge: ScreenEdge::Top,
             height,
             ..
-        } if (height - 26.0).abs() < f32::EPSILON
+        } if (height - 30.0).abs() < f32::EPSILON
     ));
 
-    // Vertical Left bar switches to SurfacePlacement::BarEdge with 28px thickness.
+    // Vertical Left bar switches to SurfacePlacement::BarEdge with 32px thickness.
     let left_bar = StatusBar::new().with_edge(BarEdge::Left);
     assert!(matches!(
         left_bar.spec().placement,
@@ -41,7 +41,7 @@ fn status_bar_spec_is_top_non_activating_layer_surface() {
             edge: BarEdge::Left,
             thickness,
             ..
-        } if (thickness - 28.0).abs() < f32::EPSILON
+        } if (thickness - 32.0).abs() < f32::EPSILON
     ));
 }
 
@@ -88,13 +88,13 @@ fn components_route_ipc_actions_through_dispatcher() {
 fn bar_metrics_scale_linearly_from_base_size() {
     let base = BarMetrics::from_base_size(12.0);
     assert_eq!(base.font_scale, 1.0);
-    assert_eq!(base.size_horizontal, 26.0);
-    assert_eq!(base.size_vertical, 28.0);
-    assert_eq!(base.icon_slot, 27.0);
-    assert_eq!(base.status_slot, 21.0);
-    assert_eq!(base.icon_canvas, 16.0);
-    assert_eq!(base.icon_size, 12.0);
-    assert_eq!(base.icon_font, 13.0);
+    assert_eq!(base.size_horizontal, 30.0);
+    assert_eq!(base.size_vertical, 32.0);
+    assert_eq!(base.icon_slot, 30.0);
+    assert_eq!(base.status_slot, 24.0);
+    assert_eq!(base.icon_canvas, 18.0);
+    assert_eq!(base.icon_size, 14.0);
+    assert_eq!(base.icon_font, 14.5);
     assert_eq!(base.edge_margin, 8.0);
     assert_eq!(base.border_width, 1.0);
     assert_eq!(base.corner_radius, 0.0);
@@ -103,13 +103,13 @@ fn bar_metrics_scale_linearly_from_base_size() {
         .with_border_width(2.0)
         .with_corner_radius(4.0);
     assert_eq!(scaled.font_scale, 1.5);
-    assert_eq!(scaled.size_horizontal, 39.0);
-    assert_eq!(scaled.size_vertical, 42.0);
-    assert_eq!(scaled.icon_slot, 40.5);
-    assert_eq!(scaled.status_slot, 31.5);
-    assert_eq!(scaled.icon_canvas, 24.0);
-    assert_eq!(scaled.icon_size, 18.0);
-    assert_eq!(scaled.icon_font, 19.5);
+    assert_eq!(scaled.size_horizontal, 45.0);
+    assert_eq!(scaled.size_vertical, 48.0);
+    assert_eq!(scaled.icon_slot, 45.0);
+    assert_eq!(scaled.status_slot, 36.0);
+    assert_eq!(scaled.icon_canvas, 27.0);
+    assert_eq!(scaled.icon_size, 21.0);
+    assert_eq!(scaled.icon_font, 21.75);
     assert_eq!(scaled.edge_margin, 12.0);
     assert_eq!(scaled.border_width, 2.0);
     assert_eq!(scaled.corner_radius, 4.0);
