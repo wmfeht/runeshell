@@ -69,6 +69,10 @@ pub type VisibilityChangedCallback = Arc<dyn Fn(bool) + Send + Sync>;
 pub type FocusWindowCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Callback routing `Ctrl+,` / Settings button directly to the Unified Shell Settings window.
 pub type OpenSettingsCallback = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// Intercepts Omarchy picker / modal actions (such as `appearance.theme` or
+/// `appearance.background`) in-process without forking a shell script.
+/// Returns `true` if handled (suppressing external command spawn).
+pub type OpenModalCallback = Arc<dyn Fn(&str, serde_json::Value) -> bool + Send + Sync>;
 
 /// Host-provided callbacks invoked by an embedded Start Menu overlay running inside `runeshell`.
 #[derive(Clone)]
@@ -79,6 +83,10 @@ pub struct EmbeddedCallbacks {
     pub on_focus_window: Option<FocusWindowCallback>,
     /// Optional callback routing `Ctrl+,` / Settings button directly to the Unified Shell Settings window.
     pub on_open_settings: Option<OpenSettingsCallback>,
+    /// Intercepts Omarchy picker / modal actions (such as `appearance.theme` or
+    /// `appearance.background`) in-process without forking a shell script.
+    /// Returns `true` if handled (suppressing external command spawn).
+    pub on_open_modal: Option<OpenModalCallback>,
 }
 
 impl Default for EmbeddedCallbacks {
@@ -87,6 +95,7 @@ impl Default for EmbeddedCallbacks {
             on_visibility_changed: Arc::new(|_| {}),
             on_focus_window: None,
             on_open_settings: None,
+            on_open_modal: None,
         }
     }
 }
@@ -96,6 +105,7 @@ impl std::fmt::Debug for EmbeddedCallbacks {
         f.debug_struct("EmbeddedCallbacks")
             .field("has_focus_window", &self.on_focus_window.is_some())
             .field("has_open_settings", &self.on_open_settings.is_some())
+            .field("has_open_modal", &self.on_open_modal.is_some())
             .finish()
     }
 }
@@ -530,6 +540,24 @@ impl MenuState {
             return on_focus(address);
         }
         false
+    }
+
+    /// Attempts to open an in-process RuneShell modal via [`EmbeddedCallbacks::on_open_modal`]
+    /// when `item_id` or `command` maps to a native picker modal. Returns `true` if handled.
+    #[must_use]
+    pub fn try_open_modal_embedded(&self, item_id: &str, command: Option<&str>) -> bool {
+        let Some(HostKind::Embedded { callbacks, .. }) = &self.host else {
+            return false;
+        };
+        let Some(on_open_modal) = &callbacks.on_open_modal else {
+            return false;
+        };
+        let Some((modal_id, args_json)) = modal_request_for_action(item_id, command) else {
+            return false;
+        };
+        let args = serde_json::from_str::<serde_json::Value>(&args_json)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        on_open_modal(modal_id, args)
     }
 
     /// Re-reads the active Omarchy theme + Strata settings if they changed on disk.
@@ -1435,6 +1463,8 @@ impl MenuState {
                 }
                 if !row.action.is_empty() {
                     self.launch_action(row.item_id, row.action, Some(&row.label), mode, tx);
+                } else if self.try_open_modal_embedded(&row.item_id, None) {
+                    self.dismiss(tx);
                 }
             }
         }
@@ -1553,6 +1583,8 @@ impl MenuState {
         if !entry.action.is_empty() {
             let label = MenuTree::label_for(&self.guards, &entry);
             self.launch_action(entry.id, entry.action, Some(&label), mode, tx);
+        } else if self.try_open_modal_embedded(&entry.id, None) {
+            self.dismiss(tx);
         }
     }
 
@@ -1638,6 +1670,8 @@ impl MenuState {
 
         if !row.action.is_empty() {
             self.launch_action(row.item_id, row.action, Some(&row.label), mode, tx);
+        } else if self.try_open_modal_embedded(&row.item_id, None) {
+            self.dismiss(tx);
         }
     }
 
@@ -1670,6 +1704,8 @@ impl MenuState {
                     tx.focus(QUERY_FIELD_KEY, true);
                 } else if !row.action.is_empty() {
                     self.launch_action(row.item_id, row.action, Some(&row.label), mode, tx);
+                } else if self.try_open_modal_embedded(&row.item_id, None) {
+                    self.dismiss(tx);
                 }
             }
             SearchEntry::Window(win) => {
@@ -1834,6 +1870,13 @@ impl MenuState {
         mode: LaunchMode,
         tx: &mut Tx,
     ) {
+        let cmd = (!action.is_empty()).then_some(action.as_str());
+        if self.try_open_modal_embedded(&launch_key, cmd) {
+            // Native RuneShell modals are mutually exclusive with Start Menu, so always dismiss
+            // cleanly (even if Shift was held) and skip spawning the external shell command.
+            self.dismiss(tx);
+            return;
+        }
         match mode {
             LaunchMode::Dismiss => {
                 self.release_scrollbars();
@@ -2308,6 +2351,51 @@ impl MenuState {
             _ => false,
         }
     }
+}
+
+/// Maps a Start Menu item ID or shell command to an in-process RuneShell modal `(modal_id, args_json)`
+/// request so Omarchy Theme and Background pickers open with zero shell-fork overhead.
+#[must_use]
+pub fn modal_request_for_action(
+    item_id: &str,
+    command: Option<&str>,
+) -> Option<(&'static str, String)> {
+    match item_id {
+        "appearance.theme" => return Some(("omarchy.theme-picker", "{}".to_owned())),
+        "appearance.background" => return Some(("omarchy.background-picker", "{}".to_owned())),
+        _ => {}
+    }
+
+    if let Some(cmd) = command {
+        if let Some((_, rest)) = cmd.split_once("omarchy.image-picker") {
+            let compact: String = rest
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '\\')
+                .collect();
+            if compact.contains("\"source\":\"themes\"") {
+                return Some(("omarchy.theme-picker", "{}".to_owned()));
+            }
+            if compact.contains("\"source\":\"backgrounds\"") {
+                return Some(("omarchy.background-picker", "{}".to_owned()));
+            }
+        }
+        if command_invokes_binary(cmd, "omarchy-theme-switcher") {
+            return Some(("omarchy.theme-picker", "{}".to_owned()));
+        }
+        if command_invokes_binary(cmd, "omarchy-theme-bg-switcher") {
+            return Some(("omarchy.background-picker", "{}".to_owned()));
+        }
+    }
+
+    None
+}
+
+fn command_invokes_binary(cmd: &str, binary: &str) -> bool {
+    cmd.split_whitespace().any(|raw_tok| {
+        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | '&' | '|'));
+        let name = tok.rsplit('/').next().unwrap_or(tok);
+        name == binary
+    })
 }
 
 /// Maps `Alt+1`..`Alt+9` to slots `0..=8` and `Alt+0` to slot `9`.
@@ -3922,6 +4010,7 @@ mod tests {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(page.map(str::to_owned));
                 })),
+                on_open_modal: None,
             },
             external_theme_sync: true,
             manage_global_fonts: false,
@@ -4138,5 +4227,264 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.menu_bar.is_dragging());
+    }
+
+    #[test]
+    fn modal_request_for_action_matches_theme_and_background_and_ignores_unrelated() {
+        assert_eq!(
+            modal_request_for_action("appearance.theme", None),
+            Some(("omarchy.theme-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action("appearance.background", None),
+            Some(("omarchy.background-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.themes",
+                Some(r#"omarchy-shell shell summon omarchy.image-picker '{"source":"themes"}'"#),
+            ),
+            Some(("omarchy.theme-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.themes-spaced",
+                Some(r#"omarchy-shell shell summon omarchy.image-picker '{"source": "themes"}'"#),
+            ),
+            Some(("omarchy.theme-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.backgrounds",
+                Some(
+                    r#"omarchy-shell shell summon omarchy.image-picker '{"source":"backgrounds"}'"#,
+                ),
+            ),
+            Some(("omarchy.background-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "legacy.theme",
+                Some("/usr/share/omarchy/bin/omarchy-theme-switcher"),
+            ),
+            Some(("omarchy.theme-picker", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action("legacy.bg", Some("uwsm-app -- omarchy-theme-bg-switcher")),
+            Some(("omarchy.background-picker", "{}".to_owned()))
+        );
+
+        // Unrelated appearance, install, remove, and unknown image-picker sources must not match.
+        assert_eq!(
+            modal_request_for_action("appearance.font", Some("omarchy-font-menu")),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "install.style.theme",
+                Some("omarchy-launch-floating-terminal-with-presentation omarchy-theme-install"),
+            ),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action("install.style.background", Some("omarchy-theme-bg-install")),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action("remove.theme", Some("omarchy-theme-remove")),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "custom.other-picker",
+                Some(r#"omarchy-shell shell summon omarchy.image-picker '{"source":"icons"}'"#),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn embedded_on_open_modal_intercepts_pickers_and_falls_back_when_unhandled() {
+        let mut app = rune::App::new(rune::AppSpec::new(
+            "TestModalHost",
+            (1.0, 1.0),
+            || (),
+            |_, _| rune::el(),
+        ))
+        .windowless();
+        let dummy_spec =
+            rune::OverlaySpec::new("test-modal-embedded", (780.0, 560.0), crate::view::view);
+        let (_dir_dummy, dummy_state) = fixture_state();
+        let overlay = app.overlay(dummy_spec, dummy_state);
+
+        let modal_calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let visibility_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let handle_modals = Arc::new(AtomicBool::new(true));
+        let visible_flag = Arc::new(AtomicBool::new(true));
+
+        let (_dir, mut state) = fixture_state();
+        // Add `appearance.background` and an unrelated `appearance.font` alongside `appearance.theme`
+        // with harmless shell commands so fallback paths stay isolated in tests.
+        if let Some(theme) = state.tree.items.get_mut("appearance.theme") {
+            theme.action = "true".to_owned();
+        }
+        state.tree.items.insert(
+            "appearance.background".to_owned(),
+            MenuItem {
+                id: "appearance.background".to_owned(),
+                parent: "appearance".to_owned(),
+                kind: MenuKind::Action,
+                label: "Background".to_owned(),
+                action:
+                    r#"omarchy-shell shell summon omarchy.image-picker '{"source":"backgrounds"}'"#
+                        .to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        state.tree.order.push("appearance.background".to_owned());
+        state.tree.items.insert(
+            "appearance.font".to_owned(),
+            MenuItem {
+                id: "appearance.font".to_owned(),
+                parent: "appearance".to_owned(),
+                kind: MenuKind::Action,
+                label: "Font".to_owned(),
+                action: "true".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        state.tree.order.push("appearance.font".to_owned());
+        state.rebuild_all();
+
+        let modal_cb_calls = Arc::clone(&modal_calls);
+        let modal_cb_flag = Arc::clone(&handle_modals);
+        let vis_cb = Arc::clone(&visibility_events);
+        state.set_host(HostKind::Embedded {
+            overlay: overlay.clone(),
+            visible: Arc::clone(&visible_flag),
+            callbacks: EmbeddedCallbacks {
+                on_visibility_changed: Arc::new(move |vis| {
+                    vis_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(vis);
+                }),
+                on_open_modal: Some(Arc::new(move |modal_id, args| {
+                    modal_cb_calls
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((modal_id.to_owned(), args));
+                    modal_cb_flag.load(Ordering::Acquire)
+                })),
+                ..EmbeddedCallbacks::default()
+            },
+            external_theme_sync: true,
+            manage_global_fonts: false,
+        });
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (
+                crate::view::PANEL_WIDTH + 32.0,
+                crate::view::PANEL_HEIGHT + 32.0,
+            ),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+
+        // 1. Activating `appearance.theme` invokes `on_open_modal("omarchy.theme-picker", {})`,
+        //    dismisses Start Menu, and suppresses external command spawn (even under KeepOpen).
+        rt.update(|s, tx| {
+            s.activate_item_by_id_with_mode(
+                "appearance.theme",
+                LaunchMode::KeepOpenUntilShiftRelease,
+                tx,
+            );
+        });
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert!(!rt.state.close_on_shift_release);
+        assert_eq!(rt.state.launched_total, 0);
+        assert_eq!(
+            *visibility_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![false]
+        );
+        assert_eq!(
+            *modal_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![("omarchy.theme-picker".to_owned(), serde_json::json!({}))]
+        );
+
+        // 2. Re-show and activate `appearance.background` via tree navigation -> invokes
+        //    `on_open_modal("omarchy.background-picker", {})` and dismisses cleanly.
+        visible_flag.store(true, Ordering::Release);
+        rt.update(|s, tx| {
+            s.enter_menu_folder("appearance", "appearance", Some(tx));
+            let bg_idx = s
+                .tree_rows
+                .iter()
+                .position(|r| r.item_id == "appearance.background")
+                .expect("appearance.background row");
+            s.activate_tree_row_with_mode(bg_idx, LaunchMode::Dismiss, tx);
+        });
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert_eq!(
+            *modal_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                ("omarchy.theme-picker".to_owned(), serde_json::json!({})),
+                (
+                    "omarchy.background-picker".to_owned(),
+                    serde_json::json!({})
+                ),
+            ]
+        );
+
+        // 3. Unrelated action (`appearance.font`) does not invoke `on_open_modal` and uses normal launch.
+        visible_flag.store(true, Ordering::Release);
+        rt.update(|s, tx| {
+            s.activate_item_by_id_with_mode(
+                "appearance.font",
+                LaunchMode::KeepOpenUntilShiftRelease,
+                tx,
+            );
+        });
+        assert!(visible_flag.load(Ordering::Acquire));
+        assert!(rt.state.close_on_shift_release);
+        assert_eq!(rt.state.launched_total, 1);
+        assert_eq!(
+            modal_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+
+        // 4. When `on_open_modal` returns `false`, it falls back to the normal launch path
+        //    (verified by KeepOpen recording the launch and keeping the menu open).
+        handle_modals.store(false, Ordering::Release);
+        rt.update(|s, tx| {
+            s.activate_item_by_id_with_mode(
+                "appearance.theme",
+                LaunchMode::KeepOpenUntilShiftRelease,
+                tx,
+            );
+        });
+        assert!(visible_flag.load(Ordering::Acquire));
+        assert!(rt.state.close_on_shift_release);
+        assert_eq!(rt.state.launched_total, 2);
+        assert_eq!(rt.state.launch_count("appearance.theme"), 1);
+        assert_eq!(
+            modal_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3
+        );
     }
 }
