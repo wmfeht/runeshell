@@ -2031,3 +2031,94 @@ fn bluetooth_action_error_handling_and_status_banner() {
         "closing panel should clear bt_status_banner"
     );
 }
+
+#[test]
+fn bluetooth_filters_unnamed_mac_and_uuid_ble_beacons_from_available() {
+    let host = MockAudioBtHost::new();
+    host.set_bluetooth_snapshot(json!({
+        "available": true,
+        "adapters": [
+            {
+                "path": "/org/bluez/hci0",
+                "alias": "desktop",
+                "powered": true,
+                "discovering": true,
+                "discoverable": false
+            }
+        ],
+        "devices": [
+            {
+                "path": "/org/bluez/hci0/dev_1",
+                "address": "AA:BB:CC:DD:EE:01",
+                "name": "",
+                "alias": "AA-BB-CC-DD-EE-01",
+                "paired": false,
+                "trusted": false,
+                "connected": false,
+                "blocked": false,
+                "rssi": -50
+            },
+            {
+                "path": "/org/bluez/hci0/dev_2",
+                "address": "AA:BB:CC:DD:EE:02",
+                "name": "550e8400-e29b-41d4-a716-446655440000",
+                "alias": "550e8400-e29b-41d4-a716-446655440000",
+                "paired": false,
+                "trusted": false,
+                "connected": false,
+                "blocked": false,
+                "rssi": -55
+            },
+            {
+                "path": "/org/bluez/hci0/dev_3",
+                "address": "AA:BB:CC:DD:EE:03",
+                "name": "Sony WH-1000XM5",
+                "alias": "Sony WH-1000XM5",
+                "paired": false,
+                "trusted": false,
+                "connected": false,
+                "blocked": false,
+                "rssi": -61
+            },
+            {
+                "path": "/org/bluez/hci0/dev_4",
+                "address": "AA:BB:CC:DD:EE:04",
+                "name": "",
+                "alias": "AA-BB-CC-DD-EE-04",
+                "paired": true,
+                "trusted": true,
+                "connected": false,
+                "blocked": false
+            }
+        ]
+    }));
+
+    let mut mgr = load_extension(Arc::clone(&host), BT_EXT_ID);
+    let panel = mgr
+        .render_panel(
+            BT_EXT_ID,
+            &PanelCtx {
+                width: 322.0,
+                max_height: 520.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("render bluetooth panel");
+
+    assert!(
+        find_by_key(&panel, "bt_dev_available:AA:BB:CC:DD:EE:01").is_none(),
+        "unnamed MAC-only BLE beacon must be hidden from Available"
+    );
+    assert!(
+        find_by_key(&panel, "bt_dev_available:AA:BB:CC:DD:EE:02").is_none(),
+        "UUID-only BLE beacon must be hidden from Available"
+    );
+    assert!(
+        find_by_key(&panel, "bt_dev_available:AA:BB:CC:DD:EE:03").is_some(),
+        "named available device must appear in Available"
+    );
+    assert!(
+        find_by_key(&panel, "bt_dev_paired:AA:BB:CC:DD:EE:04").is_some(),
+        "paired device must remain visible even if alias is a MAC address"
+    );
+}

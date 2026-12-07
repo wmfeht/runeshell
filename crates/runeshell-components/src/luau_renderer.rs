@@ -41,11 +41,10 @@ use crate::bar_chrome::{
     bar_icon_button_el, nerd_font_family, optical_glyph,
 };
 use crate::panel_ui::{
-    ActionTone, MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
-    normalize_slider_position, panel_action_button_styled, panel_hero_styled,
-    panel_section_header_styled, panel_separator, readable_accent_ink, resolve_panel_card_border,
-    resolve_panel_radius, resolve_pill_radius, scale_text_style, segmented_control_styled,
-    toggle_switch_styled,
+    MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
+    normalize_slider_position, panel_hero_styled, panel_section_header_styled, panel_separator,
+    readable_accent_ink, resolve_panel_card_border, resolve_panel_radius, resolve_pill_radius,
+    scale_text_style, segmented_control_styled, toggle_switch_styled,
 };
 
 /// Default logical pixel delta per discrete detent step on high-resolution touchpads.
@@ -3098,204 +3097,170 @@ fn render_button_node(
     let sink = Arc::clone(dispatch);
     let ext = ext_id.to_owned();
 
-    let mut btn = match variant {
-        ButtonVariant::Default | ButtonVariant::Primary | ButtonVariant::Danger if !disabled => {
-            let tone = match variant {
-                ButtonVariant::Primary => ActionTone::Accent,
-                ButtonVariant::Danger => ActionTone::Danger,
-                ButtonVariant::Default if active => ActionTone::Accent,
-                _ => ActionTone::Neutral,
-            };
-            let mut action_btn = panel_action_button_styled(
-                node_key,
-                label,
-                glyph,
-                tone,
-                look,
-                ctx.panel_style(),
-                move |_host: &mut SurfaceHost| {
-                    if let Some(act) = &press_action {
-                        sink.dispatch_action(
-                            &ext,
-                            &act.handler,
-                            act.payload.clone().unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                },
-            );
-            if label.is_empty() && !a11y_label.is_empty() {
-                action_btn = action_btn.label(a11y_label);
-            }
-            action_btn
+    let (fill, hover, press, border, ink, radius) = match variant {
+        ButtonVariant::Ghost if active => {
+            let fill = kit.alpha(c.bg_accent, 0.14);
+            let hover = kit.alpha(c.bg_accent, 0.24);
+            let press = kit.alpha(c.bg_accent, 0.32);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (
+                fill,
+                hover,
+                press,
+                kit.alpha(c.bg_accent, 0.35),
+                ink,
+                ctx.effective_radius(look.round(6.0)),
+            )
         }
-        _ => {
-            let (fill, hover, press, border, ink, radius) = match variant {
-                ButtonVariant::Ghost if active => {
-                    let fill = kit.alpha(c.bg_accent, 0.14);
-                    let hover = kit.alpha(c.bg_accent, 0.24);
-                    let press = kit.alpha(c.bg_accent, 0.32);
-                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
-                    (
-                        fill,
-                        hover,
-                        press,
-                        kit.alpha(c.bg_accent, 0.35),
-                        ink,
-                        ctx.effective_radius(look.round(6.0)),
-                    )
-                }
-                ButtonVariant::Ghost => (
-                    Color::TRANSPARENT,
-                    c.hover,
-                    c.pressed,
-                    Color::TRANSPARENT,
-                    c.text_base,
-                    ctx.effective_radius(look.round(6.0)),
-                ),
-                ButtonVariant::Pill if active => {
-                    let fill = kit.alpha(c.bg_accent, 0.20);
-                    let hover = kit.alpha(c.bg_accent, 0.28);
-                    let press = kit.alpha(c.bg_accent, 0.36);
-                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
-                    (
-                        fill,
-                        hover,
-                        press,
-                        kit.alpha(c.bg_accent, 0.65),
-                        ink,
-                        ctx.effective_radius(999.0),
-                    )
-                }
-                ButtonVariant::Pill => (
-                    kit.alpha(look.fill.muted, 0.75),
-                    c.hover,
-                    c.pressed,
-                    kit.alpha(c.std_border, c.std_border.a * 0.55),
-                    c.text_base,
-                    ctx.effective_radius(999.0),
-                ),
-                ButtonVariant::Primary => {
-                    let fill = kit.alpha(c.bg_accent, 0.20);
-                    let hover = kit.alpha(c.bg_accent, 0.28);
-                    let press = kit.alpha(c.bg_accent, 0.36);
-                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
-                    (
-                        fill,
-                        hover,
-                        press,
-                        kit.alpha(c.bg_accent, 0.65),
-                        ink,
-                        ctx.effective_radius(look.round(6.0)),
-                    )
-                }
-                ButtonVariant::Danger => (
-                    c.danger.bg,
-                    kit.alpha(c.danger.fg, 0.22),
-                    kit.alpha(c.danger.fg, 0.30),
-                    c.danger.border,
-                    c.danger.fg,
-                    ctx.effective_radius(look.round(6.0)),
-                ),
-                ButtonVariant::Default if active => {
-                    let fill = kit.alpha(c.bg_accent, 0.20);
-                    let hover = kit.alpha(c.bg_accent, 0.28);
-                    let press = kit.alpha(c.bg_accent, 0.36);
-                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
-                    (
-                        fill,
-                        hover,
-                        press,
-                        kit.alpha(c.bg_accent, 0.65),
-                        ink,
-                        ctx.effective_radius(look.round(6.0)),
-                    )
-                }
-                ButtonVariant::Default => (
-                    look.fill.muted,
-                    c.hover,
-                    c.pressed,
-                    kit.alpha(c.std_border, c.std_border.a * 0.85),
-                    c.text_base,
-                    ctx.effective_radius(look.round(6.0)),
-                ),
-            };
-
-            let mut el_btn = row()
-                .key(node_key)
-                .role("button")
-                .label(a11y_label)
-                .h(if variant == ButtonVariant::Pill {
-                    26.0
-                } else {
-                    32.0
-                })
-                .px(if icon_only {
-                    0.0
-                } else if variant == ButtonVariant::Pill {
-                    12.0
-                } else {
-                    10.0
-                })
-                .gap(if icon_only { 0.0 } else { 6.0 })
-                .items_center()
-                .justify_center()
-                .radius(radius)
-                .fill(fill)
-                .border(1.0, border);
-
-            let btn_ink = props
-                .style
-                .color
-                .as_deref()
-                .and_then(|tok| resolve_color(tok, look))
-                .unwrap_or(ink);
-            let default_ty = if variant == ButtonVariant::Pill {
-                kit.ty.small_medium
-            } else {
-                kit.ty.ui_compact
-            };
-            let mut btn_font = ctx.scale_text_style(default_ty);
-            if let Some(sz) = props.style.font_size.filter(|v| v.is_finite() && *v > 0.0) {
-                let weight = props
-                    .style
-                    .font_weight
-                    .map_or(btn_font.weight, font_weight_to_f32);
-                btn_font = TextStyle::new(ctx.effective_font_size(sz), weight);
-            } else if let Some(weight) = props.style.font_weight {
-                btn_font = TextStyle::new(btn_font.size, font_weight_to_f32(weight));
-            }
-            if let Some(fam) = props.style.font_family.as_deref() {
-                btn_font = btn_font.family(resolve_font_family(fam));
-            }
-
-            if let Some(g) = glyph {
-                el_btn = el_btn.child(optical_glyph(g, &BarMetrics::default(), btn_ink));
-            }
-            if !icon_only {
-                el_btn = el_btn.child(text(label).font(btn_font).color(btn_ink).truncate());
-            }
-
-            if disabled {
-                el_btn = el_btn.disabled(true).opacity(0.45);
-            } else {
-                el_btn = el_btn
-                    .hover_fill(hover)
-                    .press_fill(press)
-                    .press_scale(0.98)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |_host: &mut SurfaceHost| {
-                        if let Some(act) = &press_action {
-                            sink.dispatch_action(
-                                &ext,
-                                &act.handler,
-                                act.payload.clone().unwrap_or(serde_json::Value::Null),
-                            );
-                        }
-                    });
-            }
-            el_btn
+        ButtonVariant::Ghost => (
+            Color::TRANSPARENT,
+            c.hover,
+            c.pressed,
+            Color::TRANSPARENT,
+            c.text_base,
+            ctx.effective_radius(look.round(6.0)),
+        ),
+        ButtonVariant::Pill if active => {
+            let fill = kit.alpha(c.bg_accent, 0.20);
+            let hover = kit.alpha(c.bg_accent, 0.28);
+            let press = kit.alpha(c.bg_accent, 0.36);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (
+                fill,
+                hover,
+                press,
+                kit.alpha(c.bg_accent, 0.65),
+                ink,
+                ctx.effective_radius(999.0),
+            )
         }
+        ButtonVariant::Pill => (
+            kit.alpha(look.fill.muted, 0.75),
+            c.hover,
+            c.pressed,
+            kit.alpha(c.std_border, c.std_border.a * 0.55),
+            c.text_base,
+            ctx.effective_radius(999.0),
+        ),
+        ButtonVariant::Primary => {
+            let fill = kit.alpha(c.bg_accent, 0.20);
+            let hover = kit.alpha(c.bg_accent, 0.28);
+            let press = kit.alpha(c.bg_accent, 0.36);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (
+                fill,
+                hover,
+                press,
+                kit.alpha(c.bg_accent, 0.65),
+                ink,
+                ctx.effective_radius(look.round(6.0)),
+            )
+        }
+        ButtonVariant::Danger => (
+            c.danger.bg,
+            kit.alpha(c.danger.fg, 0.22),
+            kit.alpha(c.danger.fg, 0.30),
+            c.danger.border,
+            c.danger.fg,
+            ctx.effective_radius(look.round(6.0)),
+        ),
+        ButtonVariant::Default if active => {
+            let fill = kit.alpha(c.bg_accent, 0.20);
+            let hover = kit.alpha(c.bg_accent, 0.28);
+            let press = kit.alpha(c.bg_accent, 0.36);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (
+                fill,
+                hover,
+                press,
+                kit.alpha(c.bg_accent, 0.65),
+                ink,
+                ctx.effective_radius(look.round(6.0)),
+            )
+        }
+        ButtonVariant::Default => (
+            look.fill.muted,
+            c.hover,
+            c.pressed,
+            kit.alpha(c.std_border, c.std_border.a * 0.85),
+            c.text_base,
+            ctx.effective_radius(look.round(6.0)),
+        ),
     };
+
+    let mut btn = row()
+        .key(node_key)
+        .role("button")
+        .label(a11y_label)
+        .h(if variant == ButtonVariant::Pill {
+            26.0
+        } else {
+            32.0
+        })
+        .px(if icon_only {
+            0.0
+        } else if variant == ButtonVariant::Pill {
+            12.0
+        } else {
+            10.0
+        })
+        .gap(if icon_only { 0.0 } else { 6.0 })
+        .items_center()
+        .justify_center()
+        .radius(radius)
+        .fill(fill)
+        .border(1.0, border);
+
+    let btn_ink = props
+        .style
+        .color
+        .as_deref()
+        .and_then(|tok| resolve_color(tok, look))
+        .unwrap_or(ink);
+    let default_ty = if variant == ButtonVariant::Pill {
+        kit.ty.small_medium
+    } else {
+        kit.ty.ui_compact
+    };
+    let mut btn_font = ctx.scale_text_style(default_ty);
+    if let Some(sz) = props.style.font_size.filter(|v| v.is_finite() && *v > 0.0) {
+        let weight = props
+            .style
+            .font_weight
+            .map_or(btn_font.weight, font_weight_to_f32);
+        btn_font = TextStyle::new(ctx.effective_font_size(sz), weight);
+    } else if let Some(weight) = props.style.font_weight {
+        btn_font = TextStyle::new(btn_font.size, font_weight_to_f32(weight));
+    }
+    if let Some(fam) = props.style.font_family.as_deref() {
+        btn_font = btn_font.family(resolve_font_family(fam));
+    }
+
+    if let Some(g) = glyph {
+        btn = btn.child(optical_glyph(g, &BarMetrics::default(), btn_ink));
+    }
+    if !icon_only {
+        btn = btn.child(text(label).font(btn_font).color(btn_ink).truncate());
+    }
+
+    if disabled {
+        btn = btn.disabled(true).opacity(0.45);
+    } else {
+        btn = btn
+            .hover_fill(hover)
+            .press_fill(press)
+            .press_scale(0.98)
+            .cursor(Cursor::Pointer)
+            .on_press(move |_host: &mut SurfaceHost| {
+                if let Some(act) = &press_action {
+                    sink.dispatch_action(
+                        &ext,
+                        &act.handler,
+                        act.payload.clone().unwrap_or(serde_json::Value::Null),
+                    );
+                }
+            });
+    }
 
     btn = apply_node_style(btn, &props.style, node_key, ctx, look, true, true, true);
     // Attach non-press events (secondary/middle/wheel/hover/tooltip/hit_region) without duplicating on_press.

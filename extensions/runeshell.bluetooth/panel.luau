@@ -168,6 +168,46 @@ local function compare_available(a: BluetoothDevice, b: BluetoothDevice): boolea
 	return compare_by_name(a, b)
 end
 
+local function trim_str(value: string): string
+	local s = string.gsub(value, "^%s+", "")
+	return (string.gsub(s, "%s+$", ""))
+end
+
+local function is_address_like(value: string): boolean
+	local s = trim_str(value)
+	return string.match(s, "^%x%x[:-]%x%x[:-]%x%x[:-]%x%x[:-]%x%x[:-]%x%x$") ~= nil
+end
+
+local function is_uuid_like(value: string): boolean
+	local s = trim_str(value)
+	if s == "" then
+		return false
+	end
+	if string.match(s, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil then
+		return true
+	end
+	if #s == 32 and string.match(s, "^%x+$") ~= nil then
+		return true
+	end
+	if string.match(s, "^0[xX]%x+$") ~= nil and #s >= 6 and #s <= 34 then
+		return true
+	end
+	return false
+end
+
+function Panel.has_human_name(dev: BluetoothDevice): boolean
+	local candidate = ""
+	if type(dev.name) == "string" and trim_str(dev.name) ~= "" then
+		candidate = trim_str(dev.name)
+	elseif type(dev.alias) == "string" and trim_str(dev.alias) ~= "" then
+		candidate = trim_str(dev.alias)
+	end
+	if candidate == "" then
+		return false
+	end
+	return not is_address_like(candidate) and not is_uuid_like(candidate)
+end
+
 function Panel.categorize_devices(
 	state: BluetoothState
 ): ({ BluetoothDevice }, { BluetoothDevice }, { BluetoothDevice })
@@ -180,7 +220,7 @@ function Panel.categorize_devices(
 			table.insert(connected, dev)
 		elseif dev.paired or dev.trusted then
 			table.insert(paired, dev)
-		elseif not dev.blocked then
+		elseif not dev.blocked and Panel.has_human_name(dev) then
 			table.insert(available, dev)
 		end
 	end
@@ -448,7 +488,7 @@ function Panel.render(state: BluetoothState, panel_ctx: any): any
 		then panel_ctx.max_height
 		else 520
 	local scroll_max_h = math.max(200, raw_max_h - 104)
-	local row_width = math.max(160, inner_width - 10)
+	local row_width = math.max(160, inner_width - 16)
 
 	local adapter = Panel.default_adapter(state)
 	local has_adapter = state.available and adapter ~= nil
@@ -494,7 +534,7 @@ function Panel.render(state: BluetoothState, panel_ctx: any): any
 			ui.toggle({
 				key = "bt_power_toggle",
 				label = "Power",
-				width = 86,
+				width = 80,
 				padding = { h = 4 },
 				gap = 4,
 				checked = powered,
@@ -758,7 +798,7 @@ function Panel.render(state: BluetoothState, panel_ctx: any): any
 			axis = "vertical",
 			max_height = scroll_max_h,
 			clip = true,
-			padding = { right = 10, bottom = 4 },
+			padding = { right = 16, bottom = 4 },
 			gap = 10,
 		}, list_children)
 	)

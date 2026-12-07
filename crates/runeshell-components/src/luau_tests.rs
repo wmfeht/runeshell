@@ -6584,3 +6584,90 @@ fn surface_opaque_and_bg_opaque_stay_fully_opaque_under_surface_transparency() {
         bg_opaque.a
     );
 }
+
+#[test]
+fn primary_and_danger_buttons_size_to_content_in_row_without_crushing_flex_siblings() {
+    let look = strata_kit::look::Look::fallback(true);
+    let sink: Arc<dyn LuauActionSink> = Arc::new(RecordingSink::default());
+    let ctx = RenderViewCtx::default();
+
+    let tree = ViewNode::Row {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(306.0),
+                gap: Some(8.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("bt-row".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![
+            ViewNode::Col {
+                props: NodeProps {
+                    style: NodeStyle {
+                        flex: Some(1.0),
+                        min_width: Some(0.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("bt-text-col".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                children: vec![ViewNode::Text {
+                    props: NodeProps::default(),
+                    text: "Keychron K2 Pro".to_owned(),
+                    align: TextAlign::default(),
+                }],
+            },
+            ViewNode::Button {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("bt-pair-btn".to_owned()),
+                        on_press: Some(ActionRef::new("pair")),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "Pair".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Primary,
+                disabled: false,
+                active: false,
+            },
+        ],
+    };
+
+    fn view(tree: &rune::El, _cx: &mut rune::Cx<rune::El>) -> rune::El {
+        tree.clone()
+    }
+
+    let root = render_view_node(&tree, "runeshell.bluetooth", &ctx, &look, &sink);
+    let mut rt = rune::Runtime::new(root, view, (400.0, 120.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let els = rt.elements();
+    let text_rect = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("runeshell.bluetooth:bt-text-col"))
+        .expect("bt-text-col element")
+        .rect;
+    let btn_rect = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("runeshell.bluetooth:bt-pair-btn"))
+        .expect("bt-pair-btn element")
+        .rect;
+
+    assert!(
+        btn_rect[2] > 24.0 && btn_rect[2] < 100.0,
+        "Primary button inside row must size to content rather than 100% width; got width={}",
+        btn_rect[2]
+    );
+    assert!(
+        text_rect[2] > 150.0,
+        "flex=1 text column next to Primary button must not be crushed; got width={}",
+        text_rect[2]
+    );
+}

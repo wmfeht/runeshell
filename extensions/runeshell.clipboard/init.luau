@@ -6,7 +6,10 @@
 local MODAL_ID = "runeshell.clipboard"
 local PAGE_STEP = 6
 local MAX_PREVIEW_CHARS = 110
+local MAX_PREVIEW_SCAN_BYTES = 1024
 local MAX_DETAIL_CHARS = 1200
+local MAX_SEARCH_BLOB_BYTES = 4096
+local MAX_FUZZY_SCAN_BYTES = 1024
 
 export type ClipboardItem = {
 	id: string,
@@ -48,27 +51,32 @@ local M = {}
 --------------------------------------------------------------------------------
 
 local function trim(s: string): string
-	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+	-- Avoid quadratic `^%s*(.-)%s*$` backtracking on multi-kilobyte clipboard entries.
+	local leading = string.gsub(s, "^%s+", "")
+	return (string.gsub(leading, "%s+$", ""))
+end
+
+local function is_blank(s: string): boolean
+	return string.find(s, "%S") == nil
 end
 
 local function utf8_char_len(s: string): number
-	local count = 0
-	local n = #s
-	for i = 1, n do
-		local b = string.byte(s, i)
-		if b ~= nil and (b < 0x80 or b >= 0xC0) then
-			count += 1
-		end
+	local n = utf8.len(s)
+	if n ~= nil then
+		return n
 	end
-	return count
+	return #s
 end
 
 local function utf8_truncate(s: string, max_chars: number): string
 	if max_chars <= 0 then
 		return ""
 	end
+	if #s <= max_chars then
+		return s
+	end
 	local count = 0
-	local n = #s
+	local n = math.min(#s, max_chars * 4 + 4)
 	local i = 1
 	while i <= n do
 		local b = string.byte(s, i)
@@ -79,6 +87,9 @@ local function utf8_truncate(s: string, max_chars: number): string
 			count += 1
 		end
 		i += 1
+	end
+	if #s > n then
+		return string.sub(s, 1, n) .. "…"
 	end
 	return s
 end
@@ -174,7 +185,11 @@ local function mime_short_label(mime: string): string
 end
 
 local function build_text_preview(raw_text: string): string
-	local normalized = string.gsub(raw_text, "\r\n", "\n")
+	-- Slice before regex normalization so 60KB+ clipboard blobs stay O(1) to preview.
+	local head = if #raw_text > MAX_PREVIEW_SCAN_BYTES
+		then string.sub(raw_text, 1, MAX_PREVIEW_SCAN_BYTES)
+		else raw_text
+	local normalized = string.gsub(head, "\r\n", "\n")
 	normalized = string.gsub(normalized, "\r", "\n")
 	local lines: { string } = {}
 	for line in string.gmatch(normalized, "[^\n]+") do
@@ -187,7 +202,7 @@ local function build_text_preview(raw_text: string): string
 		end
 	end
 	if #lines == 0 then
-		return trim(normalized)
+		return utf8_truncate(trim(normalized), MAX_PREVIEW_CHARS)
 	end
 	local joined = table.concat(lines, " ↵ ")
 	return utf8_truncate(joined, MAX_PREVIEW_CHARS)
@@ -217,11 +232,12 @@ end
 local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 	if type(item) == "string" then
 		local t = item
-		if trim(t) == "" then
+		if is_blank(t) then
 			return nil
 		end
 		local char_count = utf8_char_len(t)
 		local count_lbl = if char_count == 1 then "1 char" else (tostring(char_count) .. " chars")
+		local search_src = if #t > MAX_SEARCH_BLOB_BYTES then string.sub(t, 1, MAX_SEARCH_BLOB_BYTES) else t
 		return {
 			id = "text-" .. tostring(fallback_idx),
 			entry_type = "text",
@@ -235,7 +251,7 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 			char_count = char_count,
 			preview = build_text_preview(t),
 			meta_label = count_lbl,
-			search_blob = string.lower(t),
+			search_blob = string.lower(search_src),
 		}
 	end
 
@@ -302,12 +318,15 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 	end
 
 	-- Text entry
-	if trim(raw_text) == "" then
+	if is_blank(raw_text) then
 		return nil
 	end
 	local char_count = utf8_char_len(raw_text)
 	local count_lbl = if char_count == 1 then "1 char" else (tostring(char_count) .. " chars")
 	local meta = if captured_at ~= "" then (count_lbl .. " · " .. captured_at) else count_lbl
+	local search_src = if #raw_text > MAX_SEARCH_BLOB_BYTES
+		then string.sub(raw_text, 1, MAX_SEARCH_BLOB_BYTES)
+		else raw_text
 	return {
 		id = id,
 		entry_type = "text",
@@ -321,7 +340,7 @@ local function normalize_entry(item: any, fallback_idx: number): ClipboardItem?
 		char_count = char_count,
 		preview = build_text_preview(raw_text),
 		meta_label = meta,
-		search_blob = string.lower(raw_text),
+		search_blob = string.lower(search_src),
 	}
 end
 
@@ -356,9 +375,9 @@ local function fuzzy_token_score(haystack: string, token: string): number?
 		return bonus - math.min(pos, 50)
 	end
 
-	-- Subsequence fuzzy match (ordered characters with gap penalty)
+	-- Subsequence fuzzy match (ordered characters with gap penalty, bounded scan length)
 	local t_len = #token
-	local h_len = #haystack
+	local h_len = math.min(#haystack, MAX_FUZZY_SCAN_BYTES)
 	if t_len == 0 or t_len > h_len then
 		return nil
 	end
@@ -780,6 +799,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 		ui.row({
 			key = "clipboard-search-bar",
 			flex = 1,
+			min_width = 0,
 			bg = "surface.raised",
 			border_color = if has_query then "accent" else "border",
 			border_width = 1,
@@ -837,6 +857,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 	local header = ui.row({
 		key = "clipboard-header",
+		width = 640,
 		align = "center",
 		gap = 8,
 	}, header_children)
@@ -905,6 +926,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 				ui.col({
 					key = "clipboard-row-text:" .. entry.id,
 					flex = 1,
+					min_width = 0,
 					gap = 2,
 				}, {
 					ui.text(entry.preview, {
@@ -940,6 +962,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 				row_nodes,
 				ui.row({
 					key = "clipboard-row:" .. tostring(idx) .. ":" .. entry.id,
+					width = 348,
 					align = "center",
 					gap = 10,
 					padding = { v = 8, h = 10 },
@@ -955,15 +978,13 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 		local list_pane = ui.scroll({
 			key = "clipboard-list-scroll",
+			width = 364,
 			axis = "vertical",
-			flex = 1,
 			max_height = 380,
-		}, {
-			ui.col({
-				key = "clipboard-list",
-				gap = 6,
-			}, row_nodes),
-		})
+			clip = true,
+			padding = { right = 16, bottom = 4 },
+			gap = 6,
+		}, row_nodes)
 
 		-- Right preview pane for the selected entry
 		local active = state.filtered[sel]
@@ -1008,9 +1029,11 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 				preview_children,
 				ui.scroll({
 					key = "clipboard-preview-text-scroll",
+					width = 238,
 					axis = "vertical",
-					flex = 1,
 					max_height = 310,
+					clip = true,
+					padding = { right = 14, bottom = 4 },
 				}, {
 					ui.text(detail_text, {
 						key = "clipboard-preview-text-body",
@@ -1044,6 +1067,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 		body = ui.row({
 			key = "clipboard-split",
+			width = 640,
 			gap = 12,
 			align = "stretch",
 		}, {
@@ -1059,6 +1083,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 
 	local footer = ui.row({
 		key = "clipboard-footer",
+		width = 640,
 		align = "center",
 		justify = "space-between",
 		padding = { top = 4 },
@@ -1069,6 +1094,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 			color = if state.clear_confirm then "danger" else "text.muted",
 			font_size = 11,
 			flex = 1,
+			min_width = 0,
 			ellipsize = true,
 		}),
 		ui.text(
@@ -1089,7 +1115,7 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 	}, {
 		header,
 		body,
-		ui.separator({ key = "clipboard-footer-sep" }),
+		ui.separator({ key = "clipboard-footer-sep", width = 640 }),
 		footer,
 	})
 end

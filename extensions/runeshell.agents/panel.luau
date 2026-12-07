@@ -179,8 +179,10 @@ local function build_provider_card(
 	p: ProviderRecord,
 	idx: number,
 	total: number,
-	now_ts: number
+	now_ts: number,
+	row_width: number
 ): any
+	local card_inner_w = math.max(140, row_width - 22)
 	local expanded = state.expanded_id == p.id
 	local focused = state.focused_id == p.id
 	local border_color = if expanded or focused
@@ -235,6 +237,7 @@ local function build_provider_card(
 	end
 
 	local header_row = ui.row({
+		width = card_inner_w,
 		align = "center",
 		justify = "space-between",
 		gap = 6,
@@ -242,6 +245,7 @@ local function build_provider_card(
 		ui.col({
 			key = "provider_toggle_" .. p.id,
 			flex = 1,
+			min_width = 0,
 			gap = 2,
 			on_press = ui.action("toggle_expand", { id = p.id }),
 		}, header_left_children),
@@ -291,7 +295,7 @@ local function build_provider_card(
 			)
 		end
 		local callout_children: { any } = {
-			ui.col({ flex = 1, gap = 2 }, callout_lines),
+			ui.col({ flex = 1, min_width = 0, gap = 2 }, callout_lines),
 		}
 		if Model.supports_sign_in(p.id) then
 			table.insert(
@@ -308,6 +312,7 @@ local function build_provider_card(
 			card_children,
 			ui.row({
 				key = "auth_callout_" .. p.id,
+				width = card_inner_w,
 				align = "center",
 				justify = "space-between",
 				gap = 8,
@@ -333,9 +338,10 @@ local function build_provider_card(
 			card_children,
 			ui.col({
 				key = "limit_row_" .. p.id .. "_" .. tostring(lim_idx),
+				width = card_inner_w,
 				gap = 3,
 			}, {
-				ui.row({ align = "center", justify = "space-between", gap = 6 }, {
+				ui.row({ width = card_inner_w, align = "center", justify = "space-between", gap = 6 }, {
 					ui.text(lim.label, {
 						font_size = 11,
 						color = "text.base",
@@ -349,6 +355,7 @@ local function build_provider_card(
 				}),
 				ui.progress({
 					key = "limit_bar_" .. p.id .. "_" .. tostring(lim_idx),
+					width = card_inner_w,
 					fraction = eff_frac,
 					height = 6,
 					color = bar_color,
@@ -391,7 +398,7 @@ local function build_provider_card(
 
 	-- Expandable provider actions
 	if expanded then
-		table.insert(card_children, ui.separator())
+		table.insert(card_children, ui.separator({ width = card_inner_w }))
 
 		if #p.accounts > 0 then
 			local acc_rows: { any } = {}
@@ -422,11 +429,12 @@ local function build_provider_card(
 					acc_rows,
 					ui.row({
 						key = "acc_row_" .. p.id .. "_" .. acc.id,
+						width = card_inner_w,
 						align = "center",
 						justify = "space-between",
 						gap = 6,
 					}, {
-						ui.row({ align = "center", gap = 4, flex = 1 }, {
+						ui.row({ align = "center", gap = 4, flex = 1, min_width = 0 }, {
 							ui.dot({
 								diameter = 6,
 								fill = if acc.active then "success" else "border.muted",
@@ -442,7 +450,7 @@ local function build_provider_card(
 					})
 				)
 			end
-			table.insert(card_children, ui.col({ gap = 4 }, acc_rows))
+			table.insert(card_children, ui.col({ width = card_inner_w, gap = 4 }, acc_rows))
 		end
 
 		local action_buttons: { any } = {
@@ -486,6 +494,7 @@ local function build_provider_card(
 
 	return ui.col({
 		key = "provider_card_" .. p.id,
+		width = row_width,
 		padding = 10,
 		gap = 6,
 		radius = 8,
@@ -495,7 +504,7 @@ local function build_provider_card(
 	}, card_children)
 end
 
-local function build_local_models_section(state: AgentsState): any?
+local function build_local_models_section(state: AgentsState, row_width: number): any?
 	local lm = state.local_models
 	if not lm.has_state then
 		return nil
@@ -507,6 +516,7 @@ local function build_local_models_section(state: AgentsState): any?
 
 	local section_children: { any } = {
 		ui.section_header({
+			width = row_width,
 			title = "Local Models",
 			trailing = ui.text(status_label, {
 				key = "local_models_status",
@@ -536,6 +546,7 @@ local function build_local_models_section(state: AgentsState): any?
 			section_children,
 			ui.row({
 				key = "local_setup_pending_" .. pending,
+				width = row_width,
 				align = "center",
 				justify = "space-between",
 				padding = 8,
@@ -544,8 +555,8 @@ local function build_local_models_section(state: AgentsState): any?
 				border_color = "accent",
 				border_width = 1,
 			}, {
-				ui.col({ flex = 1, gap = 2 }, {
-					ui.text(pending, { font_size = 12, font_weight = "semibold" }),
+				ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+					ui.text(pending, { font_size = 12, font_weight = "semibold", ellipsize = true }),
 					ui.text("Setting up...", { font_size = 10, color = "accent" }),
 				}),
 				ui.dot({ diameter = 6, fill = "accent" }),
@@ -560,6 +571,7 @@ local function build_local_models_section(state: AgentsState): any?
 				section_children,
 				ui.row({
 					key = "local_setup_queued_" .. queued_recipe,
+					width = row_width,
 					align = "center",
 					justify = "space-between",
 					padding = 8,
@@ -568,8 +580,8 @@ local function build_local_models_section(state: AgentsState): any?
 					border_color = "border.muted",
 					border_width = 1,
 				}, {
-					ui.col({ flex = 1, gap = 2 }, {
-						ui.text(queued_recipe, { font_size = 12, font_weight = "medium" }),
+					ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+						ui.text(queued_recipe, { font_size = 12, font_weight = "medium", ellipsize = true }),
 						ui.text("Queued", { font_size = 10, color = "text.muted" }),
 					}),
 					ui.dot({ diameter = 6, fill = "warning" }),
@@ -660,6 +672,7 @@ local function build_local_models_section(state: AgentsState): any?
 			section_children,
 			ui.row({
 				key = "local_model_" .. m.recipe,
+				width = row_width,
 				align = "center",
 				justify = "space-between",
 				gap = 8,
@@ -669,7 +682,7 @@ local function build_local_models_section(state: AgentsState): any?
 				border_color = if is_running then "success" else "border.muted",
 				border_width = 1,
 			}, {
-				ui.col({ flex = 1, gap = 2 }, info_children),
+				ui.col({ flex = 1, min_width = 0, gap = 2 }, info_children),
 				ui.row({ align = "center", gap = 4 }, actions),
 			})
 		)
@@ -696,6 +709,7 @@ local function build_local_models_section(state: AgentsState): any?
 				section_children,
 				ui.row({
 					key = "local_recipe_" .. r.id,
+					width = row_width,
 					align = "center",
 					justify = "space-between",
 					gap = 8,
@@ -705,7 +719,7 @@ local function build_local_models_section(state: AgentsState): any?
 					border_color = "border.muted",
 					border_width = 1,
 				}, {
-					ui.col({ flex = 1, gap = 1 }, {
+					ui.col({ flex = 1, min_width = 0, gap = 1 }, {
 						ui.text(r.name, { font_size = 11, font_weight = "medium", ellipsize = true }),
 						ui.text(sub, { font_size = 10, color = "text.muted" }),
 					}),
@@ -727,6 +741,7 @@ local function build_local_models_section(state: AgentsState): any?
 			section_children,
 			ui.row({
 				key = "network_model_" .. nm.id,
+				width = row_width,
 				align = "center",
 				justify = "space-between",
 				gap = 8,
@@ -736,11 +751,12 @@ local function build_local_models_section(state: AgentsState): any?
 				border_color = "border.muted",
 				border_width = 1,
 			}, {
-				ui.col({ flex = 1, gap = 1 }, {
-					ui.text(nm.name, { font_size = 11, font_weight = "medium" }),
+				ui.col({ flex = 1, min_width = 0, gap = 1 }, {
+					ui.text(nm.name, { font_size = 11, font_weight = "medium", ellipsize = true }),
 					ui.text(nm.host .. " · " .. nm.unit, {
 						font_size = 10,
 						color = "success",
+						ellipsize = true,
 					}),
 				}),
 				ui.button({
@@ -755,7 +771,7 @@ local function build_local_models_section(state: AgentsState): any?
 
 	table.insert(
 		section_children,
-		ui.row({ justify = "end" }, {
+		ui.row({ width = row_width, justify = "end" }, {
 			ui.button({
 				key = "local_sync_launchers_btn",
 				label = "Sync launchers",
@@ -767,19 +783,23 @@ local function build_local_models_section(state: AgentsState): any?
 
 	return ui.col({
 		key = "local_models_section",
+		width = row_width,
 		gap = 6,
 	}, section_children)
 end
 
 function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number): any
-	local ctx_width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number"
+	local raw_width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0
 		then panel_ctx.width
-		else 0
-	local ctx_max_height = if type(panel_ctx) == "table" and type(panel_ctx.max_height) == "number"
+		else 332
+	local inner_width = math.max(240, raw_width)
+	local raw_max_h = if type(panel_ctx) == "table"
+			and type(panel_ctx.max_height) == "number"
+			and panel_ctx.max_height > 0
 		then panel_ctx.max_height
-		else 0
-	local width = if ctx_width > 0 then math.min(ctx_width, 360) else 360
-	local max_height = if ctx_max_height > 0 then math.min(ctx_max_height, 560) else 560
+		else 560
+	local scroll_max_h = math.max(200, raw_max_h - 92)
+	local row_width = math.max(180, inner_width - 16)
 
 	local subtitle_parts: { string } = {}
 	if #state.providers == 1 then
@@ -798,13 +818,13 @@ function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number):
 
 	local body_children: { any } = {}
 	for idx, p in ipairs(state.providers) do
-		table.insert(body_children, build_provider_card(state, p, idx, #state.providers, now_ts))
+		table.insert(body_children, build_provider_card(state, p, idx, #state.providers, now_ts, row_width))
 	end
 
-	local local_section = build_local_models_section(state)
+	local local_section = build_local_models_section(state, row_width)
 	if local_section ~= nil then
 		if #body_children > 0 then
-			table.insert(body_children, ui.separator())
+			table.insert(body_children, ui.separator({ width = row_width }))
 		end
 		table.insert(body_children, local_section)
 	end
@@ -814,6 +834,7 @@ function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number):
 			body_children,
 			ui.col({
 				key = "agents_empty_state",
+				width = row_width,
 				align = "center",
 				padding = 16,
 				gap = 8,
@@ -836,15 +857,15 @@ function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number):
 
 	return ui.col({
 		key = "agents_panel_root",
-		width = width,
-		max_height = max_height,
-		padding = 12,
+		width = inner_width,
 		gap = 10,
 		on_key = "panel_key",
 	}, {
 		ui.panel_hero({
 			key = "agents_panel_header",
+			width = inner_width,
 			icon = "󱚣",
+			icon_size = 22,
 			title = "AI Agents",
 			subtitle = subtitle,
 			trailing = ui.button({
@@ -855,13 +876,16 @@ function Panel.render_panel(state: AgentsState, panel_ctx: any, now_ts: number):
 				on_press = "refresh",
 			}),
 		}),
+		ui.separator({ width = inner_width }),
 		ui.scroll({
 			key = "agents_panel_scroll",
+			width = inner_width,
 			axis = "vertical",
-			flex = 1,
-		}, {
-			ui.col({ gap = 8 }, body_children),
-		}),
+			max_height = scroll_max_h,
+			clip = true,
+			padding = { right = 16, bottom = 4 },
+			gap = 8,
+		}, body_children),
 	})
 end
 

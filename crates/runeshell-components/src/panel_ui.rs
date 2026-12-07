@@ -441,7 +441,7 @@ pub fn panel_hero_styled(
         ..BarMetrics::default()
     };
 
-    let mut text_col = col().gap(2.0).child(
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
         text(title)
             .font(scale_text_style(look.ty.title, style.font_scale))
             .color(kit.c.text_strong)
@@ -458,7 +458,7 @@ pub fn panel_hero_styled(
         );
     }
 
-    let mut hero = row().key(key).w_full().gap(10.0).items_center();
+    let mut hero = row().key(key).w_full().min_w(0.0).gap(10.0).items_center();
 
     if let Some(g) = glyph {
         hero = hero.child(
@@ -471,7 +471,7 @@ pub fn panel_hero_styled(
         );
     }
 
-    hero = hero.child(text_col).child(spacer());
+    hero = hero.child(text_col);
     if let Some(right) = trailing {
         hero = hero.child(right);
     }

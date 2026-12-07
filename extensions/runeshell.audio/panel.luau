@@ -386,7 +386,7 @@ function Panel.render(state: AudioState, panel_ctx: any): any
 		then panel_ctx.max_height
 		else 520
 	local scroll_max_h = math.max(200, raw_max_h - 92)
-	local row_width = math.max(160, inner_width - 10)
+	local row_width = math.max(160, inner_width - 16)
 
 	local sink = Panel.default_sink(state)
 	local src = Panel.default_source(state)
@@ -687,7 +687,7 @@ function Panel.render(state: AudioState, panel_ctx: any): any
 			axis = "vertical",
 			max_height = scroll_max_h,
 			clip = true,
-			padding = { right = 10, bottom = 4 },
+			padding = { right = 16, bottom = 4 },
 			gap = 10,
 		}, body_children)
 	)

@@ -1256,3 +1256,54 @@ fn clipboard_delete_two_step_clear_escape_and_idle_event_suppression() {
             && matches!(cmd, UiCommand::CloseModal { reason: Some(r), .. } if r == "escape")
     }));
 }
+
+#[test]
+fn clipboard_opens_and_searches_200_large_entries_within_luau_budget() {
+    let host = PolkitClipboardMockHost::new();
+    let big_blob = format!(
+        "  alpha line with spaces\n{}\n  trailing whitespace  ",
+        "   repeated log line with plenty of whitespace and words   \n".repeat(1100)
+    );
+    assert!(big_blob.len() > 60_000);
+
+    let mut entries = Vec::with_capacity(200);
+    for i in 0..200 {
+        let text = if i < 5 {
+            format!("blob-{i}: {big_blob}")
+        } else if i == 42 {
+            "unique_needle_token for clipboard search".to_owned()
+        } else {
+            format!("clipboard entry #{i} with some sample text and spaces   ")
+        };
+        entries.push(json!({
+            "id": format!("e-{i}"),
+            "type": "text",
+            "text": text,
+            "capturedAt": "just now"
+        }));
+    }
+    host.set_clipboard_entries(entries);
+
+    let mut mgr = load_extension(host, "runeshell.clipboard");
+    let ctx = default_modal_ctx();
+    let outcome = mgr
+        .on_modal_open("runeshell.clipboard", json!({}), &ctx)
+        .expect("opening 200 large clipboard entries must stay well inside the 50ms Luau budget");
+    assert!(!outcome.cancel);
+    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["count"], 200);
+
+    let tree = mgr
+        .render_modal("runeshell.clipboard", &ctx)
+        .expect("render modal with 200 large entries");
+    let mut texts = Vec::new();
+    collect_texts(&tree, &mut texts);
+    assert!(texts.iter().any(|t| t.contains("200 items")));
+
+    // Typing a query must also filter 200 large entries cleanly within the 50ms budget
+    type_string(&mut mgr, "runeshell.clipboard", "unique_needle");
+    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["filtered"], 1);
+    assert_eq!(
+        ipc_state(&mut mgr, "runeshell.clipboard")["selected_id"],
+        "e-42"
+    );
+}
