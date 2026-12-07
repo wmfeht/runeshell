@@ -2410,3 +2410,31 @@ WantedBy=graphical-session.target
         "must not duplicate active MALLOC_MMAP_THRESHOLD_:\n{out3}"
     );
 }
+
+#[test]
+fn quickshell_instance_alive_escapes_shell_dir_without_gawk_errors() {
+    let sb = TestSandbox::new();
+    let out = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "install-local.sh failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "expected clean stderr from install-local.sh (no gawk/regex errors), got:\n{stderr}"
+    );
+    assert!(
+        sb.invocations().iter().any(|line| {
+            line.starts_with("pgrep -f quickshell.*") && line.contains("/omarchy-share/shell")
+        }),
+        "expected quickshell_instance_alive to run pgrep with escaped shell_dir, got: {:?}",
+        sb.invocations()
+    );
+}

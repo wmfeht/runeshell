@@ -244,7 +244,7 @@ quickshell_instance_alive() {
   fi
   if command -v pgrep >/dev/null 2>&1; then
     local escaped_dir
-    escaped_dir="$(printf '%s' "$shell_dir" | awk '{ gsub(/[][.^$*+?(){}|\\]/, "\\\\&"); print }')"
+    escaped_dir="$(printf '%s' "$shell_dir" | awk '{ gsub(/[].^$*+?(){}|\\[]/, "\\\\&"); print }')"
     if pgrep -f "quickshell.*${escaped_dir}" >/dev/null 2>&1; then
       return 0
     fi

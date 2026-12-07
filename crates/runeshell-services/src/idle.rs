@@ -1584,6 +1584,42 @@ fn is_wayland_would_block(err: &wayland_client::backend::WaylandError) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandReadOutcome {
+    /// Socket drained (`Ok(0)` from libwayland `wl_display_read_events` on `EAGAIN` or explicit
+    /// `WouldBlock`); edge-triggered readiness has been cleared.
+    Drained,
+    /// Dispatched at least one event; keep readiness armed to drain any remaining buffered bytes.
+    EventsRead,
+    /// Fatal Wayland/socket error; event loop should terminate.
+    Fatal,
+}
+
+fn try_read_wayland_stream<F>(stream: &UnixStream, read_events: F) -> WaylandReadOutcome
+where
+    F: FnOnce() -> Result<usize, wayland_client::backend::WaylandError>,
+{
+    match stream.try_io(Interest::READABLE, || match read_events() {
+        Ok(0) => {
+            // `libwayland`'s `wl_display_read_events` returns `0` (`Ok(0)`) on `EAGAIN` rather
+            // than `Err(WouldBlock)`. Returning `WouldBlock` tells `UnixStream::try_io` to clear
+            // edge-triggered `READABLE` readiness so the next `readable().await` sleeps in
+            // `epoll_wait` instead of busy-spinning at 100% CPU.
+            Err(std::io::Error::from(ErrorKind::WouldBlock))
+        }
+        Ok(_) => Ok(()),
+        Err(wayland_client::backend::WaylandError::Io(io_err)) => Err(io_err),
+        Err(err) => Err(std::io::Error::other(err)),
+    }) {
+        Ok(()) => WaylandReadOutcome::EventsRead,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => WaylandReadOutcome::Drained,
+        Err(err) => {
+            tracing::debug!(error = %err, "Wayland idle read error");
+            WaylandReadOutcome::Fatal
+        }
+    }
+}
+
 async fn run_screensaver_dbus_server(
     shared: Arc<IdleMonitorShared>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
@@ -1773,10 +1809,13 @@ fn run_wayland_idle_thread(
         };
 
         loop {
-            if let Err(err) = queue.dispatch_pending(&mut state) {
-                tracing::debug!(error = %err, "Wayland idle dispatch failed");
-                break;
-            }
+            let dispatched = match queue.dispatch_pending(&mut state) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::debug!(error = %err, "Wayland idle dispatch failed");
+                    break;
+                }
+            };
             if let Err(err) = conn.flush() {
                 if is_wayland_would_block(&err) {
                     // Socket send buffer temporarily full; wait until writable or command arrives.
@@ -1790,9 +1829,27 @@ fn run_wayland_idle_thread(
                             }
                         }
                         res = wayland_stream.writable() => {
-                            if let Err(io_err) = res {
-                                tracing::debug!(error = %io_err, "Wayland idle writable wait failed");
-                                break;
+                            match res {
+                                Ok(()) => {
+                                    let flush_res = wayland_stream.try_io(Interest::WRITABLE, || {
+                                        conn.flush().map_err(|flush_err| match flush_err {
+                                            wayland_client::backend::WaylandError::Io(io_err) => {
+                                                io_err
+                                            }
+                                            other => std::io::Error::other(other),
+                                        })
+                                    });
+                                    if let Err(io_err) = flush_res
+                                        && io_err.kind() != ErrorKind::WouldBlock
+                                    {
+                                        tracing::debug!(error = %io_err, "Wayland idle flush failed");
+                                        break;
+                                    }
+                                }
+                                Err(io_err) => {
+                                    tracing::debug!(error = %io_err, "Wayland idle writable wait failed");
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1816,19 +1873,9 @@ fn run_wayland_idle_thread(
                     readable = wayland_stream.readable() => {
                         match readable {
                             Ok(()) => {
-                                let res = wayland_stream.try_io(Interest::READABLE, || {
-                                    match read_guard.read() {
-                                        Ok(_) => Ok(()),
-                                        Err(wayland_client::backend::WaylandError::Io(io_err)) => {
-                                            Err(io_err)
-                                        }
-                                        Err(err) => Err(std::io::Error::other(err)),
-                                    }
-                                });
-                                if let Err(err) = res
-                                    && err.kind() != ErrorKind::WouldBlock
+                                if try_read_wayland_stream(&wayland_stream, || read_guard.read())
+                                    == WaylandReadOutcome::Fatal
                                 {
-                                    tracing::debug!(error = %err, "Wayland idle read error");
                                     break;
                                 }
                             }
@@ -1840,6 +1887,9 @@ fn run_wayland_idle_thread(
                         }
                     }
                 }
+            } else if dispatched == 0 {
+                // Defensive backoff if another queue unexpectedly holds unread events.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
 
@@ -2120,5 +2170,71 @@ mod tests {
         // Disconnecting :1.3 removes all its leases at once.
         assert!(reg.remove_owner(":1.3"));
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn wayland_fd_read_clears_readiness_on_zero_event_read_and_wakes_on_peer_write() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let (client, mut server) = StdUnixStream::pair().expect("unix socket pair");
+            client.set_nonblocking(true).expect("set nonblocking");
+            // Keep a separate raw handle to the same socket (just like `libwayland`'s
+            // `WaylandConnection` reads the underlying fd independently of Tokio's `UnixStream`).
+            let mut raw_client = client.try_clone().expect("clone raw client");
+            let stream = UnixStream::from_std(client).expect("tokio UnixStream");
+
+            // Simulate libwayland's `wl_display_read_events` returning `Ok(0)` on EAGAIN:
+            // After clearing readiness, `stream.readable()` MUST sleep instead of spinning.
+            let mut wakeups = 0usize;
+            let mut loop_budget = 0usize;
+            while loop_budget < 8 {
+                loop_budget += 1;
+                match tokio::time::timeout(Duration::from_millis(40), stream.readable()).await {
+                    Ok(Ok(())) => {
+                        wakeups += 1;
+                        let outcome = try_read_wayland_stream(&stream, || {
+                            let mut buf = [0u8; 16];
+                            match raw_client.read(&mut buf) {
+                                Ok(0) => Err(wayland_client::backend::WaylandError::Io(
+                                    std::io::Error::from(ErrorKind::BrokenPipe),
+                                )),
+                                Ok(n) => Ok(n),
+                                // Mimic libwayland returning Ok(0) instead of WouldBlock on EAGAIN.
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+                                Err(e) => Err(wayland_client::backend::WaylandError::Io(e)),
+                            }
+                        });
+                        assert_eq!(outcome, WaylandReadOutcome::Drained);
+                    }
+                    Ok(Err(err)) => panic!("unexpected UnixStream error: {err}"),
+                    Err(_) => break, // Properly slept in epoll_wait without spinning!
+                }
+            }
+            assert!(
+                wakeups <= 1,
+                "expected at most 1 initial wakeup before sleeping in epoll_wait, got {wakeups}"
+            );
+
+            // Writing a byte from the peer must immediately wake `stream.readable()`.
+            server.write_all(b"x").expect("peer write");
+            tokio::time::timeout(Duration::from_millis(200), stream.readable())
+                .await
+                .expect("should wake on peer write")
+                .expect("readable");
+            let outcome = try_read_wayland_stream(&stream, || {
+                let mut buf = [0u8; 16];
+                let n = raw_client.read(&mut buf).expect("read byte");
+                Ok(n)
+            });
+            assert_eq!(outcome, WaylandReadOutcome::EventsRead);
+        });
     }
 }
