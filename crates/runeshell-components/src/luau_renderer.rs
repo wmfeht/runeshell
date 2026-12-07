@@ -5,9 +5,11 @@
 //! wiring interaction callbacks, touchpad wheel accumulation, floating tooltip hover/layout rects,
 //! and `OverlayInput::Regions` hit regions without re-entering the Luau VM during layout/paint.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -23,6 +25,7 @@ use runeshell_luau::{
     CanvasOp, ChoiceOption, ExtensionManager, FontWeight, IconSource, ImageFit, Justify, NodeProps,
     NodeStyle, ScrollAxis, SliderTick, TextAlign, ViewNode,
 };
+use runeshell_services::{ScrollBar, ScrollBarLook, scrollbar};
 use serde_json::json;
 use strata_kit::icons::{IconName, catppuccin, lucide};
 use strata_kit::look::Look;
@@ -360,6 +363,9 @@ pub struct RenderViewCtx {
     pub default_slider_width: f32,
     /// Named slot injections (e.g. `"tray-drawer-slot"` populated from `bar.layout.tray`).
     pub slot_nodes: HashMap<String, Vec<(String, ViewNode)>>,
+    /// Optional per-surface scrollbar pool identifier attaching Strata thin-expanding scrollbars
+    /// to [`ViewNode::Scroll`] viewports rendered inside popout panels.
+    pub scrollbar_pool_id: Option<u64>,
 }
 
 impl Default for RenderViewCtx {
@@ -380,8 +386,82 @@ impl Default for RenderViewCtx {
             image_cache: Some(default_image_cache()),
             default_slider_width: 240.0,
             slot_nodes: HashMap::new(),
+            scrollbar_pool_id: None,
         }
     }
+}
+
+#[derive(Default)]
+struct ScrollBarPool {
+    owner_id: Option<String>,
+    bars: HashMap<String, ScrollBar>,
+}
+
+static NEXT_SCROLLBAR_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static SCROLLBAR_POOLS: RefCell<HashMap<u64, ScrollBarPool>> = RefCell::new(HashMap::new());
+}
+
+/// Allocates a unique scrollbar pool identifier for a [`crate::LuauPanelSurface`] instance.
+#[must_use]
+pub(crate) fn alloc_scrollbar_pool_id() -> u64 {
+    NEXT_SCROLLBAR_POOL_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Synchronizes a surface's scrollbar pool to `active_owner`, releasing and clearing stale
+/// [`ScrollBar`] handles whenever a panel closes or switches owners.
+pub(crate) fn sync_scrollbar_pool_owner(pool_id: u64, active_owner: Option<&str>) {
+    SCROLLBAR_POOLS.with(|pools| {
+        let mut pools = pools.borrow_mut();
+        match active_owner {
+            None => {
+                if let Some(pool) = pools.remove(&pool_id) {
+                    for bar in pool.bars.values() {
+                        bar.release();
+                    }
+                }
+            }
+            Some(owner) => {
+                let pool = pools.entry(pool_id).or_default();
+                if pool.owner_id.as_deref() != Some(owner) {
+                    for bar in pool.bars.values() {
+                        bar.release();
+                    }
+                    pool.bars.clear();
+                    pool.owner_id = Some(owner.to_owned());
+                }
+            }
+        }
+    });
+}
+
+/// Releases and removes a surface's scrollbar pool when the surface is dropped.
+pub(crate) fn drop_scrollbar_pool(pool_id: u64) {
+    sync_scrollbar_pool_owner(pool_id, None);
+}
+
+fn scrollbar_for_key(pool_id: u64, key: &str) -> ScrollBar {
+    SCROLLBAR_POOLS.with(|pools| {
+        let mut pools = pools.borrow_mut();
+        let pool = pools.entry(pool_id).or_default();
+        pool.bars
+            .entry(key.to_owned())
+            .or_insert_with(ScrollBar::always)
+            .clone()
+    })
+}
+
+fn panel_scrollbar_look(ctx: &RenderViewCtx, look: &Look, horizontal: bool) -> ScrollBarLook {
+    let mut bar_look = ScrollBarLook::from_strata_look(look)
+        .with_insets(2.0, 2.0)
+        .with_animations(!ctx.reduce_motion);
+    bar_look.thumb_radius = ctx.effective_radius(bar_look.thumb_radius);
+    bar_look.trough_radius = ctx.effective_radius(bar_look.trough_radius);
+    if horizontal {
+        bar_look = bar_look.horizontal();
+    }
+    bar_look
 }
 
 impl RenderViewCtx {
@@ -452,6 +532,7 @@ impl RenderViewCtx {
             image_cache: Some(image_cache),
             default_slider_width: 260.0,
             slot_nodes: HashMap::new(),
+            scrollbar_pool_id: None,
         }
     }
 
@@ -1269,7 +1350,123 @@ fn render_node_at(
                 ScrollAxis::Horizontal => row().scroll_x().children(rendered),
                 ScrollAxis::Both => col().scroll_xy().children(rendered),
             };
-            finish_element(container, props, &node_key, ext_id, ctx, look, dispatch)
+            if let Some(pool_id) = ctx.scrollbar_pool_id {
+                let mut inner_props = props.clone();
+                let outer_margin = inner_props.style.margin.take();
+                let flex = inner_props.style.flex;
+                let has_explicit_width = inner_props.style.width.is_some();
+
+                let mut viewport = container;
+                if !has_explicit_width {
+                    viewport = viewport.w_full();
+                }
+                if flex.is_some_and(|f| f > 0.0) {
+                    viewport = viewport.min_h(0.0).min_w(0.0);
+                }
+
+                let mut bars: Vec<El> = Vec::new();
+                match axis {
+                    ScrollAxis::Vertical => {
+                        let bar = scrollbar_for_key(pool_id, &node_key);
+                        viewport = viewport.on_scroll_offset(bar.watch());
+                        let bar_look = panel_scrollbar_look(ctx, look, false);
+                        bars.push(
+                            bar.build::<SurfaceHost>(
+                                &format!("{node_key}-scrollbar"),
+                                &node_key,
+                                bar_look,
+                            )
+                            .wheel_scrolls(node_key.clone()),
+                        );
+                    }
+                    ScrollAxis::Horizontal => {
+                        let bar = scrollbar_for_key(pool_id, &format!("{node_key}:x"));
+                        viewport = viewport.on_scroll_offset(bar.watch());
+                        let bar_look = panel_scrollbar_look(ctx, look, true);
+                        bars.push(
+                            bar.build::<SurfaceHost>(
+                                &format!("{node_key}-scrollbar-x"),
+                                &node_key,
+                                bar_look,
+                            )
+                            .wheel_scrolls(node_key.clone()),
+                        );
+                    }
+                    ScrollAxis::Both => {
+                        let v_bar = scrollbar_for_key(pool_id, &format!("{node_key}:y"));
+                        let h_bar = scrollbar_for_key(pool_id, &format!("{node_key}:x"));
+                        let v_watch = v_bar.clone();
+                        let h_watch = h_bar.clone();
+                        viewport = viewport.on_scroll_offset(move |pos| {
+                            v_watch.follow(pos);
+                            h_watch.follow(pos);
+                        });
+                        let v_look = panel_scrollbar_look(ctx, look, false);
+                        let h_look = panel_scrollbar_look(ctx, look, true);
+                        bars.push(
+                            v_bar
+                                .build::<SurfaceHost>(
+                                    &format!("{node_key}-scrollbar"),
+                                    &node_key,
+                                    v_look,
+                                )
+                                .wheel_scrolls(node_key.clone()),
+                        );
+                        bars.push(
+                            h_bar
+                                .build::<SurfaceHost>(
+                                    &format!("{node_key}-scrollbar-x"),
+                                    &node_key,
+                                    h_look,
+                                )
+                                .wheel_scrolls(node_key.clone()),
+                        );
+                    }
+                }
+
+                let viewport = finish_element(
+                    viewport,
+                    &inner_props,
+                    &node_key,
+                    ext_id,
+                    ctx,
+                    look,
+                    dispatch,
+                );
+
+                let mut wrapper = col().key(format!("{node_key}-scroll-wrap")).min_h(0.0);
+                if !has_explicit_width {
+                    wrapper = wrapper.w_full();
+                }
+                if let Some(f) = flex
+                    && f > 0.0
+                {
+                    wrapper = wrapper.grow(f).min_w(0.0);
+                } else {
+                    wrapper = wrapper.shrink();
+                }
+                if let Some(margin) = outer_margin {
+                    if margin.top != 0.0 {
+                        wrapper = wrapper.mt(margin.top);
+                    }
+                    if margin.right != 0.0 {
+                        wrapper = wrapper.mr(margin.right);
+                    }
+                    if margin.bottom != 0.0 {
+                        wrapper = wrapper.mb(margin.bottom);
+                    }
+                    if margin.left != 0.0 {
+                        wrapper = wrapper.ml(margin.left);
+                    }
+                }
+                wrapper = wrapper.child(viewport);
+                for bar_el in bars {
+                    wrapper = wrapper.child(scrollbar::anchor(0.0, 0.0, bar_el));
+                }
+                wrapper
+            } else {
+                finish_element(container, props, &node_key, ext_id, ctx, look, dispatch)
+            }
         }
         ViewNode::Grid {
             props,

@@ -55,7 +55,8 @@ pub use power::{
     PowerProfileSnapshot, PowerService, PowerSnapshot,
 };
 pub use startmenu_style::{
-    CornerRoundness, LauncherSettings, SurfaceEffects, TransparencySettings,
+    CornerRoundness, LauncherSettings, ScrollBar, ScrollBarLook, ScrollBarMode,
+    ScrollbarHoverWidth, SurfaceEffects, TransparencySettings, bounded_scroll_with_bar, scrollbar,
 };
 pub use theme::{LiveOmarchyDisk, ShellTheme, ThemeSource};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};

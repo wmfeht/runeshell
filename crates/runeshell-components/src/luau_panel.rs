@@ -26,10 +26,10 @@ use runeshell_luau::{
 use crate::bar_chrome::BarMetrics;
 use crate::luau_bar::{TooltipSyncCallback, bar_position_to_edge, collect_view_node_tooltips};
 use crate::luau_renderer::{
-    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, key_event_to_json,
-    render_view_node,
+    LuauActionSink, RenderViewCtx, WheelAccumulator, alloc_scrollbar_pool_id, default_image_cache,
+    drop_scrollbar_pool, key_event_to_json, render_view_node, sync_scrollbar_pool_owner,
 };
-use crate::panel_ui::panel_card_frame_with_effects;
+use crate::panel_ui::{panel_card_frame_with_effects, resolve_panel_card_border};
 
 /// Stable surface & IPC ID for the active Luau `PopupCard` / `KeyboardPanel` overlay surface.
 pub const LUAU_PANEL_ID: &str = "luau-panel";
@@ -39,6 +39,28 @@ pub const LUAU_HUD_ID: &str = "luau-hud";
 const DEFAULT_PANEL_WIDTH: f32 = 380.0;
 const DEFAULT_PANEL_MAX_HEIGHT: f32 = 680.0;
 const PANEL_CARD_PADDING: f32 = 14.0;
+
+/// Resolves the effective [`runeshell_services::SurfaceEffects`] and outer card border width for
+/// [`LuauPanelSurface`], respecting the unified `panel_border` toggle, Hyprland active border,
+/// and any explicit `style.popups.border_width` override.
+fn effective_panel_border(ctx: &SurfaceContext) -> (runeshell_services::SurfaceEffects, f32) {
+    let mut effects = ctx.snapshot.theme.effects;
+    if !effects.panel_border {
+        return (effects, 0.0);
+    }
+    if let Some(explicit_w) = ctx.snapshot.style.popups.border_width {
+        let w = explicit_w as f32;
+        effects.panel_border_width = Some(w);
+        return (effects, w);
+    }
+    let width = resolve_panel_card_border(1.0, rune::Color::TRANSPARENT, Some(&effects)).0;
+    (effects, width)
+}
+
+/// Resolves the effective outer card border width for [`LuauPanelSurface`].
+fn effective_panel_border_width(ctx: &SurfaceContext) -> f32 {
+    effective_panel_border(ctx).1
+}
 
 /// Computes the inner content `(width, max_height)` available inside [`panel_card_frame`] after
 /// subtracting its `14px` padding and border thickness on both sides.
@@ -99,6 +121,13 @@ pub struct LuauPanelSurface {
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
     image_cache: Arc<ImageCache>,
     tooltip_sync: Option<TooltipSyncCallback>,
+    scrollbar_pool_id: u64,
+}
+
+impl Drop for LuauPanelSurface {
+    fn drop(&mut self) {
+        drop_scrollbar_pool(self.scrollbar_pool_id);
+    }
 }
 
 impl LuauPanelSurface {
@@ -120,6 +149,7 @@ impl LuauPanelSurface {
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: default_image_cache(),
             tooltip_sync: None,
+            scrollbar_pool_id: alloc_scrollbar_pool_id(),
         }
     }
 
@@ -270,12 +300,7 @@ impl LuauPanelSurface {
     #[must_use]
     pub fn render_active_panel_node(&self, ctx: &SurfaceContext) -> Option<(String, ViewNode)> {
         let (owner_id, card_rect, max_height, _) = self.resolve_active_target(ctx)?;
-        let border_width = ctx
-            .snapshot
-            .style
-            .popups
-            .border_width
-            .map_or(1.0, |w| w as f32);
+        let border_width = effective_panel_border_width(ctx);
         let (inner_width, inner_max_height) =
             panel_inner_bounds(card_rect.width, max_height, border_width);
         let panel_ctx = PanelCtx {
@@ -305,15 +330,11 @@ impl LuauPanelSurface {
         let Some((owner_id, card_rect, max_height, active_popout)) =
             self.resolve_active_target(ctx)
         else {
+            sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
             return el().key("luau-panel-empty");
         };
 
-        let border_width = ctx
-            .snapshot
-            .style
-            .popups
-            .border_width
-            .map_or(1.0, |w| w as f32);
+        let (panel_effects, border_width) = effective_panel_border(ctx);
         let (inner_width, inner_max_height) =
             panel_inner_bounds(card_rect.width, max_height, border_width);
 
@@ -337,8 +358,11 @@ impl LuauPanelSurface {
             mgr.render_panel(&owner_id, &panel_ctx)
         };
         let Some(view_node) = node else {
+            sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
             return el().key("luau-panel-none");
         };
+
+        sync_scrollbar_pool_owner(self.scrollbar_pool_id, Some(&owner_id));
 
         let look = &ctx.snapshot.theme.look;
         let edge = bar_position_to_edge(ctx.snapshot.config.bar.position);
@@ -353,6 +377,7 @@ impl LuauPanelSurface {
             Arc::clone(&self.image_cache),
         );
         render_ctx.default_slider_width = (inner_width - 4.0).max(120.0);
+        render_ctx.scrollbar_pool_id = Some(self.scrollbar_pool_id);
 
         if let Some(sync) = &self.tooltip_sync {
             let mut tooltip_updates = Vec::new();
@@ -381,7 +406,7 @@ impl LuauPanelSurface {
             corner_radius,
             border_width,
             look,
-            Some(&ctx.snapshot.theme.effects),
+            Some(&panel_effects),
             [body_el],
         )
         .max_h(max_height);
@@ -932,13 +957,17 @@ return M
         assert_eq!(card_rect.x, 1640.0);
         assert_eq!(card_rect.y, 34.0);
 
-        // PanelCtx receives inner content width (560 - 28 - 2 = 530) so Luau panels never overflow.
+        // PanelCtx receives inner content width (560 - 28 - 2 * effective_border_width = 528
+        // with the default 2px Hyprland panel border) so Luau panels never overflow.
+        let expected_inner =
+            panel_inner_bounds(560.0, 560.0, super::effective_panel_border_width(&ctx)).0;
+        let expected_label = format!("w={expected_inner:.0}");
         let (_, node) = surface
             .render_active_panel_node(&ctx)
             .expect("rendered panel node");
         assert!(
-            matches!(node, ViewNode::Text { ref text, .. } if text == "w=530"),
-            "expected PanelCtx width=530, got {node:?}"
+            matches!(node, ViewNode::Text { ref text, .. } if text == &expected_label),
+            "expected PanelCtx {expected_label}, got {node:?}"
         );
     }
 

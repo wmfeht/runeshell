@@ -311,8 +311,39 @@ pub fn panel_card_frame(
     )
 }
 
+/// Resolves a panel card's effective `(border_width, border_color)` from default theme styling
+/// and optional [`SurfaceEffects`].
+///
+/// When `effects.panel_border` is `false`, returns `(0.0, Color::TRANSPARENT)` so bar popout
+/// panels match the Start Menu's borderless presentation. When enabled, honors explicit
+/// `panel_border_width` / `panel_border_color` overrides (such as Hyprland's active window border).
+#[must_use]
+pub fn resolve_panel_card_border(
+    default_width: f32,
+    default_color: Color,
+    effects: Option<&SurfaceEffects>,
+) -> (f32, Color) {
+    let base_width = if default_width.is_finite() {
+        default_width.max(0.0)
+    } else {
+        0.0
+    };
+    match effects {
+        Some(fx) if !fx.panel_border => (0.0, Color::TRANSPARENT),
+        Some(fx) => {
+            let width = fx
+                .panel_border_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(base_width);
+            let color = fx.panel_border_color.unwrap_or(default_color);
+            (width, color)
+        }
+        None => (base_width, default_color),
+    }
+}
+
 /// Wraps panel body children in a standard Omarchy / Strata panel card frame with explicit
-/// [`SurfaceEffects`] (glow blur/spread/offset and optional drop shadow).
+/// [`SurfaceEffects`] (glow blur/spread/offset, optional drop shadow, and unified panel border).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -340,7 +371,9 @@ pub fn panel_card_frame_with_effects(
     } else {
         kit.alpha(c.bg_base, 0.98)
     };
-    let card_border = kit.alpha(c.std_border, c.std_border.a * 0.65);
+    let default_border = kit.alpha(c.std_border, c.std_border.a * 0.65);
+    let (resolved_border_w, resolved_border_color) =
+        resolve_panel_card_border(border_width, default_border, effects);
     let mut card = col()
         .key(key)
         .role("dialog")
@@ -349,9 +382,11 @@ pub fn panel_card_frame_with_effects(
         .padding(14.0)
         .gap(10.0)
         .radius(safe_radius)
-        .fill(card_fill)
-        .border(border_width, card_border)
-        .children(children);
+        .fill(card_fill);
+    if resolved_border_w > 0.0 {
+        card = card.border(resolved_border_w, resolved_border_color);
+    }
+    card = card.children(children);
 
     if let Some(fx) = effects {
         card = fx.apply_to(card);

@@ -4678,3 +4678,363 @@ fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtim
         short_t4[0]
     );
 }
+
+#[test]
+fn luau_panel_and_quick_panel_honor_unified_panel_border_and_hyprland_border() {
+    use runeshell_core::SurfaceHost;
+    use runeshell_services::{LauncherSettings, ShellTheme, ThemeSource};
+
+    let ext_root = TempDir::new().expect("tempdir");
+    write_ext(
+        ext_root.path(),
+        "borderpanel",
+        r#"
+id = "test.borderpanel"
+name = "Border Panel"
+version = "1.0.0"
+kinds = ["panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_panel(_state, panel_ctx)
+    return ui.text(string.format("inner=%.0f", panel_ctx.width), { key = "inner_w" })
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+    let panel_surface = LuauPanelSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        Arc::new(NoopActionSink),
+        Arc::new(Mutex::new(PopupCoordinator::new())),
+    );
+    let empty_dir = ext_root.path().join("no-omarchy");
+
+    let inspect_luau_card = |settings: &LauncherSettings| -> (Option<rune::Color>, String) {
+        let mut ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+        ctx.active_popout_owner = Some("test.borderpanel".to_owned());
+        ctx.snapshot.theme = ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::Bundled {
+                id: "catppuccin-mocha".to_owned(),
+            },
+            &empty_dir,
+            settings,
+        );
+        let elements = layout_elements(panel_surface.compose_panel_el(&ctx), (1920.0, 1080.0));
+        let card = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("luau-panel-card-test.borderpanel"))
+            .expect("panel card element");
+        let inner_txt = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("test.borderpanel:inner_w"))
+            .and_then(|e| e.text.clone())
+            .expect("inner width text");
+        (card.border_color, inner_txt)
+    };
+
+    // 1. Unified panel_border = false -> no border and full inner width (380 - 28 = 352).
+    let no_border = LauncherSettings {
+        panel_border: false,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    };
+    let (col_off, inner_off) = inspect_luau_card(&no_border);
+    assert!(
+        col_off.is_none(),
+        "panel_border=false must render no border, got {col_off:?}"
+    );
+    assert_eq!(inner_off, "inner=352");
+
+    // 2. Unified panel_border = true, hyprland_border = false -> 1px theme border (inner=350).
+    let theme_border = LauncherSettings {
+        panel_border: true,
+        hyprland_border: false,
+        ..LauncherSettings::default()
+    };
+    let (col_theme, inner_theme) = inspect_luau_card(&theme_border);
+    assert!(
+        col_theme.is_some(),
+        "panel_border=true without hyprland_border must render theme border"
+    );
+    assert_eq!(inner_theme, "inner=350");
+
+    // 3. Unified panel_border = true, hyprland_border = true -> Hyprland border width (2px fallback, inner=348).
+    let hypr_border = LauncherSettings {
+        panel_border: true,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    };
+    let (col_hypr, inner_hypr) = inspect_luau_card(&hypr_border);
+    assert!(
+        col_hypr.is_some(),
+        "panel_border=true with hyprland_border=true must render Hyprland border"
+    );
+    assert_ne!(
+        col_hypr, col_theme,
+        "Hyprland border color should override muted theme border"
+    );
+    assert_eq!(inner_hypr, "inner=348");
+
+    // 4. QuickPanel also honors unified panel_border=false vs true.
+    let qp = crate::QuickPanel::new();
+    let inspect_quick_panel_border = |settings: &LauncherSettings| -> Option<rune::Color> {
+        let mut ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+        ctx.snapshot.theme = ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::Bundled {
+                id: "catppuccin-mocha".to_owned(),
+            },
+            &empty_dir,
+            settings,
+        );
+        let mut rt = rune::Runtime::new(
+            SurfaceHost::new(
+                Box::new(qp.clone()),
+                ctx,
+                runeshell_core::ShellDispatcher::noop(),
+            ),
+            |host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>| host.component.view(&host.ctx, cx),
+            (400.0, 700.0),
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("quick-panel-root"))
+            .expect("quick panel root element")
+            .border_color
+    };
+    assert!(inspect_quick_panel_border(&no_border).is_none());
+    let qp_theme = inspect_quick_panel_border(&theme_border);
+    let qp_hypr = inspect_quick_panel_border(&hypr_border);
+    assert!(qp_theme.is_some());
+    assert!(qp_hypr.is_some());
+    assert_ne!(qp_hypr, qp_theme);
+}
+
+#[test]
+fn omarchy_network_wifi_list_renders_strata_expanding_scrollbar_in_gutter() {
+    use std::path::PathBuf;
+
+    use runeshell_core::{
+        BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec, PopoutKind, SurfaceHost,
+    };
+    use runeshell_luau::{HostBridge, HostResult, ServiceDomain};
+    use runeshell_services::{LauncherSettings, ScrollbarHoverWidth, ShellTheme, ThemeSource};
+
+    struct WifiListBridge {
+        ap_count: Arc<Mutex<usize>>,
+    }
+
+    impl HostBridge for WifiListBridge {
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: ServiceDomain,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            match (domain, method) {
+                (ServiceDomain::Network, "status") => {
+                    let count = *self.ap_count.lock().expect("lock");
+                    let aps: Vec<serde_json::Value> = (0..count)
+                        .map(|idx| {
+                            serde_json::json!({
+                                "ssid": format!("OfficeWifi-{idx:02}"),
+                                "bssid": format!("AA:BB:CC:DD:EE:{idx:02X}"),
+                                "strength": 90_u8.saturating_sub((idx * 5) as u8),
+                                "frequency_mhz": 5180,
+                                "band": "5ghz",
+                                "secured": true,
+                                "active": idx == 0,
+                                "known": idx < 3,
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::json!({
+                        "available": true,
+                        "wireless_enabled": true,
+                        "connectivity": "full",
+                        "active_kind": "wifi",
+                        "active_iface": "wlan0",
+                        "ipv4_address": "192.168.1.42",
+                        "gateway": "192.168.1.1",
+                        "ping_ms": 12.0,
+                        "packet_loss_pct": 0.0,
+                        "band": "5ghz",
+                        "dns": "cloudflare",
+                        "devices": [{
+                            "iface": "wlan0",
+                            "kind": "wifi",
+                            "connected": true,
+                            "ipv4_address": "192.168.1.42",
+                            "gateway": "192.168.1.1",
+                        }],
+                        "access_points": aps,
+                        "stats": {
+                            "iface": "wlan0",
+                            "rx_bytes": 100_000,
+                            "tx_bytes": 50_000,
+                            "rx_bytes_per_sec": 12_000.0,
+                            "tx_bytes_per_sec": 4_000.0,
+                        }
+                    }))
+                }
+                _ => Ok(serde_json::Value::Null),
+            }
+        }
+    }
+
+    let ap_count = Arc::new(Mutex::new(10_usize));
+    let ext_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("extensions");
+    let mut manager = ExtensionManager::with_dirs(
+        Arc::new(WifiListBridge {
+            ap_count: Arc::clone(&ap_count),
+        }),
+        Some(ext_dir),
+        None,
+    );
+    let errs = manager.discover_and_load();
+    assert!(errs.is_empty(), "extensions should load cleanly: {errs:?}");
+    let extensions = Arc::new(Mutex::new(manager));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    popups.lock().expect("lock").request_popout(
+        PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+            owner_id: "omarchy.network".to_owned(),
+            namespace: "runeshell-panel-network".to_owned(),
+            section: BarSection::Right,
+            anchor_rect: LogicalRect {
+                x: 1700.0,
+                y: 0.0,
+                width: 28.0,
+                height: 26.0,
+            },
+            card_size: (440.0, 620.0),
+            bar_edge: BarEdge::Top,
+            bar_thickness: 26.0,
+            gaps_out: 8.0,
+            monitor_size: (1920.0, 1080.0),
+            monitor_global_id: Some(7),
+            focus_prime_duration: FOCUS_PRIME_DURATION,
+        }),
+        false,
+        Instant::now(),
+    );
+
+    let empty_dir = tempfile::tempdir().expect("tempdir");
+    let mut ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    ctx.snapshot.geometry.animations_enabled = false;
+    ctx.snapshot.theme = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        empty_dir.path(),
+        &LauncherSettings {
+            scrollbar_expand_on_hover: true,
+            scrollbar_hover_width: ScrollbarHoverWidth::new(10),
+            ..LauncherSettings::default()
+        },
+    );
+
+    let surface = LuauPanelSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&popups),
+    );
+    let mut rt = rune::Runtime::new(
+        SurfaceHost::new(
+            Box::new(surface),
+            ctx,
+            runeshell_core::ShellDispatcher::noop(),
+        ),
+        |host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>| host.component.view(&host.ctx, cx),
+        (1920.0, 1080.0),
+        rune::Env::default(),
+    );
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    let bar_key = "omarchy.network:wifi_list_scroll-scrollbar";
+    let find_el = |runtime: &rune::Runtime<SurfaceHost>, key: &str| -> rune::ElementInfo {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+    };
+
+    let bar_el = find_el(&rt, bar_key);
+    assert!(
+        bar_el.opacity >= 0.99,
+        "overflowing Wi-Fi list must show thin Strata scrollbar, got opacity={}",
+        bar_el.opacity
+    );
+    assert!(
+        bar_el.rect[3] > 100.0,
+        "scrollbar track height should match overflowing viewport, got {:?}",
+        bar_el.rect
+    );
+    assert!(
+        (bar_el.rect[2] - 10.0).abs() < 0.5,
+        "scrollbar hit band should match configured hover_width=10px, got {:?}",
+        bar_el.rect
+    );
+
+    // Ensure the resting visible trough sits cleanly in the right gutter without overlapping AP rows / Connect buttons.
+    let ap_row_el = find_el(&rt, "omarchy.network:ap:OfficeWifi-01");
+    let scroll_el = find_el(&rt, "omarchy.network:wifi_list_scroll");
+    let ap_row_right = ap_row_el.rect[0] + ap_row_el.rect[2];
+    let scrollbar_right_edge = scroll_el.rect[0] + scroll_el.rect[2] - 2.0;
+    let resting_trough_left = scrollbar_right_edge - 4.0;
+    assert!(
+        ap_row_right <= resting_trough_left + 0.5,
+        "AP row / Connect button (right={ap_row_right:.2}) must not overlap resting scrollbar (left={resting_trough_left:.2})"
+    );
+
+    // Hovering the scrollbar expands its visible trough from 4px to configured hover_width (10px).
+    let bar_center = [
+        bar_el.rect[0] + bar_el.rect[2] * 0.5,
+        bar_el.rect[1] + bar_el.rect[3] * 0.5,
+    ];
+    let trough_before = find_el(&rt, "trough").rect;
+    assert!(
+        (trough_before[2] - 4.0).abs() < 0.5,
+        "resting trough width should be 4px, got {:?}",
+        trough_before
+    );
+    rt.pointer_move(bar_center[0], bar_center[1]);
+    rt.frame(0.1);
+    let trough_hovered = find_el(&rt, "trough").rect;
+    assert!(
+        (trough_hovered[2] - 10.0).abs() < 0.5,
+        "hovered trough width should expand to configured 10px, got {:?}",
+        trough_hovered
+    );
+
+    // Shrink Wi-Fi list to 2 networks (fits inside max_height=260) -> scrollbar hides cleanly.
+    *ap_count.lock().expect("lock") = 2;
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("network.changed", serde_json::Value::Null);
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(0.2);
+    rt.frame(0.25);
+    let bar_hidden = find_el(&rt, bar_key);
+    assert!(
+        bar_hidden.opacity < 0.01,
+        "non-overflowing Wi-Fi list must hide scrollbar, got opacity={}",
+        bar_hidden.opacity
+    );
+}

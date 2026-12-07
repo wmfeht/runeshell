@@ -778,6 +778,23 @@ pub struct SurfaceHost {
 }
 
 impl SurfaceHost {
+    /// Creates a new [`SurfaceHost`] wrapping `component`, `ctx`, and `dispatcher` (without an
+    /// active layer-shell animation waker, suitable for headless tests).
+    #[must_use]
+    pub fn new(
+        component: Box<dyn ShellComponent>,
+        ctx: SurfaceContext,
+        dispatcher: ShellDispatcher,
+    ) -> Self {
+        Self {
+            component,
+            ctx,
+            dispatcher,
+            animation_waker: None,
+            animation_armed: AtomicBool::new(false),
+        }
+    }
+
     /// Emits a [`ShellAction`] through the host runtime dispatcher.
     ///
     /// Tooltips emitted from non-bar overlays (such as fullscreen `luau-panel` surfaces) already
