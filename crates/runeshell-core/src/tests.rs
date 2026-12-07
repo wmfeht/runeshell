@@ -3730,3 +3730,330 @@ fn appearance_settings_changed_hook_reloads_theme_and_syncs_surfaces() {
 
     hub.stop();
 }
+
+#[test]
+fn bar_shadow_bleed_preserves_exclusive_zone_switches_input_and_translates_all_edges() {
+    use crate::host::effective_bar_input_with_bleed;
+    use crate::overlay_host::translate_bar_rect_to_monitor;
+
+    let mon = (1920.0, 1080.0);
+    let docked = ShellPrefs {
+        floating_bar: false,
+    };
+    let floating = ShellPrefs { floating_bar: true };
+    let bleed = 24.0;
+
+    // 1. Exclusive zone stays strictly at thickness (30px docked, 38px floating) even with bleed.
+    let top_bar = SurfacePlacement::Bar {
+        edge: ScreenEdge::Top,
+        height: 30.0,
+        floating_margin_x: 10.0,
+        floating_margin_y: 8.0,
+    };
+    assert_eq!(
+        top_bar.exclusive_zone_edge(&docked),
+        Some((BarEdge::Top, 30))
+    );
+    assert_eq!(
+        top_bar.exclusive_zone_edge(&floating),
+        Some((BarEdge::Top, 38))
+    );
+
+    // Docked Top with bleed: height expands to 30 + 24 = 54, strut pullback stays -30.
+    let (size_top_d, place_top_d) = top_bar.resolve_with_bleed(mon, &docked, true, bleed);
+    assert_eq!(size_top_d, (1920.0, 54.0));
+    assert_eq!(
+        place_top_d,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: -30.0,
+            align: Align::Center,
+            inset: 0.0,
+        }
+    );
+
+    // Floating Top with bleed: height expands to 30 + 24 = 54, margin stays 8 - 38 = -30.
+    let (size_top_f, place_top_f) = top_bar.resolve_with_bleed(mon, &floating, true, bleed);
+    assert_eq!(size_top_f, (1900.0, 54.0));
+    assert_eq!(
+        place_top_f,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Top,
+            margin: -30.0,
+            align: Align::Center,
+            inset: 0.0,
+        }
+    );
+
+    // Bottom bar with bleed: height = 54, margin = -30.
+    let bottom_bar = SurfacePlacement::Bar {
+        edge: ScreenEdge::Bottom,
+        height: 30.0,
+        floating_margin_x: 10.0,
+        floating_margin_y: 8.0,
+    };
+    let (size_bot, place_bot) = bottom_bar.resolve_with_bleed(mon, &docked, true, bleed);
+    assert_eq!(size_bot, (1920.0, 54.0));
+    assert_eq!(
+        place_bot,
+        OverlayPlacement::Edge {
+            edge: ScreenEdge::Bottom,
+            margin: -30.0,
+            align: Align::Center,
+            inset: 0.0,
+        }
+    );
+
+    // Left / Right vertical bars with bleed: width expands to 32 + 24 = 56, Right shifts left by bleed.
+    let left_bar = SurfacePlacement::BarEdge {
+        edge: BarEdge::Left,
+        thickness: 32.0,
+        floating_margin_x: 8.0,
+        floating_margin_y: 12.0,
+    };
+    let (size_l, place_l) = left_bar.resolve_with_bleed(mon, &docked, false, bleed);
+    assert_eq!(size_l, (56.0, 1080.0));
+    assert_eq!(
+        place_l,
+        OverlayPlacement::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 56.0,
+            height: 1080.0,
+        }
+    );
+
+    let right_bar = SurfacePlacement::BarEdge {
+        edge: BarEdge::Right,
+        thickness: 32.0,
+        floating_margin_x: 8.0,
+        floating_margin_y: 12.0,
+    };
+    let (size_r, place_r) = right_bar.resolve_with_bleed(mon, &docked, false, bleed);
+    assert_eq!(size_r, (56.0, 1080.0));
+    assert_eq!(
+        place_r,
+        OverlayPlacement::Rect {
+            x: 1920.0 - 56.0,
+            y: 0.0,
+            width: 56.0,
+            height: 1080.0,
+        }
+    );
+
+    // 2. Input policy switches All -> Regions when bleed > 0, preserves None under fullscreen.
+    assert_eq!(
+        effective_bar_input_with_bleed(OverlayInput::All, false, false, 0.0),
+        OverlayInput::All
+    );
+    assert_eq!(
+        effective_bar_input_with_bleed(OverlayInput::All, false, false, 24.0),
+        OverlayInput::Regions
+    );
+    assert_eq!(
+        effective_bar_input_with_bleed(OverlayInput::All, true, false, 24.0),
+        OverlayInput::None
+    );
+    assert_eq!(
+        effective_bar_input_with_bleed(OverlayInput::All, true, true, 24.0),
+        OverlayInput::Regions
+    );
+
+    // 3. Coordinate translation stays pixel-accurate on Top, Bottom, Left, Right with bleed > 0.
+    // Top: bar strip sits at y = 0..30 inside 54px surface.
+    let top_rect = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 900.0,
+            y: 0.0,
+            width: 120.0,
+            height: 30.0,
+        },
+        BarEdge::Top,
+        30.0 + bleed,
+        None,
+        mon,
+    );
+    assert_eq!(top_rect.x, 900.0);
+    assert_eq!(top_rect.y, 0.0);
+
+    // Bottom: bar strip sits at y = bleed..bleed+30 inside 54px surface -> monitor y = 1080 - 30 = 1050.
+    let bot_rect = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 900.0,
+            y: bleed,
+            width: 120.0,
+            height: 30.0,
+        },
+        BarEdge::Bottom,
+        30.0 + bleed,
+        None,
+        mon,
+    );
+    assert_eq!(bot_rect.x, 900.0);
+    assert_eq!(bot_rect.y, 1050.0);
+
+    // Left: bar strip sits at x = 0..32 inside 56px surface.
+    let left_rect = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 0.0,
+            y: 400.0,
+            width: 32.0,
+            height: 40.0,
+        },
+        BarEdge::Left,
+        32.0 + bleed,
+        None,
+        mon,
+    );
+    assert_eq!(left_rect.x, 0.0);
+    assert_eq!(left_rect.y, 400.0);
+
+    // Right: bar strip sits at x = bleed..bleed+32 inside 56px surface -> monitor x = 1920 - 32 = 1888.
+    let right_rect = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: bleed,
+            y: 400.0,
+            width: 32.0,
+            height: 40.0,
+        },
+        BarEdge::Right,
+        32.0 + bleed,
+        None,
+        mon,
+    );
+    assert_eq!(right_rect.x, 1888.0);
+    assert_eq!(right_rect.y, 400.0);
+
+    // Floating Bottom with bleed: monitor y = 1080 - 30 - 8 = 1042, x = 900 + 10 = 910.
+    let float_bot = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 900.0,
+            y: bleed,
+            width: 120.0,
+            height: 30.0,
+        },
+        BarEdge::Bottom,
+        30.0 + bleed,
+        Some((10.0, 8.0)),
+        mon,
+    );
+    assert_eq!(float_bot.x, 910.0);
+    assert_eq!(float_bot.y, 1042.0);
+}
+
+#[test]
+fn shell_controller_live_syncs_bar_bleed_size_input_and_preserves_launcher_inset() {
+    struct StubBar;
+    impl crate::ShellComponent for StubBar {
+        fn spec(&self) -> crate::SurfaceSpec {
+            crate::SurfaceSpec {
+                id: "status-bar",
+                namespace: "runeshell-bar",
+                placement: SurfacePlacement::Bar {
+                    edge: ScreenEdge::Top,
+                    height: 30.0,
+                    floating_margin_x: 10.0,
+                    floating_margin_y: 8.0,
+                },
+                level: OverlayLevel::Status,
+                keys: KeyPolicy::None,
+                input: OverlayInput::All,
+                visible_on_start: true,
+                fit_height: false,
+            }
+        }
+
+        fn view(
+            &self,
+            _ctx: &crate::SurfaceContext,
+            _cx: &mut rune::Cx<crate::SurfaceHost>,
+        ) -> rune::El {
+            rune::el()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.toml");
+    let initial_settings = startmenu_style::LauncherSettings::default();
+    initial_settings
+        .save_to(&settings_path)
+        .expect("save initial settings");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths_and_settings(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+        Some(settings_path.clone()),
+    );
+
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![Box::new(StubBar)], false);
+
+    // Initially bar_glow=false, bar_shadow=false -> 30px height and OverlayInput::All.
+    let snap_off = hub.snapshot();
+    ctrl.sync_all_surfaces(&snap_off);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1440.0, 30.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_input_for_test("status-bar"),
+        Some(OverlayInput::All)
+    );
+    let base_inset = ctrl.compute_launcher_top_inset(&snap_off);
+    assert_eq!(base_inset, 30.0 + snap_off.geometry.gaps_out.max(0.0));
+
+    // Enable bar drop shadow (blur=20, offset_y=12 -> bleed=42px) and reload live.
+    let enabled = startmenu_style::LauncherSettings {
+        element_shadow: true,
+        bar_shadow: true,
+        shadow_blur: 20.0,
+        shadow_spread: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 12.0,
+        ..startmenu_style::LauncherSettings::default()
+    };
+    enabled.save_to(&settings_path).expect("save bar_shadow");
+    hub.reload_theme();
+    let snap_on = hub.snapshot();
+    assert_eq!(snap_on.theme.effects.for_bar().max_bleed_px(), 42.0);
+    ctrl.sync_all_surfaces(&snap_on);
+
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1440.0, 72.0)),
+        "bar surface must expand by 42px shadow bleed"
+    );
+    assert_eq!(
+        ctrl.surface_last_input_for_test("status-bar"),
+        Some(OverlayInput::Regions),
+        "bar surface must switch to OverlayInput::Regions when bleed > 0"
+    );
+    assert_eq!(
+        ctrl.compute_launcher_top_inset(&snap_on),
+        base_inset,
+        "launcher top_inset must NOT be pushed down by shadow bleed"
+    );
+
+    // Turn bar_shadow back off -> surface shrinks to 30px and restores OverlayInput::All.
+    initial_settings
+        .save_to(&settings_path)
+        .expect("restore default settings");
+    hub.reload_theme();
+    let snap_restored = hub.snapshot();
+    ctrl.sync_all_surfaces(&snap_restored);
+    assert_eq!(
+        ctrl.surface_last_size_for_test("status-bar"),
+        Some((1440.0, 30.0))
+    );
+    assert_eq!(
+        ctrl.surface_last_input_for_test("status-bar"),
+        Some(OverlayInput::All)
+    );
+
+    hub.stop();
+}

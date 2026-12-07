@@ -349,3 +349,239 @@ fn bar_chrome_and_panel_ui_primitives_build_cleanly_headless() {
         ],
     );
 }
+
+#[test]
+fn docked_top_and_bottom_bars_with_bleed_render_shadows_and_restrict_hit_regions() {
+    let settings = LauncherSettings {
+        element_glow: true,
+        bar_glow: true,
+        glow_blur: 18.0,
+        glow_spread: 2.0,
+        glow_offset_x: 0.0,
+        glow_offset_y: 0.0,
+        element_shadow: true,
+        bar_shadow: true,
+        shadow_blur: 20.0,
+        shadow_spread: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 8.0,
+        ..LauncherSettings::default()
+    };
+    let theme = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+        &settings,
+    );
+    let bar_fx = theme.effects.for_bar();
+    let bleed = bar_fx.max_bleed_px();
+    assert!(bar_fx.glow_on && bar_fx.shadow_on);
+    assert_eq!(bleed, 38.0); // max(18*1.5+2=29, 20*1.5+8=38)
+
+    let metrics = BarMetrics::default();
+    let thickness = metrics.size_horizontal; // 30.0
+    let width = 1440.0;
+    let total_h = thickness + bleed;
+
+    // 1. Docked Top bar with bleed: bar strip at y=0..30, transparent wrapper 0..68, hit region 0..30 only.
+    let top_el = compose_five_zone_bar(
+        FiveZoneBarOptions {
+            key: "omarchy-bar",
+            edge: BarEdge::Top,
+            metrics,
+            background: BarBackgroundMode::Opaque,
+            floating: false,
+            effects: Some(bar_fx),
+            shadow_bleed: bleed,
+            show_border: false,
+            ..FiveZoneBarOptions::default()
+        },
+        FiveZoneSlots::default(),
+        &theme.look,
+    );
+    let mut rt_top = rune::Runtime::new(
+        top_el,
+        |root: &rune::El, _cx: &mut rune::Cx<rune::El>| root.clone(),
+        (width, total_h),
+        rune::Env::default(),
+    );
+    rt_top.frame(0.0);
+
+    let wrap_top = rt_top
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("omarchy-bar-bleed-wrap"))
+        .expect("top bleed wrapper");
+    assert_eq!(wrap_top.rect, [0.0, 0.0, width, total_h]);
+    assert_eq!(wrap_top.fill.a, 0.0, "bleed wrapper must be transparent");
+    assert!(
+        wrap_top.border_color.is_none(),
+        "bleed wrapper must have no border"
+    );
+
+    let strip_top = rt_top
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("omarchy-bar"))
+        .expect("top bar strip");
+    assert_eq!(strip_top.rect, [0.0, 0.0, width, thickness]);
+
+    let top_shadows = rt_top
+        .presented_pose("omarchy-bar")
+        .expect("top bar pose")
+        .shadows()
+        .to_vec();
+    assert_eq!(top_shadows.len(), 2, "expected drop shadow + accent glow");
+    assert!((top_shadows[0].blur - 20.0).abs() < 0.01);
+    assert!((top_shadows[0].y - 8.0).abs() < 0.01);
+    assert!((top_shadows[1].blur - 18.0).abs() < 0.01);
+    assert!((top_shadows[1].spread - 2.0).abs() < 0.01);
+
+    let top_hits = rt_top.hit_regions();
+    assert!(!top_hits.is_empty(), "bar strip must register a hit region");
+    // Rune's `hit_regions()` returns `[x0, y0, x1, y1]` bounds.
+    assert!(
+        top_hits
+            .iter()
+            .all(|r| r[1] >= 0.0 && r[3] <= thickness + 0.01),
+        "top bar hit regions must stay strictly inside y=0..{thickness}, got {top_hits:?}"
+    );
+    assert_eq!(top_hits, &[[0.0, 0.0, width, thickness]]);
+
+    // 2. Docked Bottom bar with bleed: bar strip at y=bleed..bleed+30, hit region restricted to y=bleed..bleed+30.
+    let bot_el = compose_five_zone_bar(
+        FiveZoneBarOptions {
+            key: "omarchy-bar",
+            edge: BarEdge::Bottom,
+            metrics,
+            background: BarBackgroundMode::Opaque,
+            floating: false,
+            effects: Some(bar_fx),
+            shadow_bleed: bleed,
+            show_border: false,
+            ..FiveZoneBarOptions::default()
+        },
+        FiveZoneSlots::default(),
+        &theme.look,
+    );
+    let mut rt_bot = rune::Runtime::new(
+        bot_el,
+        |root: &rune::El, _cx: &mut rune::Cx<rune::El>| root.clone(),
+        (width, total_h),
+        rune::Env::default(),
+    );
+    rt_bot.frame(0.0);
+
+    let strip_bot = rt_bot
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("omarchy-bar"))
+        .expect("bottom bar strip");
+    assert_eq!(strip_bot.rect, [0.0, bleed, width, thickness]);
+
+    let bot_shadows = rt_bot
+        .presented_pose("omarchy-bar")
+        .expect("bottom bar pose")
+        .shadows()
+        .to_vec();
+    assert_eq!(bot_shadows.len(), 2);
+
+    let bot_hits = rt_bot.hit_regions();
+    // Rune's `hit_regions()` returns `[x0, y0, x1, y1]` bounds.
+    assert_eq!(
+        bot_hits,
+        &[[0.0, bleed, width, bleed + thickness]],
+        "bottom bar hit region must cover only y={bleed}..{} and leave 0..{bleed} click-through",
+        bleed + thickness
+    );
+}
+
+#[test]
+fn bar_border_defaults_off_renders_inner_edge_when_docked_and_all_sides_when_floating() {
+    use crate::bar_chrome::bar_border_sides;
+
+    let look = ShellTheme::load_from_dir(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        Path::new("."),
+    )
+    .look;
+    let metrics = BarMetrics::default();
+
+    let inspect_bar = |edge: BarEdge, floating: bool, show_border: bool| {
+        let size = if edge.is_horizontal() {
+            (1440.0, metrics.size_horizontal)
+        } else {
+            (metrics.size_vertical, 900.0)
+        };
+        let bar_el = compose_five_zone_bar(
+            FiveZoneBarOptions {
+                key: "omarchy-bar",
+                edge,
+                metrics,
+                background: BarBackgroundMode::Opaque,
+                floating,
+                show_border,
+                ..FiveZoneBarOptions::default()
+            },
+            FiveZoneSlots::default(),
+            &look,
+        );
+        let mut rt = rune::Runtime::new(
+            bar_el,
+            |root: &rune::El, _cx: &mut rune::Cx<rune::El>| root.clone(),
+            size,
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("omarchy-bar"))
+            .expect("omarchy-bar element")
+    };
+
+    // Default (`show_border = false`): no border on docked OR floating bars.
+    assert!(!FiveZoneBarOptions::default().show_border);
+    assert_eq!(bar_border_sides(BarEdge::Top, false, 1.0, false), None);
+    assert_eq!(bar_border_sides(BarEdge::Top, true, 1.0, false), None);
+    assert!(
+        inspect_bar(BarEdge::Top, false, false)
+            .border_color
+            .is_none()
+    );
+    assert!(
+        inspect_bar(BarEdge::Top, true, false)
+            .border_color
+            .is_none()
+    );
+
+    // Docked (`show_border = true`): inner edge ONLY ([top, right, bottom, left]).
+    assert_eq!(
+        bar_border_sides(BarEdge::Top, false, 1.0, true),
+        Some([0.0, 0.0, 1.0, 0.0])
+    );
+    assert_eq!(
+        bar_border_sides(BarEdge::Bottom, false, 1.0, true),
+        Some([1.0, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        bar_border_sides(BarEdge::Left, false, 1.0, true),
+        Some([0.0, 1.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        bar_border_sides(BarEdge::Right, false, 1.0, true),
+        Some([0.0, 0.0, 0.0, 1.0])
+    );
+    for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+        assert!(inspect_bar(edge, false, true).border_color.is_some());
+    }
+
+    // Floating (`show_border = true`): all 4 sides!
+    assert_eq!(
+        bar_border_sides(BarEdge::Top, true, 1.0, true),
+        Some([1.0, 1.0, 1.0, 1.0])
+    );
+    assert!(inspect_bar(BarEdge::Top, true, true).border_color.is_some());
+}
