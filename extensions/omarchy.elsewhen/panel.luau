@@ -173,16 +173,21 @@ local function format_scrub_pill(mins: number): string
 	return string.format("%s%dh %02dm", sign, h, m)
 end
 
-local function build_people_row(state: ElsewhenState, row: ComputedCityRow): any?
+local function build_people_row(state: ElsewhenState, row: ComputedCityRow, row_width: number): any?
 	if state.editing_people_index == row.index then
+		local save_w = 52
+		local cancel_w = 28
+		local gap = 4
+		local field_w = math.max(80, row_width - save_w - cancel_w - gap * 2)
 		return ui.row({
 			key = "elsewhen-people-editor-" .. tostring(row.index),
-			gap = 4,
+			width = row_width,
+			gap = gap,
 			align = "center",
 		}, {
 			ui.text_field({
 				key = "elsewhen-people-field",
-				flex = 1,
+				width = field_w,
 				value = state.people_input,
 				placeholder = "Names or @github handles, comma-separated",
 				autofocus = true,
@@ -192,11 +197,19 @@ local function build_people_row(state: ElsewhenState, row: ComputedCityRow): any
 			ui.button({
 				label = "Save",
 				variant = "primary",
+				width = save_w,
+				height = 30,
+				padding = { h = 6 },
+				justify = "center",
 				on_press = ui.action("save_people", row.index),
 			}),
 			ui.button({
 				label = "✕",
 				variant = "ghost",
+				width = cancel_w,
+				height = 30,
+				padding = { h = 4 },
+				justify = "center",
 				on_press = "cancel_people",
 			}),
 		})
@@ -264,14 +277,16 @@ local function build_people_row(state: ElsewhenState, row: ComputedCityRow): any
 	}, chips)
 end
 
-local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip_width: number): any
+local function build_city_card(state: ElsewhenState, row: ComputedCityRow, card_width: number): any
 	local is_focused = state.focused_index == row.index
 	local is_hovered = state.hovered_index == row.index
+	local inner_w = math.max(160, card_width - 22)
 
 	local title_items: { any } = {
 		ui.text(row.name, {
 			font_size = 14,
 			font_weight = "semibold",
+			ellipsize = true,
 		}),
 	}
 	if #row.day_label > 0 then
@@ -306,10 +321,11 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			font_size = 11,
 			opacity = if is_hovered then 0.95 else 0.68,
 			italic = is_hovered,
+			ellipsize = true,
 		}),
 	}
 
-	local people_node = build_people_row(state, row)
+	local people_node = build_people_row(state, row, math.max(120, inner_w - 108))
 	if people_node then
 		table.insert(left_col_children, people_node)
 	end
@@ -321,6 +337,10 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-up-" .. tostring(row.index),
 			label = "↑",
 			variant = "ghost",
+			width = 24,
+			height = 24,
+			padding = { h = 2 },
+			justify = "center",
 			disabled = row.index <= 1,
 			tooltip = "Move up",
 			on_press = ui.action("move_city", { index = row.index, delta = -1 }),
@@ -329,6 +349,10 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-down-" .. tostring(row.index),
 			label = "↓",
 			variant = "ghost",
+			width = 24,
+			height = 24,
+			padding = { h = 2 },
+			justify = "center",
 			disabled = row.index >= #state.cities,
 			tooltip = "Move down",
 			on_press = ui.action("move_city", { index = row.index, delta = 1 }),
@@ -337,6 +361,10 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-edit-people-" .. tostring(row.index),
 			label = "\u{f0014}",
 			variant = "ghost",
+			width = 24,
+			height = 24,
+			padding = { h = 2 },
+			justify = "center",
 			tooltip = "Edit people",
 			on_press = ui.action("edit_people", row.index),
 		}),
@@ -344,6 +372,10 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-remove-" .. tostring(row.index),
 			label = "×",
 			variant = "danger",
+			width = 24,
+			height = 24,
+			padding = { h = 2 },
+			justify = "center",
 			tooltip = "Remove city",
 			on_press = ui.action("remove_city", row.index),
 		}),
@@ -357,6 +389,8 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-time-" .. tostring(row.index),
 			label = time_display,
 			variant = "ghost",
+			height = 24,
+			padding = { h = 4, v = 1 },
 			font_size = 18,
 			font_weight = "bold",
 			tooltip = "Click to toggle 12h / 24h",
@@ -366,6 +400,8 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 			key = "elsewhen-offset-" .. tostring(row.index),
 			label = row.offset_text,
 			variant = "ghost",
+			height = 20,
+			padding = { h = 4, v = 1 },
 			font_size = 11,
 			opacity = 0.78,
 			tooltip = "Click to toggle relative / UTC offset",
@@ -386,10 +422,11 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 		is_day = row.is_day,
 		hovered = is_hovered,
 		moon_phase = state.moon_phase,
-	}, strip_width, 18)
+	}, inner_w, 18)
 
 	return ui.col({
 		key = "elsewhen-city-card-" .. tostring(row.index),
+		width = card_width,
 		padding = { v = 8, h = 10 },
 		gap = 6,
 		bg = phase_bg(row.phase, is_focused),
@@ -401,11 +438,12 @@ local function build_city_card(state: ElsewhenState, row: ComputedCityRow, strip
 		on_drag = ui.action("drag_reorder", row.index),
 	}, {
 		ui.row({
+			width = inner_w,
 			align = "start",
 			justify = "space-between",
 			gap = 8,
 		}, {
-			ui.col({ flex = 1, gap = 3 }, left_col_children),
+			ui.col({ flex = 1, min_width = 0, gap = 3 }, left_col_children),
 			right_col,
 		}),
 		strip_canvas,
@@ -419,13 +457,18 @@ local function build_search_box(
 	results: { SearchCandidate },
 	change_action: string,
 	pick_action: string,
-	cancel_action: string
+	cancel_action: string,
+	box_width: number
 ): any
+	local inner_w = math.max(120, box_width - 18)
+	local cancel_w = 30
+	local row_gap = 6
+	local input_w = math.max(80, inner_w - cancel_w - row_gap)
 	local rows: { any } = {
-		ui.row({ gap = 6, align = "center" }, {
+		ui.row({ width = inner_w, gap = row_gap, align = "center" }, {
 			ui.text_field({
 				key = key_prefix .. "-input",
-				flex = 1,
+				width = input_w,
 				value = query,
 				placeholder = placeholder,
 				autofocus = true,
@@ -436,6 +479,10 @@ local function build_search_box(
 				key = key_prefix .. "-cancel",
 				label = "✕",
 				variant = "ghost",
+				width = cancel_w,
+				height = 30,
+				padding = { h = 4 },
+				justify = "center",
 				on_press = cancel_action,
 			}),
 		}),
@@ -461,9 +508,10 @@ local function build_search_box(
 	end
 	return ui.col({
 		key = key_prefix .. "-box",
+		width = box_width,
 		gap = 4,
 		padding = 8,
-		bg = "surface.subtle",
+		bg = "surface",
 		border_color = "accent",
 		border_width = 1,
 		radius = 4,
@@ -548,6 +596,8 @@ end
 local function build_globe_view(state: ElsewhenState, content_width: number): any
 	local markers = build_globe_markers(state)
 	local rings = state.world_rings or {}
+	local globe_w = math.min(content_width, 320)
+	local globe_h = math.min(264, math.max(204, math.floor(globe_w * 0.84)))
 	local globe_canvas = globe.render_globe(
 		rings,
 		markers,
@@ -556,8 +606,8 @@ local function build_globe_view(state: ElsewhenState, content_width: number): an
 		state.subsolar,
 		state.dragging_globe,
 		state.smooth_motion,
-		content_width,
-		270
+		globe_w,
+		globe_h
 	)
 
 	local sel_name = state.home_city
@@ -584,53 +634,80 @@ local function build_globe_view(state: ElsewhenState, content_width: number): an
 		sel_sub = r.time_text .. (if #r.meridiem > 0 then " " .. r.meridiem else "") .. " · " .. r.offset_text
 	end
 
+	local selection_trailing: any
+	if can_add and state.selected_globe_city then
+		selection_trailing = ui.row({ gap = 6, align = "center" }, {
+			ui.text(greetings.greeting(sel_zone, 12).language, { font_size = 11, opacity = 0.65 }),
+			ui.button({
+				key = "elsewhen-globe-add-selected",
+				label = "+ Track",
+				variant = "primary",
+				width = 74,
+				height = 26,
+				padding = { h = 6 },
+				justify = "center",
+				on_press = "add_selected_globe_city",
+			}),
+		})
+	else
+		selection_trailing = ui.text(greetings.greeting(sel_zone, 12).language, { font_size = 11, opacity = 0.65 })
+	end
+
+	local list_btn_w = 52
+	local home_btn_w = 56
+	local footer_gap = 6
+	local jump_btn_w = math.max(96, content_width - list_btn_w - home_btn_w - footer_gap * 2)
+
 	local footer_items: { any } = {
 		ui.button({
 			key = "elsewhen-globe-back",
 			label = "List",
 			variant = "ghost",
+			width = list_btn_w,
+			height = 30,
+			padding = { h = 6 },
+			justify = "center",
 			on_press = "toggle_globe",
 		}),
 		ui.button({
 			key = "elsewhen-globe-jump",
 			label = "Jump to city",
 			variant = "default",
+			width = jump_btn_w,
+			height = 30,
+			padding = { h = 8 },
+			justify = "center",
 			on_press = "open_jump_search",
 		}),
 		ui.button({
 			key = "elsewhen-globe-home",
 			label = "Home",
 			variant = "ghost",
+			width = home_btn_w,
+			height = 30,
+			padding = { h = 6 },
+			justify = "center",
 			on_press = "fly_home",
 		}),
 	}
-	if can_add and state.selected_globe_city then
-		table.insert(
-			footer_items,
-			ui.button({
-				key = "elsewhen-globe-add-selected",
-				label = "+ Track",
-				variant = "primary",
-				on_press = "add_selected_globe_city",
-			})
-		)
-	end
 
 	local children: { any } = {
 		globe_canvas,
 		ui.row({
 			key = "elsewhen-globe-selection",
+			width = content_width,
 			align = "center",
 			justify = "space-between",
+			gap = 8,
 			padding = { v = 6, h = 8 },
-			bg = "surface.subtle",
-			radius = 4,
+			bg = "surface",
+			radius = 6,
 		}, {
-			ui.col({ gap = 2 }, {
-				ui.text(sel_name, { font_size = 13, font_weight = "semibold" }),
-				ui.text(sel_sub, { font_size = 11, opacity = 0.75 }),
+			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+				ui.text(sel_name, { font_size = 13, font_weight = "semibold", ellipsize = true }),
+				ui.text(sel_sub, { font_size = 11, opacity = 0.75, ellipsize = true }),
 			}),
-			ui.text(greetings.greeting(sel_zone, 12).language, { font_size = 11, opacity = 0.65 }),
+			selection_trailing,
 		}),
 	}
 
@@ -644,7 +721,8 @@ local function build_globe_view(state: ElsewhenState, content_width: number): an
 				state.jump_results,
 				"jump_input",
 				"pick_jump_city",
-				"close_jump_search"
+				"close_jump_search",
+				content_width
 			)
 		)
 	end
@@ -653,27 +731,30 @@ local function build_globe_view(state: ElsewhenState, content_width: number): an
 		children,
 		ui.row({
 			key = "elsewhen-globe-footer",
-			gap = 6,
+			width = content_width,
+			gap = footer_gap,
+			align = "center",
 			justify = "space-between",
 		}, footer_items)
 	)
 
 	return ui.col({
 		key = "elsewhen-globe-view",
+		width = content_width,
+		align = "center",
 		gap = 8,
 	}, children)
 end
 
 function Panel.render(state: ElsewhenState, panel_ctx: any): any
-	local panel_width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0
+	local content_width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0
 		then panel_ctx.width
-		else 340
+		else 312
 	local max_height = if type(panel_ctx) == "table"
 			and type(panel_ctx.max_height) == "number"
 			and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 680
-	local inner_width = math.max(220, panel_width - 28)
 
 	-- Header: "World [MiniGlobe] Clock"
 	local header_children: { any } = {
@@ -710,6 +791,8 @@ function Panel.render(state: ElsewhenState, panel_ctx: any): any
 				key = "elsewhen-here-btn",
 				label = "\u{f041} " .. state.home_city,
 				variant = "ghost",
+				height = 24,
+				padding = { h = 6, v = 2 },
 				tooltip = "Where are you? Click to set local city & timezone",
 				on_press = "open_here_picker",
 			}),
@@ -750,6 +833,7 @@ function Panel.render(state: ElsewhenState, panel_ctx: any): any
 	local root_children: { any } = {
 		ui.col({
 			key = "elsewhen-hero",
+			width = content_width,
 			align = "center",
 			gap = 4,
 		}, hero_children),
@@ -766,24 +850,25 @@ function Panel.render(state: ElsewhenState, panel_ctx: any): any
 				state.here_results,
 				"here_input",
 				"pick_here_city",
-				"close_here_picker"
+				"close_here_picker",
+				content_width
 			)
 		)
 	end
 
 	if state.globe_mode and state.globe_enabled then
-		table.insert(root_children, build_globe_view(state, inner_width))
+		table.insert(root_children, build_globe_view(state, content_width))
 	else
 		local card_nodes: { any } = {}
-		local strip_w = math.max(180, inner_width - 20)
 		for _, row in ipairs(state.computed_rows) do
-			table.insert(card_nodes, build_city_card(state, row, strip_w))
+			table.insert(card_nodes, build_city_card(state, row, content_width))
 		end
 
 		table.insert(
 			root_children,
 			ui.scroll({
 				key = "elsewhen-city-list",
+				width = content_width,
 				axis = "vertical",
 				flex = 1,
 				gap = 6,
@@ -800,28 +885,40 @@ function Panel.render(state: ElsewhenState, panel_ctx: any): any
 					state.search_results,
 					"search_input",
 					"pick_add_city",
-					"close_add_search"
+					"close_add_search",
+					content_width
 				)
 			)
 		else
+			local refresh_w = 34
+			local footer_gap = 8
+			local add_w = math.max(120, content_width - refresh_w - footer_gap)
 			table.insert(
 				root_children,
 				ui.row({
 					key = "elsewhen-footer",
+					width = content_width,
 					align = "center",
 					justify = "space-between",
-					gap = 8,
+					gap = footer_gap,
 				}, {
 					ui.button({
 						key = "elsewhen-add-btn",
 						label = "+ Add city",
 						variant = "default",
+						width = add_w,
+						height = 30,
+						justify = "center",
 						on_press = "open_add_search",
 					}),
 					ui.button({
 						key = "elsewhen-refresh-btn",
 						label = "\u{f0450}",
 						variant = "ghost",
+						width = refresh_w,
+						height = 30,
+						padding = { h = 4 },
+						justify = "center",
 						tooltip = "Refresh offsets & weather",
 						on_press = "refresh",
 					}),
@@ -832,9 +929,8 @@ function Panel.render(state: ElsewhenState, panel_ctx: any): any
 
 	return ui.col({
 		key = "elsewhen-panel",
-		width = panel_width,
+		width = content_width,
 		max_height = max_height,
-		padding = 14,
 		gap = 10,
 		on_key = "panel_key",
 	}, root_children)

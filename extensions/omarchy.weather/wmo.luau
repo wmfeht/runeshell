@@ -130,10 +130,11 @@ function M.from_wttr(code: number?, is_night: boolean?, desc_override: string?):
 end
 
 function M.round(value: number): number
-	if value >= 0 then
-		return math.floor(value + 0.5)
+	local rounded = if value >= 0 then math.floor(value + 0.5) else math.ceil(value - 0.5)
+	if rounded == 0 then
+		return 0
 	end
-	return math.ceil(value - 0.5)
+	return rounded
 end
 
 function M.celsius_to_fahrenheit(c: number): number

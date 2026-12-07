@@ -329,6 +329,7 @@ function Globe.declutter_labels(
 		if x + w > max_x then
 			x = c.x - gap - w
 		end
+		x = math.clamp(x, 4, math.max(4, max_x - w))
 		local y = c.y - line_h * 0.5
 		local clash = false
 		for _, o in ipairs(placed) do
@@ -633,7 +634,7 @@ function Globe.render_globe(
 ): any
 	local cx = width * 0.5
 	local cy = height * 0.5
-	local r = math.min(width, height) * 0.45
+	local r = math.min(width, height) * 0.42
 	local ops: { any } = {}
 
 	-- 1. Ocean sphere disc & rim
@@ -811,19 +812,21 @@ function Globe.render_globe(
 				})
 			)
 			visible_markers[idx] = { marker = m, x = sx, y = sy }
-			table.insert(label_candidates, {
-				index = idx,
-				name = m.name,
-				x = sx,
-				y = sy,
-				rank = if m.selected then 0 elseif m.kind == "home" then 1 elseif m.kind == "tracked" then 2 elseif m.kind == "session" then 3 else (3 + m.rank),
-				cosc = proj.cosc,
-			})
+			if m.selected or m.kind == "home" or m.kind == "tracked" or proj.cosc >= 0.14 then
+				table.insert(label_candidates, {
+					index = idx,
+					name = m.name,
+					x = sx,
+					y = sy,
+					rank = if m.selected then 0 elseif m.kind == "home" then 1 elseif m.kind == "tracked" then 2 elseif m.kind == "session" then 3 else (3 + m.rank),
+					cosc = proj.cosc,
+				})
+			end
 		end
 	end
 
 	if not (dragging and smooth_motion) then
-		local placed = Globe.declutter_labels(label_candidates, 6.2, 12, 16, width - 6, 6)
+		local placed = Globe.declutter_labels(label_candidates, 7.0, 12, 16, width - 8, 6)
 		for _, pl in ipairs(placed) do
 			local vm = visible_markers[pl.index]
 			if vm then
@@ -831,11 +834,12 @@ function Globe.render_globe(
 					then "#ffffff"
 					elseif vm.marker.kind == "home" or vm.marker.kind == "tracked" then "#e0e8ff"
 					else "#a9b1d6cc"
+				local clamped_y = math.clamp(pl.y, 4, math.max(4, height - 14))
 				table.insert(
 					ops,
 					ui.draw.text({
 						x = pl.x,
-						y = pl.y,
+						y = clamped_y,
 						text = vm.marker.name,
 						color = col,
 						font_size = if vm.marker.kind == "tracked" or vm.marker.kind == "home" then 11 else 9.5,
@@ -869,7 +873,7 @@ function Globe.hit_test_marker(
 ): GlobeCityMarker?
 	local cx = width * 0.5
 	local cy = height * 0.5
-	local r = math.min(width, height) * 0.45
+	local r = math.min(width, height) * 0.42
 	local best_dist = (hit_radius or 18) ^ 2
 	local best: GlobeCityMarker? = nil
 	for _, m in ipairs(markers) do

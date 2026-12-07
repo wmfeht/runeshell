@@ -1797,3 +1797,394 @@ fn regression_elsewhen_inline_editor_guards_wrapped_daylight_globe_shading_click
         "clicking Chicago must update focused_index to 1 so 'j' selects Sao Paulo (index 2): {after_j_texts:?}"
     );
 }
+
+fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a ViewNode> {
+    let key = match node {
+        ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Spacer { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Grid { props, .. }
+        | ViewNode::Box { props, .. }
+        | ViewNode::BarIconButton { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Icon { props, .. }
+        | ViewNode::Marquee { props, .. }
+        | ViewNode::Image { props, .. }
+        | ViewNode::Dot { props, .. }
+        | ViewNode::Button { props, .. }
+        | ViewNode::Toggle { props, .. }
+        | ViewNode::Slider { props, .. }
+        | ViewNode::Dropdown { props, .. }
+        | ViewNode::Segmented { props, .. }
+        | ViewNode::TextField { props, .. }
+        | ViewNode::NumberField { props, .. }
+        | ViewNode::Progress { props, .. }
+        | ViewNode::PanelHero { props, .. }
+        | ViewNode::SectionHeader { props, .. }
+        | ViewNode::Separator { props, .. }
+        | ViewNode::MenuRow { props, .. }
+        | ViewNode::Canvas { props, .. } => props.events.key.as_deref(),
+    };
+    if key == Some(target_key) {
+        return Some(node);
+    }
+    match node {
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => {
+            for child in children {
+                if let Some(found) = find_node_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        ViewNode::PanelHero { trailing, .. } | ViewNode::SectionHeader { trailing, .. } => trailing
+            .as_deref()
+            .and_then(|t| find_node_by_key(t, target_key)),
+        _ => None,
+    }
+}
+
+#[test]
+fn regression_weather_negative_zero_normalization_and_panel_width_bounds() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_file(
+        "/home/tester/.local/state/omarchy/settings/weather.json",
+        json!({"name": "Pilot Point", "latitude": 33.4, "longitude": -96.96, "country": "DE"})
+            .to_string(),
+    );
+    // Negative fractional values in (-0.5, 0) previously rounded via math.ceil(v - 0.5) to -0.0 -> "-0°"
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        json!({
+            "current": {
+                "temperature_2m": -0.2,
+                "apparent_temperature": -0.4,
+                "relative_humidity_2m": 67,
+                "wind_speed_10m": 31.0,
+                "weather_code": 1,
+                "is_day": 1
+            },
+            "daily": {
+                "time": ["2099-06-10", "2099-06-11", "2099-06-12", "2099-06-13"],
+                "weather_code": [0, 1, 2, 3],
+                "temperature_2m_max": [11.0, 11.2, 13.0, 16.0],
+                "temperature_2m_min": [1.0, 2.0, -0.3, -0.01]
+            }
+        })
+        .to_string(),
+    );
+
+    let mut mgr = ExtensionManager::new(host);
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.weather"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load omarchy.weather");
+
+    for panel_w in [452.0_f32, 360.0_f32] {
+        let panel = mgr
+            .render_panel(
+                "omarchy.weather",
+                &PanelCtx {
+                    width: panel_w,
+                    ..PanelCtx::default()
+                },
+            )
+            .expect("weather panel rendered");
+
+        // 1. Negative zero regression: never emit "-0" anywhere in hero or forecast
+        let mut texts = Vec::new();
+        collect_texts(&panel, &mut texts);
+        assert!(
+            !texts.iter().any(|t| t.contains("-0")),
+            "weather panel must never format negative zero (-0°), got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "0"),
+            "hero temperature -0.2°C should normalize to '0', got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Feels 0°C"),
+            "feels-like -0.4°C should normalize to 'Feels 0°C', got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "13° / 0°"),
+            "forecast low -0.3°C should render '13° / 0°', got {texts:?}"
+        );
+
+        // 2. Root container respects panel_ctx.width with NO redundant outer padding
+        match &panel {
+            ViewNode::Col { props, .. } => {
+                assert_eq!(props.style.width, Some(panel_w));
+                assert!(
+                    props.style.padding.is_none(),
+                    "root panel should not add redundant outer padding inside panel_card_frame"
+                );
+            }
+            other => panic!("expected root Col, got {other:?}"),
+        }
+
+        // 3. Location bar and condition are strictly bounded inside right hero column
+        let right_col_w = (panel_w - 80.0).max(180.0);
+        let loc_max = match find_node_by_key(&panel, "weather-location-btn") {
+            Some(ViewNode::Button { props, .. }) => props.style.max_width.expect("loc max_width"),
+            other => panic!("expected weather-location-btn, got {other:?}"),
+        };
+        let cond_max = match find_node_by_key(&panel, "weather-condition") {
+            Some(ViewNode::Text { props, .. }) => {
+                assert!(props.style.ellipsize, "condition text should ellipsize");
+                props.style.max_width.expect("cond max_width")
+            }
+            other => panic!("expected weather-condition, got {other:?}"),
+        };
+        assert!(
+            loc_max + cond_max + 8.0 <= right_col_w + 0.01,
+            "location ({loc_max}) + gap (8) + condition ({cond_max}) must fit within right column ({right_col_w})"
+        );
+
+        // 4. Forecast row spans panel_w with 3 equal flex=1 centered columns
+        match find_node_by_key(&panel, "weather-forecast-row") {
+            Some(ViewNode::Row { props, children }) => {
+                assert_eq!(props.style.width, Some(panel_w));
+                assert_eq!(children.len(), 3);
+                for child in children {
+                    match child {
+                        ViewNode::Col { props: cprops, .. } => {
+                            assert_eq!(cprops.style.flex, Some(1.0));
+                            assert_eq!(cprops.style.min_width, Some(0.0));
+                        }
+                        other => panic!("expected forecast day Col, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected weather-forecast-row, got {other:?}"),
+        }
+    }
+
+    // 5. Location editor input + action buttons fit strictly within right column width
+    mgr.on_action("omarchy.weather", "start_edit_location", Value::Null)
+        .expect("open location editor");
+    let edit_panel = mgr
+        .render_panel(
+            "omarchy.weather",
+            &PanelCtx {
+                width: 452.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("editing panel");
+    let input_w = match find_node_by_key(&edit_panel, "weather-location-input") {
+        Some(ViewNode::TextField { props, .. }) => props.style.width.expect("input width"),
+        other => panic!("expected weather-location-input, got {other:?}"),
+    };
+    let reset_w = match find_node_by_key(&edit_panel, "weather-auto-reset") {
+        Some(ViewNode::Button { props, .. }) => props.style.width.expect("reset width"),
+        other => panic!("expected weather-auto-reset, got {other:?}"),
+    };
+    let cancel_w = match find_node_by_key(&edit_panel, "weather-edit-cancel") {
+        Some(ViewNode::Button { props, .. }) => props.style.width.expect("cancel width"),
+        other => panic!("expected weather-edit-cancel, got {other:?}"),
+    };
+    assert!(
+        input_w + reset_w + cancel_w + 12.0 <= (452.0 - 80.0) + 0.01,
+        "location editor controls must fit within right hero column"
+    );
+}
+
+#[test]
+fn regression_elsewhen_globe_and_list_layout_fit_strictly_within_panel_width() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        sample_elsewhen_batch_weather_json(),
+    );
+
+    let mut mgr = ExtensionManager::new(host);
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.elsewhen"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load elsewhen");
+
+    // Enter 3D Globe mode and validate across common inner card widths (312, 330, 360)
+    mgr.on_ipc("omarchy.elsewhen", "globe", vec![])
+        .expect("enter globe mode");
+
+    for panel_w in [312.0_f32, 330.0_f32, 360.0_f32] {
+        let panel = mgr
+            .render_panel(
+                "omarchy.elsewhen",
+                &PanelCtx {
+                    width: panel_w,
+                    max_height: 680.0,
+                    ..PanelCtx::default()
+                },
+            )
+            .expect("globe panel");
+
+        // 1. Root matches panel_ctx.width with NO double outer padding
+        match &panel {
+            ViewNode::Col { props, .. } => {
+                assert_eq!(props.style.width, Some(panel_w));
+                assert!(
+                    props.style.padding.is_none(),
+                    "elsewhen root should not add redundant outer padding inside panel_card_frame"
+                );
+            }
+            other => panic!("expected root Col, got {other:?}"),
+        }
+
+        // 2. Globe canvas width <= panel_w and all decluttered city labels stay inside canvas bounds
+        let mut canvases = Vec::new();
+        collect_canvases(&panel, &mut canvases);
+        let (_, gw, gh, ops) = canvases
+            .iter()
+            .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-globe-canvas"))
+            .expect("globe canvas present");
+        assert!(
+            *gw <= panel_w && *gw >= 220.0,
+            "globe width {gw} must fit cleanly inside panel_w {panel_w}"
+        );
+        assert!(*gh >= 200.0 && *gh <= 270.0);
+        for op in *ops {
+            if let CanvasOp::Text { x, y, text, .. } = op {
+                assert!(
+                    *x >= 0.0 && *x < *gw,
+                    "globe label '{text}' x={x} overflows canvas width {gw}"
+                );
+                assert!(
+                    *y >= 0.0 && *y < *gh,
+                    "globe label '{text}' y={y} overflows canvas height {gh}"
+                );
+            }
+        }
+
+        // 3. Globe bottom toolbar buttons (List + Jump to city + Home) fit strictly inside panel_w
+        let footer = find_node_by_key(&panel, "elsewhen-globe-footer").expect("globe footer");
+        match footer {
+            ViewNode::Row { props, children } => {
+                assert_eq!(props.style.width, Some(panel_w));
+                let gap = props.style.gap.unwrap_or(0.0);
+                let mut total_w = 0.0_f32;
+                for (idx, child) in children.iter().enumerate() {
+                    if idx > 0 {
+                        total_w += gap;
+                    }
+                    match child {
+                        ViewNode::Button { props: bprops, .. } => {
+                            let bw = bprops.style.width.expect(
+                                "globe footer buttons must declare bounded widths to avoid w_full overflow",
+                            );
+                            assert!(bw > 0.0 && bw < panel_w);
+                            total_w += bw;
+                        }
+                        other => panic!("expected Button in globe footer, got {other:?}"),
+                    }
+                }
+                assert!(
+                    total_w <= panel_w + 0.01,
+                    "globe footer width {total_w} must not overflow panel_w {panel_w}"
+                );
+            }
+            other => panic!("expected Row for elsewhen-globe-footer, got {other:?}"),
+        }
+    }
+
+    // 4. Jump search box and "+ Track" button for untracked city stay bounded within panel_w
+    mgr.on_action("omarchy.elsewhen", "open_jump_search", Value::Null)
+        .expect("open jump search");
+    let jump_panel = mgr
+        .render_panel(
+            "omarchy.elsewhen",
+            &PanelCtx {
+                width: 312.0,
+                max_height: 680.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("jump panel");
+    let jump_in_w = match find_node_by_key(&jump_panel, "elsewhen-jump-input") {
+        Some(ViewNode::TextField { props, .. }) => props.style.width.expect("jump input width"),
+        other => panic!("expected elsewhen-jump-input, got {other:?}"),
+    };
+    let jump_cancel_w = match find_node_by_key(&jump_panel, "elsewhen-jump-cancel") {
+        Some(ViewNode::Button { props, .. }) => props.style.width.expect("jump cancel width"),
+        other => panic!("expected elsewhen-jump-cancel, got {other:?}"),
+    };
+    assert!(
+        jump_in_w + jump_cancel_w + 6.0 <= 312.0 - 16.0,
+        "jump search row must fit inside padded search box"
+    );
+
+    mgr.on_action("omarchy.elsewhen", "jump_input", json!("Sydney"))
+        .expect("jump input");
+    mgr.on_action("omarchy.elsewhen", "pick_jump_city", json!(1))
+        .expect("pick Sydney");
+    let track_panel = mgr
+        .render_panel(
+            "omarchy.elsewhen",
+            &PanelCtx {
+                width: 312.0,
+                max_height: 680.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("track panel");
+    match find_node_by_key(&track_panel, "elsewhen-globe-add-selected") {
+        Some(ViewNode::Button { props, .. }) => {
+            let tw = props
+                .style
+                .width
+                .expect("+ Track button must have explicit bounded width");
+            assert!(tw <= 84.0, "+ Track width {tw} must stay compact");
+        }
+        other => panic!("expected + Track button, got {other:?}"),
+    }
+
+    // 5. List view footer (+ Add city + refresh) & danger remove buttons stay bounded within panel_w
+    mgr.on_ipc("omarchy.elsewhen", "globe", vec![])
+        .expect("return to list mode");
+    let list_panel = mgr
+        .render_panel(
+            "omarchy.elsewhen",
+            &PanelCtx {
+                width: 312.0,
+                max_height: 680.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("list panel");
+    let add_w = match find_node_by_key(&list_panel, "elsewhen-add-btn") {
+        Some(ViewNode::Button { props, .. }) => props.style.width.expect("add button width"),
+        other => panic!("expected elsewhen-add-btn, got {other:?}"),
+    };
+    let refresh_w = match find_node_by_key(&list_panel, "elsewhen-refresh-btn") {
+        Some(ViewNode::Button { props, .. }) => props.style.width.expect("refresh button width"),
+        other => panic!("expected elsewhen-refresh-btn, got {other:?}"),
+    };
+    assert!(
+        add_w + refresh_w + 8.0 <= 312.01,
+        "list footer buttons ({add_w} + 8 + {refresh_w}) must fit inside 312px"
+    );
+    match find_node_by_key(&list_panel, "elsewhen-remove-1") {
+        Some(ViewNode::Button { props, .. }) => {
+            let rw = props
+                .style
+                .width
+                .expect("remove danger button must have compact explicit width");
+            assert!(rw <= 28.0, "remove button width {rw} must stay compact");
+        }
+        other => panic!("expected elsewhen-remove-1, got {other:?}"),
+    }
+}

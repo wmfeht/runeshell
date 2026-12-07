@@ -2423,3 +2423,170 @@ fn key_visualizer_malformed_json_partial_chord_anchor_and_rune_drag() {
         "ending/cancelling drag while Super held must restore Regions input mode"
     );
 }
+
+#[test]
+fn regression_key_visualizer_panel_layout_bounds_dpad_and_untruncated_labels() {
+    let host = TestHostBridge::new();
+    let (mut mgr, id) = load_extension(host, "felixzsh.key-visualizer");
+
+    // 1. Validate standard widths (222px inner of 250px card, 250px, 280px, 320px)
+    for panel_w in [222.0_f32, 250.0_f32, 280.0_f32, 320.0_f32] {
+        let panel = mgr
+            .render_panel(
+                &id,
+                &PanelCtx {
+                    width: panel_w,
+                    font_scale: 1.0,
+                    ..PanelCtx::default()
+                },
+            )
+            .expect("key-visualizer panel");
+
+        // Root uses panel_ctx.width with NO redundant outer padding
+        match &panel {
+            ViewNode::Col { props, .. } => {
+                assert_eq!(props.style.width, Some(panel_w));
+                assert!(
+                    props.style.padding.is_none(),
+                    "key-visualizer root must not duplicate panel_card_frame padding"
+                );
+            }
+            other => panic!("expected root Col, got {other:?}"),
+        }
+
+        // Filter row fits inline with a bounded segmented width strictly leaving room for "Filter" + gap
+        match find_node_by_key(&panel, "kv-filter-row") {
+            Some(ViewNode::Row { props, .. }) => {
+                assert_eq!(props.style.width, Some(panel_w));
+            }
+            other => {
+                panic!("expected inline Row for kv-filter-row at width {panel_w}, got {other:?}")
+            }
+        }
+        match find_node_by_key(&panel, "kv-mode-segmented") {
+            Some(ViewNode::Segmented { props, options, .. }) => {
+                assert_eq!(options.len(), 2);
+                let seg_w = props
+                    .style
+                    .width
+                    .expect("segmented control inside Row must set explicit bounded width");
+                assert!(
+                    seg_w + 52.0 + 8.0 <= panel_w + 0.01,
+                    "segmented width ({seg_w}) + Filter label + gap overflows {panel_w}"
+                );
+            }
+            other => panic!("expected Segmented, got {other:?}"),
+        }
+
+        // D-pad is centered with compact directional buttons whose arrows are centered
+        match find_node_by_key(&panel, "kv-dpad") {
+            Some(ViewNode::Row { props, .. }) => {
+                assert_eq!(props.style.width, Some(panel_w));
+                assert_eq!(props.style.justify, Some(Justify::Center));
+            }
+            other => panic!("expected centered Row for kv-dpad, got {other:?}"),
+        }
+        for (btn_key, expect_square) in [
+            ("kv-dpad-left", true),
+            ("kv-dpad-right", true),
+            ("kv-dpad-up", false),
+            ("kv-dpad-down", false),
+        ] {
+            match find_node_by_key(&panel, btn_key) {
+                Some(ViewNode::Button { props, .. }) => {
+                    assert_eq!(
+                        props.style.justify,
+                        Some(Justify::Center),
+                        "{btn_key} arrow must be horizontally centered"
+                    );
+                    let bw = props.style.width.expect("dpad button width");
+                    let bh = props.style.height.expect("dpad button height");
+                    assert!(bw <= 42.0, "{btn_key} width {bw} should be compact");
+                    if expect_square {
+                        assert!(
+                            (bw - bh).abs() < 0.01,
+                            "{btn_key} should be square ({bw}x{bh})"
+                        );
+                    }
+                }
+                other => panic!("expected Button for {btn_key}, got {other:?}"),
+            }
+        }
+
+        // Linger & History labels live above steppers (never truncated beside the stepper!)
+        match find_node_by_key(&panel, "kv-linger-label") {
+            Some(ViewNode::Text { text, .. }) => assert_eq!(text, "Linger (seconds)"),
+            other => panic!("expected kv-linger-label Text above stepper, got {other:?}"),
+        }
+        match find_node_by_key(&panel, "kv-history-label") {
+            Some(ViewNode::Text { text, .. }) => assert_eq!(text, "History (count)"),
+            other => panic!("expected kv-history-label Text above stepper, got {other:?}"),
+        }
+        for field_key in ["kv-linger-field", "kv-history-field"] {
+            match find_node_by_key(&panel, field_key) {
+                Some(ViewNode::NumberField { props, label, .. }) => {
+                    assert!(
+                        label.is_none(),
+                        "{field_key} should keep its label in the header above so it never truncates"
+                    );
+                    let fw = props
+                        .style
+                        .width
+                        .expect("number_field should have explicit bounded width");
+                    assert!(fw <= 128.0 && fw < panel_w);
+                }
+                other => panic!("expected NumberField for {field_key}, got {other:?}"),
+            }
+        }
+    }
+
+    // 2. Narrow width (200px) gracefully stacks Filter label above full-width segmented control
+    let narrow_panel = mgr
+        .render_panel(
+            &id,
+            &PanelCtx {
+                width: 200.0,
+                font_scale: 1.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("narrow panel");
+    assert!(
+        matches!(
+            find_node_by_key(&narrow_panel, "kv-filter-row"),
+            Some(ViewNode::Col { .. })
+        ),
+        "narrow width must stack Filter caption above segmented control to prevent clipping"
+    );
+    match find_node_by_key(&narrow_panel, "kv-mode-segmented") {
+        Some(ViewNode::Segmented { props, .. }) => {
+            assert_eq!(props.style.width, Some(200.0));
+        }
+        other => panic!("expected full-width Segmented in stacked filter, got {other:?}"),
+    }
+
+    // 3. Linger = 0 shows "never hide" beside the compact bounded stepper without overflow
+    mgr.on_action(&id, "set_linger_secs", json!({ "value": 0 }))
+        .expect("set linger 0");
+    let zero_panel = mgr
+        .render_panel(
+            &id,
+            &PanelCtx {
+                width: 222.0,
+                font_scale: 1.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("linger=0 panel");
+    assert!(find_node_by_key(&zero_panel, "kv-never-hide").is_some());
+    match find_node_by_key(&zero_panel, "kv-linger-field") {
+        Some(ViewNode::NumberField { props, .. }) => {
+            let fw = props.style.width.expect("bounded linger stepper width");
+            assert!(
+                fw <= 120.0,
+                "linger stepper ({fw}) must leave room for 'never hide' within 222px"
+            );
+        }
+        other => panic!("expected kv-linger-field, got {other:?}"),
+    }
+}
