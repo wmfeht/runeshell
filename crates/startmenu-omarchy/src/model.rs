@@ -165,6 +165,37 @@ impl MenuTree {
         raw
     }
 
+    /// Returns the ancestor chain from the top-level submenu below `root` down to `id` (inclusive).
+    /// Returns an empty vector for `"root"` or unknown ids.
+    #[must_use]
+    pub fn ancestor_path(&self, id: &str) -> Vec<String> {
+        if id.is_empty() || id == "root" || !self.items.contains_key(id) {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut current = self.get(id);
+        let mut guard = 0;
+        while let Some(entry) = current {
+            if entry.id == "root" || guard >= 32 || chain.iter().any(|seen| seen == &entry.id) {
+                break;
+            }
+            chain.push(entry.id.clone());
+            if entry.parent.is_empty() || entry.parent == "root" {
+                break;
+            }
+            current = self.get(&entry.parent);
+            guard += 1;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Resolves an Omarchy menu route string or JSON payload into a typed [`crate::ResolvedMenuRoute`].
+    #[must_use]
+    pub fn resolve_omarchy_route(&self, route: &str) -> crate::ResolvedMenuRoute {
+        crate::routes::resolve_omarchy_menu_route(self, route)
+    }
+
     /// Returns nesting depth below `root`.
     #[must_use]
     pub fn depth_for(&self, id: &str) -> usize {
@@ -291,5 +322,54 @@ impl MenuTree {
         } else {
             entry.label.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_path_terminates_cleanly_on_self_loop_and_two_node_cycle() {
+        let mut tree = MenuTree::default();
+        tree.items.insert(
+            "self-loop".to_owned(),
+            MenuItem {
+                id: "self-loop".to_owned(),
+                parent: "self-loop".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Self Loop".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.items.insert(
+            "cycle-a".to_owned(),
+            MenuItem {
+                id: "cycle-a".to_owned(),
+                parent: "cycle-b".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Cycle A".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.items.insert(
+            "cycle-b".to_owned(),
+            MenuItem {
+                id: "cycle-b".to_owned(),
+                parent: "cycle-a".to_owned(),
+                kind: MenuKind::Menu,
+                label: "Cycle B".to_owned(),
+                ..MenuItem::default()
+            },
+        );
+        tree.order = vec![
+            "self-loop".to_owned(),
+            "cycle-a".to_owned(),
+            "cycle-b".to_owned(),
+        ];
+
+        assert_eq!(tree.ancestor_path("self-loop"), vec!["self-loop"]);
+        assert_eq!(tree.ancestor_path("cycle-a"), vec!["cycle-b", "cycle-a"]);
+        assert_eq!(tree.ancestor_path("cycle-b"), vec!["cycle-a", "cycle-b"]);
     }
 }
