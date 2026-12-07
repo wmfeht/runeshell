@@ -134,7 +134,7 @@ impl LuauActionSink for RecordingSink {
 fn color_tokens_and_hex_formats_resolve_accurately() {
     let look = test_look();
 
-    // All 16 required semantic tokens must resolve cleanly.
+    // All required semantic tokens (including accent.bg and raised surface aliases) must resolve.
     let semantic_tokens = [
         "bar.bg",
         "bar.fg",
@@ -145,11 +145,16 @@ fn color_tokens_and_hex_formats_resolve_accurately() {
         "tooltip.bg",
         "tooltip.fg",
         "accent",
+        "accent.bg",
+        "accent.fg",
         "urgent",
         "muted",
         "subtle",
         "surface",
         "surface.raised",
+        "surface.card",
+        "surface.tile",
+        "surface.deep",
         "border",
         "transparent",
     ];
@@ -159,6 +164,60 @@ fn color_tokens_and_hex_formats_resolve_accurately() {
             "semantic token `{tok}` must resolve"
         );
     }
+    assert_eq!(resolve_color("surface", &look), Some(look.kit.c.layer_01));
+    assert_eq!(
+        resolve_color("surface.deep", &look),
+        Some(look.kit.c.bg_deep)
+    );
+    assert_eq!(
+        resolve_color("surface.raised", &look),
+        Some(look.fill.muted)
+    );
+    assert_eq!(resolve_color("surface.card", &look), Some(look.fill.muted));
+    assert_eq!(resolve_color("surface.tile", &look), Some(look.fill.muted));
+
+    // Everforest dark theme regression: "surface.raised" must resolve to cool slate
+    // `lighter_background` (#343f44 = look.fill.muted), NOT olive-tinted `kit.c.layer_02`.
+    let ef_dir = TempDir::new().expect("everforest tempdir");
+    let ef_theme_dir = ef_dir.path().join("theme");
+    fs::create_dir_all(&ef_theme_dir).expect("mkdir theme");
+    fs::write(ef_dir.path().join("theme.name"), "everforest\n").expect("write slug");
+    fs::write(
+        ef_theme_dir.join("colors.toml"),
+        "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nlighter_background = \"#343f44\"\nforeground = \"#d3c6aa\"\naccent = \"#a7c080\"\n",
+    )
+    .expect("write everforest colors");
+    let ef_look = ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, ef_dir.path()).look;
+    let ef_raised = resolve_color("surface.raised", &ef_look).expect("everforest surface.raised");
+    let srgb8_to_linear = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let expected_slate = rune::Color {
+        r: srgb8_to_linear(0x34),
+        g: srgb8_to_linear(0x3f),
+        b: srgb8_to_linear(0x44),
+        a: 1.0,
+    };
+    assert_eq!(ef_raised, ef_look.fill.muted);
+    assert!(
+        (ef_raised.r - expected_slate.r).abs() < 1e-4
+            && (ef_raised.g - expected_slate.g).abs() < 1e-4
+            && (ef_raised.b - expected_slate.b).abs() < 1e-4,
+        "Everforest surface.raised must match cool slate #343f44, got {ef_raised:?} vs {expected_slate:?}"
+    );
+    assert!(
+        ef_raised.b > ef_raised.r,
+        "Everforest surface.raised must remain cool slate (b > r), got {ef_raised:?}"
+    );
+    assert_ne!(
+        ef_raised, ef_look.kit.c.layer_02,
+        "surface.raised must NOT fall back to olive-tinted kit.c.layer_02"
+    );
     let transparent = resolve_color("transparent", &look).expect("transparent");
     assert_eq!(transparent.a, 0.0);
 
@@ -3200,6 +3259,783 @@ fn luau_panel_text_scales_with_font_scale_across_explicit_and_default_controls()
         assert!(
             (s15 - s1 * 1.5).abs() < 0.05,
             "text `{label}` must scale 1.5x with font_scale (1x={s1}, 1.5x={s15})"
+        );
+    }
+}
+
+#[test]
+fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empty_icon_children() {
+    use runeshell_luau::{
+        HostBridge, HostResult, ProcessRunOutput, ProcessRunRequest, ServiceDomain,
+    };
+
+    struct NetMonHostBridge;
+    impl HostBridge for NetMonHostBridge {
+        fn timer_schedule(
+            &self,
+            _ext_id: &str,
+            _spec: runeshell_luau::TimerSpec,
+        ) -> HostResult<String> {
+            Ok("test-timer-1".to_owned())
+        }
+
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: ServiceDomain,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            match (domain, method) {
+                (ServiceDomain::Network, "status") => Ok(json!({
+                    "available": true,
+                    "wireless_enabled": true,
+                    "connectivity": "full",
+                    "active_kind": "ethernet",
+                    "active_iface": "enp6s0",
+                    "ethernet_speed_mbps": 1000,
+                    "ipv4_address": "192.168.1.42",
+                    "gateway": "192.168.1.1",
+                    "ping_ms": 12.0,
+                    "packet_loss_pct": 0.0,
+                    "band": "auto",
+                    "dns": "cloudflare",
+                    "devices": [
+                        {
+                            "iface": "enp6s0",
+                            "kind": "ethernet",
+                            "connected": true,
+                            "speed_mbps": 1000,
+                            "ipv4_address": "192.168.1.42",
+                            "gateway": "192.168.1.1"
+                        }
+                    ],
+                    "access_points": [
+                        {
+                            "ssid": "HomeFiber",
+                            "bssid": "AA:BB:CC:DD:EE:01",
+                            "strength": 88,
+                            "frequency_mhz": 5180,
+                            "band": "5ghz",
+                            "secured": true,
+                            "active": true,
+                            "known": true
+                        },
+                        {
+                            "ssid": "CafeGuest",
+                            "bssid": "AA:BB:CC:DD:EE:02",
+                            "strength": 54,
+                            "frequency_mhz": 2437,
+                            "band": "2.4ghz",
+                            "secured": true,
+                            "active": false,
+                            "known": false
+                        }
+                    ],
+                    "stats": {
+                        "iface": "enp6s0",
+                        "rx_bytes": 1_073_741_824,
+                        "tx_bytes": 268_435_456,
+                        "rx_bytes_per_sec": 496_537.6,
+                        "tx_bytes_per_sec": 131_072.0
+                    }
+                })),
+                (ServiceDomain::Hyprland, "monitors") => Ok(json!([
+                    {
+                        "id": 0,
+                        "name": "DP-3",
+                        "width": 3840,
+                        "height": 2160,
+                        "scale": 1.6,
+                        "active_workspace_id": 1,
+                        "focused": true
+                    },
+                    {
+                        "id": 1,
+                        "name": "eDP-1",
+                        "width": 2560,
+                        "height": 1440,
+                        "scale": 1.6,
+                        "active_workspace_id": 2,
+                        "focused": false
+                    }
+                ])),
+                _ => Ok(json!(null)),
+            }
+        }
+
+        fn process_run(
+            &self,
+            _ext_id: &str,
+            request: ProcessRunRequest,
+        ) -> HostResult<ProcessRunOutput> {
+            if request.program == "omarchy-monitor-state" {
+                let stdout = json!({
+                    "text_size": 12,
+                    "mirror": false,
+                    "monitors": [
+                        {
+                            "id": 0,
+                            "name": "DP-3",
+                            "description": "Studio Display 5K",
+                            "internal": false,
+                            "focused": true,
+                            "width": 3840,
+                            "height": 2160,
+                            "refresh": 144,
+                            "scale": 1.6,
+                            "x": 0,
+                            "y": 0,
+                            "transform": 0,
+                            "brightness": 80,
+                            "ppi": 163,
+                            "modes": [
+                                { "width": 3840, "height": 2160, "refresh": 144 },
+                                { "width": 3840, "height": 2160, "refresh": 120 },
+                                { "width": 3840, "height": 2160, "refresh": 60 },
+                                { "width": 2560, "height": 1440, "refresh": 144 },
+                                { "width": 1920, "height": 1080, "refresh": 60 }
+                            ]
+                        },
+                        {
+                            "id": 1,
+                            "name": "eDP-1",
+                            "description": "Built-in Display",
+                            "internal": true,
+                            "focused": false,
+                            "width": 2560,
+                            "height": 1440,
+                            "refresh": 120,
+                            "scale": 1.6,
+                            "x": 2400,
+                            "y": 300,
+                            "transform": 0,
+                            "brightness": 65,
+                            "ppi": 210,
+                            "modes": [
+                                { "width": 2560, "height": 1440, "refresh": 120 },
+                                { "width": 1920, "height": 1080, "refresh": 60 }
+                            ]
+                        }
+                    ]
+                })
+                .to_string();
+                return Ok(ProcessRunOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+            Ok(ProcessRunOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    // Build an Everforest dark SurfaceContext so palette parity is tested end-to-end.
+    let ef_dir = TempDir::new().expect("everforest tempdir");
+    fs::create_dir_all(ef_dir.path().join("theme")).expect("mkdir theme");
+    fs::write(ef_dir.path().join("theme.name"), "everforest\n").expect("write slug");
+    fs::write(
+        ef_dir.path().join("theme/colors.toml"),
+        "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nlighter_background = \"#343f44\"\nforeground = \"#d3c6aa\"\naccent = \"#a7c080\"\n",
+    )
+    .expect("write everforest colors");
+    let mut ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    ctx.snapshot.theme = ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, ef_dir.path());
+
+    let ext_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("extensions");
+    let mut manager = ExtensionManager::with_dirs(Arc::new(NetMonHostBridge), Some(ext_dir), None);
+    let errs = manager.discover_and_load();
+    assert!(errs.is_empty(), "extensions should load cleanly: {errs:?}");
+    let extensions = Arc::new(Mutex::new(manager));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    let measure_natural_width = |content: &str, style: &rune::ResolvedTextStyle| -> f32 {
+        let mut ts = rune::TextStyle::new(style.size, style.weight);
+        if style.italic {
+            ts = ts.italic();
+        }
+        if style.tracking != 0.0 {
+            ts = ts.tracking(style.tracking);
+        }
+        let probe = layout_elements(
+            rune::el()
+                .w(1000.0)
+                .h(200.0)
+                .child(rune::text(content).font(ts).nowrap().key("probe")),
+            (1000.0, 200.0),
+        );
+        find_rect(&probe, "probe")[2]
+    };
+
+    let is_descendant_of =
+        |elements: &[rune::ElementInfo], mut idx: usize, ancestor: usize| -> bool {
+            while let Some(parent) = elements[idx].parent {
+                if parent == ancestor {
+                    return true;
+                }
+                idx = parent;
+            }
+            false
+        };
+
+    // 1. omarchy.network at 440px outer width (410px inner width with 14px padding + 1px border)
+    {
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        popups.lock().expect("lock").request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: "omarchy.network".to_owned(),
+                namespace: "runeshell-panel-network".to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect {
+                    x: 1700.0,
+                    y: 0.0,
+                    width: 28.0,
+                    height: 26.0,
+                },
+                card_size: (440.0, 620.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&extensions),
+            Arc::clone(&sink),
+            Arc::clone(&popups),
+        );
+        let elements = layout_elements(surface.compose_panel_el(&ctx), (1920.0, 1080.0));
+
+        let (card_idx, card_el) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.key.as_deref() == Some("luau-panel-card-omarchy.network"))
+            .expect("network card element");
+        let card = card_el.rect;
+        assert!((card[2] - 440.0).abs() < 0.5, "card width={}", card[2]);
+
+        // Zero horizontal overflow for every descendant inside the card.
+        for (idx, elem) in elements.iter().enumerate() {
+            if is_descendant_of(&elements, idx, card_idx) && elem.rect[2] > 0.0 {
+                assert!(
+                    elem.rect[0] >= card[0] - 0.5
+                        && elem.rect[0] + elem.rect[2] <= card[0] + card[2] + 0.5,
+                    "network element {:?} (text={:?}) overflowed card [{}, {}]: rect={:?}",
+                    elem.key,
+                    elem.text,
+                    card[0],
+                    card[0] + card[2],
+                    elem.rect
+                );
+            }
+        }
+
+        // Key labels must render at their full natural width with zero truncation.
+        for needle in [
+            "Ethernet · 1000 Mbps",
+            "484.9 KB/s",
+            "Cloudflare",
+            "Automatic",
+        ] {
+            let elem = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing network text element `{needle}`"));
+            let ts = elem
+                .text_style
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing text_style for `{needle}`"));
+            let natural_w = measure_natural_width(needle, ts);
+            assert!(
+                !elem.text_cut && elem.rect[2] + 0.5 >= natural_w,
+                "network text `{needle}` truncated: text_cut={}, laid-out width={} < natural width={natural_w}",
+                elem.text_cut,
+                elem.rect[2]
+            );
+        }
+
+        // Icon-only buttons must have exactly ONE centered child (no empty text("") sibling)
+        // and fall back to their tooltip for accessibility label.
+        for (btn_key, expected_tip) in [
+            ("omarchy.network:speed_test_btn", "Speed Test"),
+            ("omarchy.network:forget:HomeFiber", "Forget HomeFiber"),
+        ] {
+            let (btn_idx, btn) = elements
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.key.as_deref() == Some(btn_key))
+                .unwrap_or_else(|| panic!("missing icon-only button `{btn_key}`"));
+            assert_eq!(
+                btn.label.as_deref(),
+                Some(expected_tip),
+                "icon-only button `{btn_key}` should use tooltip as fallback a11y label"
+            );
+            let direct_children: Vec<&rune::ElementInfo> = elements
+                .iter()
+                .filter(|e| e.parent == Some(btn_idx))
+                .collect();
+            assert_eq!(
+                direct_children.len(),
+                1,
+                "icon-only button `{btn_key}` must have exactly 1 child (no empty text child), got {}",
+                direct_children.len()
+            );
+            let child = direct_children[0];
+            let btn_cx = btn.rect[0] + btn.rect[2] * 0.5;
+            let btn_cy = btn.rect[1] + btn.rect[3] * 0.5;
+            let child_cx = child.rect[0] + child.rect[2] * 0.5;
+            let child_cy = child.rect[1] + child.rect[3] * 0.5;
+            assert!(
+                (btn_cx - child_cx).abs() < 0.75 && (btn_cy - child_cy).abs() < 0.75,
+                "icon-only button `{btn_key}` child must be centered: btn=({btn_cx},{btn_cy}) vs child=({child_cx},{child_cy})"
+            );
+        }
+    }
+
+    // 2. omarchy.monitor at 400px outer width (370px inner width)
+    {
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        popups.lock().expect("lock").request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: "omarchy.monitor".to_owned(),
+                namespace: "runeshell-panel-monitor".to_owned(),
+                section: BarSection::Right,
+                anchor_rect: LogicalRect {
+                    x: 1740.0,
+                    y: 0.0,
+                    width: 28.0,
+                    height: 26.0,
+                },
+                card_size: (400.0, 680.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&extensions),
+            Arc::clone(&sink),
+            Arc::clone(&popups),
+        );
+        let elements = layout_elements(surface.compose_panel_el(&ctx), (1920.0, 1080.0));
+
+        let (card_idx, card_el) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.key.as_deref() == Some("luau-panel-card-omarchy.monitor"))
+            .expect("monitor card element");
+        let card = card_el.rect;
+        assert!((card[2] - 400.0).abs() < 0.5, "card width={}", card[2]);
+
+        for (idx, elem) in elements.iter().enumerate() {
+            if is_descendant_of(&elements, idx, card_idx) && elem.rect[2] > 0.0 {
+                assert!(
+                    elem.rect[0] >= card[0] - 0.5
+                        && elem.rect[0] + elem.rect[2] <= card[0] + card[2] + 0.5,
+                    "monitor element {:?} (text={:?}) overflowed card [{}, {}]: rect={:?}",
+                    elem.key,
+                    elem.text,
+                    card[0],
+                    card[0] + card[2],
+                    elem.rect
+                );
+            }
+        }
+
+        for needle in ["144 Hz", "1440p", "1.6×", "Extend", "Mirror"] {
+            let elem = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing monitor text element `{needle}`"));
+            let ts = elem
+                .text_style
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing text_style for `{needle}`"));
+            let natural_w = measure_natural_width(needle, ts);
+            assert!(
+                !elem.text_cut && elem.rect[2] + 0.5 >= natural_w,
+                "monitor text `{needle}` truncated: text_cut={}, laid-out width={} < natural width={natural_w}",
+                elem.text_cut,
+                elem.rect[2]
+            );
+        }
+
+        // Verify Arrangement canvas uses recessed well (surface.deep), raised inactive monitor
+        // (surface.raised), and accent-tinted active monitor (accent.bg).
+        let (_, view_node) = surface
+            .render_active_panel_node(&ctx)
+            .expect("monitor view node");
+        let mut canvas_ops: Option<Vec<CanvasOp>> = None;
+        fn find_canvas(node: &ViewNode, out: &mut Option<Vec<CanvasOp>>) {
+            match node {
+                ViewNode::Canvas { props, ops, .. }
+                    if props.events.key.as_deref() == Some("monitor_layout_canvas") =>
+                {
+                    *out = Some(ops.clone());
+                }
+                ViewNode::Row { children, .. }
+                | ViewNode::Col { children, .. }
+                | ViewNode::Stack { children, .. }
+                | ViewNode::Scroll { children, .. }
+                | ViewNode::Grid { children, .. }
+                | ViewNode::Box { children, .. } => {
+                    for c in children {
+                        find_canvas(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        find_canvas(&view_node, &mut canvas_ops);
+        let ops = canvas_ops.expect("monitor_layout_canvas must exist");
+        let rect_fills: Vec<Option<&str>> = ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Rect { fill, .. } => Some(fill.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rect_fills[0], Some("surface.deep"));
+        assert!(rect_fills.contains(&Some("accent.bg")));
+        assert!(rect_fills.contains(&Some("surface.raised")));
+    }
+
+    // 3. Direct panel_action_button icon-only check (panel_ui.rs)
+    let icon_btn = crate::panel_action_button(
+        "icon-only-action",
+        "",
+        Some(crate::BarGlyph::Lucide(
+            strata_kit::icons::IconName::Settings,
+        )),
+        crate::ActionTone::Neutral,
+        &ctx.snapshot.theme.look,
+        |_: &mut ()| {},
+    )
+    .w(32.0);
+    let btn_els = layout_elements(rune::col().w(80.0).h(80.0).child(icon_btn), (80.0, 80.0));
+    let (idx, btn_info) = btn_els
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.key.as_deref() == Some("icon-only-action"))
+        .expect("icon-only-action");
+    let children: Vec<_> = btn_els.iter().filter(|e| e.parent == Some(idx)).collect();
+    assert_eq!(
+        children.len(),
+        1,
+        "panel_action_button with empty label and glyph must omit empty text(\"\") child"
+    );
+    let child_cx = children[0].rect[0] + children[0].rect[2] * 0.5;
+    let btn_cx = btn_info.rect[0] + btn_info.rect[2] * 0.5;
+    assert!(
+        (child_cx - btn_cx).abs() < 0.75,
+        "panel_action_button icon must be centered: btn_cx={btn_cx}, child_cx={child_cx}"
+    );
+}
+
+#[test]
+fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_rest_hover_and_press()
+ {
+    fn srgb_to_linear(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn linear_to_srgb(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    fn color_to_srgb(c: rune::Color) -> [f32; 4] {
+        [
+            linear_to_srgb(c.r),
+            linear_to_srgb(c.g),
+            linear_to_srgb(c.b),
+            c.a.clamp(0.0, 1.0),
+        ]
+    }
+
+    fn relative_luminance_srgb(srgb: [f32; 3]) -> f32 {
+        0.2126 * srgb_to_linear(srgb[0])
+            + 0.7152 * srgb_to_linear(srgb[1])
+            + 0.0722 * srgb_to_linear(srgb[2])
+    }
+
+    // `Instance::fill` stores premultiplied sRGB RGBA channels.
+    fn composite_premul_srgb_over(premul_fg: [f32; 4], bg_srgb: [f32; 3]) -> [f32; 3] {
+        let a = premul_fg[3].clamp(0.0, 1.0);
+        [
+            (premul_fg[0] + bg_srgb[0] * (1.0 - a)).clamp(0.0, 1.0),
+            (premul_fg[1] + bg_srgb[1] * (1.0 - a)).clamp(0.0, 1.0),
+            (premul_fg[2] + bg_srgb[2] * (1.0 - a)).clamp(0.0, 1.0),
+        ]
+    }
+
+    fn composite_color_over(fg: rune::Color, bg_srgb: [f32; 3]) -> [f32; 3] {
+        let s = color_to_srgb(fg);
+        composite_premul_srgb_over([s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3]], bg_srgb)
+    }
+
+    fn contrast_ratio_srgb(fg: [f32; 3], bg: [f32; 3]) -> f32 {
+        let l1 = relative_luminance_srgb(fg);
+        let l2 = relative_luminance_srgb(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    let ef_dir = TempDir::new().expect("everforest tempdir");
+    fs::create_dir_all(ef_dir.path().join("theme")).expect("mkdir theme");
+    fs::write(ef_dir.path().join("theme.name"), "everforest\n").expect("write slug");
+    fs::write(
+        ef_dir.path().join("theme/colors.toml"),
+        "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nlighter_background = \"#343f44\"\nforeground = \"#d3c6aa\"\naccent = \"#a7c080\"\n",
+    )
+    .expect("write everforest colors");
+    let look = ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, ef_dir.path()).look;
+    let c = &look.kit.c;
+    let card_bg_color = look.kit.alpha(c.bg_base, 0.98);
+    let card_bg_srgb = composite_color_over(card_bg_color, [0.0, 0.0, 0.0]);
+
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let rctx = RenderViewCtx::default();
+
+    let tree = ViewNode::Col {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(320.0),
+                padding: Some(EdgeInsets::all(12.0)),
+                gap: Some(10.0),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding::default(),
+        },
+        children: vec![
+            ViewNode::Button {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("active-pill".to_owned()),
+                        on_press: Some(ActionRef::new("pick_4k")),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "4K".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Pill,
+                disabled: false,
+                active: true,
+            },
+            ViewNode::Segmented {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("seg-mode".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                selected: Some("extend".to_owned()),
+                options: vec![
+                    ChoiceOption {
+                        value: "extend".to_owned(),
+                        label: "Extend".to_owned(),
+                        icon: None,
+                        disabled: false,
+                    },
+                    ChoiceOption {
+                        value: "mirror".to_owned(),
+                        label: "Mirror".to_owned(),
+                        icon: None,
+                        disabled: false,
+                    },
+                ],
+                disabled: false,
+                on_change: Some(ActionRef::new("set_mode")),
+            },
+            ViewNode::Button {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("primary-btn".to_owned()),
+                        on_press: Some(ActionRef::new("apply")),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                label: "Apply".to_owned(),
+                icon: None,
+                variant: ButtonVariant::Primary,
+                disabled: false,
+                active: false,
+            },
+        ],
+    };
+
+    let lowered = render_view_node(&tree, "test.contrast", &rctx, &look, &sink);
+    let root = rune::col()
+        .w(360.0)
+        .h(240.0)
+        .fill(card_bg_color)
+        .child(lowered);
+
+    fn view(tree: &rune::El, _cx: &mut rune::Cx<rune::El>) -> rune::El {
+        tree.clone()
+    }
+    let mut rt = rune::Runtime::new(root, view, (360.0, 240.0), rune::Env::new(true, 1.0));
+    let mut now = 0.0_f64;
+    rt.frame(now);
+
+    let find_painted_fill = |rt: &rune::Runtime<rune::El>, rect: [f32; 4]| -> [f32; 4] {
+        rt.instances
+            .iter()
+            .find(|inst| {
+                (inst.rect[0] - rect[0]).abs() < 2.0
+                    && (inst.rect[1] - rect[1]).abs() < 2.0
+                    && (inst.rect[2] - rect[2]).abs() < 2.0
+                    && (inst.rect[3] - rect[3]).abs() < 2.0
+                    && inst.fill[3] > 0.0
+            })
+            .unwrap_or_else(|| panic!("missing painted instance for rect {rect:?}"))
+            .fill
+    };
+
+    let submit_hover_s = color_to_srgb(c.submit_hover);
+    let submit_hover_premul = [
+        submit_hover_s[0] * submit_hover_s[3],
+        submit_hover_s[1] * submit_hover_s[3],
+        submit_hover_s[2] * submit_hover_s[3],
+        submit_hover_s[3],
+    ];
+
+    for (ctrl_key, label_text, backdrop_srgb) in [
+        ("test.contrast:active-pill", "4K", card_bg_srgb),
+        (
+            "test.contrast:seg-mode-extend",
+            "Extend",
+            composite_color_over(look.fill.muted, card_bg_srgb),
+        ),
+        ("test.contrast:primary-btn", "Apply", card_bg_srgb),
+    ] {
+        // Rest state (pointer outside controls)
+        rt.pointer_move(1.0, 1.0);
+        for _ in 0..3 {
+            now += 0.5;
+            rt.frame(now);
+        }
+        let rest_els = rt.elements();
+        let rest_ctrl = rest_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(ctrl_key))
+            .unwrap_or_else(|| panic!("missing control `{ctrl_key}`"));
+        let rest_txt = rest_els
+            .iter()
+            .find(|e| e.text.as_deref() == Some(label_text))
+            .unwrap_or_else(|| panic!("missing text `{label_text}`"));
+        let rest_fill = find_painted_fill(&rt, rest_ctrl.rect);
+
+        let cx = rest_ctrl.rect[0] + rest_ctrl.rect[2] * 0.5;
+        let cy = rest_ctrl.rect[1] + rest_ctrl.rect[3] * 0.5;
+
+        // Hover state
+        rt.pointer_move(cx, cy);
+        for _ in 0..3 {
+            now += 0.5;
+            rt.frame(now);
+        }
+        let hover_els = rt.elements();
+        let hover_ctrl = hover_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(ctrl_key))
+            .expect("hovered control");
+        let hover_txt = hover_els
+            .iter()
+            .find(|e| e.text.as_deref() == Some(label_text))
+            .expect("hovered text");
+        let hover_fill = find_painted_fill(&rt, hover_ctrl.rect);
+
+        // Press state
+        rt.pointer_down(cx, cy);
+        for _ in 0..3 {
+            now += 0.5;
+            rt.frame(now);
+        }
+        let press_els = rt.elements();
+        let press_ctrl = press_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(ctrl_key))
+            .expect("pressed control");
+        let press_txt = press_els
+            .iter()
+            .find(|e| e.text.as_deref() == Some(label_text))
+            .expect("pressed text");
+        let press_fill = find_painted_fill(&rt, press_ctrl.rect);
+        // Release outside the button bounds to cancel press without firing SurfaceHost on_press.
+        rt.pointer_move(1.0, 1.0);
+        rt.pointer_up(1.0, 1.0);
+
+        for (phase, fill, txt) in [
+            ("rest", rest_fill, rest_txt),
+            ("hover", hover_fill, hover_txt),
+            ("press", press_fill, press_txt),
+        ] {
+            let fg = txt.text_color.expect("text color");
+            assert_eq!(
+                fg, c.text_accent,
+                "{ctrl_key} ({phase}) must use accent foreground ink, never dark text_inverse"
+            );
+            assert_ne!(
+                fg, c.text_inverse,
+                "{ctrl_key} ({phase}) must never pair text_inverse with translucent hover fills"
+            );
+            let is_submit_hover = (0..4).all(|i| (fill[i] - submit_hover_premul[i]).abs() < 1e-3);
+            assert!(
+                !is_submit_hover,
+                "{ctrl_key} ({phase}) must never paint unmapped dark kit.c.submit_hover"
+            );
+            let fg_srgb = color_to_srgb(fg);
+            let effective_bg = composite_premul_srgb_over(fill, backdrop_srgb);
+            let ratio = contrast_ratio_srgb([fg_srgb[0], fg_srgb[1], fg_srgb[2]], effective_bg);
+            assert!(
+                ratio >= 3.0,
+                "{ctrl_key} ({phase}) contrast ratio too low ({ratio:.2}): fg_srgb={fg_srgb:?}, fill={fill:?}, effective_bg={effective_bg:?}"
+            );
+        }
+
+        assert!(
+            hover_fill[3] > rest_fill[3] + 0.02,
+            "{ctrl_key} hover fill alpha ({}) should visibly intensify over rest ({})",
+            hover_fill[3],
+            rest_fill[3]
+        );
+        assert!(
+            press_fill[3] > hover_fill[3] + 0.02,
+            "{ctrl_key} press fill alpha ({}) should visibly intensify over hover ({})",
+            press_fill[3],
+            hover_fill[3]
         );
     }
 }

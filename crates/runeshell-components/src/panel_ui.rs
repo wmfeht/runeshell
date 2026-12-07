@@ -110,11 +110,18 @@ pub fn panel_card_frame(
     children: impl IntoIterator<Item = El>,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let safe_radius = if corner_radius.is_finite() {
         corner_radius.max(0.0)
     } else {
         0.0
     };
+    let card_fill = if look.transparency.enabled {
+        look.transparency.overlay_color(c.bg_base)
+    } else {
+        kit.alpha(c.bg_base, 0.98)
+    };
+    let card_border = kit.alpha(c.std_border, c.std_border.a * 0.65);
     let mut card = col()
         .key(key)
         .role("dialog")
@@ -123,8 +130,8 @@ pub fn panel_card_frame(
         .padding(14.0)
         .gap(10.0)
         .radius(safe_radius)
-        .fill(kit.alpha(kit.c.bg_base, 0.96))
-        .border(border_width, kit.c.border_base)
+        .fill(card_fill)
+        .border(border_width, card_border)
         .children(children);
 
     if look.glow.on {
@@ -282,30 +289,27 @@ pub fn toggle_switch_styled<S: 'static>(
     on_toggle: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let track_w = 34.0;
     let track_h = 18.0;
     let knob_d = 12.0;
     let knob_x = if checked { track_w - knob_d - 3.0 } else { 3.0 };
 
-    let track_fill = if checked {
-        kit.c.bg_accent
+    let (track_fill, track_border, knob_fill) = if checked {
+        (
+            kit.alpha(c.bg_accent, 0.25),
+            kit.alpha(c.bg_accent, 0.65),
+            c.bg_accent,
+        )
     } else {
-        kit.c.layer_02
+        (look.fill.muted, c.border_strong, c.text_muted)
     };
-    let knob_fill = if checked { kit.c.knob_on } else { kit.c.knob };
 
     let pill = el()
         .size(track_w, track_h)
         .radius(resolve_pill_radius(track_h * 0.5, style.corner_radius))
         .fill(track_fill)
-        .border(
-            1.0,
-            if checked {
-                kit.c.bg_accent
-            } else {
-                kit.c.border_muted
-            },
-        )
+        .border(1.0, track_border)
         .child(
             el().absolute(knob_x, (track_h - knob_d) * 0.5)
                 .size(knob_d, knob_d)
@@ -373,6 +377,7 @@ pub fn segmented_control_styled<S: 'static>(
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let mut bar = row()
         .key(key)
         .role("radiogroup")
@@ -381,8 +386,8 @@ pub fn segmented_control_styled<S: 'static>(
         .gap(2.0)
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted);
+        .fill(look.fill.muted)
+        .border(1.0, kit.alpha(c.std_border, c.std_border.a * 0.55));
 
     let seg_radius = resolve_panel_radius(look.round(4.0), style.corner_radius);
     let seg_font = scale_text_style(kit.ty.small_medium, style.font_scale);
@@ -401,21 +406,26 @@ pub fn segmented_control_styled<S: 'static>(
             .center()
             .radius(seg_radius)
             .fill(if active {
-                kit.c.bg_accent
+                kit.alpha(c.bg_accent, 0.20)
             } else {
-                kit.alpha(kit.c.bg_base, 0.0)
+                Color::TRANSPARENT
             })
-            .hover_fill(if active { kit.c.bg_accent } else { kit.c.hover })
+            .hover_fill(if active {
+                kit.alpha(c.bg_accent, 0.26)
+            } else {
+                c.hover
+            })
+            .press_fill(if active {
+                kit.alpha(c.bg_accent, 0.31)
+            } else {
+                c.pressed
+            })
             .cursor(Cursor::Pointer)
             .on_press(move |state: &mut S| cb(state, idx))
             .child(
                 text(opt.label)
                     .font(seg_font)
-                    .color(if active {
-                        kit.c.text_inverse
-                    } else {
-                        kit.c.text_base
-                    })
+                    .color(if active { c.text_accent } else { c.text_muted })
                     .truncate(),
             );
         bar = bar.child(seg);
@@ -494,6 +504,8 @@ pub fn panel_slider_styled<S: 'static>(
         );
     }
 
+    let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
+    let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
     let mut track = el()
         .key(format!("{}-track", spec.key))
         .role("slider")
@@ -510,7 +522,8 @@ pub fn panel_slider_styled<S: 'static>(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
                 .radius(track_r)
-                .fill(kit.c.layer_02),
+                .fill(track_fill)
+                .border(1.0, track_border),
         )
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
@@ -536,8 +549,8 @@ pub fn panel_slider_styled<S: 'static>(
         el().absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
             .radius(knob_r)
-            .fill(kit.c.knob_on)
-            .border(1.0, kit.c.border_strong),
+            .fill(look.transparency.opaque(kit.c.surface_raised))
+            .border(2.0, kit.c.border_active),
     );
 
     col()
@@ -582,27 +595,32 @@ pub fn panel_action_button_styled<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
-    let (fill, hover, border, ink): (Color, Color, Color, Color) = match tone {
+    let c = &kit.c;
+    let (fill, hover, press, border, ink): (Color, Color, Color, Color, Color) = match tone {
         ActionTone::Neutral => (
-            kit.c.layer_01,
-            kit.c.hover,
-            kit.c.border_muted,
-            kit.c.text_base,
+            look.fill.muted,
+            c.hover,
+            c.pressed,
+            kit.alpha(c.std_border, c.std_border.a * 0.85),
+            c.text_base,
         ),
         ActionTone::Accent => (
-            kit.c.bg_accent,
-            kit.c.submit_hover,
-            kit.c.bg_accent,
-            kit.c.text_inverse,
+            kit.alpha(c.bg_accent, 0.20),
+            kit.alpha(c.bg_accent, 0.28),
+            kit.alpha(c.bg_accent, 0.36),
+            kit.alpha(c.bg_accent, 0.65),
+            c.text_accent,
         ),
         ActionTone::Danger => (
-            kit.c.danger.bg,
-            kit.alpha(kit.c.danger.fg, 0.22),
-            kit.c.danger.border,
-            kit.c.danger.fg,
+            c.danger.bg,
+            kit.alpha(c.danger.fg, 0.22),
+            kit.alpha(c.danger.fg, 0.30),
+            c.danger.border,
+            c.danger.fg,
         ),
     };
 
+    let icon_only = label.is_empty() && glyph.is_some();
     let metrics = BarMetrics::default();
     let mut btn = row()
         .key(key)
@@ -610,27 +628,36 @@ pub fn panel_action_button_styled<S: 'static>(
         .label(label)
         .w_full()
         .h(32.0)
-        .px(10.0)
-        .gap(8.0)
+        .px(if icon_only { 0.0 } else { 10.0 })
+        .gap(if icon_only { 0.0 } else { 8.0 })
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .fill(fill)
         .hover_fill(hover)
+        .press_fill(press)
         .press_scale(0.98)
         .border(1.0, border)
         .cursor(Cursor::Pointer)
         .on_press(on_press);
 
+    if icon_only {
+        btn = btn.justify_center();
+    }
+
     if let Some(g) = glyph {
         btn = btn.child(optical_glyph(g, &metrics, ink));
     }
 
-    btn.child(
-        text(label)
-            .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
-            .color(ink)
-            .truncate(),
-    )
+    if !icon_only {
+        btn = btn.child(
+            text(label)
+                .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
+                .color(ink)
+                .truncate(),
+        );
+    }
+
+    btn
 }
 
 /// Configuration for [`menu_row`].
