@@ -1,12 +1,13 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mlua::{Lua, Value};
 use runeshell_luau::{
     Align, BoxShadowSpec, Capability, ExtensionKind, ExtensionManager, ExtensionManifest,
     ExtensionStatus, HostBridge, HostResult, ImageAnchor, ImageFit, LinearGradientSpec,
     LinearGradientStop, LuauError, ManifestSource, ModalChrome, ModalCtx, ModalKeyPolicy,
-    ModalOpenOutcome, ModalPlacement, ModalSpec, NodeProps, NodeStyle, NoopHostBridge,
+    ModalOpenOutcome, ModalPlacement, ModalSpec, MonitorCtx, NodeProps, NodeStyle, NoopHostBridge,
     ServiceDomain, SpringSpec, SurfaceEffectsRole, TransitionSpec, UiCommand, ViewNode,
     register_ui_module,
 };
@@ -696,6 +697,10 @@ fn view_node_lowering_rejects_nan_inf_and_invalid_values() {
         r##"return ui.box({ gradient = { stops = { { pos = 1.5, color = "#fff" } } } })"##,
         r##"return ui.box({ gradient = { angle_deg = 0/0, stops = { { pos = 0, color = "#fff" } } } })"##,
         r##"return ui.box({ shadow = { blur = -1, color = "#000" } })"##,
+        r#"return ui.box({ shadow = { y = 8, blur = 16 } })"#,
+        r#"return ui.box({ shadow = { blur = -1 } })"#,
+        r#"return ui.box({ shadow = { x = 2 } })"#,
+        r#"return ui.box({ shadow = { inset = true } })"#,
         r#"return ui.box({ surface_effects = "frosted" })"#,
         r#"return ui.image({ source = "a.png", decode_width = 0 })"#,
         r#"return ui.image({ source = "a.png", decode_height = -10 })"#,
@@ -1265,4 +1270,264 @@ fn runeshell_d_luau_type_definitions_parse_cleanly() {
         .set_name("@types/runeshell.d.luau")
         .exec()
         .expect("types/runeshell.d.luau export types must parse cleanly in Luau");
+}
+
+#[test]
+fn non_modal_extensions_are_rejected_by_all_modal_lifecycle_methods() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let host = Arc::new(NoopHostBridge);
+
+    let active_bar_dir = write_ext(
+        tmp.path(),
+        "bar-with-modal-hooks",
+        r#"
+id = "test.bar-only"
+name = "Bar Only"
+version = "1.0.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init()
+    return { touched = false }
+end
+function M.render_bar(state)
+    return ui.text(state.touched and "touched" or "clean")
+end
+function M.on_open(state)
+    state.touched = true
+    return { cancel = false }
+end
+function M.render_modal(state)
+    state.touched = true
+    return ui.text("should-never-render")
+end
+function M.on_key(state)
+    state.touched = true
+    return true
+end
+function M.on_close(state)
+    state.touched = true
+end
+return M
+"#,
+    );
+
+    let faulted_bar_dir = write_ext(
+        tmp.path(),
+        "faulted-bar",
+        r#"
+id = "test.faulted-bar"
+name = "Faulted Bar"
+version = "1.0.0"
+kinds = ["bar-widget"]
+"#,
+        r#"
+local M = {}
+function M.init()
+    error("init failure")
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::new(host);
+    mgr.load_extension_dir(&active_bar_dir, ManifestSource::User)
+        .expect("load active bar-only extension");
+    let _ = mgr.load_extension_dir(&faulted_bar_dir, ManifestSource::User);
+    assert!(matches!(
+        mgr.extension_status("test.faulted-bar"),
+        Some(ExtensionStatus::Error { .. })
+    ));
+
+    // Populate bar render cache so we can verify modal calls do not invalidate bar_cache.
+    let mon_ctx = MonitorCtx::default();
+    assert!(matches!(
+        mgr.render_bar("test.bar-only", &mon_ctx),
+        Some(ViewNode::Text { ref text, .. }) if text == "clean"
+    ));
+
+    let modal_ctx = ModalCtx::default();
+    assert_eq!(
+        mgr.on_modal_open("test.bar-only", JsonValue::Null, &modal_ctx),
+        None
+    );
+    assert_eq!(mgr.render_modal("test.bar-only", &modal_ctx), None);
+    assert!(!mgr.on_modal_key("test.bar-only", json!({ "key": "Enter" })));
+    mgr.on_modal_close("test.bar-only", "escape");
+
+    // Faulted non-modal extension must also return None (not an error_badge) from render_modal.
+    assert_eq!(
+        mgr.on_modal_open("test.faulted-bar", JsonValue::Null, &modal_ctx),
+        None
+    );
+    assert_eq!(mgr.render_modal("test.faulted-bar", &modal_ctx), None);
+    assert!(!mgr.on_modal_key("test.faulted-bar", json!({ "key": "Enter" })));
+    mgr.on_modal_close("test.faulted-bar", "escape");
+
+    // Verify modal_renders was never incremented and bar cache remained warm (cache hit!).
+    assert!(matches!(
+        mgr.render_bar("test.bar-only", &mon_ctx),
+        Some(ViewNode::Text { ref text, .. }) if text == "clean"
+    ));
+    let diag = mgr
+        .extension_diagnostics("test.bar-only")
+        .expect("bar diagnostics");
+    assert_eq!(diag.modal_renders, 0);
+    assert_eq!(diag.bar_renders, 1);
+    assert_eq!(diag.bar_cache_hits, 1);
+}
+
+#[test]
+fn reload_extension_on_modal_with_commands_does_not_self_collide() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let bundled = tmp.path().join("bundled");
+    let host = Arc::new(NoopHostBridge);
+
+    write_ext(
+        &bundled,
+        "theme-picker",
+        r#"
+id = "omarchy.theme-picker"
+name = "Theme Picker"
+version = "1.0.0"
+kinds = ["modal"]
+[modal]
+commands = ["picker.theme", "theme-picker"]
+"#,
+        r#"
+local M = {}
+function M.render_modal()
+    return ui.text("v1")
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(host, Some(bundled.clone()), None);
+    let errs = mgr.discover_and_load();
+    assert!(errs.is_empty(), "unexpected load errors: {errs:?}");
+    assert_eq!(
+        mgr.resolve_modal_id("picker.theme").as_deref(),
+        Some("omarchy.theme-picker")
+    );
+
+    // Update script on disk and reload the modal extension with the same commands
+    std::fs::write(
+        bundled.join("theme-picker/init.luau"),
+        r#"
+local M = {}
+function M.render_modal()
+    return ui.text("v2")
+end
+return M
+"#,
+    )
+    .expect("update init.luau");
+
+    mgr.reload_extension("omarchy.theme-picker")
+        .expect("reload_extension must not self-collide on its own modal commands");
+    assert_eq!(
+        mgr.extension_diagnostics("omarchy.theme-picker")
+            .expect("diagnostics")
+            .reloads,
+        1
+    );
+    assert_eq!(
+        mgr.resolve_modal_id("picker.theme").as_deref(),
+        Some("omarchy.theme-picker")
+    );
+    assert!(matches!(
+        mgr.render_modal("omarchy.theme-picker", &ModalCtx::default()),
+        Some(ViewNode::Text { ref text, .. }) if text == "v2"
+    ));
+}
+
+#[test]
+fn modal_on_key_non_boolean_returns_false_and_interrupt_budget_aborts_runaway_hooks() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let host = Arc::new(NoopHostBridge);
+
+    let non_bool_dir = write_ext(
+        tmp.path(),
+        "non-bool-key",
+        r#"
+id = "test.non-bool-key"
+name = "Non Bool Key"
+version = "1.0.0"
+kinds = ["modal"]
+"#,
+        r#"
+local M = {}
+function M.on_key(_, ev)
+    if ev.key == "a" then
+        return nil
+    elseif ev.key == "b" then
+        return "consumed"
+    elseif ev.key == "c" then
+        return 1
+    end
+    return true
+end
+return M
+"#,
+    );
+
+    let runaway_dir = write_ext(
+        tmp.path(),
+        "runaway-modal",
+        r#"
+id = "test.runaway-modal"
+name = "Runaway Modal"
+version = "1.0.0"
+kinds = ["modal"]
+"#,
+        r#"
+local M = {}
+function M.on_open()
+    while true do end
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::new(host).with_interrupt_budget(Duration::from_millis(15));
+    mgr.load_extension_dir(&non_bool_dir, ManifestSource::User)
+        .expect("load non-bool-key modal");
+    mgr.load_extension_dir(&runaway_dir, ManifestSource::User)
+        .expect("load runaway modal");
+
+    // Non-boolean returns (nil, string, number) return false without faulting
+    assert!(!mgr.on_modal_key("test.non-bool-key", json!({ "key": "a" })));
+    assert!(!mgr.on_modal_key("test.non-bool-key", json!({ "key": "b" })));
+    assert!(!mgr.on_modal_key("test.non-bool-key", json!({ "key": "c" })));
+    assert!(mgr.on_modal_key("test.non-bool-key", json!({ "key": "d" })));
+    assert_eq!(
+        mgr.extension_status("test.non-bool-key"),
+        Some(&ExtensionStatus::Active)
+    );
+
+    // Runaway infinite loop in on_open hits the interrupt budget and isolates the extension
+    assert_eq!(
+        mgr.on_modal_open("test.runaway-modal", JsonValue::Null, &ModalCtx::default()),
+        None
+    );
+    match mgr.extension_status("test.runaway-modal") {
+        Some(ExtensionStatus::Error { message, .. }) => {
+            assert!(
+                message.contains("interrupt budget"),
+                "expected interrupt budget error, got: {message}"
+            );
+        }
+        other => panic!("expected Error status after timeout, got {other:?}"),
+    }
+}
+
+#[test]
+fn empty_shadow_table_lowers_to_empty_vec() {
+    let node = eval_view_node(r#"return ui.box({ shadow = {} })"#).expect("empty shadow list");
+    let ViewNode::Box { props, .. } = node else {
+        panic!("expected Box");
+    };
+    assert_eq!(props.style.shadow, Some(Vec::new()));
 }

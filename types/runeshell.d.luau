@@ -43,7 +43,7 @@ export type ImageAnchor =
 	| "top-right"
 	| "bottom-left"
 	| "bottom-right"
-	| { Align }
+	| { "start" | "center" | "end" | "left" | "right" | "top" | "bottom" }
 export type BarSlotKind = "icon" | "status"
 export type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "pill"
 export type OverlayInputMode = "none" | "regions" | "all"
@@ -738,7 +738,7 @@ export type ThemePalette = {
 	cursor: string?,
 	selection_background: string?,
 	selection_foreground: string?,
-	[string]: string,
+	[string]: string?,
 }
 
 export type ThemeEntry = {

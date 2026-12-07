@@ -1980,10 +1980,20 @@ fn lower_opt_shadows(
     match get_raw(table, key, path)? {
         Value::Nil => Ok(None),
         Value::Table(t) => {
-            if !matches!(get_raw(&t, "color", &field_path)?, Value::Nil) {
-                return Ok(Some(vec![lower_single_shadow(&t, &field_path)?]));
-            }
             let len = t.raw_len();
+            if len == 0 {
+                let mut has_shadow_field = false;
+                for field in ["color", "x", "y", "blur", "spread", "inset"] {
+                    if !matches!(get_raw(&t, field, &field_path)?, Value::Nil) {
+                        has_shadow_field = true;
+                        break;
+                    }
+                }
+                if has_shadow_field {
+                    return Ok(Some(vec![lower_single_shadow(&t, &field_path)?]));
+                }
+                return Ok(Some(Vec::new()));
+            }
             let mut shadows = Vec::with_capacity(len);
             for i in 1..=len {
                 let item_path = format!("{field_path}[{i}]");

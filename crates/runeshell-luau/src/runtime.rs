@@ -818,6 +818,9 @@ impl ExtensionManager {
     ) -> Option<ModalOpenOutcome> {
         let budget = self.interrupt_budget;
         let ext = self.extensions.get_mut(ext_id)?;
+        if !ext.manifest.has_kind(ExtensionKind::Modal) {
+            return None;
+        }
 
         if !matches!(ext.status, ExtensionStatus::Active) {
             return None;
@@ -922,6 +925,9 @@ impl ExtensionManager {
         let Some(ext) = self.extensions.get_mut(ext_id) else {
             return;
         };
+        if !ext.manifest.has_kind(ExtensionKind::Modal) {
+            return;
+        }
         if !matches!(ext.status, ExtensionStatus::Active) {
             return;
         }
@@ -962,6 +968,9 @@ impl ExtensionManager {
     pub fn render_modal(&mut self, ext_id: &str, ctx: &ModalCtx) -> Option<ViewNode> {
         let budget = self.interrupt_budget;
         let ext = self.extensions.get_mut(ext_id)?;
+        if !ext.manifest.has_kind(ExtensionKind::Modal) {
+            return None;
+        }
 
         match &ext.status {
             ExtensionStatus::Disabled => return None,
@@ -996,6 +1005,9 @@ impl ExtensionManager {
         let Some(ext) = self.extensions.get_mut(ext_id) else {
             return false;
         };
+        if !ext.manifest.has_kind(ExtensionKind::Modal) {
+            return false;
+        }
         if !matches!(ext.status, ExtensionStatus::Active) {
             return false;
         }
