@@ -300,7 +300,7 @@ local function build_ap_row(
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = 0,
+				padding = { h = 2 },
 				gap = 0,
 				tooltip = "Forget " .. ap.ssid,
 				on_press = ui.action("forget_wifi", { ssid = ap.ssid }),
@@ -374,7 +374,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): an
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = 0,
+				padding = { h = 2 },
 				gap = 0,
 				tooltip = if state.show_password then "Hide passphrase" else "Show passphrase",
 				on_press = "toggle_password_visibility",
@@ -413,9 +413,9 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): an
 end
 
 function Panel.render(state: NetworkState, panel_ctx: any): any
-	-- panel_card_frame wraps the panel with 14px padding on all sides (28px total horizontal inset).
-	local panel_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 380
-	local inner_width = math.max(200, panel_width - 28)
+	-- panel_ctx.width is the inner usable width inside panel_card_frame.
+	local raw_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 352
+	local inner_width = math.max(200, raw_width)
 	local glyph, glyph_color = Panel.status_glyph(state)
 
 	local hero_trailing_items: { any } = {}
@@ -429,7 +429,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = 0,
+				padding = { h = 2 },
 				gap = 0,
 				tooltip = "Share Wi-Fi QR",
 				on_press = "open_qr",
@@ -445,7 +445,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			variant = "ghost",
 			width = 28,
 			height = 28,
-			padding = 0,
+			padding = { h = 2 },
 			gap = 0,
 			tooltip = "Speed Test",
 			on_press = "speed_test",

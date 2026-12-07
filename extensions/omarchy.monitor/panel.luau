@@ -191,8 +191,17 @@ local function available_resolutions(mon: MonitorInfo): { { label: string, width
 		return all
 	end
 
-	local native = all[1]
-	local native_aspect = native.width / native.height
+	-- Anchor native aspect ratio to the active display mode (or EDID preferred first mode
+	-- before area-sorting) so CTA-861 DCI 4K (4096x2160) does not hijack 16:9 aspect filtering
+	-- and drop 1440p/1080p or create a duplicate 4K pill.
+	local native_aspect: number
+	if mon.width > 0 and mon.height > 0 then
+		native_aspect = mon.width / mon.height
+	elseif mon.modes and mon.modes[1] and mon.modes[1].width > 0 and mon.modes[1].height > 0 then
+		native_aspect = mon.modes[1].width / mon.modes[1].height
+	else
+		native_aspect = all[1].width / all[1].height
+	end
 	local out: { { label: string, width: number, height: number } } = {}
 	local in_out: { [string]: boolean } = {}
 	for _, entry in ipairs(all) do
@@ -277,9 +286,9 @@ end
 
 function Panel.render(state: MonitorState, panel_ctx: any): any
 	local mon = state.monitors[state.selected_index] or state.monitors[1]
-	-- panel_card_frame wraps the panel with 14px padding on all sides (28px total horizontal inset).
-	local panel_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 380
-	local inner_width = math.max(200, panel_width - 28)
+	-- panel_ctx.width is the inner usable width inside panel_card_frame.
+	local raw_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 352
+	local inner_width = math.max(200, raw_width)
 	state.canvas_width = inner_width
 
 	if mon == nil then

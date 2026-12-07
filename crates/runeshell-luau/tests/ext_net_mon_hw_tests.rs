@@ -1892,15 +1892,15 @@ fn network_panel_layout_fits_within_inner_width_and_equal_stat_tiles() {
 
     let mut mgr = load_all_extensions(host);
     let panel_ctx = PanelCtx {
-        width: 380.0,
+        width: 352.0,
         ..PanelCtx::default()
     };
-    let expected_inner_w = 352.0_f32;
+    let expected_inner_w = panel_ctx.width;
     let panel = mgr
         .render_panel("omarchy.network", &panel_ctx)
         .expect("network panel renders");
 
-    // 1. Root col fits inside panel_card_frame (width - 28px padding), with no double padding or bg
+    // 1. Root col matches panel_ctx.width directly, with no double padding or bg
     match &panel {
         ViewNode::Col { props, .. } => {
             assert_eq!(props.events.key.as_deref(), Some("network_panel_root"));
@@ -2015,6 +2015,7 @@ fn monitor_panel_real_omarchy_state_layout_and_cli_commands() {
             "transform": 0,
             "mirrorOf": "none",
             "availableModes": [
+                "4096x2160@60.00Hz",
                 "3840x2160@240.08Hz",
                 "3840x2160@144.05Hz",
                 "3840x2160@95.03Hz",
@@ -2048,15 +2049,15 @@ fn monitor_panel_real_omarchy_state_layout_and_cli_commands() {
 
     let mut mgr = load_all_extensions(host.clone());
     let panel_ctx = PanelCtx {
-        width: 380.0,
+        width: 352.0,
         ..PanelCtx::default()
     };
-    let expected_inner_w = 352.0_f32;
+    let expected_inner_w = panel_ctx.width;
     let panel = mgr
         .render_panel("omarchy.monitor", &panel_ctx)
         .expect("monitor panel renders");
 
-    // 1. Root container fits inside panel_card_frame without redundant outer padding or bg
+    // 1. Root container matches panel_ctx.width directly without redundant outer padding or bg
     match &panel {
         ViewNode::Col { props, .. } => {
             assert_eq!(props.events.key.as_deref(), Some("monitor_panel_root"));
@@ -2110,7 +2111,11 @@ fn monitor_panel_real_omarchy_state_layout_and_cli_commands() {
         other => panic!("expected Slider for text_size_slider, got {other:?}"),
     }
 
-    // 5. Resolution pills sorted highest-to-lowest: 4K, 1440p, 1080p
+    // 5. Resolution pills exclude CTA-861 DCI 4K (4096x2160) & sort highest-to-lowest: 4K, 1440p, 1080p
+    assert!(
+        find_by_key(&panel, "res:4096x2160").is_none(),
+        "CTA-861 4096x2160 must not hijack 16:9 aspect ratio or create a duplicate 4K pill"
+    );
     match find_by_key(&panel, "resolution_pills").expect("resolution_pills") {
         ViewNode::Row {
             children, props, ..
