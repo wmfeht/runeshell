@@ -1,4 +1,40 @@
+use std::time::{Duration, Instant};
+
+use startmenu_style::{LauncherSettings, SurfaceEffects, TransparencySettings};
+
 use super::*;
+use crate::{ServiceHub, ThemeSource};
+
+fn find_hokum_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&path_var)
+            .map(|dir| dir.join("hokum"))
+            .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/bin/hokum"))
+        .filter(|p| p.is_file())
+}
+
+fn wait_for_file_content(path: &Path, expected_substr: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path)
+            && content.contains(expected_substr)
+        {
+            return content;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {} to contain `{expected_substr}`",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[test]
 fn parses_hokum_dnd_json_lines() {
@@ -34,6 +70,237 @@ fn reports_unavailable_when_binary_absent() {
 }
 
 #[test]
+fn maps_surface_effects_to_all_four_hokum_shadow_tokens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = SurfaceEffects {
+        glow_on: false,
+        shadow_on: false,
+        shadow_blur: 16.0,
+        shadow_spread: 0.0,
+        shadow_offset_y: 6.0,
+        ..crate::theme::ShellTheme::load_from_dir(&ThemeSource::OmarchyLive, dir.path()).effects
+    };
+
+    // 1. Flat: both glow and shadow disabled (even with large shadow metrics)
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_blur: 40.0,
+            shadow_offset_y: 16.0,
+            shadow_spread: 8.0,
+            ..base
+        }),
+        "flat"
+    );
+
+    // 2. Soft: shadow enabled below deep thresholds
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_on: true,
+            shadow_blur: 23.9,
+            shadow_offset_y: -9.9,
+            shadow_spread: 3.9,
+            ..base
+        }),
+        "soft"
+    );
+
+    // 3. Deep: shadow enabled and any deep threshold met
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_on: true,
+            shadow_blur: 24.0,
+            shadow_offset_y: 0.0,
+            shadow_spread: 0.0,
+            ..base
+        }),
+        "deep"
+    );
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_on: true,
+            shadow_blur: 8.0,
+            shadow_offset_y: 10.0,
+            shadow_spread: 0.0,
+            ..base
+        }),
+        "deep"
+    );
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_on: true,
+            shadow_blur: 8.0,
+            shadow_offset_y: -10.0,
+            shadow_spread: 0.0,
+            ..base
+        }),
+        "deep"
+    );
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            shadow_on: true,
+            shadow_blur: 8.0,
+            shadow_offset_y: 2.0,
+            shadow_spread: 4.0,
+            ..base
+        }),
+        "deep"
+    );
+
+    // 4. Glow: glow_on takes precedence over flat/soft/deep shadow settings
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            glow_on: true,
+            shadow_on: false,
+            ..base
+        }),
+        "glow"
+    );
+    assert_eq!(
+        hokum_shadow_token(&SurfaceEffects {
+            glow_on: true,
+            shadow_on: true,
+            shadow_blur: 32.0,
+            ..base
+        }),
+        "glow"
+    );
+}
+
+#[test]
+fn renders_all_four_shadow_modes_and_validates_with_hokum_check_when_available() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = HokumClient::from_paths(None, Some(dir.path().to_path_buf()));
+    let hokum_bin = find_hokum_binary();
+
+    let cases: [(&str, LauncherSettings); 4] = [
+        (
+            "flat",
+            LauncherSettings {
+                element_glow: false,
+                element_shadow: false,
+                ..LauncherSettings::default()
+            },
+        ),
+        (
+            "soft",
+            LauncherSettings {
+                element_glow: false,
+                element_shadow: true,
+                shadow_blur: 14.0,
+                shadow_offset_y: 4.0,
+                shadow_spread: 0.0,
+                ..LauncherSettings::default()
+            },
+        ),
+        (
+            "deep",
+            LauncherSettings {
+                element_glow: false,
+                element_shadow: true,
+                shadow_blur: 28.0,
+                shadow_offset_y: 12.0,
+                shadow_spread: 4.0,
+                ..LauncherSettings::default()
+            },
+        ),
+        (
+            "glow",
+            LauncherSettings {
+                element_glow: true,
+                element_shadow: true,
+                ..LauncherSettings::default()
+            },
+        ),
+    ];
+
+    for (expected_shadow, settings) in cases {
+        let theme = crate::theme::ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::OmarchyLive,
+            dir.path(),
+            &settings,
+        );
+        let kdl = render_theme_kdl(&theme);
+        assert!(
+            kdl.contains(&format!("shadow \"{expected_shadow}\"")),
+            "expected shadow \"{expected_shadow}\" in rendered KDL:\n{kdl}"
+        );
+
+        client.sync_theme(&theme).expect("sync theme");
+        let kdl_path = dir.path().join("hokum/themes/runeshell.kdl");
+        let written = std::fs::read_to_string(&kdl_path).expect("read kdl");
+        assert_eq!(written, kdl);
+
+        if let Some(ref bin) = hokum_bin {
+            let out = Command::new(bin)
+                .arg("check")
+                .arg(&kdl_path)
+                .env("XDG_CONFIG_HOME", dir.path())
+                .stdin(Stdio::null())
+                .output()
+                .expect("run hokum check");
+            assert!(
+                out.status.success(),
+                "hokum check rejected `{expected_shadow}` theme:\nstdout: {}\nstderr: {}\nkdl:\n{kdl}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+}
+
+#[test]
+fn render_theme_kdl_honors_transparency_enabled_for_card_fill_alpha() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let opaque_settings = LauncherSettings {
+        transparency: TransparencySettings {
+            enabled: false,
+            ..TransparencySettings::default()
+        },
+        ..LauncherSettings::default()
+    };
+    let opaque_theme = crate::theme::ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        dir.path(),
+        &opaque_settings,
+    );
+    let opaque_c = opaque_theme.look.kit.c.bg_base;
+    let expected_opaque_fill = rgba_hex(opaque_c.r, opaque_c.g, opaque_c.b, 0.98);
+    let opaque_kdl = render_theme_kdl(&opaque_theme);
+    assert!(
+        opaque_kdl.contains(&format!("fill \"{expected_opaque_fill}\"")),
+        "expected opaque fill `{expected_opaque_fill}` in:\n{opaque_kdl}"
+    );
+
+    let transparent_settings = LauncherSettings {
+        transparency: TransparencySettings {
+            enabled: true,
+            background_transparency: 28,
+            ..TransparencySettings::default()
+        },
+        ..LauncherSettings::default()
+    };
+    let transparent_theme = crate::theme::ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        dir.path(),
+        &transparent_settings,
+    );
+    let trans_c = transparent_theme.look.kit.c.bg_base;
+    let trans_alpha = transparent_theme.look.transparency.overlay_color(trans_c).a;
+    let expected_transparent_fill = rgba_hex(trans_c.r, trans_c.g, trans_c.b, trans_alpha);
+    let transparent_kdl = render_theme_kdl(&transparent_theme);
+    assert!(
+        transparent_kdl.contains(&format!("fill \"{expected_transparent_fill}\"")),
+        "expected transparent fill `{expected_transparent_fill}` in:\n{transparent_kdl}"
+    );
+    assert_ne!(expected_opaque_fill, expected_transparent_fill);
+}
+
+#[test]
 fn renders_and_syncs_strata_matched_hokum_kdl_theme() {
     let dir = tempfile::tempdir().expect("tempdir");
     let theme = crate::theme::ShellTheme::load_from_dir(
@@ -53,4 +320,115 @@ fn renders_and_syncs_strata_matched_hokum_kdl_theme() {
     let written =
         std::fs::read_to_string(dir.path().join("hokum/themes/runeshell.kdl")).expect("read kdl");
     assert_eq!(written, kdl);
+}
+
+#[test]
+fn service_hub_hokum_theme_sync_toggle_gates_and_writes_immediately_on_enable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("cfg/shell.json");
+    let shell_toml = dir.path().join("cfg/shell.toml");
+    let theme_dir = dir.path().join("current");
+    let hokum_cfg = dir.path().join("hokum-cfg");
+    let kdl_path = hokum_cfg.join("hokum/themes/runeshell.kdl");
+
+    let hub = ServiceHub::with_explicit_paths_and_hokum_config_home(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+        None,
+        Some(hokum_cfg),
+    );
+
+    // Sync defaults to enabled.
+    assert!(hub.hokum_theme_sync());
+
+    // Disabling prevents theme switches & reloads from writing runeshell.kdl.
+    hub.set_hokum_theme_sync(false);
+    assert!(!hub.hokum_theme_sync());
+    hub.reload_theme();
+    hub.set_theme_source(ThemeSource::Bundled {
+        id: "catppuccin-mocha".to_owned(),
+    });
+    // Drain blocking pool briefly and ensure nothing was written.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !kdl_path.exists(),
+        "runeshell.kdl must not be written while hokum_theme_sync is disabled"
+    );
+
+    // Re-enabling immediately writes runeshell.kdl for the current active theme.
+    hub.set_hokum_theme_sync(true);
+    assert!(hub.hokum_theme_sync());
+    let active_id = hub.snapshot().theme.id;
+    let written =
+        wait_for_file_content(&kdl_path, &format!("`{active_id}`"), Duration::from_secs(2));
+    assert!(written.contains("name \"RuneShell\""));
+
+    // Subsequent theme switches continue syncing live while enabled.
+    hub.set_theme_source(ThemeSource::Bundled {
+        id: "tokyo-night".to_owned(),
+    });
+    let next_id = hub.snapshot().theme.id;
+    let updated = wait_for_file_content(&kdl_path, &format!("`{next_id}`"), Duration::from_secs(2));
+    assert!(updated.contains("name \"RuneShell\""));
+
+    // Rapid consecutive theme switches always settle on the newest theme without stale overwrites.
+    for id in [
+        "catppuccin-mocha",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "tokyo-night",
+        "catppuccin-mocha",
+    ] {
+        hub.set_theme_source(ThemeSource::Bundled { id: id.to_owned() });
+    }
+    let final_id = hub.snapshot().theme.id;
+    let settled =
+        wait_for_file_content(&kdl_path, &format!("`{final_id}`"), Duration::from_secs(2));
+    // Give any earlier queued tasks time to finish and verify they did not overwrite the latest theme.
+    std::thread::sleep(Duration::from_millis(80));
+    let reread = std::fs::read_to_string(&kdl_path).expect("reread runeshell.kdl");
+    assert_eq!(reread, settled);
+    assert!(reread.contains(&format!("`{final_id}`")));
+
+    hub.stop();
+}
+
+#[test]
+fn sync_theme_cleans_up_temp_file_on_failed_rename() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let themes_dir = dir.path().join("hokum/themes");
+    let blocking_dir = themes_dir.join("runeshell.kdl");
+    std::fs::create_dir_all(&blocking_dir).expect("create blocking directory at target path");
+
+    let theme = crate::theme::ShellTheme::load_from_dir(
+        &crate::theme::ThemeSource::OmarchyLive,
+        dir.path(),
+    );
+    let client = HokumClient::from_paths(None, Some(dir.path().to_path_buf()));
+
+    assert!(
+        client.sync_theme(&theme).is_err(),
+        "sync_theme must fail when target runeshell.kdl is a directory"
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(&themes_dir)
+        .expect("read themes dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["runeshell.kdl".to_owned()],
+        "no stray temp files may remain after failed atomic rename, found: {entries:?}"
+    );
 }

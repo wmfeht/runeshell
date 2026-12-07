@@ -1,7 +1,6 @@
 //! Client and reactive Do Not Disturb watcher for Anomalyco's Hokum
 //! (`org.freedesktop.Notifications` daemon + Sound & Bluetooth control center).
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use startmenu_style::SurfaceEffects;
 
 use crate::ServiceError;
 use crate::theme::ShellTheme;
@@ -369,8 +369,28 @@ impl HokumClient {
     }
 }
 
+/// Maps RuneShell's [`SurfaceEffects`] drop-shadow and glow configuration onto one of Hokum's
+/// four validated `shadow` token presets (`"flat"`, `"soft"`, `"deep"`, `"glow"`).
+#[must_use]
+pub fn hokum_shadow_token(effects: &SurfaceEffects) -> &'static str {
+    if effects.glow_on {
+        "glow"
+    } else if effects.shadow_on {
+        if effects.shadow_blur >= 24.0
+            || effects.shadow_offset_y.abs() >= 10.0
+            || effects.shadow_spread >= 4.0
+        {
+            "deep"
+        } else {
+            "soft"
+        }
+    } else {
+        "flat"
+    }
+}
+
 /// Renders a Hokum KDL v2 theme matching `theme`'s `strata-kit` palette, corner roundness,
-/// typography, hairlines, and glow tokens.
+/// typography, hairlines, transparency, drop-shadow, and glow tokens.
 #[must_use]
 pub fn render_theme_kdl(theme: &ShellTheme) -> String {
     let look = &theme.look;
@@ -378,9 +398,14 @@ pub fn render_theme_kdl(theme: &ShellTheme) -> String {
 
     let radius = look.round(10.0).round().clamp(0.0, 20.0) as u32;
     let badge_radius = look.round(6.0).round().clamp(0.0, 12.0) as u32;
-    let shadow = if look.glow.on { "glow" } else { "flat" };
+    let shadow = hokum_shadow_token(&theme.effects);
 
-    let fill = rgba_hex(c.bg_base.r, c.bg_base.g, c.bg_base.b, 0.96);
+    let fill_alpha = if look.transparency.enabled {
+        look.transparency.overlay_color(c.bg_base).a
+    } else {
+        0.98
+    };
+    let fill = rgba_hex(c.bg_base.r, c.bg_base.g, c.bg_base.b, fill_alpha);
     let layer_pill = rgb_hex(c.layer_01.r, c.layer_01.g, c.layer_01.b);
     let text = rgb_hex(c.text_strong.r, c.text_strong.g, c.text_strong.b);
     let muted = rgb_hex(c.text_muted.r, c.text_muted.g, c.text_muted.b);
@@ -461,14 +486,12 @@ rule urgency="critical" {{
 }
 
 fn write_theme_kdl(config_home: &Path, theme: &ShellTheme) -> Result<(), ServiceError> {
-    let themes_dir = config_home.join("hokum").join("themes");
-    fs::create_dir_all(&themes_dir)?;
-    let target = themes_dir.join("runeshell.kdl");
-    let tmp = themes_dir.join(".runeshell.kdl.tmp");
+    let target = config_home
+        .join("hokum")
+        .join("themes")
+        .join("runeshell.kdl");
     let kdl = render_theme_kdl(theme);
-    fs::write(&tmp, kdl)?;
-    fs::rename(&tmp, &target)?;
-    Ok(())
+    crate::config::write_file_atomic(&target, kdl.as_bytes())
 }
 
 fn f32_to_u8(v: f32) -> u8 {
