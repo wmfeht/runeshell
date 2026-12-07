@@ -5330,3 +5330,685 @@ fn surface_spec_disables_prewarm_for_hidden_fullscreen_overlays_only() {
         "visible-on-start HUD surface should remain prewarmed"
     );
 }
+
+#[test]
+fn shell_controller_implements_omarchy_compat_backend_and_polkit_auto_modal() {
+    use std::sync::{Arc, Mutex};
+
+    use runeshell_ipc::{OmarchyCompatReply, OmarchyCompatRequest};
+    use runeshell_luau::{ExtensionManager, ManifestSource, NoopHostBridge};
+    use runeshell_services::{PolkitIdentity, ServiceHub, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shell_json = tmp.path().join("shell.json");
+    let shell_toml = tmp.path().join("shell.toml");
+    let theme_dir = tmp.path().join("current");
+    std::fs::write(
+        &shell_json,
+        r#"{
+          "bar": {
+            "layout": {
+              "right": [
+                { "id": "omarchy.audio" }
+              ]
+            }
+          },
+          "idle": { "screensaver": 150, "lock": 300 }
+        }"#,
+    )
+    .expect("write shell.json");
+    std::fs::write(&shell_toml, "").expect("write shell.toml");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let bundled_dir = tmp.path().join("bundled");
+    let user_dir = tmp.path().join("user");
+    std::fs::create_dir_all(&bundled_dir).expect("mkdir bundled");
+    std::fs::create_dir_all(&user_dir).expect("mkdir user");
+
+    let write_modal = |root: &std::path::Path, id: &str, script: &str| {
+        let ext_dir = root.join(id);
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            format!(
+                r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["ui", "ipc", "polkit", "clipboard"]
+
+[modal]
+placement = "center"
+"#
+            ),
+        )
+        .expect("write manifest");
+        std::fs::write(ext_dir.join("init.luau"), script).expect("write init.luau");
+    };
+
+    let modal_script = r#"
+local M = {}
+function M.init(_ctx) return { opened = 0, last_args = nil } end
+function M.on_open(state, args, _ctx)
+    state.opened = state.opened + 1
+    state.last_args = args
+end
+function M.render_modal(_state, _ctx) return ui.text("modal") end
+return M
+"#;
+
+    // Bundled first-party `runeshell.*` modals & panels
+    write_modal(&bundled_dir, "runeshell.clipboard", modal_script);
+    write_modal(&bundled_dir, "runeshell.reminders", modal_script);
+    write_modal(&bundled_dir, "runeshell.emojis", modal_script);
+    write_modal(&bundled_dir, "runeshell.menu-dialog", modal_script);
+    write_modal(&bundled_dir, "runeshell.polkit", modal_script);
+
+    // Panel extension: `runeshell.audio` + `runeshell.agents`
+    for panel_id in ["runeshell.audio", "runeshell.agents"] {
+        let ext_dir = bundled_dir.join(panel_id);
+        std::fs::create_dir_all(&ext_dir).expect("mkdir panel");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            format!(
+                r#"
+id = "{panel_id}"
+name = "{panel_id}"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+capabilities = ["ui", "ipc"]
+"#
+            ),
+        )
+        .expect("write panel manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _ctx) return ui.text("bar") end
+function M.render_panel(_state, _ctx) return ui.text("panel") end
+return M
+"#,
+        )
+        .expect("write panel init.luau");
+    }
+
+    // OSD overlay extension tracking both `osd.show`/`osd.close` events and `runeshell.osd` IPC.
+    {
+        let ext_dir = bundled_dir.join("runeshell.osd");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir osd");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "runeshell.osd"
+name = "OSD"
+version = "0.1.0"
+kinds = ["overlay"]
+capabilities = ["ui", "ipc"]
+"#,
+        )
+        .expect("write osd manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx)
+    shell.on("osd.show")
+    shell.on("osd.close")
+    shell.ipc.register("runeshell.osd")
+    return { events = 0, ipc_calls = 0 }
+end
+function M.on_event(state, topic, _payload)
+    if topic == "osd.show" or topic == "osd.close" then
+        state.events = state.events + 1
+    end
+end
+function M.on_ipc(state, action, _args)
+    if action == "stats" then
+        return tostring(state.events) .. ":" .. tostring(state.ipc_calls)
+    end
+    state.ipc_calls = state.ipc_calls + 1
+    return "ok"
+end
+function M.render_overlay(_state, _ctx) return nil end
+return M
+"#,
+        )
+        .expect("write osd init.luau");
+    }
+
+    let mut ext_mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(bundled_dir.clone()),
+        Some(user_dir.clone()),
+    );
+    let errs = ext_mgr.discover_and_load();
+    assert!(errs.is_empty(), "load errors: {errs:?}");
+    let extensions = Arc::new(Mutex::new(ext_mgr));
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+    let active_modal = Arc::new(Mutex::new(None));
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        Vec::new(),
+        true,
+        Arc::clone(&extensions),
+        active_modal,
+    );
+    ctrl.attach_polkit_auto_modal();
+
+    let router = crate::OmarchyCompatRouter::new(Arc::clone(&ctrl));
+    let call = |target: &str, method: &str, args: &[&str]| {
+        router.dispatch(&OmarchyCompatRequest::new(
+            target,
+            method,
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ))
+    };
+
+    // 1. Core shell health & metadata
+    assert_eq!(call("shell", "ping", &[]), OmarchyCompatReply::ok("ok"));
+    assert_eq!(
+        call("shell", "desktopReady", &[]),
+        OmarchyCompatReply::ok("true")
+    );
+    assert_eq!(
+        call("shell", "reloadConfig", &[]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        call("shell", "applyTheme", &["", ""]),
+        OmarchyCompatReply::ok("ok")
+    );
+    if let OmarchyCompatReply::Ok(plugins_json) = call("shell", "listPlugins", &[]) {
+        let plugins: Vec<serde_json::Value> = serde_json::from_str(&plugins_json).expect("json");
+        assert!(plugins.iter().any(|p| p["id"] == "runeshell.audio"));
+        assert!(plugins.iter().any(|p| p["id"] == "runeshell.clipboard"));
+    } else {
+        panic!("expected Ok from shell.listPlugins");
+    }
+
+    // 2. Canonical `omarchy.* -> runeshell.*` modal & panel routing
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.audio", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("runeshell.audio")
+    );
+    assert_eq!(
+        call("shell", "hide", &["omarchy.audio"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(ctrl.active_popout_owner(), None);
+
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.clipboard", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.clipboard")
+    );
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.clipboard", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert!(ctrl.active_modal().is_none());
+
+    assert_eq!(
+        call("shell", "summon", &["omarchy.reminders", "{}"]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.reminders")
+    );
+
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.emojis", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.emojis")
+    );
+
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.agents", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("runeshell.agents")
+    );
+
+    // 3. `omarchy.menu` dialog payload -> `runeshell.menu-dialog` modal, route payload -> Start Menu
+    assert_eq!(
+        call(
+            "shell",
+            "summon",
+            &["omarchy.menu", r#"{"mode":"select","items":["A","B"]}"#]
+        ),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.menu-dialog")
+    );
+    assert_eq!(
+        call("shell", "summon", &["omarchy.menu", r#"{"menu":"apps"}"#]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert!(ctrl.active_modal().is_none());
+    assert!(ctrl.is_launcher_visible());
+    assert_eq!(
+        call("shell", "hide", &["omarchy.menu"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert!(!ctrl.is_launcher_visible());
+
+    // 4. User override fallback: if user installed `omarchy.audio`, `shell toggle omarchy.audio`
+    //    prefers user's `omarchy.audio` override over bundled `runeshell.audio`!
+    {
+        let user_audio = user_dir.join("omarchy.audio");
+        std::fs::create_dir_all(&user_audio).expect("mkdir user audio");
+        std::fs::write(
+            user_audio.join("manifest.toml"),
+            r#"
+id = "omarchy.audio"
+name = "User Audio Override"
+version = "0.1.0"
+kinds = ["bar-widget", "panel"]
+capabilities = ["ui", "ipc"]
+"#,
+        )
+        .expect("write user audio manifest");
+        std::fs::write(
+            user_audio.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_bar(_state, _ctx) return ui.text("user") end
+function M.render_panel(_state, _ctx) return ui.text("user-panel") end
+return M
+"#,
+        )
+        .expect("write user audio init");
+        extensions
+            .lock()
+            .expect("lock")
+            .load_extension_dir(&user_audio, ManifestSource::User)
+            .expect("load user audio override");
+    }
+    assert_eq!(
+        call("shell", "toggle", &["omarchy.audio", "{}"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.audio"));
+    assert_eq!(
+        call("shell", "hide", &["omarchy.audio"]),
+        OmarchyCompatReply::ok_empty()
+    );
+
+    // 5. Lock target (offline-safe read queries; never opens Wayland)
+    assert_eq!(
+        call("lock", "isLocked", &[]),
+        OmarchyCompatReply::ok("false")
+    );
+    assert_eq!(
+        call("lock", "wake", &[]),
+        OmarchyCompatReply::ok("unlocked")
+    );
+    if let OmarchyCompatReply::Ok(lock_json) = call("lock", "status", &[]) {
+        let parsed: serde_json::Value = serde_json::from_str(&lock_json).expect("lock json");
+        assert_eq!(parsed["locked"], serde_json::json!(false));
+        assert_eq!(parsed["secure"], serde_json::json!(false));
+    } else {
+        panic!("expected Ok from lock.status");
+    }
+
+    // 6. Idle target
+    assert_eq!(
+        call("idle", "disable", &[]),
+        OmarchyCompatReply::ok("disabled")
+    );
+    if let OmarchyCompatReply::Ok(st_json) = call("idle", "status", &[]) {
+        let parsed: serde_json::Value = serde_json::from_str(&st_json).expect("idle json");
+        assert_eq!(parsed["enabled"], serde_json::json!(false));
+    } else {
+        panic!("expected Ok from idle.status");
+    }
+    assert_eq!(
+        call("idle", "enable", &[]),
+        OmarchyCompatReply::ok("enabled")
+    );
+    assert_eq!(
+        call("idle", "toggle", &[]),
+        OmarchyCompatReply::ok("disabled")
+    );
+    assert_eq!(
+        call("idle", "toggle", &[]),
+        OmarchyCompatReply::ok("enabled")
+    );
+
+    // 7. Background target
+    let wp = tmp.path().join("bg.png");
+    std::fs::write(&wp, b"png").expect("write wp");
+    let wp_str = wp.to_string_lossy().into_owned();
+    assert_eq!(
+        call("background", "set", &[&wp_str]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        call("shell", "selectedBackground", &[]),
+        OmarchyCompatReply::ok(wp.canonicalize().expect("canon").to_string_lossy())
+    );
+    assert_eq!(
+        call("background", "setSuspended", &["true"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert!(hub.background().snapshot().suspended);
+    assert_eq!(
+        call("background", "setSuspended", &["false"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert!(!hub.background().snapshot().suspended);
+
+    // 8. Media & Notifications targets
+    assert_eq!(call("media", "ping", &[]), OmarchyCompatReply::ok("ok"));
+    assert!(matches!(
+        call("media", "status", &[]),
+        OmarchyCompatReply::Ok(_)
+    ));
+    assert_eq!(
+        call("notifications", "ping", &[]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        call("notifications", "isDnd", &[]),
+        OmarchyCompatReply::ok("off")
+    );
+    assert_eq!(
+        call("notifications", "dismissAll", &[]),
+        OmarchyCompatReply::ok("ok")
+    );
+
+    // 9. OSD target -> emits `osd.show`/`osd.close` AND calls `runeshell.osd` IPC
+    assert_eq!(call("osd", "ping", &[]), OmarchyCompatReply::ok("ok"));
+    assert_eq!(call("osd", "state", &[]), OmarchyCompatReply::ok("closed"));
+    assert_eq!(
+        call("osd", "show", &[r#"{"icon":"volume","value":75}"#]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(call("osd", "state", &[]), OmarchyCompatReply::ok("open"));
+    assert_eq!(call("osd", "close", &[]), OmarchyCompatReply::ok("ok"));
+    assert_eq!(call("osd", "state", &[]), OmarchyCompatReply::ok("closed"));
+    assert_eq!(
+        call("omarchy.osd", "stats", &[]),
+        OmarchyCompatReply::ok("2:2")
+    );
+
+    // 10. Nightlight & Battery targets
+    assert_eq!(
+        call("nightlight", "enable", &[]),
+        OmarchyCompatReply::ok("enabled")
+    );
+    assert_eq!(
+        call("nightlight", "toggle", &[]),
+        OmarchyCompatReply::ok("disabled")
+    );
+    assert_eq!(
+        call("battery", "refreshPowerProfile", &[]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert_eq!(
+        call("battery", "refreshChargeLimit", &[]),
+        OmarchyCompatReply::ok_empty()
+    );
+
+    // 11. `omarchy.polkit unlockDrive` opens `runeshell.polkit` modal with drive_unlock args
+    assert_eq!(
+        call(
+            "omarchy.polkit",
+            "unlockDrive",
+            &["/dev/nvme0n1p2", "Vault"]
+        ),
+        OmarchyCompatReply::ok("ok")
+    );
+    let drive_modal = ctrl
+        .active_modal()
+        .expect("polkit modal open for drive unlock");
+    assert_eq!(drive_modal.ext_id, "runeshell.polkit");
+    assert_eq!(drive_modal.args["mode"], serde_json::json!("drive_unlock"));
+    assert_eq!(
+        drive_modal.args["device"],
+        serde_json::json!("/dev/nvme0n1p2")
+    );
+    assert_eq!(drive_modal.args["label"], serde_json::json!("Vault"));
+
+    // Cancelling drive unlock clears queue -> auto-modal closes `runeshell.polkit`!
+    assert!(hub.polkit().cancel("drive-unlock:/dev/nvme0n1p2"));
+    assert!(
+        ctrl.active_modal().is_none(),
+        "polkit modal must auto-close when prompt queue empties"
+    );
+
+    // 12. System PolkitPrompt arrival auto-opens `runeshell.polkit` modal and auto-closes on cancel!
+    let _rx = hub.polkit().enqueue_test_prompt(
+        "sys-cookie-42",
+        "org.freedesktop.systemd1.manage-units",
+        "Authenticate to restart service",
+        "dialog-password",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    let sys_modal = ctrl
+        .active_modal()
+        .expect("polkit modal must auto-open on incoming system prompt");
+    assert_eq!(sys_modal.ext_id, "runeshell.polkit");
+    assert_eq!(sys_modal.args["mode"], serde_json::json!("polkit"));
+    assert_eq!(sys_modal.args["cookie"], serde_json::json!("sys-cookie-42"));
+
+    assert!(hub.polkit().cancel("sys-cookie-42"));
+    assert!(
+        ctrl.active_modal().is_none(),
+        "polkit modal must auto-close after system prompt cancellation"
+    );
+
+    hub.stop();
+}
+
+#[test]
+fn real_host_bridge_dispatches_wave2_domains_and_fans_out_slice_events() {
+    use std::sync::{Arc, Mutex};
+
+    use runeshell_luau::{ExtensionManager, HostBridge, ServiceDomain};
+    use runeshell_services::{ServiceHub, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shell_json = tmp.path().join("shell.json");
+    let shell_toml = tmp.path().join("shell.toml");
+    let theme_dir = tmp.path().join("current");
+    std::fs::write(&shell_json, "{}").expect("write shell.json");
+    std::fs::write(&shell_toml, "").expect("write shell.toml");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+
+    let ext_root = tmp.path().join("exts");
+    let ext_dir = ext_root.join("test.wave2_events");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir ext");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.wave2_events"
+name = "Wave 2 Events"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["bluetooth", "clipboard", "polkit", "background", "lock", "pipewire", "idle"]
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx)
+    shell.clipboard.on_change()
+    shell.polkit.on_change()
+    shell.background.on_change()
+    shell.bluetooth.on_change()
+    return { seen = {} }
+end
+function M.on_event(state, topic, _payload)
+    state.seen[topic] = (state.seen[topic] or 0) + 1
+end
+function M.render_bar(state, _ctx)
+    local out = {}
+    for _, k in ipairs({ "clipboard.changed", "polkit.changed", "background.changed" }) do
+        table.insert(out, k .. "=" .. tostring(state.seen[k] or 0))
+    end
+    return ui.text(table.concat(out, ","))
+end
+return M
+"#,
+    )
+    .expect("init.luau");
+
+    let host: Arc<dyn HostBridge> = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+    let mut mgr = ExtensionManager::with_dirs(host, Some(ext_root), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let ext_arc = Arc::new(Mutex::new(mgr));
+    bridge.attach_extensions(Arc::downgrade(&ext_arc));
+    crate::wire_service_events_to_bridge(&hub, Arc::clone(&bridge));
+
+    // Verify RealHostBridge service_call for all new Wave 2 domains offline.
+    assert_eq!(
+        bridge
+            .service_call(
+                "test.wave2_events",
+                ServiceDomain::Lock,
+                "is_locked",
+                serde_json::Value::Null
+            )
+            .expect("lock.is_locked"),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        bridge
+            .service_call(
+                "test.wave2_events",
+                ServiceDomain::Bluetooth,
+                "status",
+                serde_json::Value::Null
+            )
+            .expect("bluetooth.status")["available"],
+        serde_json::json!(false)
+    );
+
+    // Trigger Clipboard, Polkit, and Background mutations and verify event fan-out.
+    let entry = hub
+        .clipboard()
+        .record_text("bridge-test", &["text/plain"])
+        .expect("record")
+        .expect("entry");
+    assert_eq!(
+        bridge
+            .service_call(
+                "test.wave2_events",
+                ServiceDomain::Clipboard,
+                "list",
+                serde_json::Value::Null
+            )
+            .expect("clipboard.list")
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    // Copying by entry ID via UiCommand::ClipboardCopy resolves stored clipboard entry offline!
+    assert_eq!(
+        bridge
+            .ui_command(
+                "test.wave2_events",
+                runeshell_luau::UiCommand::ClipboardCopy { text: entry.id },
+            )
+            .expect("clipboard copy by id"),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        bridge
+            .ui_command(
+                "test.wave2_events",
+                runeshell_luau::UiCommand::ClipboardRead
+            )
+            .expect("clipboard read"),
+        serde_json::json!("bridge-test")
+    );
+
+    let _cookie = bridge
+        .service_call(
+            "test.wave2_events",
+            ServiceDomain::Polkit,
+            "unlock_drive",
+            serde_json::json!(["/dev/sda2", "Data"]),
+        )
+        .expect("polkit.unlock_drive");
+
+    let wall = tmp.path().join("wall2.png");
+    std::fs::write(&wall, b"png").expect("wall");
+    let _bg = bridge
+        .service_call(
+            "test.wave2_events",
+            ServiceDomain::Background,
+            "set",
+            serde_json::json!(wall.to_string_lossy()),
+        )
+        .expect("background.set");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rendered = {
+            let mut m = ext_arc.lock().expect("lock");
+            m.render_bar("test.wave2_events", &runeshell_luau::MonitorCtx::default())
+        };
+        if let Some(runeshell_luau::ViewNode::Text { text, .. }) = rendered
+            && text.contains("clipboard.changed=1")
+            && text.contains("polkit.changed=1")
+            && text.contains("background.changed=1")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for clipboard/polkit/background events on RealHostBridge"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    bridge.shutdown();
+    hub.stop();
+}

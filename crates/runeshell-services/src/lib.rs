@@ -34,6 +34,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use background::{BackgroundPaths, BackgroundService, BackgroundState, is_video_path};
+pub use bluetooth::{BluetoothAdapter, BluetoothDevice, BluetoothService, BluetoothSnapshot};
+pub use clipboard_history::{
+    ClipboardEntry, ClipboardEntryType, ClipboardHistoryPaths, ClipboardHistoryService,
+};
 pub use clock::ClockSnapshot;
 pub use config::{
     BarBackground, BarConfig, BarLayout, BarPosition, BarZone, HyprlandGeometry, IdleConfig,
@@ -46,7 +50,10 @@ pub use hyprland::{
     HyprlandClient, HyprlandClientInfo, HyprlandDevices, HyprlandEventBatch, HyprlandKeyboard,
     HyprlandMonitor, HyprlandMouse, HyprlandSnapshot, HyprlandWindow, HyprlandWorkspace,
 };
-pub use idle::{IdleService, IdleSnapshot};
+pub use idle::{
+    AppInhibitor, IdleAction, IdleMonitor, IdleMonitorCallbacks, IdleMonitorConfig,
+    IdleMonitorStatus, IdleNotificationKind, IdleService, IdleSnapshot, IdleStateMachine,
+};
 pub use io_host::{
     HttpHostRequest, HttpHostResponse, ProcessRunResult, ProcessRunSpec, ProcessSpawnSpec,
     TcpSocketManager, UnixSocketManager,
@@ -63,7 +70,14 @@ pub use pam::{
     is_pam_service_configured, is_pam_service_configured_in, map_pam_status, resolve_pam_service,
     resolve_pam_service_in, resolve_username_with, zeroize_bytes,
 };
-pub use pipewire::{MicPeakSnapshot, PipeWireNode, PipeWireService, PipeWireSnapshot};
+pub use pipewire::{
+    AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
+    PipeWireSnapshot,
+};
+pub use polkit::{
+    PolkitAgent, PolkitHelperConfig, PolkitIdentity, PolkitPrompt, PolkitPromptKind,
+    PolkitPromptStatus, PolkitSnapshot, SubmitOutcome,
+};
 pub use power::{
     BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, HourlyBatteryBucket,
     PowerProfileSnapshot, PowerService, PowerSnapshot,
@@ -146,11 +160,15 @@ pub enum ServiceSlice {
     PipeWire,
     Idle,
     Fcitx5,
+    Bluetooth,
+    Clipboard,
+    Polkit,
+    Background,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::Hyprland,
         Self::Theme,
         Self::Clock,
@@ -165,6 +183,10 @@ impl ServiceSlice {
         Self::PipeWire,
         Self::Idle,
         Self::Fcitx5,
+        Self::Bluetooth,
+        Self::Clipboard,
+        Self::Polkit,
+        Self::Background,
     ];
 }
 
@@ -185,6 +207,10 @@ pub struct SliceRevisions {
     pub pipewire: u64,
     pub idle: u64,
     pub fcitx5: u64,
+    pub bluetooth: u64,
+    pub clipboard: u64,
+    pub polkit: u64,
+    pub background: u64,
 }
 
 impl SliceRevisions {
@@ -206,6 +232,10 @@ impl SliceRevisions {
             pipewire: 1,
             idle: 1,
             fcitx5: 1,
+            bluetooth: 1,
+            clipboard: 1,
+            polkit: 1,
+            background: 1,
         }
     }
 
@@ -226,6 +256,10 @@ impl SliceRevisions {
             ServiceSlice::PipeWire => &mut self.pipewire,
             ServiceSlice::Idle => &mut self.idle,
             ServiceSlice::Fcitx5 => &mut self.fcitx5,
+            ServiceSlice::Bluetooth => &mut self.bluetooth,
+            ServiceSlice::Clipboard => &mut self.clipboard,
+            ServiceSlice::Polkit => &mut self.polkit,
+            ServiceSlice::Background => &mut self.background,
         };
         *slot = slot.saturating_add(1);
     }
@@ -248,6 +282,10 @@ impl SliceRevisions {
             ServiceSlice::PipeWire => self.pipewire,
             ServiceSlice::Idle => self.idle,
             ServiceSlice::Fcitx5 => self.fcitx5,
+            ServiceSlice::Bluetooth => self.bluetooth,
+            ServiceSlice::Clipboard => self.clipboard,
+            ServiceSlice::Polkit => self.polkit,
+            ServiceSlice::Background => self.background,
         }
     }
 
@@ -288,6 +326,10 @@ pub struct ShellSnapshot {
     pub pipewire: PipeWireSnapshot,
     pub idle: IdleSnapshot,
     pub fcitx5: Fcitx5Snapshot,
+    pub bluetooth: BluetoothSnapshot,
+    pub clipboard: Vec<ClipboardEntry>,
+    pub polkit: PolkitSnapshot,
+    pub background: BackgroundState,
     pub slices: SliceRevisions,
     pub revision: u64,
 }
@@ -334,6 +376,10 @@ impl ShellSnapshot {
             pipewire: PipeWireSnapshot::default(),
             idle,
             fcitx5,
+            bluetooth: BluetoothSnapshot::default(),
+            clipboard: Vec::new(),
+            polkit: PolkitSnapshot::default(),
+            background: BackgroundState::default(),
             slices: SliceRevisions::initial(),
             revision: 1,
         }
@@ -519,12 +565,18 @@ struct ServiceHubInner {
     power: PowerService,
     pipewire: PipeWireService,
     idle: IdleService,
+    idle_monitor: Mutex<IdleMonitor>,
     fcitx5: Fcitx5Service,
+    background: BackgroundService,
+    bluetooth: BluetoothService,
+    clipboard: ClipboardHistoryService,
+    polkit: Arc<PolkitAgent>,
     theme_catalog: ThemeCatalogService,
     thumbnails: ThumbnailManager,
     preview_theme_slug: Mutex<Option<String>>,
     offline_mode: bool,
     running: Arc<AtomicBool>,
+    session_services_started: AtomicBool,
     runtime_handle: tokio::runtime::Handle,
     config_paths: ConfigPaths,
     config_write_lock: Mutex<()>,
@@ -533,8 +585,57 @@ struct ServiceHubInner {
 }
 
 impl ServiceHubInner {
+    fn wire_internal_subscriptions(inner: &Arc<Self>) {
+        let weak_bg = Arc::downgrade(inner);
+        inner.background.subscribe(move |next| {
+            if let Some(hub) = weak_bg.upgrade() {
+                let next_owned = next.clone();
+                hub.mutate_slice(ServiceSlice::Background, |snap| {
+                    if snap.background != next_owned {
+                        snap.background = next_owned;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        });
+
+        let weak_clip = Arc::downgrade(inner);
+        inner.clipboard.subscribe(move |entries| {
+            if let Some(hub) = weak_clip.upgrade() {
+                let next_owned = entries.to_vec();
+                hub.mutate_slice(ServiceSlice::Clipboard, |snap| {
+                    if snap.clipboard != next_owned {
+                        snap.clipboard = next_owned;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        });
+
+        let weak_polkit = Arc::downgrade(inner);
+        inner.polkit.subscribe(move |next| {
+            if let Some(hub) = weak_polkit.upgrade() {
+                let next_owned = next.clone();
+                hub.mutate_slice(ServiceSlice::Polkit, |snap| {
+                    if snap.polkit != next_owned {
+                        snap.polkit = next_owned;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        });
+    }
+
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
+        self.session_services_started
+            .store(false, Ordering::Release);
         for task in self
             .tasks
             .lock()
@@ -547,6 +648,27 @@ impl ServiceHubInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.background.stop();
+        self.bluetooth.stop();
+        self.clipboard.stop_watchers();
+        {
+            let polkit = Arc::clone(&self.polkit);
+            self.runtime_handle.spawn(async move {
+                polkit.unregister().await;
+            });
+        }
+        let stopped_monitor = {
+            let mut guard = self
+                .idle_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cfg = guard.config();
+            std::mem::replace(
+                &mut *guard,
+                IdleMonitor::offline(cfg, Some(self.idle.clone()), IdleMonitorCallbacks::noop()),
+            )
+        };
+        drop(stopped_monitor);
         self.idle.stop();
         self.fcitx5.stop();
         self.thumbnails.shutdown();
@@ -639,11 +761,15 @@ impl ServiceHubInner {
             }
         };
 
+        let mut updated_idle_cfg: Option<IdleConfig> = None;
         self.mutate_slice(ServiceSlice::Config, |snap| {
             let mut changed = false;
             if let Some(cfg) = next_config
                 && snap.config != cfg
             {
+                if snap.config.idle != cfg.idle {
+                    updated_idle_cfg = Some(cfg.idle.clone());
+                }
                 snap.config = cfg;
                 changed = true;
             }
@@ -655,6 +781,16 @@ impl ServiceHubInner {
             }
             changed
         });
+        if let Some(idle_cfg) = updated_idle_cfg {
+            let mon = self
+                .idle_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut next_mon_cfg = mon.config();
+            next_mon_cfg.screensaver_secs = idle_cfg.screensaver;
+            next_mon_cfg.lock_secs = idle_cfg.lock;
+            let _ = mon.set_config(next_mon_cfg);
+        }
     }
 
     fn sync_hokum_theme_if_enabled(&self, theme: &ShellTheme, reason: &'static str) {
@@ -752,13 +888,26 @@ impl ServiceHub {
         let pipewire = PipeWireService::offline();
         let idle = IdleService::offline();
         let fcitx5 = Fcitx5Service::offline();
+        let background = BackgroundService::live();
+        let bluetooth = BluetoothService::offline();
+        let clipboard = ClipboardHistoryService::default_offline();
+        let polkit = Arc::new(PolkitAgent::offline());
         let catalog_paths = ThemeCatalogPaths::live();
         let thumbnails = ThumbnailManager::new(catalog_paths.thumbnail_cache_dir.clone());
         let theme_catalog = ThemeCatalogService::new(catalog_paths);
         let mut initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
+        let idle_monitor = IdleMonitor::offline(
+            IdleMonitorConfig::from(&initial.config.idle),
+            Some(idle.clone()),
+            IdleMonitorCallbacks::noop(),
+        );
         initial.power = power.snapshot();
         initial.idle = idle.snapshot();
         initial.fcitx5 = fcitx5.snapshot();
+        initial.background = background.snapshot();
+        initial.bluetooth = bluetooth.snapshot();
+        initial.clipboard = clipboard.list();
+        initial.polkit = polkit.snapshot();
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(initial),
             subscribers: Mutex::new(Vec::new()),
@@ -774,18 +923,25 @@ impl ServiceHub {
             power,
             pipewire,
             idle,
+            idle_monitor: Mutex::new(idle_monitor),
             fcitx5,
+            background,
+            bluetooth,
+            clipboard,
+            polkit,
             theme_catalog,
             thumbnails,
             preview_theme_slug: Mutex::new(None),
             offline_mode: false,
             running: Arc::new(AtomicBool::new(false)),
+            session_services_started: AtomicBool::new(false),
             runtime_handle: handle,
             config_paths: ConfigPaths::default_live(),
             config_write_lock: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
         });
+        ServiceHubInner::wire_internal_subscriptions(&inner);
         owned_rt.attach(&inner);
         Self {
             inner,
@@ -932,6 +1088,15 @@ impl ServiceHub {
         let pipewire = PipeWireService::offline();
         let idle = IdleService::with_flag_path(state_root.join("indicators/stay-awake"));
         let fcitx5 = Fcitx5Service::with_profile_path(state_root.join("fcitx5/profile"));
+        let background = BackgroundService::new(BackgroundPaths::single(
+            state_root.join("current/background"),
+        ));
+        let bluetooth = BluetoothService::offline();
+        let clipboard = ClipboardHistoryService::offline(
+            ClipboardHistoryPaths::from_root(state_root.join("clipboard")),
+            clipboard_history::DEFAULT_MAX_ENTRIES,
+        );
+        let polkit = Arc::new(PolkitAgent::offline());
         let catalog_paths = explicit_catalog
             .unwrap_or_else(|| ThemeCatalogPaths::isolated(&state_root, theme_dir.clone()));
         let thumbnails = ThumbnailManager::new(catalog_paths.thumbnail_cache_dir.clone());
@@ -944,6 +1109,11 @@ impl ServiceHub {
         let geometry = HyprlandGeometry::default();
         let config = ShellConfig::load_from_path(&shell_json).unwrap_or_default();
         let style = ShellStyleConfig::load_from_path(&shell_toml).unwrap_or_default();
+        let idle_monitor = IdleMonitor::offline(
+            IdleMonitorConfig::from(&config.idle),
+            Some(idle.clone()),
+            IdleMonitorCallbacks::noop(),
+        );
         let config_paths = ConfigPaths {
             shell_json: Some(shell_json),
             shell_toml: Some(shell_toml),
@@ -972,6 +1142,10 @@ impl ServiceHub {
             pipewire: pipewire.snapshot(),
             idle: idle.snapshot(),
             fcitx5: fcitx5.snapshot(),
+            bluetooth: bluetooth.snapshot(),
+            clipboard: clipboard.list(),
+            polkit: polkit.snapshot(),
+            background: background.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -991,18 +1165,25 @@ impl ServiceHub {
             power,
             pipewire,
             idle,
+            idle_monitor: Mutex::new(idle_monitor),
             fcitx5,
+            background,
+            bluetooth,
+            clipboard,
+            polkit,
             theme_catalog,
             thumbnails,
             preview_theme_slug: Mutex::new(None),
             offline_mode: true,
             running: Arc::new(AtomicBool::new(false)),
+            session_services_started: AtomicBool::new(false),
             runtime_handle: handle,
             config_paths,
             config_write_lock: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
         });
+        ServiceHubInner::wire_internal_subscriptions(&inner);
         owned_rt.attach(&inner);
         Self {
             inner,
@@ -1410,6 +1591,13 @@ impl ServiceHub {
                     Arc::clone(&self.inner.running),
                     true,
                     move |next| {
+                        {
+                            let mon = inner
+                                .idle_monitor
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let _ = mon.sync_inhibit_snapshot(&next);
+                        }
                         inner.mutate_slice(ServiceSlice::Idle, |snap| {
                             if snap.idle != next {
                                 snap.idle = next;
@@ -1441,6 +1629,118 @@ impl ServiceHub {
                 );
                 self.record_task(task);
             }
+            if let Err(err) = self.inner.background.start_watching(&rt) {
+                tracing::warn!(error = %err, "failed to start background symlink watcher");
+            }
+            {
+                let inner = Arc::clone(&self.inner);
+                let task =
+                    self.inner
+                        .bluetooth
+                        .start(&rt, Arc::clone(&self.inner.running), move |next| {
+                            inner.mutate_slice(ServiceSlice::Bluetooth, |snap| {
+                                if snap.bluetooth != next {
+                                    snap.bluetooth = next;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        });
+                self.record_task(task);
+            }
+        }
+    }
+
+    /// Starts live session-owned services (`ClipboardHistoryService` `wl-paste` watchers,
+    /// `PolkitAgent` system-bus `AuthenticationAgent` registration with graceful retry, and
+    /// `IdleMonitor` Wayland `ext-idle-notify-v1` + `org.freedesktop.ScreenSaver` D-Bus server).
+    ///
+    /// Safe to call only once RuneShell owns the desktop session (i.e. when `OmarchyCompatServer`
+    /// successfully binds without `AlreadyInUse`). No-ops in offline mode.
+    pub fn start_session_services(&self, idle_callbacks: IdleMonitorCallbacks) {
+        if self.inner.offline_mode {
+            return;
+        }
+        if self
+            .inner
+            .session_services_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        // Ensure background runtime & core non-conflicting workers are running too.
+        self.start();
+
+        let rt = self.inner.runtime_handle.clone();
+
+        // 1. Clipboard history `wl-paste` text/image watchers.
+        self.inner.clipboard.start_watchers();
+
+        // 2. PolicyKit1 system-bus AuthenticationAgent (graceful retry if another agent holds it).
+        {
+            let polkit = Arc::clone(&self.inner.polkit);
+            let rt_reg = rt.clone();
+            let running = Arc::clone(&self.inner.running);
+            let task = rt.spawn(async move {
+                let mut backoff = Duration::from_secs(2);
+                while running.load(Ordering::Acquire) {
+                    match polkit.register(&rt_reg).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                "registered native PolicyKit1 AuthenticationAgent on system bus"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::info!(
+                                error = %err,
+                                retry_secs = backoff.as_secs(),
+                                "PolicyKit1 AuthenticationAgent registration deferred; retrying"
+                            );
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                        }
+                    }
+                }
+            });
+            self.record_task(task);
+        }
+
+        // 3. Native Wayland `ext-idle-notify-v1` monitor & `org.freedesktop.ScreenSaver` D-Bus server.
+        let idle_cfg = {
+            let current = self
+                .inner
+                .idle_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .config();
+            let disk_idle = self.snapshot().config.idle;
+            IdleMonitorConfig {
+                enabled: current.enabled,
+                screensaver_secs: disk_idle.screensaver,
+                lock_secs: disk_idle.lock,
+            }
+        };
+        let live_monitor =
+            IdleMonitor::start(idle_cfg, Some(self.inner.idle.clone()), idle_callbacks);
+        let old_monitor = {
+            let mut guard = self
+                .inner
+                .idle_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, live_monitor)
+        };
+        drop(old_monitor);
+    }
+
+    /// Starts all live services including session-owned services with default [`IdleMonitorCallbacks`].
+    /// No-ops for live system I/O when constructed in offline mode.
+    pub fn start_live(&self) {
+        self.start();
+        if !self.inner.offline_mode {
+            self.start_session_services(IdleMonitorCallbacks::default());
         }
     }
 
@@ -1822,6 +2122,99 @@ impl ServiceHub {
         &self.inner.fcitx5
     }
 
+    /// Returns a handle to the [`BackgroundService`].
+    #[must_use]
+    pub fn background(&self) -> &BackgroundService {
+        &self.inner.background
+    }
+
+    /// Returns a handle to the [`BluetoothService`].
+    #[must_use]
+    pub fn bluetooth(&self) -> &BluetoothService {
+        &self.inner.bluetooth
+    }
+
+    /// Returns a handle to the [`ClipboardHistoryService`].
+    #[must_use]
+    pub fn clipboard(&self) -> &ClipboardHistoryService {
+        &self.inner.clipboard
+    }
+
+    /// Returns a handle to the [`PolkitAgent`].
+    #[must_use]
+    pub fn polkit(&self) -> &PolkitAgent {
+        &self.inner.polkit
+    }
+
+    /// Returns the current [`IdleMonitorStatus`] snapshot from the active [`IdleMonitor`].
+    #[must_use]
+    pub fn idle_monitor_status(&self) -> IdleMonitorStatus {
+        self.inner
+            .idle_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status()
+    }
+
+    /// Enables or disables idle monitoring dynamically on [`IdleMonitor`] and notifies
+    /// [`ServiceSlice::Idle`] subscribers.
+    pub fn set_idle_monitor_enabled(&self, enabled: bool) -> IdleMonitorStatus {
+        let status = self
+            .inner
+            .idle_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_enabled(enabled);
+        self.notify_idle_changed();
+        status
+    }
+
+    /// Toggles idle monitoring dynamically on [`IdleMonitor`] and notifies [`ServiceSlice::Idle`].
+    pub fn toggle_idle_monitor_enabled(&self) -> IdleMonitorStatus {
+        let status = self
+            .inner
+            .idle_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .toggle();
+        self.notify_idle_changed();
+        status
+    }
+
+    /// Updates [`IdleMonitorConfig`] dynamically and notifies [`ServiceSlice::Idle`] subscribers.
+    pub fn set_idle_monitor_config(&self, cfg: IdleMonitorConfig) -> IdleMonitorStatus {
+        let status = self
+            .inner
+            .idle_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_config(cfg);
+        self.notify_idle_changed();
+        status
+    }
+
+    /// Updates external lock state on [`IdleMonitor`] (e.g. `set_idle_monitor_locked(false)` on
+    /// unlock).
+    pub fn set_idle_monitor_locked(&self, locked: bool) -> IdleMonitorStatus {
+        let status = self
+            .inner
+            .idle_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_locked(locked);
+        self.notify_idle_changed();
+        status
+    }
+
+    /// Publishes an [`ServiceSlice::Idle`] revision bump to reactive subscribers.
+    pub fn notify_idle_changed(&self) {
+        let idle_snap = self.inner.idle.snapshot();
+        self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
+            snap.idle = idle_snap;
+            true
+        });
+    }
+
     /// Returns a handle to the native Rust [`ThemeCatalogService`].
     #[must_use]
     pub fn theme_catalog(&self) -> &ThemeCatalogService {
@@ -1876,6 +2269,10 @@ impl ServiceHub {
             "idle" => self.query_idle(method, &args),
             "fcitx5" => self.query_fcitx5(method, &args),
             "theme" => self.query_theme(method, &args),
+            "bluetooth" => self.query_bluetooth(method, &args),
+            "clipboard" => self.query_clipboard(method, &args),
+            "polkit" => self.query_polkit(method, &args),
+            "background" => self.query_background(method, &args),
             _ => Err(ServiceError::Unsupported(format!(
                 "unknown service domain: {domain_name}"
             ))),
@@ -2291,18 +2688,140 @@ impl ServiceHub {
     fn query_pipewire(
         &self,
         method: &str,
-        _args: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> Result<serde_json::Value, ServiceError> {
         let snap = self.inner.pipewire.snapshot();
         match method {
-            "state" => Ok(serde_json::to_value(snap)?),
+            "state" | "snapshot" | "audio_status" => Ok(serde_json::to_value(snap)?),
             "nodes" => Ok(serde_json::to_value(snap.nodes)?),
+            "sinks" => Ok(serde_json::to_value(snap.sinks)?),
+            "sources" => Ok(serde_json::to_value(snap.sources)?),
+            "streams" => Ok(serde_json::to_value(snap.streams)?),
             "peak_level" => Ok(serde_json::to_value(snap.mic_peak)?),
             "mv7plus" => Ok(serde_json::json!({
                 "connected": snap.mv7plus_connected,
                 "node_id": snap.mv7plus_node_id,
             })),
             "active_playback_apps" => Ok(serde_json::to_value(snap.active_playback_apps)?),
+            "set_default_sink" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "pipewire.set_default_sink requires node id".to_owned(),
+                        )
+                    })?;
+                let next = self.run_async(self.inner.pipewire.set_default_sink(id))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_default_source" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "pipewire.set_default_source requires node id".to_owned(),
+                        )
+                    })?;
+                let next = self.run_async(self.inner.pipewire.set_default_source(id))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_volume" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs("pipewire.set_volume requires node id".to_owned())
+                    })?;
+                let volume = arg_f64(args, 1, "volume").ok_or_else(|| {
+                    ServiceError::InvalidArgs("pipewire.set_volume requires volume".to_owned())
+                })?;
+                let next = self.run_async(self.inner.pipewire.set_volume(id, volume))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_muted" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs("pipewire.set_muted requires node id".to_owned())
+                    })?;
+                let muted = arg_bool(args, 1, "muted").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "pipewire.set_muted requires boolean muted".to_owned(),
+                    )
+                })?;
+                let next = self.run_async(self.inner.pipewire.set_muted(id, muted))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "toggle_mute" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "pipewire.toggle_mute requires node id".to_owned(),
+                        )
+                    })?;
+                let next = self.run_async(self.inner.pipewire.toggle_mute(id))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_stream_volume" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "pipewire.set_stream_volume requires stream id".to_owned(),
+                        )
+                    })?;
+                let volume = arg_f64(args, 1, "volume").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "pipewire.set_stream_volume requires volume".to_owned(),
+                    )
+                })?;
+                let next = self.run_async(self.inner.pipewire.set_stream_volume(id, volume))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
+            "set_stream_muted" => {
+                let id = arg_u32(args, 0, "id")
+                    .or_else(|| arg_u32(args, 0, "node_id"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "pipewire.set_stream_muted requires stream id".to_owned(),
+                        )
+                    })?;
+                let muted = arg_bool(args, 1, "muted").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "pipewire.set_stream_muted requires boolean muted".to_owned(),
+                    )
+                })?;
+                let next = self.run_async(self.inner.pipewire.set_stream_muted(id, muted))?;
+                self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
+                    s.pipewire = next.clone();
+                    true
+                });
+                Ok(serde_json::to_value(next)?)
+            }
             _ => Err(ServiceError::Unsupported(format!("pipewire.{method}"))),
         }
     }
@@ -2313,32 +2832,367 @@ impl ServiceHub {
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, ServiceError> {
         match method {
-            "state" => Ok(serde_json::to_value(self.inner.idle.snapshot())?),
+            "state" | "status" => Ok(serde_json::to_value(self.inner.idle.snapshot())?),
             "is_inhibited" => Ok(serde_json::Value::Bool(
                 self.inner.idle.snapshot().is_inhibited(),
             )),
-            "set_inhibited" => {
+            "set_inhibited" | "set_stay_awake" => {
                 let enabled = arg_bool(args, 0, "inhibited")
+                    .or_else(|| arg_bool(args, 0, "stay_awake"))
                     .or_else(|| arg_bool(args, 0, "enabled"))
                     .ok_or_else(|| {
-                        ServiceError::InvalidArgs("idle.set_inhibited requires boolean".to_owned())
+                        ServiceError::InvalidArgs(format!("idle.{method} requires boolean"))
                     })?;
                 let next = self.run_async(self.inner.idle.set_inhibited(enabled))?;
+                {
+                    let mon = self
+                        .inner
+                        .idle_monitor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = mon.sync_inhibit_snapshot(&next);
+                }
                 self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
                     snap.idle = next.clone();
                     true
                 });
                 Ok(serde_json::to_value(next)?)
             }
-            "toggle" => {
+            "toggle" | "toggle_stay_awake" => {
                 let next = self.run_async(self.inner.idle.toggle())?;
+                {
+                    let mon = self
+                        .inner
+                        .idle_monitor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = mon.sync_inhibit_snapshot(&next);
+                }
                 self.inner.mutate_slice(ServiceSlice::Idle, |snap| {
                     snap.idle = next.clone();
                     true
                 });
                 Ok(serde_json::to_value(next)?)
+            }
+            "monitor_status" => Ok(serde_json::to_value(self.idle_monitor_status())?),
+            "set_enabled" => {
+                let enabled = arg_bool(args, 0, "enabled").ok_or_else(|| {
+                    ServiceError::InvalidArgs("idle.set_enabled requires boolean".to_owned())
+                })?;
+                Ok(serde_json::to_value(
+                    self.set_idle_monitor_enabled(enabled),
+                )?)
+            }
+            "toggle_enabled" => Ok(serde_json::to_value(self.toggle_idle_monitor_enabled())?),
+            "set_config" => {
+                let mut cfg = self
+                    .inner
+                    .idle_monitor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .config();
+                if let Some(enabled) = arg_bool(args, 0, "enabled") {
+                    cfg.enabled = enabled;
+                }
+                if let Some(secs) =
+                    arg_u64(args, 0, "screensaver").or_else(|| arg_u64(args, 0, "screensaver_secs"))
+                {
+                    cfg.screensaver_secs = secs;
+                }
+                if let Some(secs) =
+                    arg_u64(args, 1, "lock").or_else(|| arg_u64(args, 1, "lock_secs"))
+                {
+                    cfg.lock_secs = secs;
+                }
+                Ok(serde_json::to_value(self.set_idle_monitor_config(cfg))?)
             }
             _ => Err(ServiceError::Unsupported(format!("idle.{method}"))),
+        }
+    }
+
+    fn query_bluetooth(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "status" | "state" => Ok(serde_json::to_value(self.inner.bluetooth.snapshot())?),
+            "set_powered" => {
+                let powered = arg_bool(args, 0, "powered")
+                    .or_else(|| arg_bool(args, 0, "enabled"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "bluetooth.set_powered requires boolean".to_owned(),
+                        )
+                    })?;
+                self.run_async(self.inner.bluetooth.set_powered(powered))?;
+                Ok(serde_json::Value::Bool(powered))
+            }
+            "set_discovery" => {
+                let discovering = arg_bool(args, 0, "discovering")
+                    .or_else(|| arg_bool(args, 0, "enabled"))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "bluetooth.set_discovery requires boolean".to_owned(),
+                        )
+                    })?;
+                self.run_async(self.inner.bluetooth.set_discovery(discovering))?;
+                Ok(serde_json::Value::Bool(discovering))
+            }
+            "connect" => {
+                let address = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("bluetooth.connect requires address".to_owned())
+                })?;
+                self.run_async(self.inner.bluetooth.connect(&address))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "disconnect" => {
+                let address = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("bluetooth.disconnect requires address".to_owned())
+                })?;
+                self.run_async(self.inner.bluetooth.disconnect(&address))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "pair" => {
+                let address = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("bluetooth.pair requires address".to_owned())
+                })?;
+                self.run_async(self.inner.bluetooth.pair(&address))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "remove" => {
+                let address = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("bluetooth.remove requires address".to_owned())
+                })?;
+                self.run_async(self.inner.bluetooth.remove(&address))?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "set_trusted" => {
+                let address = arg_str(args, 0, "address").ok_or_else(|| {
+                    ServiceError::InvalidArgs("bluetooth.set_trusted requires address".to_owned())
+                })?;
+                let trusted = arg_bool(args, 1, "trusted").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "bluetooth.set_trusted requires boolean trusted".to_owned(),
+                    )
+                })?;
+                self.run_async(self.inner.bluetooth.set_trusted(&address, trusted))?;
+                Ok(serde_json::Value::Bool(trusted))
+            }
+            _ => Err(ServiceError::Unsupported(format!("bluetooth.{method}"))),
+        }
+    }
+
+    fn query_clipboard(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "list" | "state" | "history" => Ok(serde_json::to_value(self.inner.clipboard.list())?),
+            "copy" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("clipboard.copy requires entry id".to_owned())
+                })?;
+                self.inner.clipboard.copy_entry(&id)?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            "delete" => {
+                let id = arg_str(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("clipboard.delete requires entry id".to_owned())
+                })?;
+                let removed = self.inner.clipboard.delete_entry(&id)?;
+                Ok(serde_json::Value::Bool(removed))
+            }
+            "clear" => {
+                self.inner.clipboard.clear()?;
+                Ok(serde_json::Value::Bool(true))
+            }
+            _ => Err(ServiceError::Unsupported(format!("clipboard.{method}"))),
+        }
+    }
+
+    fn query_polkit(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "active" => Ok(serde_json::to_value(self.inner.polkit.snapshot().active)?),
+            "state" | "status" => Ok(serde_json::to_value(self.inner.polkit.snapshot())?),
+            "queue" => Ok(serde_json::to_value(self.inner.polkit.snapshot().queue)?),
+            "select_identity" => {
+                let cookie = arg_str(args, 0, "cookie")
+                    .or_else(|| self.inner.polkit.snapshot().active.map(|p| p.cookie))
+                    .ok_or_else(|| {
+                        ServiceError::InvalidArgs(
+                            "polkit.select_identity requires cookie".to_owned(),
+                        )
+                    })?;
+                let username = arg_str(args, 1, "username").ok_or_else(|| {
+                    ServiceError::InvalidArgs("polkit.select_identity requires username".to_owned())
+                })?;
+                Ok(serde_json::Value::Bool(
+                    self.inner.polkit.select_identity(&cookie, &username),
+                ))
+            }
+            "submit" => {
+                let (cookie, username, password) = match args {
+                    serde_json::Value::Object(map) => {
+                        let cookie = map
+                            .get("cookie")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| self.inner.polkit.snapshot().active.map(|p| p.cookie))
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires active prompt or cookie".to_owned(),
+                                )
+                            })?;
+                        let username = map
+                            .get("username")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let password = map
+                            .get("password")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires password".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        (cookie, username, password)
+                    }
+                    serde_json::Value::Array(arr) if arr.len() >= 3 => {
+                        let cookie = arr[0]
+                            .as_str()
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires cookie".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        let username = arr[1].as_str().unwrap_or("").to_owned();
+                        let password = arr[2]
+                            .as_str()
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires password".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        (cookie, username, password)
+                    }
+                    serde_json::Value::Array(arr) if arr.len() == 2 => {
+                        let cookie = arr[0]
+                            .as_str()
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires cookie".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        let password = arr[1]
+                            .as_str()
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs(
+                                    "polkit.submit requires password".to_owned(),
+                                )
+                            })?
+                            .to_owned();
+                        (cookie, String::new(), password)
+                    }
+                    serde_json::Value::String(pw) => {
+                        let cookie = self
+                            .inner
+                            .polkit
+                            .snapshot()
+                            .active
+                            .map(|p| p.cookie)
+                            .ok_or_else(|| {
+                                ServiceError::InvalidArgs("no active polkit prompt".to_owned())
+                            })?;
+                        (cookie, String::new(), pw.clone())
+                    }
+                    _ => {
+                        return Err(ServiceError::InvalidArgs(
+                            "polkit.submit requires (cookie, username?, password)".to_owned(),
+                        ));
+                    }
+                };
+                let outcome =
+                    self.run_async(self.inner.polkit.submit(&cookie, &username, password))?;
+                Ok(match outcome {
+                    SubmitOutcome::Succeeded => serde_json::json!({
+                        "ok": true,
+                        "outcome": "succeeded",
+                    }),
+                    SubmitOutcome::Failed(msg) => serde_json::json!({
+                        "ok": false,
+                        "outcome": "failed",
+                        "error": msg,
+                    }),
+                    SubmitOutcome::Cancelled => serde_json::json!({
+                        "ok": false,
+                        "outcome": "cancelled",
+                    }),
+                })
+            }
+            "cancel" => {
+                let cookie = arg_str(args, 0, "cookie")
+                    .or_else(|| self.inner.polkit.snapshot().active.map(|p| p.cookie));
+                let cancelled = cookie
+                    .as_deref()
+                    .is_some_and(|c| self.inner.polkit.cancel(c));
+                Ok(serde_json::Value::Bool(cancelled))
+            }
+            "unlock_drive" => {
+                let device = arg_str(args, 0, "device").ok_or_else(|| {
+                    ServiceError::InvalidArgs("polkit.unlock_drive requires device".to_owned())
+                })?;
+                let label = arg_str(args, 1, "label").unwrap_or_else(|| device.clone());
+                let cookie = self.inner.polkit.unlock_drive(device, label)?;
+                Ok(serde_json::Value::String(cookie))
+            }
+            _ => Err(ServiceError::Unsupported(format!("polkit.{method}"))),
+        }
+    }
+
+    fn query_background(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        match method {
+            "status" | "state" => Ok(serde_json::to_value(self.inner.background.snapshot())?),
+            "set" => {
+                let path = arg_str(args, 0, "path").ok_or_else(|| {
+                    ServiceError::InvalidArgs("background.set requires path".to_owned())
+                })?;
+                Ok(serde_json::to_value(self.inner.background.set(path))?)
+            }
+            "set_instant" => {
+                let path = arg_str(args, 0, "path").ok_or_else(|| {
+                    ServiceError::InvalidArgs("background.set_instant requires path".to_owned())
+                })?;
+                Ok(serde_json::to_value(
+                    self.inner.background.set_instant(path),
+                )?)
+            }
+            "refresh" => Ok(serde_json::to_value(self.inner.background.refresh())?),
+            "set_suspended" => {
+                let suspended = arg_bool(args, 0, "suspended").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "background.set_suspended requires boolean".to_owned(),
+                    )
+                })?;
+                Ok(serde_json::to_value(
+                    self.inner.background.set_suspended(suspended),
+                )?)
+            }
+            _ => Err(ServiceError::Unsupported(format!("background.{method}"))),
         }
     }
 
@@ -2506,6 +3360,32 @@ fn arg_i32(args: &serde_json::Value, pos: usize, key: &str) -> Option<i32> {
     arg_value(args, pos, key)
         .and_then(serde_json::Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
+}
+
+fn arg_u32(args: &serde_json::Value, pos: usize, key: &str) -> Option<u32> {
+    arg_value(args, pos, key).and_then(|v| {
+        v.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .and_then(|f| u32::try_from(f as u64).ok())
+        })
+    })
+}
+
+fn arg_u64(args: &serde_json::Value, pos: usize, key: &str) -> Option<u64> {
+    arg_value(args, pos, key).and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        })
+    })
+}
+
+fn arg_f64(args: &serde_json::Value, pos: usize, key: &str) -> Option<f64> {
+    arg_value(args, pos, key)
+        .and_then(serde_json::Value::as_f64)
+        .filter(|f| f.is_finite())
 }
 
 fn duration_until_next_second() -> Duration {

@@ -38,6 +38,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::host::ShellController;
+use crate::omarchy_compat::LEGACY_EXTENSION_ALIASES;
 use crate::settings_host::EXTENSION_SETTINGS_EXTRA_KEY;
 use crate::surface::ShellAction;
 
@@ -70,6 +71,10 @@ pub const EXTENSION_EVENT_SLICES: &[ServiceSlice] = &[
     ServiceSlice::PipeWire,
     ServiceSlice::Idle,
     ServiceSlice::Fcitx5,
+    ServiceSlice::Bluetooth,
+    ServiceSlice::Clipboard,
+    ServiceSlice::Polkit,
+    ServiceSlice::Background,
 ];
 
 type ControllerSlot = Arc<RwLock<Option<Weak<ShellController>>>>;
@@ -566,6 +571,42 @@ impl RealHostBridge {
             .map_err(map_service_err)
     }
 
+    fn dispatch_lock_service(&self, method: &str) -> HostResult<Value> {
+        if let Some(ctrl) = self.controller() {
+            let locker = ctrl.session_locker();
+            return match method {
+                "lock" => {
+                    let reply = locker.lock();
+                    Ok(Value::String(reply.as_ipc_str().to_owned()))
+                }
+                "status" => serde_json::to_value(locker.status())
+                    .map_err(|e| HostError::OperationFailed(e.to_string())),
+                "is_locked" => Ok(Value::Bool(locker.status().locked)),
+                "wake" => Ok(Value::String(locker.wake().to_owned())),
+                other => Err(HostError::Unsupported(format!("lock.{other}"))),
+            };
+        }
+
+        match method {
+            "status" => Ok(json!({
+                "locked": false,
+                "secure": false,
+                "requested": false,
+                "authenticating": false,
+                "error": null,
+                "surfaces": [],
+                "sessionLocked": false,
+                "passwordPam": false,
+                "failedAttempts": 0,
+                "lastEvent": "unattached",
+            })),
+            "is_locked" => Ok(Value::Bool(false)),
+            "wake" => Ok(Value::String("unlocked".to_owned())),
+            "lock" => Ok(Value::String("failed".to_owned())),
+            other => Err(HostError::Unsupported(format!("lock.{other}"))),
+        }
+    }
+
     fn dispatch_modal_action(&self, action: ShellAction) -> HostResult<Value> {
         let Some(ctrl) = self.controller() else {
             return Ok(json!({ "open": false, "attached": false }));
@@ -784,6 +825,27 @@ impl HostBridge for RealHostBridge {
                 Ok(json!({ "mode": mode }))
             }
             UiCommand::ClipboardCopy { text } => {
+                if let Some(entry) = self
+                    .hub
+                    .clipboard()
+                    .list()
+                    .into_iter()
+                    .find(|e| e.id == text)
+                {
+                    if self.offline_io_sandbox {
+                        let stored = entry.text.or(entry.path).unwrap_or(text);
+                        *self
+                            .offline_clipboard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = stored;
+                        return Ok(Value::Bool(true));
+                    }
+                    self.hub
+                        .clipboard()
+                        .copy_entry(&entry.id)
+                        .map_err(map_service_err)?;
+                    return Ok(Value::Bool(true));
+                }
                 if self.offline_io_sandbox {
                     *self
                         .offline_clipboard
@@ -1318,6 +1380,19 @@ impl HostBridge for RealHostBridge {
         if domain == ServiceDomain::Theme {
             return self.dispatch_theme_service(method, &params);
         }
+        if domain == ServiceDomain::Lock {
+            return self.dispatch_lock_service(method);
+        }
+        if domain == ServiceDomain::Background {
+            let res = self
+                .hub
+                .query_domain("background", method, params)
+                .map_err(map_service_err)?;
+            if let Some(ctrl) = self.controller() {
+                ctrl.sync_background_layer(&self.hub.background().snapshot());
+            }
+            return Ok(res);
+        }
         self.hub
             .query_domain(domain.as_str(), method, params)
             .map_err(map_service_err)
@@ -1593,6 +1668,33 @@ fn collect_slice_events(
                     events.push(("fcitx5.changed", val));
                 }
             }
+            ServiceSlice::Bluetooth => {
+                if let Ok(val) = serde_json::to_value(&snap.bluetooth) {
+                    events.push(("bluetooth.changed", val));
+                }
+            }
+            ServiceSlice::Clipboard => {
+                if let Ok(val) = serde_json::to_value(&snap.clipboard) {
+                    events.push(("clipboard.changed", val));
+                }
+            }
+            ServiceSlice::Polkit => {
+                if let Ok(val) = serde_json::to_value(&snap.polkit) {
+                    events.push(("polkit.changed", val));
+                }
+            }
+            ServiceSlice::Background => {
+                events.push((
+                    "background.changed",
+                    json!({
+                        "current_path": snap.background.current_path,
+                        "background": snap.background.current_path,
+                        "suspended": snap.background.suspended,
+                        "transition_active": snap.background.transition_active,
+                        "generation": snap.background.generation,
+                    }),
+                ));
+            }
             ServiceSlice::Config => {
                 config_changed = true;
             }
@@ -1798,6 +1900,21 @@ pub fn theme_tokens_from_snapshot(snap: &ShellSnapshot) -> Value {
 #[must_use]
 pub fn read_merged_extension_config(cfg: &ShellConfig, ext_id: &str) -> Map<String, Value> {
     let mut merged = Map::new();
+    let legacy_alias = LEGACY_EXTENSION_ALIASES
+        .iter()
+        .find_map(|&(legacy, canonical)| (canonical == ext_id).then_some(legacy));
+    if let Some(legacy) = legacy_alias
+        && let Some(extra_map) = cfg
+            .extra
+            .get(EXTENSION_SETTINGS_EXTRA_KEY)
+            .and_then(Value::as_object)
+            .and_then(|root| root.get(legacy))
+            .and_then(Value::as_object)
+    {
+        for (k, v) in extra_map {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(extra_map) = cfg
         .extra
         .get(EXTENSION_SETTINGS_EXTRA_KEY)
@@ -1806,6 +1923,13 @@ pub fn read_merged_extension_config(cfg: &ShellConfig, ext_id: &str) -> Map<Stri
         .and_then(Value::as_object)
     {
         for (k, v) in extra_map {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(legacy) = legacy_alias
+        && let Some((_, entry)) = cfg.bar.layout.find_entry(legacy)
+    {
+        for (k, v) in &entry.settings {
             merged.insert(k.clone(), v.clone());
         }
     }

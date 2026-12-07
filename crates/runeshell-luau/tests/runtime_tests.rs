@@ -2506,3 +2506,274 @@ return M
         "expected InterruptTimeout(50ms), got {spin_err:?}"
     );
 }
+
+#[test]
+fn wave2_shell_service_apis_dispatch_and_enforce_capabilities() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Extension with ALL new Wave 2 capabilities exercises every new `shell.*` binding.
+    write_ext(
+        tmp.path(),
+        "test.wave2_full",
+        r#"
+id = "test.wave2_full"
+name = "Wave 2 Full"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = [
+    "bluetooth", "clipboard", "polkit", "pipewire",
+    "idle", "background", "lock", "ui"
+]
+"#,
+        r#"
+local M = {}
+
+function M.init(_ctx)
+    local events = {}
+    local function rec(tag)
+        return function(_payload)
+            table.insert(events, tag)
+        end
+    end
+
+    shell.bluetooth.on_change(rec("bt"))
+    shell.clipboard.on_change(rec("clip"))
+    shell.polkit.on_change(rec("pk"))
+    shell.pipewire.on_change(rec("pw"))
+    shell.idle.on_change(rec("idle"))
+    shell.background.on_change(rec("bg"))
+    shell.on("lock.changed", rec("lock"))
+    shell.on("osd.show", rec("osd"))
+
+    -- Bluetooth
+    shell.bluetooth.status()
+    shell.bluetooth.set_powered(true)
+    shell.bluetooth.set_discovery(true)
+    shell.bluetooth.connect("AA:BB:CC:DD:EE:FF")
+    shell.bluetooth.disconnect("AA:BB:CC:DD:EE:FF")
+    shell.bluetooth.pair("AA:BB:CC:DD:EE:FF")
+    shell.bluetooth.remove("AA:BB:CC:DD:EE:FF")
+    shell.bluetooth.set_trusted("AA:BB:CC:DD:EE:FF", true)
+
+    -- Clipboard history + legacy text copy
+    shell.clipboard.list()
+    shell.clipboard.copy("plain-text")
+    shell.clipboard.copy({ id = "entry-1" })
+    shell.clipboard.copy_entry("entry-2")
+    shell.clipboard.delete("entry-1")
+    shell.clipboard.clear()
+
+    -- Polkit
+    shell.polkit.active()
+    shell.polkit.submit("cookie-1", "alice", "pw")
+    shell.polkit.cancel("cookie-1")
+    shell.polkit.unlock_drive("/dev/nvme0n1p2", "Vault")
+
+    -- Extended PipeWire
+    shell.pipewire.audio_status()
+    shell.pipewire.sinks()
+    shell.pipewire.sources()
+    shell.pipewire.streams()
+    shell.pipewire.set_default_sink(42)
+    shell.pipewire.set_default_source(43)
+    shell.pipewire.set_volume(42, 0.75)
+    shell.pipewire.set_muted(42, true)
+    shell.pipewire.toggle_mute(42)
+    shell.pipewire.set_stream_volume(77, 0.5)
+    shell.pipewire.set_stream_muted(77, false)
+
+    -- Extended Idle
+    shell.idle.status()
+    shell.idle.set_stay_awake(true)
+    shell.idle.toggle_stay_awake()
+    shell.idle.monitor_status()
+    shell.idle.set_enabled(false)
+    shell.idle.toggle_enabled()
+
+    -- Background
+    shell.background.status()
+    shell.background.set("/tmp/a.png")
+    shell.background.set_instant("/tmp/b.png")
+    shell.background.refresh()
+    shell.background.set_suspended(true)
+
+    -- Lock
+    shell.lock.lock()
+    shell.lock.status()
+    shell.lock.is_locked()
+    shell.lock.wake()
+
+    return { events = events }
+end
+
+function M.render_bar(state, _ctx)
+    return ui.text(table.concat(state.events, ","))
+end
+
+return M
+"#,
+    );
+
+    let host = MockHostBridge::new();
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(tmp.path().to_path_buf()), None);
+    let errs = mgr.discover_and_load();
+    assert!(errs.is_empty(), "expected clean load, got: {errs:?}");
+
+    let calls = host.service_calls();
+    for (domain, method) in [
+        (ServiceDomain::Bluetooth, "status"),
+        (ServiceDomain::Bluetooth, "set_powered"),
+        (ServiceDomain::Bluetooth, "set_discovery"),
+        (ServiceDomain::Bluetooth, "connect"),
+        (ServiceDomain::Bluetooth, "disconnect"),
+        (ServiceDomain::Bluetooth, "pair"),
+        (ServiceDomain::Bluetooth, "remove"),
+        (ServiceDomain::Bluetooth, "set_trusted"),
+        (ServiceDomain::Clipboard, "list"),
+        (ServiceDomain::Clipboard, "copy"),
+        (ServiceDomain::Clipboard, "delete"),
+        (ServiceDomain::Clipboard, "clear"),
+        (ServiceDomain::Polkit, "active"),
+        (ServiceDomain::Polkit, "submit"),
+        (ServiceDomain::Polkit, "cancel"),
+        (ServiceDomain::Polkit, "unlock_drive"),
+        (ServiceDomain::PipeWire, "audio_status"),
+        (ServiceDomain::PipeWire, "sinks"),
+        (ServiceDomain::PipeWire, "sources"),
+        (ServiceDomain::PipeWire, "streams"),
+        (ServiceDomain::PipeWire, "set_default_sink"),
+        (ServiceDomain::PipeWire, "set_default_source"),
+        (ServiceDomain::PipeWire, "set_volume"),
+        (ServiceDomain::PipeWire, "set_muted"),
+        (ServiceDomain::PipeWire, "toggle_mute"),
+        (ServiceDomain::PipeWire, "set_stream_volume"),
+        (ServiceDomain::PipeWire, "set_stream_muted"),
+        (ServiceDomain::Idle, "status"),
+        (ServiceDomain::Idle, "set_stay_awake"),
+        (ServiceDomain::Idle, "toggle_stay_awake"),
+        (ServiceDomain::Idle, "monitor_status"),
+        (ServiceDomain::Idle, "set_enabled"),
+        (ServiceDomain::Idle, "toggle_enabled"),
+        (ServiceDomain::Background, "status"),
+        (ServiceDomain::Background, "set"),
+        (ServiceDomain::Background, "set_instant"),
+        (ServiceDomain::Background, "refresh"),
+        (ServiceDomain::Background, "set_suspended"),
+        (ServiceDomain::Lock, "lock"),
+        (ServiceDomain::Lock, "status"),
+        (ServiceDomain::Lock, "is_locked"),
+        (ServiceDomain::Lock, "wake"),
+    ] {
+        assert!(
+            calls.iter().any(|(_, d, m, _)| *d == domain && m == method),
+            "expected service call ({domain:?}, {method}), recorded: {calls:?}"
+        );
+    }
+
+    // String `shell.clipboard.copy("plain-text")` still emits `UiCommand::ClipboardCopy`.
+    assert!(
+        host.ui_commands().iter().any(
+            |(_, cmd)| matches!(cmd, UiCommand::ClipboardCopy { text } if text == "plain-text")
+        )
+    );
+
+    // Topic fan-out reaches every subscribed handler.
+    for topic in [
+        "bluetooth.changed",
+        "clipboard.changed",
+        "polkit.changed",
+        "pipewire.changed",
+        "idle.changed",
+        "background.changed",
+        "lock.changed",
+        "osd.show",
+    ] {
+        let notified = mgr.on_event(topic, json!({}));
+        assert_eq!(
+            notified,
+            vec!["test.wave2_full".to_owned()],
+            "topic={topic}"
+        );
+    }
+    match mgr.render_bar("test.wave2_full", &MonitorCtx::default()) {
+        Some(ViewNode::Text { text, .. }) => {
+            assert_eq!(text, "bt,clip,pk,pw,idle,bg,lock,osd");
+        }
+        other => panic!("expected Text with event log, got {other:?}"),
+    }
+
+    // 2. Capability enforcement: extension with empty capabilities is denied every new API & topic.
+    let tmp_denied = TempDir::new().expect("tempdir");
+    write_ext(
+        tmp_denied.path(),
+        "test.wave2_denied",
+        r#"
+id = "test.wave2_denied"
+name = "Wave 2 Denied"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = []
+"#,
+        r#"
+local M = {}
+
+function M.on_action(_state, action_id, _payload)
+    if action_id == "bt" then
+        shell.bluetooth.status()
+    elseif action_id == "clip_list" then
+        shell.clipboard.list()
+    elseif action_id == "pk" then
+        shell.polkit.active()
+    elseif action_id == "bg" then
+        shell.background.status()
+    elseif action_id == "lock" then
+        shell.lock.is_locked()
+    elseif action_id == "topic_bt" then
+        shell.on("bluetooth.changed")
+    elseif action_id == "topic_clip" then
+        shell.on("clipboard.changed")
+    elseif action_id == "topic_pk" then
+        shell.on("polkit.changed")
+    elseif action_id == "topic_bg" then
+        shell.on("background.changed")
+    elseif action_id == "topic_lock" then
+        shell.on("lock.changed")
+    elseif action_id == "topic_osd" then
+        shell.on("osd.show")
+    end
+end
+
+function M.render_bar(_state, _ctx)
+    return ui.text("denied")
+end
+
+return M
+"#,
+    );
+
+    for (action, expected_cap) in [
+        ("bt", "bluetooth"),
+        ("clip_list", "clipboard"),
+        ("pk", "polkit"),
+        ("bg", "background"),
+        ("lock", "lock"),
+        ("topic_bt", "bluetooth"),
+        ("topic_clip", "clipboard"),
+        ("topic_pk", "polkit"),
+        ("topic_bg", "background"),
+        ("topic_lock", "lock"),
+        ("topic_osd", "ui"),
+    ] {
+        let h = MockHostBridge::new();
+        let mut m = ExtensionManager::with_dirs(h, Some(tmp_denied.path().to_path_buf()), None);
+        assert!(m.discover_and_load().is_empty());
+        let err = m
+            .on_action("test.wave2_denied", action, json!(null))
+            .expect_err("undeclared capability must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missing required capability") && msg.contains(expected_cap),
+            "action={action}: expected capability error mentioning '{expected_cap}', got: {msg}"
+        );
+    }
+}
