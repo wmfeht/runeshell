@@ -2012,3 +2012,39 @@ fn showing_luau_hud_preserves_open_embedded_launcher_and_component_ipc_is_non_bl
     bridge.shutdown();
     hub.stop();
 }
+
+#[test]
+fn shell_controller_settings_host_resolves_shell_font_families_with_nerd_fallback() {
+    use startmenu_app::settings::ShellSettingsHost;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), true);
+    let host = crate::ShellControllerSettingsHost::new(
+        std::sync::Arc::downgrade(&ctrl),
+        hub.clone(),
+        None,
+        ctrl.runtime_settings(),
+        "/tmp/test-fonts.sock".to_owned(),
+    );
+
+    let shell_fonts = crate::fonts::shell_fonts();
+    assert_eq!(
+        host.resolve_font_families(None),
+        Some(shell_fonts.families_with_custom_ui(None))
+    );
+    assert_eq!(
+        host.resolve_font_families(Some("IBM Plex Sans")),
+        Some(shell_fonts.families_with_custom_ui(Some("IBM Plex Sans")))
+    );
+
+    hub.stop();
+}

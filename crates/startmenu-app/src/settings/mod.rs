@@ -901,6 +901,7 @@ pub fn open_settings_window_with_host(
     state.slot = Some(Arc::clone(slot));
 
     let app = App::new(AppSpec {
+        fonts: startmenu_style::BUNDLED_FONTS,
         poll: Some(poll_settings),
         on_key: Some(on_settings_key),
         families: FAMILIES,
@@ -956,6 +957,7 @@ pub fn run_settings() -> Result<()> {
     rune::set_app_id(APP_ID);
 
     let app = App::new(AppSpec {
+        fonts: startmenu_style::BUNDLED_FONTS,
         poll: Some(poll_settings),
         on_key: Some(on_settings_key),
         families: FAMILIES,
@@ -2254,5 +2256,153 @@ mod tests {
                 "page {page:?} matched search `{query}` but build() returned empty content"
             );
         }
+    }
+
+    #[test]
+    fn embedded_host_resolve_font_families_preserves_nerd_fallback_across_picker_switches() {
+        struct NerdFallbackHost {
+            inner: StandaloneSettingsHost,
+        }
+
+        impl ShellSettingsHost for NerdFallbackHost {
+            fn shell_config(&self) -> runeshell_services::ShellConfig {
+                self.inner.shell_config()
+            }
+            fn update_shell_config(
+                &self,
+                next: runeshell_services::ShellConfig,
+            ) -> Result<(), String> {
+                self.inner.update_shell_config(next)
+            }
+            fn update_widget_inline(
+                &self,
+                widget_id: &str,
+                patch: &serde_json::Map<String, serde_json::Value>,
+            ) -> Result<bool, String> {
+                self.inner.update_widget_inline(widget_id, patch)
+            }
+            fn shell_style(&self) -> runeshell_services::ShellStyleConfig {
+                self.inner.shell_style()
+            }
+            fn update_shell_style(
+                &self,
+                next: runeshell_services::ShellStyleConfig,
+            ) -> Result<(), String> {
+                self.inner.update_shell_style(next)
+            }
+            fn list_extensions(&self) -> Vec<ExtensionSettingsDescriptor> {
+                self.inner.list_extensions()
+            }
+            fn set_extension_enabled(&self, ext_id: &str, enabled: bool) -> Result<(), String> {
+                self.inner.set_extension_enabled(ext_id, enabled)
+            }
+            fn reload_extension(&self, ext_id: &str) -> Result<(), String> {
+                self.inner.reload_extension(ext_id)
+            }
+            fn reload_all(&self) -> Result<(), String> {
+                self.inner.reload_all()
+            }
+            fn update_extension_setting(
+                &self,
+                ext_id: &str,
+                key: &str,
+                value: serde_json::Value,
+            ) -> Result<(), String> {
+                self.inner.update_extension_setting(ext_id, key, value)
+            }
+            fn resolve_font_families(
+                &self,
+                interface_font: Option<&str>,
+            ) -> Option<(String, String)> {
+                let mono = "\"JetBrains Mono\", \"FiraCode Nerd Font\"".to_owned();
+                let sans = match interface_font {
+                    Some(ui) if !ui.trim().is_empty() => format!("\"{}\", {mono}", ui.trim()),
+                    _ => mono.clone(),
+                };
+                Some((sans, mono))
+            }
+            fn diagnostics(&self) -> ShellDiagnostics {
+                self.inner.diagnostics()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let host: Arc<dyn ShellSettingsHost> = Arc::new(NerdFallbackHost {
+            inner: StandaloneSettingsHost::new(),
+        });
+
+        let mut state = SettingsState::with_host(
+            LauncherSettings::default(),
+            Some(path),
+            None,
+            true,
+            None,
+            host,
+            SettingsPage::Appearance,
+        );
+        state.font_picker.set_loader(Arc::new(|| {
+            vec!["IBM Plex Sans".to_owned(), "Noto Sans".to_owned()]
+        }));
+        state.search_query = TextEdit::new("interface font");
+
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll_settings);
+        rt.on_key = Some(on_settings_key);
+        rt.frame(1.0 / 60.0);
+
+        let click_key = |rt: &mut rune::Runtime<SettingsState>, key: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected element `{key}`"));
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // Open picker, wait for choices, select "IBM Plex Sans".
+        click_key(&mut rt, font_picker::TOGGLE_KEY);
+        for _ in 0..100 {
+            rt.frame(1.0 / 60.0);
+            if rt.state.font_picker.is_loaded() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.state.font_picker.is_loaded());
+        click_key(&mut rt, &font_picker::option_key(1));
+        assert_eq!(
+            rt.state.settings.interface_font.as_deref(),
+            Some("IBM Plex Sans")
+        );
+        assert_eq!(
+            rt.font_families(),
+            (
+                "\"IBM Plex Sans\", \"JetBrains Mono\", \"FiraCode Nerd Font\"",
+                "\"JetBrains Mono\", \"FiraCode Nerd Font\""
+            )
+        );
+
+        // Reset back to Default (option 0) and confirm host Nerd Font fallback is preserved.
+        click_key(&mut rt, font_picker::TOGGLE_KEY);
+        click_key(&mut rt, &font_picker::option_key(0));
+        assert_eq!(rt.state.settings.interface_font, None);
+        assert_eq!(
+            rt.font_families(),
+            (
+                "\"JetBrains Mono\", \"FiraCode Nerd Font\"",
+                "\"JetBrains Mono\", \"FiraCode Nerd Font\""
+            )
+        );
     }
 }

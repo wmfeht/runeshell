@@ -21,8 +21,9 @@ pub use exclusive_zone::{
 };
 pub use fonts::{
     DEFAULT_NERD_FONT_FAMILY, FontCandidate, OMARCHY_ICON_FONT_FAMILY, ShellFonts,
-    active_nerd_font_family, build_shell_family_lists, is_nerd_font_candidate, parse_fc_output,
-    rank_nerd_font_candidates, scan_nerd_font_dirs, select_best_nerd_font, shell_fonts,
+    active_nerd_font_family, build_shell_family_lists, is_nerd_family_name, is_nerd_font_candidate,
+    parse_fc_output, rank_nerd_font_candidates, scan_nerd_font_dirs, select_best_nerd_font,
+    select_registered_family, shell_fonts,
 };
 pub use host::{
     BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,

@@ -20,9 +20,12 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::{OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Default fallback Nerd Font family name used when no system Nerd Font can be discovered.
 pub const DEFAULT_NERD_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
@@ -32,6 +35,12 @@ pub const OMARCHY_ICON_FONT_FAMILY: &str = "omarchy";
 
 /// Maximum directories visited during fallback filesystem font directory scans.
 const MAX_FONT_SCAN_DIRS: usize = 512;
+
+/// Upper bound for waiting on `fc-match` / `fc-list` subprocesses before falling back.
+const FC_COMMAND_TIMEOUT: Duration = Duration::from_millis(1800);
+
+/// Maximum stdout bytes accepted from a single fontconfig query subprocess (4 MiB).
+const MAX_FC_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A candidate font face discovered via fontconfig or filesystem font directories.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +111,18 @@ pub fn is_supported_font_path(path: &Path) -> bool {
         })
 }
 
+/// Returns `true` when `family` names a Nerd Font patched family or Symbols Nerd Font.
+#[must_use]
+pub fn is_nerd_family_name(family: &str) -> bool {
+    family.split(',').any(|part| {
+        let lower = part.trim().to_ascii_lowercase();
+        lower.contains("nerd")
+            || lower.ends_with(" nf")
+            || lower.ends_with(" nfm")
+            || lower.ends_with(" nfp")
+    })
+}
+
 /// Returns `true` when `family` or `path` identifies a Nerd Font patched face or Symbols Nerd Font.
 #[must_use]
 pub fn is_nerd_font_candidate(family: &str, path: &Path) -> bool {
@@ -109,14 +130,7 @@ pub fn is_nerd_font_candidate(family: &str, path: &Path) -> bool {
         return false;
     }
 
-    let family_match = family.split(',').any(|part| {
-        let lower = part.trim().to_ascii_lowercase();
-        lower.contains("nerd")
-            || lower.ends_with(" nf")
-            || lower.ends_with(" nfm")
-            || lower.ends_with(" nfp")
-    });
-    if family_match {
+    if is_nerd_family_name(family) {
         return true;
     }
 
@@ -336,7 +350,8 @@ pub fn scan_nerd_font_dirs(dirs: &[PathBuf]) -> Vec<FontCandidate> {
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     while let Some(dir) = stack.pop() {
-        if visited_dirs.len() >= MAX_FONT_SCAN_DIRS || !visited_dirs.insert(dir.clone()) {
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if visited_dirs.len() >= MAX_FONT_SCAN_DIRS || !visited_dirs.insert(canonical) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -421,37 +436,108 @@ fn default_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn query_fc_match(pattern: &str) -> Option<FontCandidate> {
-    let output = Command::new("fc-match")
-        .arg("--format=%{family}\t%{style}\t%{file}\n")
-        .arg(pattern)
-        .output()
+/// Selects the first CSS-quotable family name from `families` satisfying `predicate`.
+///
+/// Prevents multi-family `.ttc`/`.otc` collections or unquotable family names from returning a
+/// mismatched canonical family name.
+#[must_use]
+pub fn select_registered_family(
+    families: &[String],
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    families
+        .iter()
+        .find(|name| strata_kit::typography::quote_family(name).is_some() && predicate(name))
+        .cloned()
+}
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_FC_STDOUT_BYTES);
+        let _ = limited.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    tracing::warn!(
+                        program,
+                        timeout_ms = timeout.as_millis(),
+                        "font discovery subprocess timed out; killing and falling back"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    let bytes = rx.recv_timeout(Duration::from_millis(200)).ok()?;
+    let _ = reader.join();
+    if !status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn query_fc_match(pattern: &str) -> Option<FontCandidate> {
+    let stdout = run_command_stdout_with_timeout(
+        "fc-match",
+        &["--format=%{family}\t%{style}\t%{file}\n", pattern],
+        FC_COMMAND_TIMEOUT,
+    )?;
     parse_fc_output(&stdout).into_iter().next()
 }
 
 fn query_fc_list() -> Vec<FontCandidate> {
-    let Ok(output) = Command::new("fc-list")
-        .arg("--format=%{family}\t%{style}\t%{file}\n")
-        .output()
-    else {
+    let Some(stdout) = run_command_stdout_with_timeout(
+        "fc-list",
+        &["--format=%{family}\t%{style}\t%{file}\n"],
+        FC_COMMAND_TIMEOUT,
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     parse_fc_output(&stdout)
 }
 
-fn register_font_file(path: &Path) -> Option<String> {
+fn register_font_file_matching(path: &Path, predicate: impl FnMut(&str) -> bool) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let families = rune::text::add_font(bytes);
-    families.into_iter().next()
+    select_registered_family(&families, predicate)
+}
+
+fn register_nerd_font_file(path: &Path) -> Option<String> {
+    register_font_file_matching(path, is_nerd_family_name)
 }
 
 fn preload_omarchy_icon_font() {
@@ -465,7 +551,9 @@ fn preload_omarchy_icon_font() {
         .or_else(|| fallback_path.is_file().then(|| fallback_path.to_path_buf()));
 
     if let Some(path) = path
-        && let Some(family) = register_font_file(&path)
+        && let Some(family) = register_font_file_matching(&path, |f| {
+            f.trim().eq_ignore_ascii_case(OMARCHY_ICON_FONT_FAMILY)
+        })
     {
         tracing::debug!(
             family = %family,
@@ -486,7 +574,7 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
     let preferred_mono = query_fc_match("monospace:weight=regular:slant=roman");
     if let Some(mono) = preferred_mono.as_ref()
         && is_nerd_font_candidate(&mono.family, &mono.path)
-        && let Some(canonical_family) = register_font_file(&mono.path)
+        && let Some(canonical_family) = register_nerd_font_file(&mono.path)
     {
         tracing::info!(
             family = %canonical_family,
@@ -504,7 +592,7 @@ fn discover_and_register_shell_fonts() -> ShellFonts {
     }
 
     for candidate in rank_nerd_font_candidates(preferred_mono.as_ref(), &candidates) {
-        if let Some(canonical_family) = register_font_file(&candidate.path) {
+        if let Some(canonical_family) = register_nerd_font_file(&candidate.path) {
             tracing::info!(
                 family = %canonical_family,
                 path = %candidate.path.display(),
@@ -735,6 +823,81 @@ malformed-line-without-tabs
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scan_nerd_font_dirs_handles_symlink_cycles_without_looping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::write(sub.join("FiraCodeNerdFont-Regular.ttf"), b"fake").expect("write font");
+        // Create mutually recursive and self-referencing directory symlinks.
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop-root")).expect("symlink root");
+        std::os::unix::fs::symlink(&sub, sub.join("loop-self")).expect("symlink self");
+
+        let scanned = scan_nerd_font_dirs(&[dir.path().to_path_buf()]);
+        assert_eq!(scanned.len(), 1);
+        assert!(
+            scanned[0]
+                .path
+                .ends_with(Path::new("sub/FiraCodeNerdFont-Regular.ttf"))
+        );
+    }
+
+    #[test]
+    fn select_registered_family_filters_unquotable_and_matches_expected_kind() {
+        let multi_ttc = vec![
+            "Plain Sans".to_owned(),
+            "Bad \"and' Nerd Font".to_owned(),
+            "FiraCode Nerd Font".to_owned(),
+        ];
+        assert_eq!(
+            select_registered_family(&multi_ttc, is_nerd_family_name).as_deref(),
+            Some("FiraCode Nerd Font")
+        );
+
+        let no_nerd = vec!["Plain Sans".to_owned(), "Plain Mono".to_owned()];
+        assert!(select_registered_family(&no_nerd, is_nerd_family_name).is_none());
+
+        let omarchy_mix = vec!["Other".to_owned(), "omarchy".to_owned()];
+        assert_eq!(
+            select_registered_family(&omarchy_mix, |f| {
+                f.trim().eq_ignore_ascii_case(OMARCHY_ICON_FONT_FAMILY)
+            })
+            .as_deref(),
+            Some("omarchy")
+        );
+        assert!(
+            select_registered_family(&no_nerd, |f| {
+                f.trim().eq_ignore_ascii_case(OMARCHY_ICON_FONT_FAMILY)
+            })
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_stdout_helper_succeeds_fast_and_enforces_timeout() {
+        let out = run_command_stdout_with_timeout(
+            "/bin/sh",
+            &["-c", "printf 'hello\\n'"],
+            Duration::from_secs(1),
+        );
+        assert_eq!(out.as_deref(), Some("hello\n"));
+
+        let start = Instant::now();
+        let timed_out = run_command_stdout_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(80),
+        );
+        assert!(timed_out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timed-out subprocess must be killed promptly, took {:?}",
+            start.elapsed()
+        );
+    }
+
     #[test]
     fn builds_quoted_deduplicated_css_family_stacks() {
         let (sans, mono) =
@@ -870,7 +1033,8 @@ malformed-line-without-tabs
             "custom UI sans with Nerd fallback",
         );
 
-        // 3. Omarchy custom icon font still resolves \u{e900} cleanly when installed.
+        // 3. Omarchy custom icon font still resolves \u{e900} cleanly when installed, and does NOT
+        //    pollute default Family::Sans or Family::Mono fallback stacks.
         if Path::new("/usr/share/fonts/omarchy/omarchy.ttf").is_file() {
             let style = rune::TextStyle::new(14.0, 400.0)
                 .family(rune::Family::Named(OMARCHY_ICON_FONT_FAMILY));
@@ -884,12 +1048,29 @@ malformed-line-without-tabs
                 rune::Family::Named(OMARCHY_ICON_FONT_FAMILY),
                 "omarchy logo",
             );
+
+            for fam in [rune::Family::Sans, rune::Family::Mono] {
+                let default_layout = ts.layout_rich(
+                    "\u{e900}",
+                    &[],
+                    rune::TextStyle::new(14.0, 400.0).family(fam),
+                    1.0,
+                    None,
+                );
+                let default_resolved =
+                    rune::text::resolved_family_of(&rune::text::TextLayout::Single(default_layout));
+                assert_ne!(
+                    default_resolved.as_deref(),
+                    Some(OMARCHY_ICON_FONT_FAMILY),
+                    "omarchy icon font must not pollute {fam:?} fallback stack"
+                );
+            }
         }
 
         // 4. Explicit FiraCode Nerd Font regression check (mirrors Omarchy user fontconfig override).
         let fira_path = Path::new("/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf");
         if fira_path.is_file()
-            && let Some(fira_family) = register_font_file(fira_path)
+            && let Some(fira_family) = register_nerd_font_file(fira_path)
         {
             let (fira_sans, fira_mono) =
                 build_shell_family_lists(None, strata_kit::fonts::FAMILY, Some(&fira_family));
