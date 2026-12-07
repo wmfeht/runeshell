@@ -820,5 +820,34 @@ fn offline_service_hub_wires_wave1_domains_and_slices() {
         json!([])
     );
 
+    // Native notifications domain mutations bump `ServiceSlice::Notifications` and stay isolated.
+    let notif_rev_before = hub.snapshot().slices.get(ServiceSlice::Notifications);
+    let sent_id = hub
+        .query_domain("notifications", "send_test", serde_json::Value::Null)
+        .expect("notifications.send_test");
+    assert_eq!(sent_id, json!(1));
+    assert!(hub.snapshot().slices.get(ServiceSlice::Notifications) > notif_rev_before);
+    assert_eq!(hub.snapshot().notifications.active_toasts.len(), 1);
+    assert_eq!(hub.snapshot().notifications.unread_count, 1);
+
+    let dnd_on = hub
+        .query_domain("notifications", "toggle_dnd", serde_json::Value::Null)
+        .expect("notifications.toggle_dnd");
+    assert_eq!(dnd_on, json!(true));
+    assert!(hub.snapshot().notifications.dnd);
+
+    let status = hub
+        .query_domain("notifications", "status", serde_json::Value::Null)
+        .expect("notifications.status");
+    assert_eq!(status.get("dnd"), Some(&json!(true)));
+    assert_eq!(status.get("active_count"), Some(&json!(1)));
+    assert_eq!(status.get("owned_dbus"), Some(&json!(false)));
+
+    let dismissed = hub
+        .query_domain("notifications", "dismiss_all", serde_json::Value::Null)
+        .expect("notifications.dismiss_all");
+    assert_eq!(dismissed, json!([1]));
+    assert!(hub.snapshot().notifications.active_toasts.is_empty());
+
     hub.stop();
 }

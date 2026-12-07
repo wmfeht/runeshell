@@ -476,3 +476,110 @@ fn set_plugin_disabled_re_enables_quickshell_deduped_plugins_with_or_without_run
         "re-enabling under stock omarchy.bar must not add to runeshellOwnedPlugins"
     );
 }
+
+#[test]
+fn notifications_config_defaults_clamping_and_lossless_round_trip() {
+    // Missing "notifications" section yields approved defaults and omits key on serialize.
+    let minimal = ShellConfig::from_json_str("{}").expect("parse empty shell.json");
+    assert!(minimal.notifications.is_none());
+    let eff = minimal.effective_notifications();
+    assert_eq!(eff.anchor, NotificationAnchor::TopRight);
+    assert!(eff.anchor.is_top());
+    assert!(!eff.anchor.is_bottom());
+    assert_eq!(eff.width, 344);
+    assert_eq!(eff.max_visible, 4);
+    assert_eq!(eff.default_timeout_ms, 8000);
+    assert_eq!(eff.low_timeout_ms, 5000);
+    assert_eq!(eff.critical_timeout_ms, 0);
+    assert!(eff.pause_on_hover);
+    assert!(eff.quiet_on_fullscreen);
+    assert!(eff.critical_bypasses_dnd);
+    assert!(eff.group_by_app);
+    assert!(!eff.sound_enabled);
+    assert_eq!(eff.history_limit, 100);
+    assert!(eff.persist_history);
+    assert!(eff.muted_apps.is_empty());
+    assert!(eff.rules.is_empty());
+    let serialized_minimal = minimal.to_json_string_pretty().expect("serialize");
+    assert!(!serialized_minimal.contains("\"notifications\""));
+
+    // Custom values, out-of-range clamping, rules, and unknown keys round-trip losslessly.
+    let raw = r#"{
+  "notifications": {
+    "anchor": "bottom-left",
+    "width": 999,
+    "maxVisible": 99,
+    "defaultTimeoutMs": 200,
+    "lowTimeoutMs": 999999,
+    "criticalTimeoutMs": 500,
+    "pauseOnHover": false,
+    "quietOnFullscreen": false,
+    "criticalBypassesDnd": false,
+    "groupByApp": false,
+    "soundEnabled": true,
+    "historyLimit": 5,
+    "persistHistory": false,
+    "mutedApps": ["Slack", "Discord"],
+    "rules": [
+      {
+        "appName": "systemd*",
+        "urgency": "critical",
+        "bypassDnd": true,
+        "timeoutMs": 12000,
+        "customRuleMeta": "kept"
+      }
+    ],
+    "futureNotifKnob": { "nested": true }
+  }
+}"#;
+    let parsed = ShellConfig::from_json_str(raw).expect("parse notifications config");
+    let raw_notif = parsed
+        .notifications
+        .as_ref()
+        .expect("notifications present");
+    assert_eq!(raw_notif.anchor, NotificationAnchor::BottomLeft);
+    assert!(raw_notif.anchor.is_bottom());
+    assert_eq!(
+        raw_notif.extra.get("futureNotifKnob"),
+        Some(&json!({ "nested": true }))
+    );
+    assert_eq!(raw_notif.rules.len(), 1);
+    assert_eq!(
+        raw_notif.rules[0].extra.get("customRuleMeta"),
+        Some(&json!("kept"))
+    );
+
+    let clamped = parsed.effective_notifications();
+    assert_eq!(clamped.width, 440);
+    assert_eq!(clamped.max_visible, 8);
+    assert_eq!(clamped.default_timeout_ms, 1000);
+    assert_eq!(clamped.low_timeout_ms, 30000);
+    assert_eq!(clamped.critical_timeout_ms, 1000);
+    assert_eq!(clamped.history_limit, 20);
+    assert!(!clamped.pause_on_hover);
+    assert!(!clamped.quiet_on_fullscreen);
+    assert!(!clamped.critical_bypasses_dnd);
+    assert!(!clamped.group_by_app);
+    assert!(clamped.sound_enabled);
+    assert!(!clamped.persist_history);
+    assert_eq!(clamped.muted_apps, vec!["Slack", "Discord"]);
+
+    // Round-trip preserves original fields and unknown extra maps.
+    let serialized = parsed.to_json_string_pretty().expect("serialize");
+    let reparsed = ShellConfig::from_json_str(&serialized).expect("reparse");
+    assert_eq!(parsed, reparsed);
+
+    // Verify all 6 anchors deserialize cleanly.
+    for (wire, expected) in [
+        ("top-right", NotificationAnchor::TopRight),
+        ("top-center", NotificationAnchor::TopCenter),
+        ("top-left", NotificationAnchor::TopLeft),
+        ("bottom-right", NotificationAnchor::BottomRight),
+        ("bottom-center", NotificationAnchor::BottomCenter),
+        ("bottom-left", NotificationAnchor::BottomLeft),
+    ] {
+        let anchor: NotificationAnchor =
+            serde_json::from_str(&format!("\"{wire}\"")).expect("parse anchor");
+        assert_eq!(anchor, expected);
+    }
+}

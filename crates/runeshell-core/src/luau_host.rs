@@ -1759,7 +1759,7 @@ fn collect_slice_events(
             ServiceSlice::Config => {
                 config_changed = true;
             }
-            ServiceSlice::Clock | ServiceSlice::Launcher => {}
+            ServiceSlice::Clock | ServiceSlice::Launcher | ServiceSlice::Notifications => {}
         }
     }
 
