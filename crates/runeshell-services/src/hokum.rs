@@ -410,12 +410,26 @@ pub fn render_theme_kdl(theme: &ShellTheme) -> String {
     let text = rgb_hex(c.text_strong.r, c.text_strong.g, c.text_strong.b);
     let muted = rgb_hex(c.text_muted.r, c.text_muted.g, c.text_muted.b);
     let faint = rgb_hex(c.text_faint.r, c.text_faint.g, c.text_faint.b);
-    let border_card = rgba_hex(
-        c.border_base.r,
-        c.border_base.g,
-        c.border_base.b,
-        c.border_base.a,
-    );
+    let (border_line, critical_border_line) = if theme.effects.panel_border {
+        let border_width = theme
+            .effects
+            .panel_border_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.round().clamp(1.0, 8.0) as u32)
+            .unwrap_or(1);
+        let border_src = theme.effects.panel_border_color.unwrap_or(c.border_base);
+        let border_card = rgba_hex(border_src.r, border_src.g, border_src.b, border_src.a);
+        let danger_hex = rgb_hex(c.danger.fg.r, c.danger.fg.g, c.danger.fg.b);
+        (
+            format!("border {border_width} \"{border_card}\""),
+            format!("border 2 \"{danger_hex}\""),
+        )
+    } else {
+        (
+            "border 0 \"#00000000\"".to_owned(),
+            "border 0 \"#00000000\"".to_owned(),
+        )
+    };
     let border_muted = rgba_hex(
         c.border_muted.r,
         c.border_muted.g,
@@ -444,7 +458,7 @@ tokens {{
     text "{text}"
     muted "{muted}"
     faint "{faint}"
-    border 1 "{border_card}"
+    {border_line}
     accent "{accent}"
     shadow "{shadow}"
     mark "icon"
@@ -475,7 +489,7 @@ template "card" {{
 
 rule urgency="critical" {{
     tokens {{
-        border 2 "{danger}"
+        {critical_border_line}
         accent "{danger}"
     }}
 }}
@@ -494,6 +508,19 @@ fn write_theme_kdl(config_home: &Path, theme: &ShellTheme) -> Result<(), Service
     crate::config::write_file_atomic(&target, kdl.as_bytes())
 }
 
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let c = v.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 fn f32_to_u8(v: f32) -> u8 {
     if !v.is_finite() {
         return 0;
@@ -504,9 +531,9 @@ fn f32_to_u8(v: f32) -> u8 {
 fn rgb_hex(r: f32, g: f32, b: f32) -> String {
     format!(
         "#{:02x}{:02x}{:02x}",
-        f32_to_u8(r),
-        f32_to_u8(g),
-        f32_to_u8(b)
+        linear_to_srgb_u8(r),
+        linear_to_srgb_u8(g),
+        linear_to_srgb_u8(b)
     )
 }
 
@@ -517,9 +544,9 @@ fn rgba_hex(r: f32, g: f32, b: f32, a: f32) -> String {
     } else {
         format!(
             "#{:02x}{:02x}{:02x}{:02x}",
-            f32_to_u8(r),
-            f32_to_u8(g),
-            f32_to_u8(b),
+            linear_to_srgb_u8(r),
+            linear_to_srgb_u8(g),
+            linear_to_srgb_u8(b),
             alpha
         )
     }

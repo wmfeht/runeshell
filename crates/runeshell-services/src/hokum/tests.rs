@@ -432,3 +432,129 @@ fn sync_theme_cleans_up_temp_file_on_failed_rename() {
         "no stray temp files may remain after failed atomic rename, found: {entries:?}"
     );
 }
+
+#[test]
+fn render_theme_kdl_syncs_panel_border_modes_and_encodes_true_srgb_hex() {
+    use startmenu_style::LiveHyprlandBorder;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    std::fs::create_dir_all(current.join("theme")).expect("mkdir theme");
+    std::fs::write(current.join("theme.name"), "everforest\n").expect("write slug");
+    std::fs::write(
+        current.join("theme/colors.toml"),
+        r##"
+mode = "dark"
+background = "#2d353b"
+dark_background = "#21272c"
+foreground = "#d3c6aa"
+accent = "#a7c080"
+color1 = "#e67e80"
+"##,
+    )
+    .expect("write everforest colors");
+
+    // 1. Linear-to-sRGB encoding preserves Everforest `#21272c` (opaque 0.98 -> `#21272cfa`),
+    //    NOT darkened linear `#07090b`.
+    let no_border_settings = LauncherSettings {
+        panel_border: false,
+        hyprland_border: true,
+        transparency: TransparencySettings {
+            enabled: false,
+            ..TransparencySettings::default()
+        },
+        ..LauncherSettings::default()
+    };
+    let live = LiveHyprlandBorder {
+        gradient: Some("ff3ee0e8 fff2751a 45deg".to_owned()),
+        int_color: None,
+        border_size: Some(3),
+    };
+    let no_border_theme = crate::theme::ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &no_border_settings,
+        Some(&live),
+    );
+    let no_border_kdl = render_theme_kdl(&no_border_theme);
+    assert!(
+        no_border_kdl.contains("fill \"#21272cfa\""),
+        "expected true sRGB Everforest fill #21272cfa in:\n{no_border_kdl}"
+    );
+    assert!(
+        !no_border_kdl.contains("fill \"#07090b"),
+        "linear floats must not be written directly as sRGB hex:\n{no_border_kdl}"
+    );
+    assert_eq!(
+        no_border_kdl.matches("border 0 \"#00000000\"").count(),
+        2,
+        "panel_border=false must emit `border 0 \"#00000000\"` in both tokens and critical rule:\n{no_border_kdl}"
+    );
+
+    // 2. panel_border=true && hyprland_border=false -> `border 1 "<srgb border_base>"`.
+    let subtle_settings = LauncherSettings {
+        panel_border: true,
+        hyprland_border: false,
+        ..LauncherSettings::default()
+    };
+    let subtle_theme = crate::theme::ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &subtle_settings,
+    );
+    let subtle_c = subtle_theme.look.kit.c.border_base;
+    let expected_subtle_border = rgba_hex(subtle_c.r, subtle_c.g, subtle_c.b, subtle_c.a);
+    let subtle_kdl = render_theme_kdl(&subtle_theme);
+    assert!(
+        subtle_kdl.contains(&format!("border 1 \"{expected_subtle_border}\"")),
+        "expected subtle `border 1 \"{expected_subtle_border}\"` in:\n{subtle_kdl}"
+    );
+    assert!(
+        subtle_kdl.contains("border 2 \"#"),
+        "expected critical rule border 2 when panel_border=true:\n{subtle_kdl}"
+    );
+
+    // 3. panel_border=true && hyprland_border=true -> uses live Hyprland width & sRGB color.
+    let hypr_settings = LauncherSettings {
+        panel_border: true,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    };
+    let hypr_theme = crate::theme::ShellTheme::load_from_dir_with_settings_and_hyprland(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &hypr_settings,
+        Some(&live),
+    );
+    let hypr_kdl = render_theme_kdl(&hypr_theme);
+    assert!(
+        hypr_kdl.contains("border 3 \"#3ee0e8\""),
+        "expected Hyprland `border 3 \"#3ee0e8\"` in:\n{hypr_kdl}"
+    );
+
+    // Validate all three KDL outputs with `hokum check` when available on host.
+    if let Some(hokum_bin) = find_hokum_binary() {
+        let client = HokumClient::from_paths(None, Some(dir.path().to_path_buf()));
+        let kdl_path = dir.path().join("hokum/themes/runeshell.kdl");
+        for (label, theme) in [
+            ("panel_border=false", &no_border_theme),
+            ("panel_border=true,hyprland=false", &subtle_theme),
+            ("panel_border=true,hyprland=true", &hypr_theme),
+        ] {
+            client.sync_theme(theme).expect("sync theme");
+            let out = Command::new(&hokum_bin)
+                .arg("check")
+                .arg(&kdl_path)
+                .env("XDG_CONFIG_HOME", dir.path())
+                .stdin(Stdio::null())
+                .output()
+                .expect("run hokum check");
+            assert!(
+                out.status.success(),
+                "hokum check rejected `{label}`:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+}
