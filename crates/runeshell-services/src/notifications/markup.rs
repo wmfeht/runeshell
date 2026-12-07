@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 const MAX_ENTITY_PASSES: usize = 3;
 const MAX_URL_LEN: usize = 2048;
+/// Maximum byte length inspected inside a single `<...>` candidate tag (enough for `<a href="...">`
+/// up to [`MAX_URL_LEN`] plus tag/attribute framing, keeping malformed `"<<<..."` scans strictly O(N)).
+const MAX_TAG_SCAN_LEN: usize = MAX_URL_LEN + 64;
+/// Maximum byte length inspected for a `<br/>` tag in `find_first_line_break`.
+const MAX_BR_SCAN_LEN: usize = 16;
 
 const BROWSER_NAMES: &[&str] = &[
     "chromium",
@@ -113,16 +118,18 @@ fn decode_entities_once(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = input[i + 1..].find(';')
-            && semi_rel > 0
-            && semi_rel <= 12
-        {
-            let entity = &input[i + 1..i + 1 + semi_rel];
-            if let Some(decoded) = decode_single_entity(entity) {
-                out.push_str(&decoded);
-                i += semi_rel + 2;
-                continue;
+        if bytes[i] == b'&' {
+            let window_end = (i + 14).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..window_end].iter().position(|&b| b == b';')
+                && semi_rel > 0
+                && semi_rel <= 12
+            {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                if let Some(decoded) = decode_single_entity(entity) {
+                    out.push_str(&decoded);
+                    i += semi_rel + 2;
+                    continue;
+                }
             }
         }
         if let Some(ch) = input[i..].chars().next() {
@@ -408,6 +415,20 @@ fn lift_browser_origin(body: &str) -> (Option<String>, &str) {
     (None, body)
 }
 
+fn find_bounded_tag_close(bytes: &[u8], open_idx: usize, max_len: usize) -> Option<usize> {
+    let start = open_idx + 1;
+    let end = (start + max_len).min(bytes.len());
+    for (rel, &b) in bytes[start..end].iter().enumerate() {
+        if b == b'>' {
+            return Some(rel);
+        }
+        if b == b'<' {
+            return None;
+        }
+    }
+    None
+}
+
 fn find_first_line_break(s: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -418,12 +439,20 @@ fn find_first_line_break(s: &str) -> Option<(usize, usize)> {
         if bytes[i] == b'\n' {
             return Some((i, i + 1));
         }
-        if bytes[i] == b'<'
-            && let Some(close_rel) = s[i + 1..].find('>')
-        {
-            let tag = s[i + 1..i + 1 + close_rel].trim();
-            if is_br_tag(tag) {
-                return Some((i, i + 2 + close_rel));
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            let end = (start + MAX_BR_SCAN_LEN).min(bytes.len());
+            for (rel, &b) in bytes[start..end].iter().enumerate() {
+                if b == b'<' || b == b'\n' || b == b'\r' {
+                    break;
+                }
+                if b == b'>' {
+                    let tag = s[start..start + rel].trim();
+                    if is_br_tag(tag) {
+                        return Some((i, start + rel + 1));
+                    }
+                    break;
+                }
             }
         }
         i += 1;
@@ -438,7 +467,7 @@ fn trim_leading_blank_lines(mut s: &str) -> &str {
         } else if let Some(rest) = s.strip_prefix('\n') {
             s = rest;
         } else if s.starts_with('<')
-            && let Some(close_rel) = s[1..].find('>')
+            && let Some(close_rel) = find_bounded_tag_close(s.as_bytes(), 0, MAX_BR_SCAN_LEN)
             && is_br_tag(s[1..1 + close_rel].trim())
         {
             s = &s[2 + close_rel..];
@@ -659,18 +688,30 @@ fn find_bare_url_start(s: &str) -> Option<usize> {
 }
 
 fn trim_trailing_url_punctuation(mut s: &str) -> &str {
+    let mut open_parens = 0usize;
+    let mut close_parens = 0usize;
+    let mut open_brackets = 0usize;
+    let mut close_brackets = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'(' => open_parens += 1,
+            b')' => close_parens += 1,
+            b'[' => open_brackets += 1,
+            b']' => close_brackets += 1,
+            _ => {}
+        }
+    }
+
     while let Some(last) = s.chars().last() {
         let should_strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => {
-                let opens = s.bytes().filter(|&b| b == b'(').count();
-                let closes = s.bytes().filter(|&b| b == b')').count();
-                closes > opens
+            ')' if close_parens > open_parens => {
+                close_parens -= 1;
+                true
             }
-            ']' => {
-                let opens = s.bytes().filter(|&b| b == b'[').count();
-                let closes = s.bytes().filter(|&b| b == b']').count();
-                closes > opens
+            ']' if close_brackets > open_brackets => {
+                close_brackets -= 1;
+                true
             }
             _ => false,
         };
@@ -702,13 +743,10 @@ pub fn parse_body(raw_body: &str, app_name: &str, desktop_entry: Option<&str>) -
 
     while i < bytes.len() {
         if bytes[i] == b'<'
-            && let Some(close_rel) = effective_body[i + 1..].find('>')
+            && let Some(close_rel) = find_bounded_tag_close(bytes, i, MAX_TAG_SCAN_LEN)
         {
             let tag_inner = &effective_body[i + 1..i + 1 + close_rel];
-            // Reject nested `<` inside candidate tag (e.g. `<3 and <b>hi</b>`).
-            if !tag_inner.contains('<')
-                && let Some(parsed) = try_parse_allowed_tag(tag_inner)
-            {
+            if let Some(parsed) = try_parse_allowed_tag(tag_inner) {
                 if i > text_start {
                     emit_text_with_linkification(
                         &mut spans,

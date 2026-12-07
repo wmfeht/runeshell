@@ -867,3 +867,248 @@ fn server_capabilities_and_direct_exec_validator_enforce_security_bounds() {
     let bad_val = OwnedValue::try_from(Value::from("not a struct")).expect("val");
     assert!(parse_image_data_value(&bad_val).is_none());
 }
+
+#[test]
+fn markup_adversarial_32k_payloads_parse_in_linear_time() {
+    let start = Instant::now();
+
+    let many_lt = "<".repeat(32_768);
+    let p1 = parse_body(&many_lt, "App", None);
+    assert_eq!(p1.body_plain.len(), 32_768);
+
+    let many_amp = "&".repeat(32_768);
+    let p2 = parse_body(&many_amp, "App", None);
+    assert_eq!(p2.body_plain.len(), 32_768);
+
+    let many_parens = format!("https://example.com/{}", ")".repeat(16_000));
+    let p3 = parse_body(&many_parens, "App", None);
+    assert!(
+        p3.spans
+            .iter()
+            .any(|s| s.link.as_deref() == Some("https://example.com/"))
+    );
+
+    // Browser origin lifter also handles 32 KiB of `<` before `\n` in O(N).
+    let browser_adv = format!("{}\nBody text", "<".repeat(32_768));
+    let p4 = parse_body(&browser_adv, "Chromium", Some("chromium.desktop"));
+    assert!(p4.source_origin.is_none());
+    assert!(p4.body_plain.ends_with("Body text"));
+
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "adversarial 32 KiB markup payloads must parse in linear time, took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn bounded_file_reader_and_image_dimension_cap_prevent_amplification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // `read_bounded_file` rejects files larger than max_bytes without unbounded allocation.
+    let big_file = dir.path().join("over-limit.bin");
+    fs::write(&big_file, vec![b'A'; 1024]).expect("write file");
+    assert!(images::read_bounded_file(&big_file, 512).is_none());
+    assert_eq!(
+        images::read_bounded_file(&big_file, 1024)
+            .expect("within limit")
+            .len(),
+        1024
+    );
+
+    // `decode_and_downsample_file` enforces MAX_IMAGE_DATA_DIM (2048) limit.
+    let wide_png = dir.path().join("wide-2049x1.png");
+    let wide_rgba = vec![0xFFu8; 2049 * 4];
+    let encoded = crate::tray::encode_rgba_png(2049, 1, &wide_rgba).expect("encode 2049x1 png");
+    fs::write(&wide_png, &encoded).expect("write wide png");
+    assert!(
+        decode_and_downsample_file(&wide_png).is_none(),
+        "PNG wider than MAX_IMAGE_DATA_DIM (2048) must be rejected"
+    );
+
+    // 2048x1 PNG is within limit and downsamples to 128x1.
+    let ok_png = dir.path().join("ok-2048x1.png");
+    let ok_rgba = vec![0xFFu8; 2048 * 4];
+    let ok_encoded = crate::tray::encode_rgba_png(2048, 1, &ok_rgba).expect("encode 2048x1 png");
+    fs::write(&ok_png, &ok_encoded).expect("write ok png");
+    let decoded = decode_and_downsample_file(&ok_png).expect("2048x1 png within limit");
+    assert_eq!((decoded.width, decoded.height), (128, 1));
+}
+
+#[test]
+fn dbus_image_data_and_omarchy_json_validate_before_allocating() {
+    // Malformed `image-data` header (2049px wide, or bps=16, or truncated array) rejected in dbus parser.
+    let bad_dim = StructureBuilder::new()
+        .add_field(2049i32)
+        .add_field(1i32)
+        .add_field(2049i32 * 4)
+        .add_field(true)
+        .add_field(8i32)
+        .add_field(4i32)
+        .add_field(vec![0u8; 16])
+        .build()
+        .expect("struct");
+    assert!(
+        parse_image_data_value(&OwnedValue::try_from(Value::Structure(bad_dim)).expect("val"))
+            .is_none()
+    );
+
+    let bad_bps = StructureBuilder::new()
+        .add_field(2i32)
+        .add_field(2i32)
+        .add_field(8i32)
+        .add_field(true)
+        .add_field(16i32)
+        .add_field(4i32)
+        .add_field(vec![0u8; 32])
+        .build()
+        .expect("struct");
+    assert!(
+        parse_image_data_value(&OwnedValue::try_from(Value::Structure(bad_bps)).expect("val"))
+            .is_none()
+    );
+
+    let truncated = StructureBuilder::new()
+        .add_field(4i32)
+        .add_field(4i32)
+        .add_field(16i32)
+        .add_field(true)
+        .add_field(8i32)
+        .add_field(4i32)
+        .add_field(vec![0u8; 12])
+        .build()
+        .expect("struct");
+    assert!(
+        parse_image_data_value(&OwnedValue::try_from(Value::Structure(truncated)).expect("val"))
+            .is_none()
+    );
+
+    // Oversized JSON (> 64 KiB) rejected before `serde_json::from_str`.
+    let huge_exec = format!(
+        "[\"echo\", \"{}\"]",
+        "x".repeat(MAX_OMARCHY_HINT_JSON_BYTES)
+    );
+    assert!(parse_omarchy_exec_argv(&huge_exec).is_none());
+
+    let huge_actions = format!(
+        "[{{\"label\":\"Go\",\"argv\":[\"echo\",\"{}\"]}}]",
+        "x".repeat(MAX_OMARCHY_HINT_JSON_BYTES)
+    );
+    assert!(parse_omarchy_actions(&huge_actions).is_empty());
+}
+
+#[test]
+fn unread_count_decrements_accurately_when_history_limit_shrinks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = NotificationsConfig {
+        history_limit: 50,
+        ..NotificationsConfig::default()
+    };
+    let svc = make_service(&dir, cfg.clone());
+    let t0 = Instant::now();
+
+    // Case 1: 35 unread items, shrink history_limit to 20 -> 15 unread evicted, unread_count == 20.
+    for i in 1..=35 {
+        svc.ingest_at(simple_incoming("App", &format!("Unread {i}"), "body"), t0);
+    }
+    assert_eq!(svc.snapshot().history.len(), 35);
+    assert_eq!(svc.snapshot().unread_count, 35);
+
+    let shrunk = NotificationsConfig {
+        history_limit: 20,
+        ..cfg.clone()
+    };
+    svc.update_config(shrunk);
+    assert_eq!(svc.snapshot().history.len(), 20);
+    assert_eq!(svc.snapshot().unread_count, 20);
+
+    // Case 2: Mark all 20 read, expand to 50, add 10 unread, shrink back to 20 -> oldest 10 (all read)
+    // dropped, unread_count must remain 10!
+    svc.mark_all_read();
+    assert_eq!(svc.snapshot().unread_count, 0);
+    svc.update_config(cfg.clone());
+    for i in 1..=10 {
+        svc.ingest_at(simple_incoming("App", &format!("Fresh {i}"), "body"), t0);
+    }
+    assert_eq!(svc.snapshot().history.len(), 30);
+    assert_eq!(svc.snapshot().unread_count, 10);
+
+    svc.update_config(NotificationsConfig {
+        history_limit: 20,
+        ..cfg
+    });
+    assert_eq!(svc.snapshot().history.len(), 20);
+    assert_eq!(svc.snapshot().unread_count, 10);
+}
+
+#[test]
+fn replaces_id_u32_max_never_wraps_next_id_into_collision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("notif-state");
+    let cfg = NotificationsConfig::default();
+    let svc = NotificationService::offline(cfg.clone(), &state_dir);
+    let t0 = Instant::now();
+
+    let n1 = svc.ingest_at(simple_incoming("App", "First", "1"), t0);
+    let n2 = svc.ingest_at(simple_incoming("App", "Second", "2"), t0);
+    assert_eq!((n1.id, n2.id), (1, 2));
+
+    let mut max_req = simple_incoming("App", "Max ID", "edge");
+    max_req.replaces_id = u32::MAX;
+    let n_max = svc.ingest_at(max_req, t0);
+    assert_eq!(n_max.id, u32::MAX);
+
+    // Subsequent auto-allocated ID must NOT wrap backwards to 1 or collide with 1 / 2 / u32::MAX!
+    let n3 = svc.ingest_at(simple_incoming("App", "Third", "3"), t0);
+    assert_eq!(n3.id, 3);
+    assert_eq!(svc.snapshot().active_toasts.len(), 4);
+
+    // Persist and reload: reloaded store with `u32::MAX` + `1..=3` in history must also allocate
+    // a non-colliding ID!
+    svc.flush_persistence().expect("flush");
+    let reloaded = NotificationService::offline(cfg, &state_dir);
+    let n4 = reloaded.ingest_at(simple_incoming("App", "After reload", "4"), t0);
+    assert_ne!(n4.id, 0);
+    assert_ne!(n4.id, 1);
+    assert_ne!(n4.id, 2);
+    assert_ne!(n4.id, 3);
+    assert_ne!(n4.id, u32::MAX);
+}
+
+#[test]
+fn spawn_validated_argv_reaps_child_and_async_persistence_runs_outside_store_lock() {
+    // Valid command spawns cleanly and is reaped in background thread.
+    spawn_validated_argv(&["true".to_owned()]).expect("spawn true");
+
+    // Async persistence offloads atomic write + fsync onto Tokio's blocking pool outside the lock.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("async-persist");
+    let svc = NotificationService::offline(NotificationsConfig::default(), &state_dir);
+    svc.send_test();
+    svc.set_dnd(true);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        svc.flush_persistence_async()
+            .await
+            .expect("flush_persistence_async");
+    });
+
+    assert!(state_dir.join("notifications-state.json").is_file());
+    assert!(state_dir.join("notifications-history.json").is_file());
+
+    // Verify failure restores dirty flags cleanly (writing into a path whose parent is a regular file).
+    let blocker = dir.path().join("not-a-dir");
+    fs::write(&blocker, b"file").expect("write blocker");
+    let bad_svc = NotificationService::offline(
+        NotificationsConfig::default(),
+        blocker.join("nested-cannot-create"),
+    );
+    bad_svc.send_test();
+    assert!(bad_svc.flush_persistence().is_err());
+    // Dirty flag must still be preserved so a subsequent retry still attempts to write.
+    assert!(bad_svc.flush_persistence().is_err());
+}

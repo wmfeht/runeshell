@@ -48,11 +48,11 @@ pub use sound::{
 pub use store::{
     ActiveToast, IncomingNotification, InvokeTarget, MAX_ACTION_PAIRS, MAX_APP_NAME_BYTES,
     MAX_BODY_BYTES, MAX_LIVE_TOASTS, MAX_OMARCHY_ACTION_LABEL_BYTES, MAX_OMARCHY_ACTIONS,
-    MAX_OMARCHY_ARG_BYTES, MAX_OMARCHY_ARGV_LEN, MAX_OMARCHY_GLYPH_BYTES, MAX_SUMMARY_BYTES,
-    NotificationAction, NotificationCloseReason, NotificationOverlayHint, NotificationPaths,
-    NotificationRecord, NotificationSnapshot, NotificationStore, NotifyOutcome,
-    parse_omarchy_actions, parse_omarchy_exec_argv, truncate_utf8, validate_exec_argv,
-    validate_omarchy_glyph,
+    MAX_OMARCHY_ARG_BYTES, MAX_OMARCHY_ARGV_LEN, MAX_OMARCHY_GLYPH_BYTES,
+    MAX_OMARCHY_HINT_JSON_BYTES, MAX_SUMMARY_BYTES, NotificationAction, NotificationCloseReason,
+    NotificationOverlayHint, NotificationPaths, NotificationRecord, NotificationSnapshot,
+    NotificationStore, NotifyOutcome, PersistenceBatch, parse_omarchy_actions,
+    parse_omarchy_exec_argv, truncate_utf8, validate_exec_argv, validate_omarchy_glyph,
 };
 
 const PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -60,7 +60,8 @@ const PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
 type Subscriber = Arc<dyn Fn(&NotificationSnapshot) + Send + Sync>;
 
 /// Spawns a validated direct-exec `argv` (from `omarchy-exec-argv` or `omarchy-actions`) without
-/// invoking a shell (`sh -c`).
+/// invoking a shell (`sh -c`), reaping the child process in a detached thread so long-lived
+/// `runeshell` never leaks zombie processes.
 ///
 /// # Errors
 /// Returns [`ServiceError::InvalidArgs`] if `argv` fails strict structural validation, or
@@ -73,10 +74,16 @@ pub fn spawn_validated_argv(argv: &[String]) -> Result<(), ServiceError> {
     if valid.len() > 1 {
         cmd.args(&valid[1..]);
     }
-    cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("runeshell-notif-reap".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -338,7 +345,8 @@ impl NotificationService {
             }));
         }
 
-        // 3. Debounced atomic persistence writer (2s coalesce; zero polling when clean).
+        // 3. Debounced atomic persistence writer (2s coalesce; zero polling when clean;
+        //    serializes under lock and runs atomic write + fsync on Tokio's blocking pool).
         {
             let svc = self.clone();
             let run = Arc::clone(&running);
@@ -349,7 +357,7 @@ impl NotificationService {
                         break;
                     }
                     tokio::time::sleep(PERSIST_DEBOUNCE).await;
-                    if let Err(err) = svc.flush_persistence() {
+                    if let Err(err) = svc.flush_persistence_async().await {
                         tracing::warn!(
                             error = %err,
                             "failed to persist notification state/history"
@@ -815,15 +823,74 @@ impl NotificationService {
         outcome.id
     }
 
-    /// Immediately flushes dirty state and history atomically to disk (`0600`).
+    /// Serializes dirty state/history under the store lock, drops the lock immediately, and writes
+    /// atomically (`0600` + `fsync`) outside the mutex.
     ///
     /// # Errors
     /// Returns [`ServiceError`] on serialization or I/O failure.
     pub fn flush_persistence(&self) -> Result<(), ServiceError> {
-        self.inner
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flush_persistence()
+        let batch = {
+            let mut store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.take_dirty_persistence()?
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let (had_state, had_history) = batch.dirty_flags();
+        if let Err(err) = batch.write_atomic() {
+            self.inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restore_dirty_persistence(had_state, had_history);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Async counterpart to [`Self::flush_persistence`] that offloads atomic disk writes and
+    /// `fsync` to Tokio's blocking pool so async worker threads are never stalled.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] on serialization or I/O failure.
+    pub async fn flush_persistence_async(&self) -> Result<(), ServiceError> {
+        let batch = {
+            let mut store = self
+                .inner
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.take_dirty_persistence()?
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let (had_state, had_history) = batch.dirty_flags();
+        let write_result = tokio::task::spawn_blocking(move || batch.write_atomic()).await;
+        match write_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restore_dirty_persistence(had_state, had_history);
+                Err(err)
+            }
+            Err(join_err) => {
+                self.inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restore_dirty_persistence(had_state, had_history);
+                Err(ServiceError::Io(std::io::Error::other(format!(
+                    "persistence blocking task failed: {join_err}"
+                ))))
+            }
+        }
     }
 }

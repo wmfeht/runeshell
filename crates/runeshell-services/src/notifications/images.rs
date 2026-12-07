@@ -5,8 +5,8 @@
 //! paths against traversal and sensitive system trees, snapshots ephemeral `/tmp` files on
 //! arrival, and shares [`XdgIconCache`] with the tray service.
 
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,30 +90,46 @@ pub fn fit_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     }
 }
 
-/// Validates a Freedesktop `image-data` payload against strict dimension, channel, stride, and
-/// byte-length bounds before any allocation, then immediately downsamples it into a bounded
-/// `<= 128px` RGBA8888 [`NotificationImageData`].
+/// Validated header metadata for a Freedesktop `image-data` `(iiibiiay)` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedImageHeader {
+    pub width: u32,
+    pub height: u32,
+    pub rowstride: usize,
+    pub channels: usize,
+}
+
+/// Validates a Freedesktop `image-data` header against strict dimension, channel, stride, and
+/// byte-length bounds **before** any heap allocation occurs.
 #[must_use]
-pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<NotificationImageData> {
-    if raw.data.len() > MAX_IMAGE_DATA_BYTES {
+pub(crate) fn validate_image_data_header(
+    width: i32,
+    height: i32,
+    rowstride: i32,
+    has_alpha: bool,
+    bits_per_sample: i32,
+    channels: i32,
+    data_len: usize,
+) -> Option<ValidatedImageHeader> {
+    if data_len > MAX_IMAGE_DATA_BYTES {
         return None;
     }
-    let width = u32::try_from(raw.width).ok()?;
-    let height = u32::try_from(raw.height).ok()?;
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
     if width == 0 || height == 0 || width > MAX_IMAGE_DATA_DIM || height > MAX_IMAGE_DATA_DIM {
         return None;
     }
-    if raw.bits_per_sample != 8 {
+    if bits_per_sample != 8 {
         return None;
     }
-    let channels = usize::try_from(raw.channels).ok()?;
+    let channels = usize::try_from(channels).ok()?;
     if channels != 3 && channels != 4 {
         return None;
     }
-    if raw.has_alpha && channels != 4 {
+    if has_alpha && channels != 4 {
         return None;
     }
-    let rowstride = usize::try_from(raw.rowstride).ok()?;
+    let rowstride = usize::try_from(rowstride).ok()?;
     let w_usize = usize::try_from(width).ok()?;
     let h_usize = usize::try_from(height).ok()?;
     let min_row_bytes = w_usize.checked_mul(channels)?;
@@ -125,9 +141,37 @@ pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<Notifica
         .checked_sub(1)?
         .checked_mul(rowstride)?
         .checked_add(min_row_bytes)?;
-    if raw.data.len() < required_len {
+    if data_len < required_len {
         return None;
     }
+    Some(ValidatedImageHeader {
+        width,
+        height,
+        rowstride,
+        channels,
+    })
+}
+
+/// Validates a Freedesktop `image-data` payload against strict dimension, channel, stride, and
+/// byte-length bounds before any allocation, then immediately downsamples it into a bounded
+/// `<= 128px` RGBA8888 [`NotificationImageData`].
+#[must_use]
+pub fn validate_and_downsample_image_data(raw: &RawImageData) -> Option<NotificationImageData> {
+    let hdr = validate_image_data_header(
+        raw.width,
+        raw.height,
+        raw.rowstride,
+        raw.has_alpha,
+        raw.bits_per_sample,
+        raw.channels,
+        raw.data.len(),
+    )?;
+    let width = hdr.width;
+    let height = hdr.height;
+    let rowstride = hdr.rowstride;
+    let channels = hdr.channels;
+    let w_usize = usize::try_from(width).ok()?;
+    let h_usize = usize::try_from(height).ok()?;
 
     let (dst_w, dst_h) = fit_dimensions(width, height, MAX_THUMBNAIL_DIM);
     let dst_w_u = usize::try_from(dst_w).ok()?;
@@ -286,20 +330,38 @@ fn is_ephemeral_tmp_path(path: &Path) -> bool {
     path.starts_with("/tmp") || path.starts_with("/var/tmp")
 }
 
+/// Reads a regular file with a strict upper bound (`max_bytes`) using `Read::take`, preventing
+/// unbounded heap allocation even on oversized or TOCTOU-swapped files.
+#[must_use]
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = u64::try_from(max_bytes.saturating_add(1)).ok()?;
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Decodes a validated raster image file under strict `image::Limits` and downsamples directly to
 /// a bounded `<= 128px` [`NotificationImageData`].
 #[must_use]
 pub fn decode_and_downsample_file(path: &Path) -> Option<NotificationImageData> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_DATA_BYTES {
-        return None;
-    }
+    let bytes = read_bounded_file(path, MAX_IMAGE_DATA_BYTES)?;
     let mut reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
+    limits.max_image_width = Some(MAX_IMAGE_DATA_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DATA_DIM);
     limits.max_alloc = Some(MAX_IMAGE_DATA_BYTES as u64);
     reader.limits(limits);
 
@@ -347,11 +409,7 @@ fn snapshot_ephemeral_nonraster(cache_dir: &Path, src: &Path) -> Option<PathBuf>
     if ext != "svg" {
         return None;
     }
-    let meta = fs::metadata(src).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EPHEMERAL_COPY_BYTES as u64 {
-        return None;
-    }
-    let bytes = fs::read(src).ok()?;
+    let bytes = read_bounded_file(src, MAX_EPHEMERAL_COPY_BYTES)?;
     let hash = fnv1a_128_hex(&bytes);
     fs::create_dir_all(cache_dir).ok()?;
     #[cfg(unix)]

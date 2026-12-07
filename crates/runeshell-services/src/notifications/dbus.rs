@@ -15,7 +15,7 @@ use zbus::zvariant::{OwnedValue, Value};
 use crate::config::NotificationUrgency;
 
 use super::NotificationService;
-use super::images::{MAX_IMAGE_DATA_BYTES, RawImageData};
+use super::images::{RawImageData, validate_image_data_header};
 use super::store::{IncomingNotification, NotificationCloseReason};
 
 pub const NOTIFICATIONS_BUS_NAME: &str = "org.freedesktop.Notifications";
@@ -121,7 +121,8 @@ fn hint_u32(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
     }
 }
 
-/// Parses a Freedesktop `(iiibiiay)` image-data variant with strict upfront size check.
+/// Parses a Freedesktop `(iiibiiay)` image-data variant, validating dimensions, bit depth,
+/// channels, rowstride, and byte length **before** allocating or iterating the byte array.
 #[must_use]
 pub fn parse_image_data_value(val: &OwnedValue) -> Option<RawImageData> {
     let inner = unwrap_value(val);
@@ -142,9 +143,15 @@ pub fn parse_image_data_value(val: &OwnedValue) -> Option<RawImageData> {
     let Value::Array(arr) = unwrap_value(&fields[6]) else {
         return None;
     };
-    if arr.len() > MAX_IMAGE_DATA_BYTES {
-        return None;
-    }
+    let _hdr = validate_image_data_header(
+        width,
+        height,
+        rowstride,
+        has_alpha,
+        bits_per_sample,
+        channels,
+        arr.len(),
+    )?;
     let mut data = Vec::with_capacity(arr.len());
     for elem in arr.iter() {
         let byte = u8::try_from(elem).ok()?;
@@ -502,13 +509,14 @@ pub(crate) async fn run_dbus_server(
         Ok(p) => p,
         Err(err) => {
             tracing::warn!(error = %err, "failed to create org.freedesktop.DBus proxy");
+            service.set_connection(None);
             service.set_dbus_ownership(false, None);
             return;
         }
     };
 
-    let _ = try_claim_bus_name(&conn, &dbus_proxy, &service).await;
-
+    // Subscribe to NameOwnerChanged *before* claiming the well-known name so a previous daemon
+    // exiting between claim and subscribe can never be missed.
     let mut owner_stream = match dbus_proxy
         .receive_name_owner_changed_with_args(&[(0, NOTIFICATIONS_BUS_NAME)])
         .await
@@ -519,9 +527,13 @@ pub(crate) async fn run_dbus_server(
                 error = %err,
                 "failed to subscribe to NameOwnerChanged for notifications"
             );
+            service.set_connection(None);
+            service.set_dbus_ownership(false, None);
             return;
         }
     };
+
+    let _ = try_claim_bus_name(&conn, &dbus_proxy, &service).await;
 
     let my_unique = conn.unique_name().map(ToString::to_string);
 

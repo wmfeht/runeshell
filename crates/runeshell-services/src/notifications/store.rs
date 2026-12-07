@@ -40,6 +40,9 @@ pub const MAX_OMARCHY_ARG_BYTES: usize = 4096;
 pub const MAX_OMARCHY_ACTIONS: usize = 3;
 /// Maximum byte length of an `omarchy-actions` button label.
 pub const MAX_OMARCHY_ACTION_LABEL_BYTES: usize = 128;
+/// Maximum raw JSON byte length accepted for `omarchy-exec-argv` and `omarchy-actions` hints
+/// before calling `serde_json::from_str`.
+pub const MAX_OMARCHY_HINT_JSON_BYTES: usize = 64 * 1024;
 
 /// Freedesktop `NotificationClosed` reason codes (spec v1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -370,9 +373,13 @@ pub fn validate_exec_argv(argv: &[String]) -> Option<Vec<String>> {
     Some(argv.to_vec())
 }
 
-/// Parses and validates an `omarchy-exec-argv` JSON string (`Vec<String>`).
+/// Parses and validates an `omarchy-exec-argv` JSON string (`Vec<String>`), rejecting oversized
+/// inputs before invoking `serde_json`.
 #[must_use]
 pub fn parse_omarchy_exec_argv(raw: &str) -> Option<Vec<String>> {
+    if raw.len() > MAX_OMARCHY_HINT_JSON_BYTES {
+        return None;
+    }
     let parsed: Vec<String> = serde_json::from_str(raw.trim()).ok()?;
     validate_exec_argv(&parsed)
 }
@@ -383,9 +390,13 @@ struct RawOmarchyAction {
     argv: Vec<String>,
 }
 
-/// Parses and validates an `omarchy-actions` JSON string (`Vec<{ label, argv }>`, max 3 entries).
+/// Parses and validates an `omarchy-actions` JSON string (`Vec<{ label, argv }>`, max 3 entries),
+/// rejecting oversized inputs before invoking `serde_json`.
 #[must_use]
 pub fn parse_omarchy_actions(raw: &str) -> Vec<NotificationAction> {
+    if raw.len() > MAX_OMARCHY_HINT_JSON_BYTES {
+        return Vec::new();
+    }
     let Ok(parsed) = serde_json::from_str::<Vec<RawOmarchyAction>>(raw.trim()) else {
         return Vec::new();
     };
@@ -469,6 +480,41 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// Serialized dirty state/history payload ready to be written atomically outside the store lock.
+#[derive(Clone, Debug, Default)]
+pub struct PersistenceBatch {
+    state: Option<(PathBuf, Vec<u8>)>,
+    history: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl PersistenceBatch {
+    /// Returns `true` when there are no files to write.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.state.is_none() && self.history.is_none()
+    }
+
+    /// Returns `(has_state, has_history)` for restoring dirty flags on write failure.
+    #[must_use]
+    pub const fn dirty_flags(&self) -> (bool, bool) {
+        (self.state.is_some(), self.history.is_some())
+    }
+
+    /// Persists all serialized payloads atomically (`0600`) with `sync_all()`.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if directory creation, write, sync, or rename fails.
+    pub fn write_atomic(self) -> Result<(), ServiceError> {
+        if let Some((path, bytes)) = self.state {
+            write_private_atomic(&path, &bytes)?;
+        }
+        if let Some((path, bytes)) = self.history {
+            write_private_atomic(&path, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
 struct ActiveToastEntry {
     toast: ActiveToast,
     expires_at: Option<Instant>,
@@ -541,20 +587,32 @@ impl NotificationStore {
                 }
                 self.history.push_back(rec);
             }
-            if max_id >= self.next_id {
-                self.next_id = max_id.wrapping_add(1).max(1);
+            if let Some(next) = max_id.checked_add(1)
+                && next > self.next_id
+            {
+                self.next_id = next;
             }
         }
     }
 
-    /// Allocates the next non-zero monotonic notification ID.
+    fn id_in_use(&self, id: u32) -> bool {
+        self.active.iter().any(|e| e.toast.record.id == id)
+            || self.history.iter().any(|h| h.id == id)
+    }
+
+    /// Allocates the next non-zero monotonic notification ID, skipping any ID currently present in
+    /// `active` or `history` so wraparound or high `replaces_id` values can never collide.
     fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
+        let max_probes = self.active.len() + self.history.len() + 2;
+        for _ in 0..max_probes {
+            let candidate = self.next_id.max(1);
+            self.next_id = candidate.checked_add(1).unwrap_or(1);
+            if !self.id_in_use(candidate) {
+                return candidate;
+            }
         }
-        id
+        // Fallback if somehow exhausted (unreachable for bounded active/history sizes).
+        self.next_id.max(1)
     }
 
     /// Updates D-Bus ownership status (`org.freedesktop.Notifications`).
@@ -575,7 +633,11 @@ impl NotificationStore {
         }
         self.config = clamped;
         while self.history.len() > self.config.history_limit {
-            self.history.pop_back();
+            if let Some(dropped) = self.history.pop_back()
+                && !dropped.read
+            {
+                self.unread_count = self.unread_count.saturating_sub(1);
+            }
             self.history_dirty = true;
         }
         if !self.config.pause_on_hover && self.timers_paused {
@@ -818,8 +880,10 @@ impl NotificationStore {
         let id = if let Some(idx) = existing_idx {
             self.active[idx].toast.record.id
         } else if incoming.replaces_id > 0 {
-            if incoming.replaces_id >= self.next_id {
-                self.next_id = incoming.replaces_id.wrapping_add(1).max(1);
+            if let Some(next) = incoming.replaces_id.checked_add(1)
+                && next > self.next_id
+            {
+                self.next_id = next;
             }
             incoming.replaces_id
         } else {
@@ -1169,28 +1233,48 @@ impl NotificationStore {
         self.state_dirty || self.history_dirty
     }
 
+    /// Serializes any dirty state/history into a [`PersistenceBatch`] and clears the dirty flags
+    /// so disk I/O and `fsync` can run outside the store lock and off Tokio worker threads.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Json`] if JSON serialization fails.
+    pub fn take_dirty_persistence(&mut self) -> Result<PersistenceBatch, ServiceError> {
+        let mut batch = PersistenceBatch::default();
+        if self.state_dirty {
+            let payload = serde_json::to_vec_pretty(&PersistedState { dnd: self.dnd })?;
+            batch.state = Some((self.paths.state_path.clone(), payload));
+        }
+        if self.history_dirty && self.config.persist_history {
+            let records: Vec<&NotificationRecord> = self
+                .history
+                .iter()
+                .filter(|r| !r.overlay.transient)
+                .collect();
+            let payload = serde_json::to_vec_pretty(&records)?;
+            batch.history = Some((self.paths.history_path.clone(), payload));
+        }
+        self.state_dirty = false;
+        self.history_dirty = false;
+        Ok(batch)
+    }
+
+    /// Re-marks dirty persistence flags if an out-of-lock atomic disk write fails.
+    pub fn restore_dirty_persistence(&mut self, state_dirty: bool, history_dirty: bool) {
+        self.state_dirty |= state_dirty;
+        self.history_dirty |= history_dirty;
+    }
+
     /// Flushes dirty state (`0600`) and history (`0600`, excluding transient entries) atomically
     /// to disk.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if serialization or atomic file I/O fails.
     pub fn flush_persistence(&mut self) -> Result<(), ServiceError> {
-        if self.state_dirty {
-            let payload = serde_json::to_vec_pretty(&PersistedState { dnd: self.dnd })?;
-            write_private_atomic(&self.paths.state_path, &payload)?;
-            self.state_dirty = false;
-        }
-        if self.history_dirty {
-            if self.config.persist_history {
-                let records: Vec<&NotificationRecord> = self
-                    .history
-                    .iter()
-                    .filter(|r| !r.overlay.transient)
-                    .collect();
-                let payload = serde_json::to_vec_pretty(&records)?;
-                write_private_atomic(&self.paths.history_path, &payload)?;
-            }
-            self.history_dirty = false;
+        let batch = self.take_dirty_persistence()?;
+        let (had_state, had_history) = batch.dirty_flags();
+        if let Err(err) = batch.write_atomic() {
+            self.restore_dirty_persistence(had_state, had_history);
+            return Err(err);
         }
         Ok(())
     }
