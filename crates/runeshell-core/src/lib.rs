@@ -10,6 +10,7 @@ pub mod luau_host;
 pub mod omarchy_compat;
 pub mod overlay_host;
 pub mod preview;
+pub mod session_lock;
 pub mod settings_host;
 pub mod surface;
 
@@ -61,6 +62,14 @@ pub use overlay_host::{
     compute_popup_rect, compute_tooltip_rect, display_target_for_output, estimate_tooltip_size,
     fallback_anchor_for_section, is_point_in_bar_strip, keyboard_panel_backdrop,
     translate_bar_rect_to_monitor, translate_bar_rect_to_monitor_with_bleed,
+};
+pub use session_lock::{
+    LockAuthOutcome, LockFontEngine, LockOutputRecord, LockPhase, LockRenderParams,
+    LockRequestReply, LockRuntimeConfig, LockScreenRenderer, LockStateMachine, LockStatusSnapshot,
+    LockThemePalette, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS, MAX_TARGET_RENDER_DIM,
+    MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES, NativeSessionLocker,
+    WallpaperBackdrop, render_lock_frame_xrgb8888, resolve_default_wallpaper_path,
+    rgba_to_xrgb8888,
 };
 pub use settings_host::{
     RuntimeShellSettings, ShellControllerSettingsHost, convert_luau_extension_summary,

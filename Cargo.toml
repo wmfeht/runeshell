@@ -25,20 +25,25 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+libc = "0.2"
 mlua = { version = "0.11", features = ["luau", "vendored", "serialize", "send"] }
 notify = "8.2"
-rustix = { version = "1", default-features = false, features = ["fs"] }
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+swash = "0.2"
 thiserror = "2.0"
+tiny-skia = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "io-util", "macros"] }
 toml = "1.2"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = { version = "30.0.1", default-features = false }
+xkbcommon = "0.9"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Rune is pre-release and pinned to the same dev revision as ../strata (strata-next) and

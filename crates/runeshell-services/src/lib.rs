@@ -12,6 +12,7 @@ pub mod io_host;
 pub mod launcher;
 pub mod media;
 pub mod network;
+pub mod pam;
 pub mod pipewire;
 pub mod power;
 pub mod theme;
@@ -52,6 +53,12 @@ pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use network::{
     ConnectivityState, IfaceByteCounters, NetworkDeviceInfo, NetworkKind, NetworkService,
     NetworkSnapshot, NetworkStats, WifiAccessPoint,
+};
+pub use pam::{
+    DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE, MockPamAuthenticator,
+    PamAuthResult, PamAuthenticator, SecretBuffer, SystemPamAuthenticator, current_username,
+    is_pam_service_configured, is_pam_service_configured_in, map_pam_status, resolve_pam_service,
+    resolve_pam_service_in, resolve_username_with, zeroize_bytes,
 };
 pub use pipewire::{MicPeakSnapshot, PipeWireNode, PipeWireService, PipeWireSnapshot};
 pub use power::{
