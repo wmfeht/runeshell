@@ -795,6 +795,11 @@ impl BackgroundWaylandState {
     fn handle_command(&mut self, cmd: BackgroundCommand, qh: &QueueHandle<Self>) {
         match cmd {
             BackgroundCommand::SetImage { path, instant } => {
+                let same_still =
+                    self.current_path == path && (path.is_none() || !self.displaying_fallback);
+                if !instant && same_still && self.content_gen > 0 {
+                    return;
+                }
                 self.current_path = path;
                 self.content_gen = self.content_gen.saturating_add(1);
                 if self.suspended {

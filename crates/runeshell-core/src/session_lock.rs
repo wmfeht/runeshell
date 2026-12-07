@@ -1827,18 +1827,40 @@ struct ActiveWorker {
     join_handle: Option<thread::JoinHandle<()>>,
 }
 
+type LockChangeSubscriber = Arc<dyn Fn(bool) + Send + Sync>;
+
+fn notify_lock_state_change(
+    subscribers: &Arc<Mutex<Vec<LockChangeSubscriber>>>,
+    last_notified_locked: &Arc<AtomicBool>,
+    locked: bool,
+) {
+    if last_notified_locked.swap(locked, Ordering::AcqRel) == locked {
+        return;
+    }
+    let subs: Vec<LockChangeSubscriber> = subscribers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for cb in subs {
+        cb(locked);
+    }
+}
+
 /// RAII cleanup guard for the session lock worker thread: ensures stale outputs are cleared,
-/// panics record a runtime error, and `worker_slot` is only cleared if it still holds `my_id`.
+/// panics record a runtime error, `worker_slot` is only cleared if it still holds `my_id`, and
+/// lock-state subscribers are notified when the session transitions back to unlocked.
 struct WorkerCleanupGuard {
     worker_slot: Arc<Mutex<Option<ActiveWorker>>>,
     state: Arc<Mutex<LockStateMachine>>,
+    subscribers: Arc<Mutex<Vec<LockChangeSubscriber>>>,
+    last_notified_locked: Arc<AtomicBool>,
     my_id: u64,
     completed: bool,
 }
 
 impl Drop for WorkerCleanupGuard {
     fn drop(&mut self) {
-        {
+        let locked_now = {
             let mut sm = self
                 .state
                 .lock()
@@ -1846,14 +1868,21 @@ impl Drop for WorkerCleanupGuard {
             sm.clear_outputs();
             if !self.completed {
                 sm.on_runtime_error("native session lock worker panicked unexpectedly");
+            } else if sm.is_locked() {
+                sm.on_compositor_finished();
             }
-        }
+            sm.is_locked()
+        };
         let mut guard = self
             .worker_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.as_ref().is_some_and(|active| active.id == self.my_id) {
             let _ = guard.take();
+        }
+        drop(guard);
+        if !locked_now {
+            notify_lock_state_change(&self.subscribers, &self.last_notified_locked, false);
         }
     }
 }
@@ -1869,6 +1898,8 @@ pub struct NativeSessionLocker {
     config: Arc<Mutex<LockRuntimeConfig>>,
     worker: Arc<Mutex<Option<ActiveWorker>>>,
     next_worker_id: Arc<AtomicU64>,
+    subscribers: Arc<Mutex<Vec<LockChangeSubscriber>>>,
+    last_notified_locked: Arc<AtomicBool>,
 }
 
 impl NativeSessionLocker {
@@ -1892,7 +1923,39 @@ impl NativeSessionLocker {
             config: Arc::new(Mutex::new(config)),
             worker: Arc::new(Mutex::new(None)),
             next_worker_id: Arc::new(AtomicU64::new(0)),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            last_notified_locked: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Registers a callback fired whenever the session lock transitions between unlocked (`false`)
+    /// and locked (`true`), invoked outside internal state locks.
+    pub fn on_lock_change(&self, cb: impl Fn(bool) + Send + Sync + 'static) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::new(cb));
+    }
+
+    /// Deterministic offline helper for unit tests to drive a `false -> true` or `true -> false`
+    /// lock transition and fire registered [`Self::on_lock_change`] callbacks without Wayland.
+    #[cfg(test)]
+    pub(crate) fn simulate_lock_transition_for_test(&self, locked: bool) {
+        let now_locked = {
+            let mut sm = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if locked {
+                sm.set_pam_configured(true);
+                let _ = sm.request_lock();
+                sm.on_compositor_locked();
+            } else {
+                sm.on_compositor_finished();
+            }
+            sm.is_locked()
+        };
+        notify_lock_state_change(&self.subscribers, &self.last_notified_locked, now_locked);
     }
 
     /// Updates the theme palette used for future and in-progress lock renders.
@@ -2027,10 +2090,16 @@ impl NativeSessionLocker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let worker_slot = Arc::clone(&self.worker);
+        let subscribers = Arc::clone(&self.subscribers);
+        let last_notified_locked = Arc::clone(&self.last_notified_locked);
         let my_id = self
             .next_worker_id
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
+
+        // Notify subscribers of `locked = true` before spawning the worker so fast worker
+        // teardown/error transitions can never outrace the initial lock notification.
+        notify_lock_state_change(&self.subscribers, &self.last_notified_locked, true);
 
         let mut worker_guard = self
             .worker
@@ -2043,11 +2112,20 @@ impl NativeSessionLocker {
                 let mut cleanup = WorkerCleanupGuard {
                     worker_slot,
                     state: Arc::clone(&state),
+                    subscribers: Arc::clone(&subscribers),
+                    last_notified_locked: Arc::clone(&last_notified_locked),
                     my_id,
                     completed: false,
                 };
-                if let Err(err) = run_wayland_session_lock(state.clone(), auth, cfg, rx, worker_tx)
-                {
+                if let Err(err) = run_wayland_session_lock(
+                    state.clone(),
+                    auth,
+                    cfg,
+                    rx,
+                    worker_tx,
+                    Arc::clone(&subscribers),
+                    Arc::clone(&last_notified_locked),
+                ) {
                     tracing::error!(error = %err, "native Wayland session lock runtime failed");
                     state
                         .lock()
@@ -2065,10 +2143,12 @@ impl NativeSessionLocker {
                 LockRequestReply::Started
             }
             Err(err) => {
+                drop(worker_guard);
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_runtime_error(format!("failed to spawn lock thread: {err}"));
+                notify_lock_state_change(&self.subscribers, &self.last_notified_locked, false);
                 LockRequestReply::Failed
             }
         }
@@ -2265,6 +2345,8 @@ struct WaylandLockState {
     conn: Connection,
     loop_handle: LoopHandle<'static, WaylandLockState>,
     shared: Arc<Mutex<LockStateMachine>>,
+    subscribers: Arc<Mutex<Vec<LockChangeSubscriber>>>,
+    last_notified_locked: Arc<AtomicBool>,
     authenticator: Arc<dyn PamAuthenticator>,
     cmd_tx: Sender<LockerCommand>,
     palette: LockThemePalette,
@@ -2678,6 +2760,8 @@ fn run_wayland_session_lock(
     cfg: LockRuntimeConfig,
     rx: channel::Channel<LockerCommand>,
     cmd_tx: Sender<LockerCommand>,
+    subscribers: Arc<Mutex<Vec<LockChangeSubscriber>>>,
+    last_notified_locked: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     // Clear any stale `wl_output` global IDs from a previous Wayland connection before discovery.
     shared
@@ -2700,6 +2784,8 @@ fn run_wayland_session_lock(
         conn: conn.clone(),
         loop_handle: loop_handle.clone(),
         shared,
+        subscribers,
+        last_notified_locked,
         authenticator,
         cmd_tx,
         palette: cfg.palette,
@@ -2777,6 +2863,7 @@ fn run_wayland_session_lock(
                 match outcome {
                     LockAuthOutcome::Unlock => {
                         st.destroy_surfaces_and_unlock();
+                        notify_lock_state_change(&st.subscribers, &st.last_notified_locked, false);
                         // Per `ext-session-lock-v1`: perform a `wl_display.sync` roundtrip after
                         // `unlock_and_destroy` so the compositor is guaranteed to process the
                         // unlock before this Wayland connection closes.
@@ -3166,6 +3253,7 @@ impl Dispatch<ExtSessionLockV1, ()> for WaylandLockState {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_compositor_finished();
                 state.destroy_surfaces_after_finished();
+                notify_lock_state_change(&state.subscribers, &state.last_notified_locked, false);
                 state.should_exit = true;
             }
             _ => {}

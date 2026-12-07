@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use runeshell_ipc::{OmarchyCompatReply, OmarchyCompatRequest};
+use runeshell_services::{BarLayout, BarZone, ShellConfig, WidgetEntry};
 
 /// Canonical Start Menu payload used when routing `omarchy.dock apps` to Start Menu's `apps` route.
 pub const START_MENU_APPS_PAYLOAD: &str = r#"{"menu":"apps"}"#;
@@ -45,6 +46,57 @@ pub fn resolve_canonical_extension_id(id: &str) -> Cow<'_, str> {
         "omarchy.lock" => Cow::Borrowed("runeshell.lock"),
         _ => Cow::Borrowed(id),
     }
+}
+
+/// Resolves a canonical `runeshell.*` extension ID back to its legacy `omarchy.*` alias, if any.
+#[must_use]
+pub fn legacy_extension_alias(canonical_id: &str) -> Option<&'static str> {
+    LEGACY_EXTENSION_ALIASES
+        .iter()
+        .find_map(|&(legacy, canonical)| (canonical == canonical_id).then_some(legacy))
+}
+
+/// Looks up a [`WidgetEntry`] in [`BarLayout`] by exact ID, canonical alias, or legacy alias.
+#[must_use]
+pub fn find_bar_layout_entry<'a>(
+    layout: &'a BarLayout,
+    id: &str,
+) -> Option<(BarZone, &'a WidgetEntry)> {
+    if let Some(found) = layout.find_entry(id) {
+        return Some(found);
+    }
+    let canonical = resolve_canonical_extension_id(id);
+    if canonical.as_ref() != id
+        && let Some(found) = layout.find_entry(canonical.as_ref())
+    {
+        return Some(found);
+    }
+    if let Some(legacy) = legacy_extension_alias(canonical.as_ref())
+        && legacy != id
+        && let Some(found) = layout.find_entry(legacy)
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Returns `true` if `id` (or its canonical/legacy alias) is listed in `config.disabled_plugins`.
+#[must_use]
+pub fn is_plugin_disabled_aliased(config: &ShellConfig, id: &str) -> bool {
+    if config.is_plugin_disabled(id) {
+        return true;
+    }
+    let canonical = resolve_canonical_extension_id(id);
+    if canonical.as_ref() != id && config.is_plugin_disabled(canonical.as_ref()) {
+        return true;
+    }
+    if let Some(legacy) = legacy_extension_alias(canonical.as_ref())
+        && legacy != id
+        && config.is_plugin_disabled(legacy)
+    {
+        return true;
+    }
+    false
 }
 
 /// Structured arguments for `background themeTransition`.

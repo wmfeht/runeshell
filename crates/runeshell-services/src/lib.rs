@@ -651,11 +651,18 @@ impl ServiceHubInner {
         self.background.stop();
         self.bluetooth.stop();
         self.clipboard.stop_watchers();
+        self.polkit.cancel_all();
         {
             let polkit = Arc::clone(&self.polkit);
-            self.runtime_handle.spawn(async move {
-                polkit.unregister().await;
-            });
+            let rt = self.runtime_handle.clone();
+            let unregister_fut = async move {
+                let _ = tokio::time::timeout(Duration::from_millis(500), polkit.unregister()).await;
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::scope(|s| s.spawn(move || rt.block_on(unregister_fut)).join());
+            } else {
+                rt.block_on(unregister_fut);
+            }
         }
         let stopped_monitor = {
             let mut guard = self
@@ -1781,17 +1788,35 @@ impl ServiceHub {
         widget_id: &str,
         patch: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<bool, ServiceError> {
+        let mut updated = false;
+        let _ = self.update_shell_config(|next| {
+            updated = next.update_entry_inline(widget_id, patch);
+            updated
+        })?;
+        Ok(updated)
+    }
+
+    /// Mutates [`ShellConfig`] under the serialized config write lock, persists `shell.json`
+    /// atomically when `mutate` returns `true`, and broadcasts [`ServiceSlice::Config`].
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `shell.json` atomically fails.
+    pub fn update_shell_config<F>(&self, mutate: F) -> Result<ShellConfig, ServiceError>
+    where
+        F: FnOnce(&mut ShellConfig) -> bool,
+    {
         let _write_guard = self
             .inner
             .config_write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = self.snapshot().config;
-        if !next.update_entry_inline(widget_id, patch) {
-            return Ok(false);
+        if !mutate(&mut next) {
+            return Ok(next);
         }
         let target = self.inner.config_paths.resolved_shell_json();
         next.save_atomic(&target)?;
+        let updated = next.clone();
         self.inner.mutate_slice(ServiceSlice::Config, |snap| {
             if snap.config != next {
                 snap.config = next;
@@ -1800,7 +1825,7 @@ impl ServiceHub {
                 false
             }
         });
-        Ok(true)
+        Ok(updated)
     }
 
     /// Reloads the active theme from its current [`ThemeSource`].

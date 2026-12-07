@@ -5607,6 +5607,28 @@ return M
         ctrl.active_modal().map(|m| m.ext_id).as_deref(),
         Some("runeshell.menu-dialog")
     );
+    // `shell summon omarchy.menu {"mode":"keybindings"}` also opens `runeshell.menu-dialog`,
+    // and `shell hide omarchy.menu` closes both launcher and active `runeshell.menu-dialog`!
+    assert_eq!(
+        call(
+            "shell",
+            "summon",
+            &["omarchy.menu", r#"{"mode":"keybindings"}"#]
+        ),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.menu-dialog")
+    );
+    assert_eq!(
+        call("shell", "hide", &["omarchy.menu"]),
+        OmarchyCompatReply::ok_empty()
+    );
+    assert!(
+        ctrl.active_modal().is_none(),
+        "shell hide omarchy.menu must close active runeshell.menu-dialog modal"
+    );
     assert_eq!(
         call("shell", "summon", &["omarchy.menu", r#"{"menu":"apps"}"#]),
         OmarchyCompatReply::ok("ok")
@@ -5618,6 +5640,54 @@ return M
         OmarchyCompatReply::ok_empty()
     );
     assert!(!ctrl.is_launcher_visible());
+
+    // 3b. `shell toggleBarTransparency` and `shell disablePlugin`/`enablePlugin` persist to disk!
+    let initial_bg = hub.snapshot().config.bar.background;
+    let toggled_reply = call("shell", "toggleBarTransparency", &[]);
+    let expected_bg = if initial_bg == runeshell_services::BarBackground::Glassy {
+        runeshell_services::BarBackground::Opaque
+    } else {
+        runeshell_services::BarBackground::Glassy
+    };
+    assert_eq!(
+        toggled_reply,
+        OmarchyCompatReply::ok(
+            if expected_bg == runeshell_services::BarBackground::Opaque {
+                "opaque"
+            } else {
+                "glassy"
+            }
+        )
+    );
+    assert_eq!(hub.snapshot().config.bar.background, expected_bg);
+    let persisted_cfg =
+        runeshell_services::ShellConfig::load_from_path(&tmp.path().join("shell.json"))
+            .expect("load shell.json");
+    assert_eq!(persisted_cfg.bar.background, expected_bg);
+
+    assert_eq!(
+        call("shell", "setPluginEnabled", &["omarchy.audio", "false"]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert!(
+        hub.snapshot().config.is_plugin_disabled("runeshell.audio"),
+        "setPluginEnabled(false) must persist disabledPlugins in ServiceHub config"
+    );
+    let persisted_disabled =
+        runeshell_services::ShellConfig::load_from_path(&tmp.path().join("shell.json"))
+            .expect("load disabled shell.json");
+    assert!(persisted_disabled.is_plugin_disabled("runeshell.audio"));
+    assert_eq!(
+        call("shell", "setPluginEnabled", &["omarchy.audio", "true"]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert!(!hub.snapshot().config.is_plugin_disabled("runeshell.audio"));
+    assert!(!hub.snapshot().config.is_plugin_disabled("omarchy.audio"));
+    let persisted_enabled =
+        runeshell_services::ShellConfig::load_from_path(&tmp.path().join("shell.json"))
+            .expect("load enabled shell.json");
+    assert!(!persisted_enabled.is_plugin_disabled("runeshell.audio"));
+    assert!(!persisted_enabled.is_plugin_disabled("omarchy.audio"));
 
     // 4. User override fallback: if user installed `omarchy.audio`, `shell toggle omarchy.audio`
     //    prefers user's `omarchy.audio` override over bundled `runeshell.audio`!
@@ -5954,7 +6024,9 @@ return M
         bridge
             .ui_command(
                 "test.wave2_events",
-                runeshell_luau::UiCommand::ClipboardCopy { text: entry.id },
+                runeshell_luau::UiCommand::ClipboardCopy {
+                    text: entry.id.clone(),
+                },
             )
             .expect("clipboard copy by id"),
         serde_json::json!(true)
@@ -5968,6 +6040,42 @@ return M
             .expect("clipboard read"),
         serde_json::json!("bridge-test")
     );
+    // Direct `ServiceDomain::Clipboard` `"copy"` ALSO stays inside the offline sandbox (never
+    // spawning host `wl-copy`) and returns InvalidArgument for unknown entry IDs.
+    let entry2 = hub
+        .clipboard()
+        .record_text("sandbox-entry-2", &["text/plain"])
+        .expect("record 2")
+        .expect("entry 2");
+    assert_eq!(
+        bridge
+            .service_call(
+                "test.wave2_events",
+                ServiceDomain::Clipboard,
+                "copy",
+                serde_json::json!({ "id": entry2.id }),
+            )
+            .expect("service_call clipboard.copy offline"),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        bridge
+            .ui_command(
+                "test.wave2_events",
+                runeshell_luau::UiCommand::ClipboardRead
+            )
+            .expect("clipboard read after service_call"),
+        serde_json::json!("sandbox-entry-2")
+    );
+    assert!(matches!(
+        bridge.service_call(
+            "test.wave2_events",
+            ServiceDomain::Clipboard,
+            "copy",
+            serde_json::json!({ "id": "nonexistent-id" }),
+        ),
+        Err(runeshell_luau::HostError::InvalidArgument(_))
+    ));
 
     let _cookie = bridge
         .service_call(
@@ -5996,7 +6104,7 @@ return M
             m.render_bar("test.wave2_events", &runeshell_luau::MonitorCtx::default())
         };
         if let Some(runeshell_luau::ViewNode::Text { text, .. }) = rendered
-            && text.contains("clipboard.changed=1")
+            && text.contains("clipboard.changed=2")
             && text.contains("polkit.changed=1")
             && text.contains("background.changed=1")
         {
@@ -6010,5 +6118,328 @@ return M
     }
 
     bridge.shutdown();
+    hub.stop();
+}
+
+#[test]
+fn polkit_auto_modal_cancel_and_submit_from_luau_on_action_never_deadlocks() {
+    use std::sync::{Arc, Mutex};
+
+    use runeshell_luau::{ExtensionManager, HostBridge};
+    use runeshell_services::{PolkitIdentity, ServiceHub, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shell_json = tmp.path().join("shell.json");
+    let shell_toml = tmp.path().join("shell.toml");
+    let theme_dir = tmp.path().join("current");
+    std::fs::write(&shell_json, "{}").expect("write shell.json");
+    std::fs::write(&shell_toml, "").expect("write shell.toml");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let ext_root = tmp.path().join("exts");
+    let polkit_dir = ext_root.join("runeshell.polkit");
+    std::fs::create_dir_all(&polkit_dir).expect("mkdir polkit");
+    std::fs::write(
+        polkit_dir.join("manifest.toml"),
+        r#"
+id = "runeshell.polkit"
+name = "Polkit"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["polkit", "ui"]
+
+[modal]
+id = "runeshell.polkit"
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        polkit_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx)
+    return { cookie = "" }
+end
+function M.on_open(state, args)
+    state.cookie = (type(args) == "table" and args.cookie) or ""
+end
+function M.on_action(state, action_id, _payload)
+    if action_id == "cancel_prompt" then
+        shell.polkit.cancel(state.cookie)
+    elseif action_id == "submit_prompt" then
+        shell.polkit.submit(state.cookie, "test-secret")
+    end
+end
+function M.render_modal(_state, _ctx)
+    return ui.text("polkit-modal")
+end
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+    let host: Arc<dyn HostBridge> = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+    let mut mgr = ExtensionManager::with_dirs(host, Some(ext_root), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let ext_arc = Arc::new(Mutex::new(mgr));
+    let active_modal = crate::ActiveModalState::default();
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        Vec::new(),
+        false,
+        Arc::clone(&ext_arc),
+        active_modal,
+    );
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+    bridge.attach_extensions(Arc::downgrade(&ext_arc));
+    ctrl.attach_polkit_auto_modal();
+
+    // 1. Enqueue prompt -> auto-opens `runeshell.polkit`, then invoke `shell.polkit.cancel` from
+    //    INSIDE `M.on_action` while `ExtensionManager`'s mutex is held: MUST NOT deadlock!
+    let _rx1 = hub.polkit().enqueue_test_prompt(
+        "deadlock-cookie-1",
+        "org.freedesktop.systemd1.manage-units",
+        "Auth 1",
+        "dialog-password",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.polkit")
+    );
+    {
+        let mut guard = ext_arc.lock().expect("lock extensions");
+        guard
+            .on_action("runeshell.polkit", "cancel_prompt", serde_json::Value::Null)
+            .expect("cancel_prompt on_action");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while ctrl.active_modal().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "polkit modal did not close after cancel inside Luau on_action"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Enqueue second prompt -> invoke `shell.polkit.submit` from INSIDE `M.on_action`:
+    //    MUST NOT deadlock!
+    let _rx2 = hub.polkit().enqueue_test_prompt(
+        "deadlock-cookie-2",
+        "org.freedesktop.systemd1.manage-units",
+        "Auth 2",
+        "dialog-password",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    assert_eq!(
+        ctrl.active_modal().map(|m| m.ext_id).as_deref(),
+        Some("runeshell.polkit")
+    );
+    {
+        let mut guard = ext_arc.lock().expect("lock extensions");
+        guard
+            .on_action("runeshell.polkit", "submit_prompt", serde_json::Value::Null)
+            .expect("submit_prompt on_action");
+    }
+    let _ = hub.polkit().cancel("deadlock-cookie-2");
+    bridge.shutdown();
+    hub.stop();
+}
+
+#[test]
+fn lock_state_sync_updates_idle_monitor_and_emits_lock_changed() {
+    use std::sync::{Arc, Mutex};
+
+    use runeshell_luau::{ExtensionManager, HostBridge};
+    use runeshell_services::{ServiceHub, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shell_json = tmp.path().join("shell.json");
+    let shell_toml = tmp.path().join("shell.toml");
+    let theme_dir = tmp.path().join("current");
+    std::fs::write(&shell_json, "{}").expect("write shell.json");
+    std::fs::write(&shell_toml, "").expect("write shell.toml");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let ext_root = tmp.path().join("exts");
+    let ext_dir = ext_root.join("test.lock_listener");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir lock ext");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.lock_listener"
+name = "Lock Listener"
+version = "0.1.0"
+kinds = ["bar-widget"]
+capabilities = ["lock"]
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init(_ctx)
+    shell.lock.on_change()
+    return { history = {} }
+end
+function M.on_event(state, topic, payload)
+    if topic == "lock.changed" then
+        table.insert(state.history, tostring(payload.locked))
+    end
+end
+function M.render_bar(state, _ctx)
+    return ui.text(table.concat(state.history, ","))
+end
+return M
+"#,
+    )
+    .expect("init.luau");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+    let bridge = Arc::new(crate::RealHostBridge::new(hub.clone()));
+    let host: Arc<dyn HostBridge> = Arc::clone(&bridge) as Arc<dyn HostBridge>;
+    let mut mgr = ExtensionManager::with_dirs(host, Some(ext_root), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let ext_arc = Arc::new(Mutex::new(mgr));
+    let (_app, ctrl) = crate::ShellController::headless_for_test_with_modal(
+        hub.clone(),
+        Vec::new(),
+        false,
+        Arc::clone(&ext_arc),
+        crate::ActiveModalState::default(),
+    );
+    bridge.attach_controller(Arc::downgrade(&ctrl));
+    bridge.attach_extensions(Arc::downgrade(&ext_arc));
+
+    assert!(!hub.idle_monitor_status().in_idle_cycle);
+
+    ctrl.session_locker()
+        .simulate_lock_transition_for_test(true);
+    let locked_status = hub.idle_monitor_status();
+    assert!(
+        locked_status.in_idle_cycle && locked_status.last_event == "locked",
+        "IdleMonitor must reflect locked=true on lock transition, got {locked_status:?}"
+    );
+
+    ctrl.session_locker()
+        .simulate_lock_transition_for_test(false);
+    let unlocked_status = hub.idle_monitor_status();
+    assert!(
+        !unlocked_status.in_idle_cycle && unlocked_status.last_event == "unlocked",
+        "IdleMonitor must clear locked=false on unlock transition, got {unlocked_status:?}"
+    );
+
+    let rendered = {
+        let mut m = ext_arc.lock().expect("lock");
+        m.render_bar("test.lock_listener", &runeshell_luau::MonitorCtx::default())
+    };
+    assert!(
+        matches!(
+            rendered,
+            Some(runeshell_luau::ViewNode::Text { ref text, .. }) if text == "true,false"
+        ),
+        "lock.changed must emit for both lock (true) and unlock (false) transitions, got {rendered:?}"
+    );
+
+    bridge.shutdown();
+    hub.stop();
+}
+
+#[test]
+fn config_update_self_persists_to_aliased_legacy_bar_layout_entry() {
+    use runeshell_luau::HostBridge;
+    use runeshell_services::{ServiceHub, ShellConfig, ThemeSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shell_json = tmp.path().join("shell.json");
+    let shell_toml = tmp.path().join("shell.toml");
+    let theme_dir = tmp.path().join("current");
+    std::fs::write(
+        &shell_json,
+        r#"{
+  "bar": {
+    "layout": {
+      "right": [
+        { "id": "omarchy.audio", "showPercent": false }
+      ]
+    }
+  }
+}"#,
+    )
+    .expect("write shell.json");
+    std::fs::write(&shell_toml, "").expect("write shell.toml");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir theme");
+
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        shell_toml,
+        theme_dir,
+    );
+    let bridge = crate::RealHostBridge::new(hub.clone());
+
+    assert_eq!(
+        bridge
+            .config_get("runeshell.audio")
+            .expect("initial config")["showPercent"],
+        serde_json::json!(false)
+    );
+
+    let updated = bridge
+        .config_update_self(
+            "runeshell.audio",
+            serde_json::json!({ "showPercent": true }),
+        )
+        .expect("update_self");
+    assert_eq!(updated["showPercent"], serde_json::json!(true));
+    assert_eq!(
+        bridge
+            .config_get("runeshell.audio")
+            .expect("updated config")["showPercent"],
+        serde_json::json!(true),
+        "inline legacy bar entry must be updated rather than shadowed"
+    );
+
+    let disk = ShellConfig::load_from_path(&shell_json).expect("load shell.json");
+    let (_, entry) = disk
+        .bar
+        .layout
+        .find_entry("omarchy.audio")
+        .expect("legacy bar entry preserved");
+    assert_eq!(
+        entry.settings.get("showPercent"),
+        Some(&serde_json::json!(true))
+    );
+
     hub.stop();
 }

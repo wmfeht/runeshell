@@ -14,8 +14,8 @@ use rune::{Cx, El, ImageCache, KeyPolicy, OverlayInput, OverlayLevel, col, row};
 use runeshell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, DisplayCutouts, LogicalRect,
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets, resolve_canonical_extension_id,
-    translate_bar_rect_to_monitor_with_bleed,
+    SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets, is_plugin_disabled_aliased,
+    resolve_canonical_extension_id, translate_bar_rect_to_monitor_with_bleed,
 };
 use runeshell_luau::{ExtensionManager, MonitorCtx, NodeProps, ViewNode};
 use runeshell_services::{
@@ -300,11 +300,11 @@ impl LuauStatusBar {
             let entries: &[WidgetEntry] = config.bar.layout.zone(zone);
             let mut out = Vec::new();
             for entry in entries {
-                if config.is_plugin_disabled(&entry.id) {
+                if is_plugin_disabled_aliased(config, &entry.id) {
                     continue;
                 }
                 let effective_id = resolve_bar_extension_id(&mgr, &entry.id);
-                if effective_id != entry.id && config.is_plugin_disabled(&effective_id) {
+                if effective_id != entry.id && is_plugin_disabled_aliased(config, &effective_id) {
                     continue;
                 }
                 let mon_ctx =
@@ -1342,6 +1342,55 @@ return M
         let zones = bar.collect_zone_nodes(&ctx);
         assert_eq!(zones.right.len(), 1);
         assert_eq!(zones.right[0].0, "runeshell.audio");
+
+        // Alias-aware `disabledPlugins`: disabling `runeshell.audio` suppresses a layout entry
+        // placed as `omarchy.audio`, and disabling `omarchy.audio` suppresses a layout entry
+        // placed as `runeshell.audio`.
+        let mut ctx_disabled_canonical = ctx.clone();
+        ctx_disabled_canonical
+            .snapshot
+            .config
+            .set_plugin_disabled("runeshell.audio", true);
+        assert!(
+            bar.collect_zone_nodes(&ctx_disabled_canonical)
+                .right
+                .is_empty()
+        );
+
+        let mut ctx_disabled_legacy = ctx.clone();
+        ctx_disabled_legacy.snapshot.config.bar.layout.right =
+            vec![WidgetEntry::new("runeshell.audio")];
+        ctx_disabled_legacy
+            .snapshot
+            .config
+            .set_plugin_disabled("omarchy.audio", true);
+        assert!(
+            bar.collect_zone_nodes(&ctx_disabled_legacy)
+                .right
+                .is_empty()
+        );
+
+        // Alias-aware `LuauPanelSurface::resolve_active_target`: when `omarchy.audio` is placed in
+        // `bar.layout.right` and active_popout_owner is `runeshell.audio`, fallback rect aligns to
+        // the right side of the 1920px monitor (x > 1000) rather than center!
+        let panel = crate::LuauPanelSurface::new(
+            Arc::new(Mutex::new(ExtensionManager::new(Arc::new(
+                runeshell_luau::NoopHostBridge,
+            )))),
+            Arc::new(NoopActionSink),
+            Arc::new(Mutex::new(runeshell_core::PopupCoordinator::new())),
+        );
+        let mut panel_ctx = ctx.clone();
+        panel_ctx.active_popout_owner = Some("runeshell.audio".to_owned());
+        let (_owner, rect, _max_h, _active) = panel
+            .resolve_active_target(&panel_ctx)
+            .expect("resolved aliased panel target");
+        assert!(
+            rect.x > 1000.0,
+            "aliased panel target must align to right section, got x={}",
+            rect.x
+        );
+
         hub.stop();
     }
 }

@@ -17,7 +17,7 @@ use runeshell_core::{
     ActivePopout, BarEdge, BarSection, KeyboardPanelSpec, LogicalRect, PopoutKind,
     PopupCoordinator, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost,
     SurfacePlacement, SurfaceSpec, bar_zone_to_section, compute_popup_rect,
-    fallback_anchor_for_section, keyboard_panel_backdrop,
+    fallback_anchor_for_section, find_bar_layout_entry, keyboard_panel_backdrop,
 };
 use runeshell_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx, ViewNode,
@@ -252,12 +252,7 @@ impl LuauPanelSurface {
         } else {
             8.0
         };
-        let section = ctx
-            .snapshot
-            .config
-            .bar
-            .layout
-            .find_entry(&owner_id)
+        let section = find_bar_layout_entry(&ctx.snapshot.config.bar.layout, &owner_id)
             .map(|(z, _)| bar_zone_to_section(z))
             .unwrap_or(BarSection::Center);
         let default_anchor = fallback_anchor_for_section(

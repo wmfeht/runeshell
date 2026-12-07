@@ -38,7 +38,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::host::ShellController;
-use crate::omarchy_compat::LEGACY_EXTENSION_ALIASES;
+use crate::omarchy_compat::{legacy_extension_alias, resolve_canonical_extension_id};
 use crate::settings_host::EXTENSION_SETTINGS_EXTRA_KEY;
 use crate::surface::ShellAction;
 
@@ -577,6 +577,13 @@ impl RealHostBridge {
             return match method {
                 "lock" => {
                     let reply = locker.lock();
+                    if matches!(
+                        reply,
+                        crate::session_lock::LockRequestReply::Started
+                            | crate::session_lock::LockRequestReply::AlreadyLocked
+                    ) {
+                        let _ = self.hub.set_idle_monitor_locked(true);
+                    }
                     Ok(Value::String(reply.as_ipc_str().to_owned()))
                 }
                 "status" => serde_json::to_value(locker.status())
@@ -678,10 +685,28 @@ impl HostBridge for RealHostBridge {
             }
         };
 
-        let updated_inline = self
+        let mut updated_inline = self
             .hub
             .update_widget_config(ext_id, &patch_map)
             .map_err(map_service_err)?;
+        if !updated_inline {
+            let canonical = resolve_canonical_extension_id(ext_id);
+            if canonical.as_ref() != ext_id {
+                updated_inline = self
+                    .hub
+                    .update_widget_config(canonical.as_ref(), &patch_map)
+                    .map_err(map_service_err)?;
+            }
+            if !updated_inline
+                && let Some(legacy) = legacy_extension_alias(canonical.as_ref())
+                && legacy != ext_id
+            {
+                updated_inline = self
+                    .hub
+                    .update_widget_config(legacy, &patch_map)
+                    .map_err(map_service_err)?;
+            }
+        }
 
         let result_map = if updated_inline {
             let cfg = self.hub.snapshot().config;
@@ -1383,12 +1408,48 @@ impl HostBridge for RealHostBridge {
         if domain == ServiceDomain::Lock {
             return self.dispatch_lock_service(method);
         }
+        if domain == ServiceDomain::Clipboard && method == "copy" && self.offline_io_sandbox {
+            let id = params
+                .as_str()
+                .or_else(|| params.get("id").and_then(Value::as_str))
+                .or_else(|| {
+                    params
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HostError::InvalidArgument("clipboard.copy requires entry id".to_owned())
+                })?;
+            let entry = self
+                .hub
+                .clipboard()
+                .list()
+                .into_iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| {
+                    HostError::InvalidArgument(format!("clipboard entry `{id}` not found"))
+                })?;
+            let stored = entry
+                .text
+                .or(entry.path)
+                .unwrap_or_else(|| entry.id.clone());
+            *self
+                .offline_clipboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = stored;
+            return Ok(Value::Bool(true));
+        }
         if domain == ServiceDomain::Background {
             let res = self
                 .hub
                 .query_domain("background", method, params)
                 .map_err(map_service_err)?;
-            if let Some(ctrl) = self.controller() {
+            if matches!(method, "set" | "set_instant" | "refresh" | "set_suspended")
+                && let Some(ctrl) = self.controller()
+            {
                 ctrl.sync_background_layer(&self.hub.background().snapshot());
             }
             return Ok(res);
@@ -1900,9 +1961,8 @@ pub fn theme_tokens_from_snapshot(snap: &ShellSnapshot) -> Value {
 #[must_use]
 pub fn read_merged_extension_config(cfg: &ShellConfig, ext_id: &str) -> Map<String, Value> {
     let mut merged = Map::new();
-    let legacy_alias = LEGACY_EXTENSION_ALIASES
-        .iter()
-        .find_map(|&(legacy, canonical)| (canonical == ext_id).then_some(legacy));
+    let canonical = resolve_canonical_extension_id(ext_id);
+    let legacy_alias = legacy_extension_alias(canonical.as_ref());
     if let Some(legacy) = legacy_alias
         && let Some(extra_map) = cfg
             .extra
@@ -1919,7 +1979,7 @@ pub fn read_merged_extension_config(cfg: &ShellConfig, ext_id: &str) -> Map<Stri
         .extra
         .get(EXTENSION_SETTINGS_EXTRA_KEY)
         .and_then(Value::as_object)
-        .and_then(|root| root.get(ext_id))
+        .and_then(|root| root.get(canonical.as_ref()))
         .and_then(Value::as_object)
     {
         for (k, v) in extra_map {
@@ -1933,7 +1993,7 @@ pub fn read_merged_extension_config(cfg: &ShellConfig, ext_id: &str) -> Map<Stri
             merged.insert(k.clone(), v.clone());
         }
     }
-    if let Some((_, entry)) = cfg.bar.layout.find_entry(ext_id) {
+    if let Some((_, entry)) = cfg.bar.layout.find_entry(canonical.as_ref()) {
         for (k, v) in &entry.settings {
             merged.insert(k.clone(), v.clone());
         }

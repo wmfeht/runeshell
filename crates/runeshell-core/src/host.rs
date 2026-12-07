@@ -23,9 +23,9 @@ use runeshell_luau::{
     ExtensionKind, ExtensionManager, LuauError, ManifestSource, ModalCtx, ModalKeyPolicy,
 };
 use runeshell_services::{
-    BackgroundState, BarBackground, BarLayout, BarPosition, BarZone, HokumSection,
-    HyprlandClientInfo, IdleMonitorCallbacks, LiveOmarchyDisk, PolkitPromptKind, ServiceHub,
-    ServiceSlice, ShellSnapshot, ShellTheme, SliceRevisions, WidgetEntry,
+    BackgroundState, BarBackground, BarPosition, BarZone, HokumSection, HyprlandClientInfo,
+    IdleMonitorCallbacks, LiveOmarchyDisk, PolkitPromptKind, ServiceHub, ServiceSlice,
+    ShellSnapshot, ShellTheme, SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
@@ -48,8 +48,8 @@ use crate::luau_host::{
     wire_service_events_to_bridge, wire_service_events_to_extensions,
 };
 use crate::omarchy_compat::{
-    BackgroundThemeTransitionRequest, LEGACY_EXTENSION_ALIASES, OmarchyCompatBackend,
-    OmarchyCompatRouter, resolve_canonical_extension_id,
+    BackgroundThemeTransitionRequest, OmarchyCompatBackend, OmarchyCompatRouter,
+    find_bar_layout_entry, legacy_extension_alias, resolve_canonical_extension_id,
 };
 use crate::overlay_host::{
     BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
@@ -277,6 +277,7 @@ pub struct ShellController {
     hot_reload: Mutex<Option<ExtensionHotReloadGuard>>,
     service_events: Mutex<Option<ExtensionEventGuard>>,
     background_layer: Mutex<Option<BackgroundLayerManager>>,
+    last_synced_bg: Mutex<Option<(Option<PathBuf>, bool, u64)>>,
     session_locker: NativeSessionLocker,
     omarchy_compat_server: Mutex<Option<OmarchyCompatServer>>,
     osd_open: AtomicBool,
@@ -2531,11 +2532,7 @@ impl ShellController {
                     self.resolve_target_monitor(&snap, None, monitor_global_id, Some(&owner_id));
                 let (bar_edge, _, bar_clearance, _, _, _, gaps_out) =
                     self.effective_bar_geometry(&snap, resolved.name.as_deref());
-                let section = snap
-                    .config
-                    .bar
-                    .layout
-                    .find_entry(&owner_id)
+                let section = find_bar_layout_entry(&snap.config.bar.layout, &owner_id)
                     .map(|(z, _)| bar_zone_to_section(z));
                 let mut popups = self
                     .popups
@@ -2658,11 +2655,7 @@ impl ShellController {
                             resolved.size,
                         )
                     } else {
-                        let section = snap
-                            .config
-                            .bar
-                            .layout
-                            .find_entry(lookup_owner)
+                        let section = find_bar_layout_entry(&snap.config.bar.layout, lookup_owner)
                             .map(|(z, _)| bar_zone_to_section(z))
                             .unwrap_or(BarSection::Center);
                         self.bar_anchors
@@ -3251,9 +3244,20 @@ impl ShellController {
     }
 
     /// Pushes updated [`BackgroundState`] into Layer 0 [`BackgroundLayerManager`] (when active)
-    /// and [`NativeSessionLocker`].
+    /// and [`NativeSessionLocker`], deduplicating identical `(path, suspended, generation)` updates.
     pub fn sync_background_layer(&self, state: &BackgroundState) {
         let still_path = state.active_still_path().map(Path::to_path_buf);
+        let key = (still_path.clone(), state.suspended, state.generation);
+        {
+            let mut last = self
+                .last_synced_bg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.as_ref() == Some(&key) {
+                return;
+            }
+            *last = Some(key);
+        }
         self.session_locker.set_wallpaper_path(still_path.clone());
         let guard = self
             .background_layer
@@ -3302,6 +3306,22 @@ impl ShellController {
         self.session_locker.shutdown();
     }
 
+    /// Subscribes to [`NativeSessionLocker`] lock/unlock transitions so `IdleMonitor`'s locked
+    /// flag stays accurate and extensions receive `"lock.changed"` events on every transition.
+    pub fn attach_lock_state_sync(self: &Arc<Self>) {
+        let ctrl_weak = Arc::downgrade(self);
+        self.session_locker.on_lock_change(move |locked| {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return;
+            };
+            let _ = ctrl.hub.set_idle_monitor_locked(locked);
+            ctrl.emit_extension_event_sync_or_queue(
+                "lock.changed",
+                serde_json::json!({ "locked": locked }),
+            );
+        });
+    }
+
     /// Subscribes to `ServiceHub::polkit` so incoming system authentication or drive-unlock
     /// prompts automatically open the `runeshell.polkit` modal and close it once the queue clears.
     pub fn attach_polkit_auto_modal(self: &Arc<Self>) {
@@ -3310,21 +3330,14 @@ impl ShellController {
             let Some(ctrl) = ctrl_weak.upgrade() else {
                 return;
             };
-            let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+            // Check extension mutex lock state BEFORE calling `resolve_effective_extension_id`,
+            // which acquires `extensions` and would deadlock if triggered from inside a Luau turn.
             let is_locked = ctrl
                 .extensions
                 .as_ref()
                 .is_some_and(|ext| ext.try_lock().is_err());
 
             if let Some(active) = &snap.active {
-                let already_open = ctrl.active_modal().is_some_and(|m| {
-                    m.ext_id == target_id
-                        || m.ext_id == "runeshell.polkit"
-                        || m.ext_id == "omarchy.polkit"
-                });
-                if already_open {
-                    return;
-                }
                 let args = match &active.kind {
                     PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
                         "mode": "drive_unlock",
@@ -3341,14 +3354,54 @@ impl ShellController {
                     }),
                 };
                 if is_locked {
+                    let already_open = ctrl.active_modal().is_some_and(|m| {
+                        m.ext_id == "runeshell.polkit" || m.ext_id == "omarchy.polkit"
+                    });
+                    if already_open {
+                        return;
+                    }
                     let hub = ctrl.hub.clone();
                     hub.spawn_blocking(move || {
-                        let _ = ctrl.open_modal(&target_id, args, None);
+                        if ctrl.hub.polkit().snapshot().active.is_none() {
+                            return;
+                        }
+                        let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+                        let still_open = ctrl.active_modal().is_some_and(|m| {
+                            m.ext_id == target_id
+                                || m.ext_id == "runeshell.polkit"
+                                || m.ext_id == "omarchy.polkit"
+                        });
+                        if !still_open {
+                            let _ = ctrl.open_modal(&target_id, args, None);
+                        }
                     });
                 } else {
-                    let _ = ctrl.open_modal(&target_id, args, None);
+                    let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
+                    let already_open = ctrl.active_modal().is_some_and(|m| {
+                        m.ext_id == target_id
+                            || m.ext_id == "runeshell.polkit"
+                            || m.ext_id == "omarchy.polkit"
+                    });
+                    if !already_open {
+                        let _ = ctrl.open_modal(&target_id, args, None);
+                    }
+                }
+            } else if is_locked {
+                let active_polkit_id = ctrl.active_modal().and_then(|m| {
+                    (m.ext_id == "runeshell.polkit" || m.ext_id == "omarchy.polkit")
+                        .then_some(m.ext_id)
+                });
+                if let Some(modal_id) = active_polkit_id {
+                    let hub = ctrl.hub.clone();
+                    hub.spawn_blocking(move || {
+                        if ctrl.hub.polkit().snapshot().active.is_some() {
+                            return;
+                        }
+                        let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
+                    });
                 }
             } else {
+                let target_id = ctrl.resolve_effective_extension_id("runeshell.polkit");
                 let active_polkit_id = ctrl.active_modal().and_then(|m| {
                     (m.ext_id == target_id
                         || m.ext_id == "runeshell.polkit"
@@ -3356,14 +3409,7 @@ impl ShellController {
                         .then_some(m.ext_id)
                 });
                 if let Some(modal_id) = active_polkit_id {
-                    if is_locked {
-                        let hub = ctrl.hub.clone();
-                        hub.spawn_blocking(move || {
-                            let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
-                        });
-                    } else {
-                        let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
-                    }
+                    let _ = ctrl.close_active_modal(Some(&modal_id), "polkit-cleared");
                 }
             }
         });
@@ -3374,9 +3420,7 @@ impl ShellController {
     #[must_use]
     pub fn resolve_effective_extension_id(&self, raw_id: &str) -> String {
         let canonical = resolve_canonical_extension_id(raw_id);
-        let legacy = LEGACY_EXTENSION_ALIASES
-            .iter()
-            .find_map(|&(leg, can)| (can == canonical.as_ref()).then_some(leg));
+        let legacy = legacy_extension_alias(canonical.as_ref());
 
         if let Some(ext_mgr) = &self.extensions {
             let mgr = ext_mgr
@@ -3428,10 +3472,16 @@ impl ShellController {
         let Some(ext_mgr) = &self.extensions else {
             return Err(LuauError::IpcTargetNotFound(target.to_owned()));
         };
+        let resolved = self.resolve_effective_extension_id(target);
         let mut mgr = ext_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = mgr.on_ipc(target, action, args);
+        let res = match mgr.on_ipc(&resolved, action, args.clone()) {
+            Err(LuauError::IpcTargetNotFound(_)) if resolved != target => {
+                mgr.on_ipc(target, action, args)
+            }
+            other => other,
+        };
         drop(mgr);
         if res.is_ok() {
             let snap = self.hub.snapshot();
@@ -3450,10 +3500,21 @@ impl ShellController {
 
         // Route `omarchy.menu` / `runeshell.menu-dialog`: dialog payloads go to
         // `runeshell.menu-dialog` modal, while menu routes go to the embedded Start Menu.
+        // Hiding `omarchy.menu` closes BOTH the embedded launcher and any active menu-dialog modal.
         if id == "omarchy.menu" || id == "runeshell.menu-dialog" {
+            let dialog_id = self.resolve_effective_extension_id("runeshell.menu-dialog");
+            if mode == CompatSurfaceAction::Hide {
+                if id == "omarchy.menu" {
+                    let _ = self.hide_embedded_launcher_only();
+                }
+                let _ = self.close_active_modal(Some(&dialog_id), "ipc");
+                let snap = self.hub.snapshot();
+                self.sync_all_surfaces(&snap);
+                return OmarchyCompatReply::ok_empty();
+            }
+
             let is_dialog = id == "runeshell.menu-dialog" || is_menu_dialog_payload(&payload);
             if is_dialog {
-                let dialog_id = self.resolve_effective_extension_id("runeshell.menu-dialog");
                 return match mode {
                     CompatSurfaceAction::Summon => match self.open_modal(&dialog_id, payload, None)
                     {
@@ -3466,10 +3527,7 @@ impl ShellController {
                             Err(_) => OmarchyCompatReply::ok_empty(),
                         }
                     }
-                    CompatSurfaceAction::Hide => {
-                        let _ = self.close_active_modal(Some(&dialog_id), "ipc");
-                        OmarchyCompatReply::ok_empty()
-                    }
+                    CompatSurfaceAction::Hide => unreachable!(),
                 };
             }
 
@@ -3494,12 +3552,7 @@ impl ShellController {
                     }
                     OmarchyCompatReply::ok_empty()
                 }
-                CompatSurfaceAction::Hide => {
-                    let _ = self.hide_embedded_launcher_only();
-                    let snap = self.hub.snapshot();
-                    self.sync_all_surfaces(&snap);
-                    OmarchyCompatReply::ok_empty()
-                }
+                CompatSurfaceAction::Hide => unreachable!(),
             };
         }
 
@@ -3622,7 +3675,7 @@ fn is_menu_dialog_payload(payload: &serde_json::Value) -> bool {
     if let Some(mode) = obj.get("mode").and_then(serde_json::Value::as_str)
         && matches!(
             mode.trim().to_ascii_lowercase().as_str(),
-            "select" | "confirm" | "input" | "dialog" | "menu-dialog" | "choice"
+            "select" | "confirm" | "input" | "dialog" | "menu-dialog" | "choice" | "keybindings"
         )
     {
         return true;
@@ -3650,29 +3703,6 @@ fn theme_bg_rgb(theme: &ShellTheme) -> [u8; 3] {
         }
     };
     [to_u8(c.r), to_u8(c.g), to_u8(c.b)]
-}
-
-fn find_bar_layout_entry<'a>(
-    layout: &'a BarLayout,
-    id: &str,
-) -> Option<(BarZone, &'a WidgetEntry)> {
-    if let Some(found) = layout.find_entry(id) {
-        return Some(found);
-    }
-    let canonical = resolve_canonical_extension_id(id);
-    if canonical.as_ref() != id
-        && let Some(found) = layout.find_entry(canonical.as_ref())
-    {
-        return Some(found);
-    }
-    if let Some(legacy) = LEGACY_EXTENSION_ALIASES
-        .iter()
-        .find_map(|&(leg, can)| (can == id).then_some(leg))
-        && let Some(found) = layout.find_entry(legacy)
-    {
-        return Some(found);
-    }
-    None
 }
 
 impl OmarchyCompatBackend for Arc<ShellController> {
@@ -3828,6 +3858,24 @@ impl OmarchyCompatBackend for Arc<ShellController> {
 
     fn shell_set_plugin_enabled(&self, id: &str, enabled: bool) -> OmarchyCompatReply {
         let target_id = self.resolve_effective_extension_id(id);
+        if let Err(err) = self.hub.update_shell_config(|cfg| {
+            let before = cfg.disabled_plugins.clone();
+            cfg.set_plugin_disabled(&target_id, !enabled);
+            if id != target_id {
+                cfg.set_plugin_disabled(id, !enabled);
+            }
+            if enabled {
+                let canonical = resolve_canonical_extension_id(&target_id);
+                cfg.set_plugin_disabled(canonical.as_ref(), false);
+                if let Some(legacy) = legacy_extension_alias(canonical.as_ref()) {
+                    cfg.set_plugin_disabled(legacy, false);
+                }
+            }
+            cfg.disabled_plugins != before
+        }) {
+            tracing::warn!(plugin = %target_id, error = %err, "failed to persist plugin enabled state");
+            return OmarchyCompatReply::ok("failed");
+        }
         if let Some(ext_mgr) = &self.extensions {
             let mut mgr = ext_mgr
                 .lock()
@@ -3840,10 +3888,26 @@ impl OmarchyCompatBackend for Arc<ShellController> {
     }
 
     fn shell_toggle_bar_transparency(&self) -> OmarchyCompatReply {
+        let next_bg = match self.hub.snapshot().config.bar.background {
+            BarBackground::Glassy => BarBackground::Opaque,
+            BarBackground::Opaque | BarBackground::None => BarBackground::Glassy,
+        };
+        if let Err(err) = self.hub.update_shell_config(|cfg| {
+            if cfg.bar.background == next_bg {
+                false
+            } else {
+                cfg.bar.background = next_bg;
+                true
+            }
+        }) {
+            tracing::warn!(error = %err, "failed to persist bar transparency");
+            return OmarchyCompatReply::ok("failed");
+        }
         let snap = self.hub.snapshot();
-        let next = match snap.config.bar.background {
-            BarBackground::Glassy => "opaque",
-            BarBackground::Opaque | BarBackground::None => "glassy",
+        self.sync_all_surfaces(&snap);
+        let next = match next_bg {
+            BarBackground::Opaque => "opaque",
+            BarBackground::Glassy | BarBackground::None => "glassy",
         };
         OmarchyCompatReply::ok(next)
     }
@@ -4143,12 +4207,15 @@ impl OmarchyCompatBackend for Arc<ShellController> {
         self.nightlight_enabled.store(true, Ordering::Release);
         if !self.hub.is_offline() {
             self.hub.spawn_blocking(|| {
-                let _ = std::process::Command::new("hyprsunset")
+                if let Ok(mut child) = std::process::Command::new("hyprsunset")
                     .args(["-t", "4000"])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .spawn();
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
             });
         }
         let _ = self.nightlight_refresh();
@@ -4575,11 +4642,13 @@ impl ShellHost {
             hot_reload: Mutex::new(None),
             service_events: Mutex::new(None),
             background_layer: Mutex::new(None),
+            last_synced_bg: Mutex::new(None),
             session_locker: NativeSessionLocker::new(),
             omarchy_compat_server: Mutex::new(None),
             osd_open: AtomicBool::new(false),
             nightlight_enabled: AtomicBool::new(false),
         });
+        controller.attach_lock_state_sync();
         controller.sync_theme_to_session_services(&initial_snap);
         controller.sync_background_layer(&initial_snap.background);
 
@@ -4884,20 +4953,23 @@ impl ShellHost {
                     ctrl.sync_launcher_from_snapshot(snapshot);
                 });
         }
-        // Keep NativeSessionLocker and Layer 0 BackgroundLayerManager synced with theme/wallpaper.
+        // Keep NativeSessionLocker and Layer 0 BackgroundLayerManager synced with theme/wallpaper
+        // on separate slice subscriptions so Theme/Geometry updates never re-decode wallpaper.
         {
             let ctrl = Arc::clone(&controller);
             self.hub.subscribe_slices(
-                &[
-                    ServiceSlice::Theme,
-                    ServiceSlice::Geometry,
-                    ServiceSlice::Background,
-                ],
+                &[ServiceSlice::Theme, ServiceSlice::Geometry],
                 move |snapshot| {
                     ctrl.sync_theme_to_session_services(snapshot);
-                    ctrl.sync_background_layer(&snapshot.background);
                 },
             );
+        }
+        {
+            let ctrl = Arc::clone(&controller);
+            self.hub
+                .subscribe_slices(&[ServiceSlice::Background], move |snapshot| {
+                    ctrl.sync_background_layer(&snapshot.background);
+                });
         }
         self.hub.start();
 
@@ -4925,18 +4997,24 @@ impl ShellHost {
 
                         if env::var("RUNESHELL_ENABLE_LAYER0_BG").ok().as_deref() != Some("0") {
                             let bg_snap = self.hub.snapshot();
+                            let initial_path = bg_snap
+                                .background
+                                .active_still_path()
+                                .map(Path::to_path_buf);
                             let layer = BackgroundLayerManager::start_with_fallback(theme_bg_rgb(
                                 &bg_snap.theme,
                             ));
                             layer.set_reduce_motion(!bg_snap.geometry.animations_enabled);
                             layer.set_suspended(bg_snap.background.suspended);
-                            layer.set_image(
-                                bg_snap
-                                    .background
-                                    .active_still_path()
-                                    .map(Path::to_path_buf),
-                                true,
-                            );
+                            layer.set_image(initial_path.clone(), true);
+                            *controller
+                                .last_synced_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                                initial_path,
+                                bg_snap.background.suspended,
+                                bg_snap.background.generation,
+                            ));
                             *controller
                                 .background_layer
                                 .lock()
@@ -5222,6 +5300,7 @@ impl ShellController {
             hot_reload: Mutex::new(None),
             service_events: Mutex::new(None),
             background_layer: Mutex::new(Some(BackgroundLayerManager::noop())),
+            last_synced_bg: Mutex::new(None),
             session_locker: NativeSessionLocker::with_authenticator(
                 Arc::new(runeshell_services::MockPamAuthenticator::accepting(
                     "test-password",
@@ -5238,6 +5317,7 @@ impl ShellController {
             osd_open: AtomicBool::new(false),
             nightlight_enabled: AtomicBool::new(false),
         });
+        controller.attach_lock_state_sync();
 
         let dispatcher = {
             let ctrl = Arc::clone(&controller);
