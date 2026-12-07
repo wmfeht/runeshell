@@ -24,8 +24,6 @@ local runeshell_socket = env_or("RUNESHELL_SOCKET", "/tmp/runeshell-dev.sock")
 local runeshell_floating = os.getenv("RUNESHELL_FLOATING") == "1"
 local runeshell_theme = os.getenv("RUNESHELL_THEME") or ""
 local runeshell_flags = os.getenv("RUNESHELL_FLAGS") or ""
-local hokum_bin = os.getenv("RUNESHELL_HOKUM_BIN") or ""
-local hokum_config_home = os.getenv("RUNESHELL_HOKUM_CONFIG_HOME") or ""
 local terminal_bin = env_or("RUNESHELL_TERMINAL", "foot")
 
 local function runeshell_ipc(args)
@@ -111,18 +109,9 @@ hl.animation({ leaf = "windows",    enabled = true, speed = 3, bezier = "snappy"
 hl.animation({ leaf = "workspaces", enabled = true, speed = 3, bezier = "snappy", style = "slide" })
 hl.animation({ leaf = "layers",     enabled = true, speed = 2, bezier = "snappy", style = "fade" })
 
--- Start Anomalyco's Hokum notification/sound/Bluetooth service (with `--replace` so dev config
--- wins even if D-Bus auto-activation triggers first) and the single unified runeshell daemon
--- (multi-monitor Luau bar, panels, HUD, embedded Start Menu, and Unified Settings).
+-- Start the single unified runeshell daemon (multi-monitor Luau bar, panels, native
+-- notifications, HUD, embedded Start Menu, and Unified Settings).
 hl.on("hyprland.start", function()
-    if hokum_bin ~= "" then
-        local hokum_cmd = string.format("exec %s service --replace", shell_quote(hokum_bin))
-        if hokum_config_home ~= "" then
-            hokum_cmd = string.format("XDG_CONFIG_HOME=%s %s", shell_quote(hokum_config_home), hokum_cmd)
-        end
-        hl.exec_cmd(hokum_cmd)
-    end
-
     local daemon_cmd = string.format(
         "exec %s daemon --socket %s",
         shell_quote(runeshell_bin),
@@ -163,14 +152,14 @@ hl.bind(mod .. " + T", hl.dsp.exec_cmd(runeshell_ipc("call shell cycle-theme")))
 hl.bind(mod .. " + F", hl.dsp.exec_cmd(runeshell_ipc("call status-bar toggle-floating")))
 hl.bind(mod .. " + R", hl.dsp.exec_cmd(runeshell_ipc("reload")))
 
--- Hokum notifications & control center (Omarchy-style comma binds + quick section launchers)
+-- Native RuneShell notifications & control panels (Omarchy-style comma binds + quick panel toggles)
 hl.bind(mod .. " + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell dismiss-notification")))
 hl.bind(mod .. " + SHIFT + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell dismiss-notification all")))
 hl.bind(mod .. " + CTRL + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell toggle-dnd")))
-hl.bind(mod .. " + N", hl.dsp.exec_cmd(runeshell_ipc("call shell open-hokum notifications")))
+hl.bind(mod .. " + N", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.notifications toggle")))
 hl.bind(mod .. " + SHIFT + N", hl.dsp.exec_cmd(runeshell_ipc("call shell test-notification")))
-hl.bind(mod .. " + V", hl.dsp.exec_cmd(runeshell_ipc("call shell open-hokum sound")))
-hl.bind(mod .. " + B", hl.dsp.exec_cmd(runeshell_ipc("call shell open-hokum bt")))
+hl.bind(mod .. " + V", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.audio toggle")))
+hl.bind(mod .. " + B", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.bluetooth toggle")))
 
 -- Mouse move/resize
 hl.bind(mod .. " + mouse:272", hl.dsp.window.drag(), { mouse = true })

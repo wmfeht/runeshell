@@ -86,37 +86,9 @@ run = "typos"
 description = "Verify dev/hyprland/hyprland-dev.lua with Hyprland --verify-config"
 run = "Hyprland --verify-config --config dev/hyprland/hyprland-dev.lua"
 
-[tasks.fetch-hokum]
-description = "Download the latest dev build of Anomalyco's Hokum into .cache/hokum"
-raw_args = true
-run = "./scripts/fetch-hokum.sh"
-
-[tasks.hokum-verify]
-description = "Validate dev/hokum/config.kdl and themes/runeshell.kdl with Hokum (when cached or installed)"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-hokum_bin=""
-if [[ -x .cache/hokum/hokum ]]; then
-  hokum_bin="./.cache/hokum/hokum"
-elif command -v hokum >/dev/null 2>&1; then
-  hokum_bin="hokum"
-else
-  echo "hokum not cached yet (run `mise run fetch-hokum`)"
-  exit 0
-fi
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/hokum/themes"
-cp dev/hokum/config.kdl "$tmp/hokum/config.kdl"
-cp dev/hokum/themes/runeshell.kdl "$tmp/hokum/themes/runeshell.kdl"
-XDG_CONFIG_HOME="$tmp" "$hokum_bin" check
-XDG_CONFIG_HOME="$tmp" "$hokum_bin" check "$tmp/hokum/themes/runeshell.kdl"
-'''
-
 [tasks.check]
 description = "Run local quality checks"
-depends = ["fmt", "compile", "clippy", "test", "ext-test", "luau-check", "typos", "hypr-verify", "hokum-verify"]
+depends = ["fmt", "compile", "clippy", "test", "ext-test", "luau-check", "typos", "hypr-verify"]
 
 [tasks.dev]
 description = "Run the standalone Rune component preview window"
