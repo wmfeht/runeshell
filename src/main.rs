@@ -14,7 +14,9 @@ use runeshell_components::{
     ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
     QuickPanel,
 };
-use runeshell_core::{DisplayCutouts, PopupCoordinator, RealHostBridge, ShellHost, ShellPrefs};
+use runeshell_core::{
+    BarAnchorRegistry, DisplayCutouts, PopupCoordinator, RealHostBridge, ShellHost, ShellPrefs,
+};
 use runeshell_ipc::{Response, default_socket_path, send_request};
 use runeshell_luau::ExtensionManager;
 use runeshell_services::{ServiceHub, ThemeSource};
@@ -155,6 +157,7 @@ fn build_shell_host(
     }
 
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let bar_anchors = Arc::new(BarAnchorRegistry::new());
     let cutouts = DisplayCutouts::load_default();
     let sink: Arc<dyn LuauActionSink> = Arc::new(
         ExtensionActionSink::new(Arc::clone(&extensions)).with_after_action({
@@ -171,21 +174,26 @@ fn build_shell_host(
         .with_extension_manager(Arc::clone(&extensions))
         .with_luau_bridge(bridge)
         .with_popup_coordinator(Arc::clone(&popups))
+        .with_bar_anchors(Arc::clone(&bar_anchors))
         .with_cutouts(cutouts.clone());
 
     if multi_monitor_bars {
         let bar_extensions = Arc::clone(&extensions);
         let bar_sink = Arc::clone(&sink);
         let bar_cutouts = cutouts;
+        let factory_anchors = Arc::clone(&bar_anchors);
         host = host.with_bar_factory(move |_output| {
             Box::new(
                 LuauStatusBar::new(Arc::clone(&bar_extensions), Arc::clone(&bar_sink))
-                    .with_cutouts(bar_cutouts.clone()),
+                    .with_cutouts(bar_cutouts.clone())
+                    .with_bar_anchors(Arc::clone(&factory_anchors)),
             )
         });
     } else {
         host = host.register(
-            LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink)).with_cutouts(cutouts),
+            LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink))
+                .with_cutouts(cutouts)
+                .with_bar_anchors(bar_anchors),
         );
     }
 

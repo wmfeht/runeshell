@@ -30,14 +30,16 @@ pub use luau_host::{
     theme_tokens_from_snapshot, wire_service_events_to_bridge, wire_service_events_to_extensions,
 };
 pub use overlay_host::{
-    ActivePopout, BackdropClickOutcome, BarHitTarget, BarSection, DismissBackdropHandle,
-    FOCUS_PRIME_DURATION, FocusPrimePhase, HudOverlayHandle, HudOverlaySpec, KeyboardPanelSpec,
-    LogicalRect, PopoutKind, PopoutTransition, PopupCardSpec, PopupCoordinator,
-    TOOLTIP_BORDER_WIDTH, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX, TOOLTIP_PAD_X, TOOLTIP_PAD_Y,
-    TOOLTIP_WARM_WINDOW, TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase,
-    TooltipRequest, TooltipStateMachine, compute_popup_rect, compute_tooltip_rect,
-    display_target_for_output, estimate_tooltip_size, is_point_in_bar_strip,
-    keyboard_panel_backdrop,
+    ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarHitTarget, BarSection,
+    BarWidgetAnchor, DismissBackdropHandle, FOCUS_PRIME_DURATION, FocusPrimePhase,
+    HudOverlayHandle, HudOverlaySpec, KeyboardPanelSpec, LogicalRect, PopoutKind, PopoutTransition,
+    PopupCardSpec, PopupCoordinator, TOOLTIP_BORDER_WIDTH, TOOLTIP_INITIAL_DELAY,
+    TOOLTIP_OFFSET_PX, TOOLTIP_PAD_X, TOOLTIP_PAD_Y, TOOLTIP_WARM_WINDOW,
+    TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipPhase, TooltipRequest,
+    TooltipStateMachine, bar_surface_origin, bar_zone_to_section, compute_popup_rect,
+    compute_tooltip_rect, display_target_for_output, estimate_tooltip_size,
+    fallback_anchor_for_section, is_point_in_bar_strip, keyboard_panel_backdrop,
+    translate_bar_rect_to_monitor,
 };
 pub use settings_host::{
     RuntimeShellSettings, ShellControllerSettingsHost, convert_luau_extension_summary,
