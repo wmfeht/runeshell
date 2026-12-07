@@ -89,7 +89,7 @@ pub trait OmarchyCompatBackend {
     // -----------------------------------------------------------------------
 
     fn shell_ping(&self) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok("pong")
+        OmarchyCompatReply::ok("ok")
     }
 
     fn shell_desktop_ready(&self) -> OmarchyCompatReply {
@@ -129,7 +129,7 @@ pub trait OmarchyCompatBackend {
     }
 
     fn shell_call(&self, _id: &str, _method: &str, _arg: &str) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok_empty()
+        OmarchyCompatReply::ok("unknown")
     }
 
     fn shell_toggle_panel_at(&self, _section: &str, _index: &str) -> OmarchyCompatReply {
@@ -165,11 +165,11 @@ pub trait OmarchyCompatBackend {
     }
 
     fn shell_theme_intro_busy(&self) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok("false")
+        OmarchyCompatReply::ok("ready")
     }
 
     fn shell_theme_intro_status(&self, _token: &str) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok("done")
+        OmarchyCompatReply::ok("ready")
     }
 
     fn shell_theme_intro_cover_status(&self, _token: &str) -> OmarchyCompatReply {
@@ -181,7 +181,7 @@ pub trait OmarchyCompatBackend {
     }
 
     fn shell_hide_shutdown_cover(&self) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok("0")
+        OmarchyCompatReply::ok_empty()
     }
 
     fn shell_list_plugins(&self) -> OmarchyCompatReply {
@@ -239,7 +239,9 @@ pub trait OmarchyCompatBackend {
     }
 
     fn lock_status(&self) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok(r#"{"locked":false}"#)
+        OmarchyCompatReply::ok(
+            r#"{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}"#,
+        )
     }
 
     fn lock_is_locked(&self) -> OmarchyCompatReply {
@@ -251,6 +253,10 @@ pub trait OmarchyCompatBackend {
     }
 
     fn lock_preview(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("ok")
+    }
+
+    fn lock_hide_preview(&self) -> OmarchyCompatReply {
         OmarchyCompatReply::ok("ok")
     }
 
@@ -411,6 +417,18 @@ pub trait OmarchyCompatBackend {
 
     fn notifications_show_history(&self) -> OmarchyCompatReply {
         OmarchyCompatReply::ok("ok")
+    }
+
+    fn notifications_count(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("0")
+    }
+
+    fn notifications_expand(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok("collapsed")
+    }
+
+    fn notifications_probe(&self) -> OmarchyCompatReply {
+        OmarchyCompatReply::ok(r#"{"toasts":0,"doNotDisturb":false}"#)
     }
 
     // -----------------------------------------------------------------------
@@ -628,17 +646,9 @@ fn dispatch_shell(
         ("reloadPlugins", []) => backend.shell_reload_plugins(),
         ("applyTheme", [colors_b64, shell_b64]) => backend.shell_apply_theme(colors_b64, shell_b64),
         ("cycleInput", [direction]) => backend.shell_cycle_input(direction),
-        ("summon", [id]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_summon(canonical.as_ref(), "{}")
-        }
         ("summon", [id, payload_json]) => {
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_summon(canonical.as_ref(), payload_json)
-        }
-        ("toggle", [id]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_toggle(canonical.as_ref(), "{}")
         }
         ("toggle", [id, payload_json]) => {
             let canonical = resolve_canonical_extension_id(id);
@@ -648,16 +658,11 @@ fn dispatch_shell(
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_hide(canonical.as_ref())
         }
-        ("call", [id, call_method]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_call(canonical.as_ref(), call_method, "{}")
-        }
         ("call", [id, call_method, arg]) => {
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_call(canonical.as_ref(), call_method, arg)
         }
         ("togglePanelAt", [section, index]) => backend.shell_toggle_panel_at(section, index),
-        ("switchBackground", [path]) => backend.shell_switch_background(path, ""),
         ("switchBackground", [path, intro_path]) => {
             backend.shell_switch_background(path, intro_path)
         }
@@ -674,33 +679,17 @@ fn dispatch_shell(
         ("showShutdownCover", []) => backend.shell_show_shutdown_cover(),
         ("hideShutdownCover", []) => backend.shell_hide_shutdown_cover(),
         ("listPlugins", []) => backend.shell_list_plugins(),
-        ("putBarWidget", [id]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_put_bar_widget(canonical.as_ref(), "{}")
-        }
         ("putBarWidget", [id, placement_json]) => {
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_put_bar_widget(canonical.as_ref(), placement_json)
-        }
-        ("moveBarWidget", [id]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_move_bar_widget(canonical.as_ref(), "{}")
         }
         ("moveBarWidget", [id, placement_json]) => {
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_move_bar_widget(canonical.as_ref(), placement_json)
         }
-        ("setBarWidget", [id, key, value_json]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_set_bar_widget(canonical.as_ref(), key, value_json, "{}")
-        }
         ("setBarWidget", [id, key, value_json, selector_json]) => {
             let canonical = resolve_canonical_extension_id(id);
             backend.shell_set_bar_widget(canonical.as_ref(), key, value_json, selector_json)
-        }
-        ("enablePlugin", [id]) => {
-            let canonical = resolve_canonical_extension_id(id);
-            backend.shell_enable_plugin(canonical.as_ref(), "{}")
         }
         ("enablePlugin", [id, placement_json]) => {
             let canonical = resolve_canonical_extension_id(id);
@@ -729,6 +718,7 @@ fn dispatch_lock(
         ("isLocked", []) => backend.lock_is_locked(),
         ("wake", []) => backend.lock_wake(),
         ("preview", []) => backend.lock_preview(),
+        ("hidePreview", []) => backend.lock_hide_preview(),
         _ => OmarchyCompatReply::Skip,
     }
 }
@@ -814,6 +804,9 @@ fn dispatch_notifications(
         },
         ("keyboard", []) => backend.notifications_keyboard(),
         ("showHistory", []) => backend.notifications_show_history(),
+        ("count", []) => backend.notifications_count(),
+        ("expand", []) => backend.notifications_expand(),
+        ("probe", []) => backend.notifications_probe(),
         _ => OmarchyCompatReply::Skip,
     }
 }
@@ -893,7 +886,6 @@ fn dispatch_image_selector(
                 show_labels,
                 filterable,
             }),
-        ("cancel", []) => backend.image_selector_cancel(""),
         ("cancel", [done_file]) => backend.image_selector_cancel(done_file),
         ("ping", []) => backend.image_selector_ping(),
         _ => OmarchyCompatReply::Skip,
@@ -949,7 +941,7 @@ mod tests {
     impl OmarchyCompatBackend for RecordingBackend {
         fn shell_ping(&self) -> OmarchyCompatReply {
             self.record("shell.ping");
-            OmarchyCompatReply::ok("pong")
+            OmarchyCompatReply::ok("ok")
         }
 
         fn shell_desktop_ready(&self) -> OmarchyCompatReply {
@@ -1045,12 +1037,12 @@ mod tests {
 
         fn shell_theme_intro_busy(&self) -> OmarchyCompatReply {
             self.record("shell.themeIntroBusy");
-            OmarchyCompatReply::ok("false")
+            OmarchyCompatReply::ok("ready")
         }
 
         fn shell_theme_intro_status(&self, token: &str) -> OmarchyCompatReply {
             self.record(format!("shell.themeIntroStatus:{token}"));
-            OmarchyCompatReply::ok("done")
+            OmarchyCompatReply::ok("ready")
         }
 
         fn shell_theme_intro_cover_status(&self, token: &str) -> OmarchyCompatReply {
@@ -1065,7 +1057,7 @@ mod tests {
 
         fn shell_hide_shutdown_cover(&self) -> OmarchyCompatReply {
             self.record("shell.hideShutdownCover");
-            OmarchyCompatReply::ok("0")
+            OmarchyCompatReply::ok_empty()
         }
 
         fn shell_list_plugins(&self) -> OmarchyCompatReply {
@@ -1106,6 +1098,26 @@ mod tests {
             OmarchyCompatReply::ok("ok")
         }
 
+        fn shell_toggle_bar_transparency(&self) -> OmarchyCompatReply {
+            self.record("shell.toggleBarTransparency");
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn shell_list_shell_config(&self) -> OmarchyCompatReply {
+            self.record("shell.listShellConfig");
+            OmarchyCompatReply::ok(r#"{"bar":{}}"#)
+        }
+
+        fn shell_debug_bar_geometry(&self) -> OmarchyCompatReply {
+            self.record("shell.debugBarGeometry");
+            OmarchyCompatReply::ok(r#"[{"x":0}]"#)
+        }
+
+        fn shell_debug_bar_widget_spans(&self) -> OmarchyCompatReply {
+            self.record("shell.debugBarWidgetSpans");
+            OmarchyCompatReply::ok("0..100")
+        }
+
         fn lock_lock(&self) -> OmarchyCompatReply {
             self.record("lock.lock");
             OmarchyCompatReply::ok("ok")
@@ -1123,6 +1135,16 @@ mod tests {
 
         fn lock_wake(&self) -> OmarchyCompatReply {
             self.record("lock.wake");
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn lock_preview(&self) -> OmarchyCompatReply {
+            self.record("lock.preview");
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn lock_hide_preview(&self) -> OmarchyCompatReply {
+            self.record("lock.hidePreview");
             OmarchyCompatReply::ok("ok")
         }
 
@@ -1232,6 +1254,16 @@ mod tests {
             OmarchyCompatReply::ok("ok")
         }
 
+        fn media_source_next(&self) -> OmarchyCompatReply {
+            self.record("media.sourceNext");
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn media_source_previous(&self) -> OmarchyCompatReply {
+            self.record("media.sourcePrevious");
+            OmarchyCompatReply::ok("ok")
+        }
+
         fn media_ping(&self) -> OmarchyCompatReply {
             self.record("media.ping");
             OmarchyCompatReply::ok("ok")
@@ -1280,6 +1312,36 @@ mod tests {
         fn notifications_invoke_last(&self) -> OmarchyCompatReply {
             self.record("notifications.invokeLast");
             OmarchyCompatReply::ok("ok")
+        }
+
+        fn notifications_invoke_action(&self, index: usize) -> OmarchyCompatReply {
+            self.record(format!("notifications.invokeAction:{index}"));
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn notifications_keyboard(&self) -> OmarchyCompatReply {
+            self.record("notifications.keyboard");
+            OmarchyCompatReply::ok("on")
+        }
+
+        fn notifications_show_history(&self) -> OmarchyCompatReply {
+            self.record("notifications.showHistory");
+            OmarchyCompatReply::ok("ok")
+        }
+
+        fn notifications_count(&self) -> OmarchyCompatReply {
+            self.record("notifications.count");
+            OmarchyCompatReply::ok("3")
+        }
+
+        fn notifications_expand(&self) -> OmarchyCompatReply {
+            self.record("notifications.expand");
+            OmarchyCompatReply::ok("expanded")
+        }
+
+        fn notifications_probe(&self) -> OmarchyCompatReply {
+            self.record("notifications.probe");
+            OmarchyCompatReply::ok(r#"{"toasts":3,"doNotDisturb":false}"#)
         }
 
         fn nightlight_refresh(&self) -> OmarchyCompatReply {
@@ -1426,7 +1488,7 @@ mod tests {
             // shell
             (
                 req("shell", "ping", &[]),
-                OmarchyCompatReply::ok("pong"),
+                OmarchyCompatReply::ok("ok"),
                 "shell.ping",
             ),
             (
@@ -1465,7 +1527,7 @@ mod tests {
                 r#"shell.summon:omarchy.menu:{"menu":"root"}"#,
             ),
             (
-                req("shell", "toggle", &["omarchy.clipboard"]),
+                req("shell", "toggle", &["omarchy.clipboard", "{}"]),
                 OmarchyCompatReply::ok_empty(),
                 "shell.toggle:runeshell.clipboard:{}",
             ),
@@ -1506,12 +1568,12 @@ mod tests {
             ),
             (
                 req("shell", "themeIntroBusy", &[]),
-                OmarchyCompatReply::ok("false"),
+                OmarchyCompatReply::ok("ready"),
                 "shell.themeIntroBusy",
             ),
             (
                 req("shell", "themeIntroStatus", &["tok"]),
-                OmarchyCompatReply::ok("done"),
+                OmarchyCompatReply::ok("ready"),
                 "shell.themeIntroStatus:tok",
             ),
             (
@@ -1526,7 +1588,7 @@ mod tests {
             ),
             (
                 req("shell", "hideShutdownCover", &[]),
-                OmarchyCompatReply::ok("0"),
+                OmarchyCompatReply::ok_empty(),
                 "shell.hideShutdownCover",
             ),
             (
@@ -1571,6 +1633,26 @@ mod tests {
                 OmarchyCompatReply::ok("ok"),
                 "shell.setPluginEnabled:runeshell.lock:false",
             ),
+            (
+                req("shell", "toggleBarTransparency", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "shell.toggleBarTransparency",
+            ),
+            (
+                req("shell", "listShellConfig", &[]),
+                OmarchyCompatReply::ok(r#"{"bar":{}}"#),
+                "shell.listShellConfig",
+            ),
+            (
+                req("shell", "debugBarGeometry", &[]),
+                OmarchyCompatReply::ok(r#"[{"x":0}]"#),
+                "shell.debugBarGeometry",
+            ),
+            (
+                req("shell", "debugBarWidgetSpans", &[]),
+                OmarchyCompatReply::ok("0..100"),
+                "shell.debugBarWidgetSpans",
+            ),
             // lock
             (
                 req("lock", "lock", &[]),
@@ -1591,6 +1673,16 @@ mod tests {
                 req("lock", "wake", &[]),
                 OmarchyCompatReply::ok("ok"),
                 "lock.wake",
+            ),
+            (
+                req("lock", "preview", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "lock.preview",
+            ),
+            (
+                req("lock", "hidePreview", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "lock.hidePreview",
             ),
             // idle
             (
@@ -1700,6 +1792,16 @@ mod tests {
                 "media.sourceSwitchPrevious",
             ),
             (
+                req("media", "sourceNext", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "media.sourceNext",
+            ),
+            (
+                req("media", "sourcePrevious", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "media.sourcePrevious",
+            ),
+            (
                 req("media", "ping", &[]),
                 OmarchyCompatReply::ok("ok"),
                 "media.ping",
@@ -1749,6 +1851,36 @@ mod tests {
                 req("notifications", "invokeLast", &[]),
                 OmarchyCompatReply::ok("ok"),
                 "notifications.invokeLast",
+            ),
+            (
+                req("notifications", "invokeAction", &["2"]),
+                OmarchyCompatReply::ok("ok"),
+                "notifications.invokeAction:2",
+            ),
+            (
+                req("notifications", "keyboard", &[]),
+                OmarchyCompatReply::ok("on"),
+                "notifications.keyboard",
+            ),
+            (
+                req("notifications", "showHistory", &[]),
+                OmarchyCompatReply::ok("ok"),
+                "notifications.showHistory",
+            ),
+            (
+                req("notifications", "count", &[]),
+                OmarchyCompatReply::ok("3"),
+                "notifications.count",
+            ),
+            (
+                req("notifications", "expand", &[]),
+                OmarchyCompatReply::ok("expanded"),
+                "notifications.expand",
+            ),
+            (
+                req("notifications", "probe", &[]),
+                OmarchyCompatReply::ok(r#"{"toasts":3,"doNotDisturb":false}"#),
+                "notifications.probe",
             ),
             // nightlight
             (
@@ -1910,34 +2042,34 @@ mod tests {
         }
 
         // Unknown targets and invalid arities return Skip.
-        assert_eq!(
-            router.dispatch(&req("nonexistent", "ping", &[])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("omarchy.", "ping", &[])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("runeshell.", "ping", &[])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("shell", "ping", &["unexpected-extra-arg"])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("shell", "unknownMethod", &[])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("lock", "isLocked", &["extra"])),
-            OmarchyCompatReply::Skip
-        );
-        assert_eq!(
-            router.dispatch(&req("image-selector", "open", &["too", "few"])),
-            OmarchyCompatReply::Skip
-        );
+        let skipped_cases = [
+            req("nonexistent", "ping", &[]),
+            req("omarchy.", "ping", &[]),
+            req("runeshell.", "ping", &[]),
+            req("shell", "ping", &["unexpected-extra-arg"]),
+            req("shell", "unknownMethod", &[]),
+            req("shell", "summon", &["omarchy.menu"]),
+            req("shell", "toggle", &["omarchy.clipboard"]),
+            req("shell", "call", &["omarchy.menu", "ping"]),
+            req("shell", "switchBackground", &["/bg.png"]),
+            req("shell", "putBarWidget", &["omarchy.clock"]),
+            req("shell", "moveBarWidget", &["omarchy.clock"]),
+            req("shell", "setBarWidget", &["omarchy.clock", "fmt", "24"]),
+            req("shell", "enablePlugin", &["omarchy.agents"]),
+            req("lock", "isLocked", &["extra"]),
+            req("lock", "hidePreview", &["extra"]),
+            req("notifications", "invokeAction", &["not-a-number"]),
+            req("notifications", "count", &["extra"]),
+            req("image-selector", "open", &["too", "few"]),
+            req("image-selector", "cancel", &[]),
+        ];
+        for skipped in skipped_cases {
+            assert_eq!(
+                router.dispatch(&skipped),
+                OmarchyCompatReply::Skip,
+                "expected Skip for {skipped:?}"
+            );
+        }
     }
 
     #[test]
@@ -1945,15 +2077,23 @@ mod tests {
         let router = OmarchyCompatRouter::new(DefaultBackend);
         assert_eq!(
             router.dispatch(&req("shell", "ping", &[])),
-            OmarchyCompatReply::ok("pong")
+            OmarchyCompatReply::ok("ok")
         );
         assert_eq!(
             router.dispatch(&req("shell", "desktopReady", &[])),
             OmarchyCompatReply::ok("true")
         );
         assert_eq!(
+            router.dispatch(&req("shell", "call", &["omarchy.menu", "ping", "{}"])),
+            OmarchyCompatReply::ok("unknown")
+        );
+        assert_eq!(
             router.dispatch(&req("shell", "themeIntroBusy", &[])),
-            OmarchyCompatReply::ok("false")
+            OmarchyCompatReply::ok("ready")
+        );
+        assert_eq!(
+            router.dispatch(&req("shell", "themeIntroStatus", &["tok"])),
+            OmarchyCompatReply::ok("ready")
         );
         assert_eq!(
             router.dispatch(&req("shell", "showShutdownCover", &[])),
@@ -1961,11 +2101,33 @@ mod tests {
         );
         assert_eq!(
             router.dispatch(&req("shell", "hideShutdownCover", &[])),
-            OmarchyCompatReply::ok("0")
+            OmarchyCompatReply::ok_empty()
         );
         assert_eq!(
             router.dispatch(&req("lock", "isLocked", &[])),
             OmarchyCompatReply::ok("false")
+        );
+        assert_eq!(
+            router.dispatch(&req("lock", "status", &[])),
+            OmarchyCompatReply::ok(
+                r#"{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}"#
+            )
+        );
+        assert_eq!(
+            router.dispatch(&req("lock", "hidePreview", &[])),
+            OmarchyCompatReply::ok("ok")
+        );
+        assert_eq!(
+            router.dispatch(&req("notifications", "count", &[])),
+            OmarchyCompatReply::ok("0")
+        );
+        assert_eq!(
+            router.dispatch(&req("notifications", "expand", &[])),
+            OmarchyCompatReply::ok("collapsed")
+        );
+        assert_eq!(
+            router.dispatch(&req("notifications", "probe", &[])),
+            OmarchyCompatReply::ok(r#"{"toasts":0,"doNotDisturb":false}"#)
         );
         assert_eq!(
             router.dispatch(&req("omarchy.clock", "refresh", &[])),
@@ -1990,7 +2152,7 @@ mod tests {
         assert_eq!(
             OmarchyCompatClient::call(&sock_path, "shell", "ping", &[], timeout)
                 .expect("ping call"),
-            OmarchyCompatReply::ok("pong")
+            OmarchyCompatReply::ok("ok")
         );
         assert_eq!(
             OmarchyCompatClient::call(&sock_path, "omarchy.audio", "open", &[], timeout)

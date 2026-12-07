@@ -18,11 +18,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::oneshot;
 
 /// ASCII Unit Separator (`0x1f`) delimiting fields within a frame.
 pub const UNIT_SEPARATOR: u8 = 0x1f;
@@ -34,6 +35,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_OMARCHY_PATH: &str = "/usr/share/omarchy";
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 /// Errors emitted by the `omarchy-shell` compatibility socket server, client, or framing codec.
@@ -422,6 +424,10 @@ pub fn parse_request_frame(
 }
 
 /// Encodes an [`OmarchyCompatReply`] onto the wire (`OK\x1f<output>\x1e` or `SKIP\x1e`).
+///
+/// Any embedded `0x1e` (`RECORD_SEPARATOR`) bytes in `output` are stripped so they cannot
+/// prematurely truncate the frame on `/usr/bin/omarchy-shell`. `0x1f` (`UNIT_SEPARATOR`) bytes
+/// within `output` are preserved verbatim.
 #[must_use]
 pub fn encode_reply(reply: &OmarchyCompatReply) -> Vec<u8> {
     match reply {
@@ -429,7 +435,13 @@ pub fn encode_reply(reply: &OmarchyCompatReply) -> Vec<u8> {
             let mut buf = Vec::with_capacity(4 + output.len());
             buf.extend_from_slice(b"OK");
             buf.push(UNIT_SEPARATOR);
-            buf.extend_from_slice(output.as_bytes());
+            buf.extend(
+                output
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .filter(|&byte| byte != RECORD_SEPARATOR),
+            );
             buf.push(RECORD_SEPARATOR);
             buf
         }
@@ -508,7 +520,7 @@ type CompatHandler = Arc<dyn Fn(OmarchyCompatRequest) -> OmarchyCompatReply + Se
 pub struct OmarchyCompatServer {
     path: PathBuf,
     inode: (u64, u64),
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -517,7 +529,7 @@ impl std::fmt::Debug for OmarchyCompatServer {
         f.debug_struct("OmarchyCompatServer")
             .field("path", &self.path)
             .field("inode", &self.inode)
-            .field("shutdown", &self.shutdown.load(Ordering::Relaxed))
+            .field("running", &self.shutdown_tx.is_some())
             .finish()
     }
 }
@@ -560,12 +572,7 @@ impl OmarchyCompatServer {
             })?;
         }
 
-        prepare_socket_path(&path)?;
-
-        let listener = UnixListener::bind(&path).map_err(|source| OmarchyCompatError::Bind {
-            path: path.clone(),
-            source,
-        })?;
+        let listener = bind_listener_without_clobbering(&path)?;
 
         if let Err(source) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
             let _ = fs::remove_file(&path);
@@ -581,24 +588,60 @@ impl OmarchyCompatServer {
         };
         let inode = (meta.dev(), meta.ino());
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let accept_shutdown = Arc::clone(&shutdown);
+        let cleanup_owned = |p: &Path, expected: (u64, u64)| {
+            if fs::symlink_metadata(p)
+                .map(|m| (m.dev(), m.ino()) == expected)
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(p);
+            }
+        };
+
+        if let Err(source) = listener.set_nonblocking(true) {
+            cleanup_owned(&path, inode);
+            return Err(OmarchyCompatError::Bind { path, source });
+        }
+
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(source) => {
+                cleanup_owned(&path, inode);
+                return Err(OmarchyCompatError::Bind { path, source });
+            }
+        };
+
+        let async_listener = {
+            let _guard = rt.enter();
+            match tokio::net::UnixListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(source) => {
+                    cleanup_owned(&path, inode);
+                    return Err(OmarchyCompatError::Bind { path, source });
+                }
+            }
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let handler: CompatHandler = Arc::new(handler);
         let active_connections = Arc::new(AtomicUsize::new(0));
 
         let accept_thread = thread::Builder::new()
             .name("omarchy-compat-ipc".to_owned())
             .spawn(move || {
-                accept_loop(
-                    listener,
-                    accept_shutdown,
+                rt.block_on(accept_loop(
+                    async_listener,
+                    shutdown_rx,
                     io_timeout,
                     handler,
                     active_connections,
-                );
+                ));
             })
             .map_err(|source| {
-                let _ = fs::remove_file(&path);
+                cleanup_owned(&path, inode);
                 OmarchyCompatError::Bind {
                     path: path.clone(),
                     source,
@@ -608,7 +651,7 @@ impl OmarchyCompatServer {
         Ok(Self {
             path,
             inode,
-            shutdown,
+            shutdown_tx: Some(shutdown_tx),
             accept_thread: Some(accept_thread),
         })
     }
@@ -630,24 +673,44 @@ impl OmarchyCompatServer {
 
 impl Drop for OmarchyCompatServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-
-        // Wake the blocking `accept()` only if the path still resolves to our own socket inode, so
-        // we never touch a socket owned by a replacement process.
-        let owns = self.still_owns_socket();
-        if owns {
-            let _ = UnixStream::connect(&self.path);
-            if let Some(handle) = self.accept_thread.take() {
-                let _ = handle.join();
-            }
-            if self.still_owns_socket() {
-                let _ = fs::remove_file(&self.path);
-            }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if self.still_owns_socket() {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn prepare_socket_path(path: &Path) -> Result<(), OmarchyCompatError> {
+fn bind_listener_without_clobbering(path: &Path) -> Result<UnixListener, OmarchyCompatError> {
+    match UnixListener::bind(path) {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => {
+            reclaim_stale_socket_if_dead(path)?;
+            UnixListener::bind(path).map_err(|retry_err| {
+                if retry_err.kind() == ErrorKind::AddrInUse {
+                    OmarchyCompatError::AlreadyInUse {
+                        path: path.to_path_buf(),
+                    }
+                } else {
+                    OmarchyCompatError::Bind {
+                        path: path.to_path_buf(),
+                        source: retry_err,
+                    }
+                }
+            })
+        }
+        Err(source) => Err(OmarchyCompatError::Bind {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn reclaim_stale_socket_if_dead(path: &Path) -> Result<(), OmarchyCompatError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -669,6 +732,8 @@ fn prepare_socket_path(path: &Path) -> Result<(), OmarchyCompatError> {
         });
     }
 
+    let stale_inode = (meta.dev(), meta.ino());
+
     match UnixStream::connect(path) {
         Ok(_) => Err(OmarchyCompatError::AlreadyInUse {
             path: path.to_path_buf(),
@@ -679,6 +744,23 @@ fn prepare_socket_path(path: &Path) -> Result<(), OmarchyCompatError> {
                 ErrorKind::ConnectionRefused | ErrorKind::NotFound
             ) =>
         {
+            // Re-verify the exact `(dev, ino)` before unlinking so a concurrent live owner that
+            // replaced the socket between `connect()` and `remove_file()` is never clobbered.
+            let current_inode = match fs::symlink_metadata(path) {
+                Ok(current) => (current.dev(), current.ino()),
+                Err(meta_err) if meta_err.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(source) => {
+                    return Err(OmarchyCompatError::Bind {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            if current_inode != stale_inode {
+                return Err(OmarchyCompatError::AlreadyInUse {
+                    path: path.to_path_buf(),
+                });
+            }
             match fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(remove_err) if remove_err.kind() == ErrorKind::NotFound => Ok(()),
@@ -700,33 +782,51 @@ fn prepare_socket_path(path: &Path) -> Result<(), OmarchyCompatError> {
     }
 }
 
-fn accept_loop(
-    listener: UnixListener,
-    shutdown: Arc<AtomicBool>,
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    // EBADF (9), EINVAL (22), ENOTSOCK (88), EOPNOTSUPP (95) on Linux.
+    matches!(err.raw_os_error(), Some(9 | 22 | 88 | 95))
+}
+
+async fn accept_loop(
+    listener: tokio::net::UnixListener,
+    mut shutdown_rx: oneshot::Receiver<()>,
     io_timeout: Duration,
     handler: CompatHandler,
     active_connections: Arc<AtomicUsize>,
 ) {
-    for incoming in listener.incoming() {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let stream = match incoming {
-            Ok(stream) => stream,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
+    loop {
+        let stream = tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if is_fatal_accept_error(&err) => break,
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown_rx => break,
+                        () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    }
                 }
-                continue;
-            }
+            },
+        };
+
+        let Ok(std_stream) = stream.into_std() else {
+            continue;
         };
 
         let prev = active_connections.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNECTIONS {
             active_connections.fetch_sub(1, Ordering::AcqRel);
-            // Serve inline rather than dropping or spawning unbounded threads.
-            handle_connection(stream, io_timeout, &handler);
+            let _ = std_stream.shutdown(Shutdown::Both);
+            drop(std_stream);
+            continue;
+        }
+
+        if std_stream.set_nonblocking(false).is_err() {
+            active_connections.fetch_sub(1, Ordering::AcqRel);
+            let _ = std_stream.shutdown(Shutdown::Both);
             continue;
         }
 
@@ -742,7 +842,7 @@ fn accept_loop(
                     }
                 }
                 let _guard = ActiveGuard(conn_counter);
-                handle_connection(stream, io_timeout, &conn_handler);
+                handle_connection(std_stream, io_timeout, &conn_handler);
             });
 
         if spawned.is_err() {
@@ -921,6 +1021,36 @@ mod tests {
     }
 
     #[test]
+    fn encode_reply_preserves_unit_separator_and_sanitizes_record_separator() {
+        // 0x1f within reply output must be preserved verbatim.
+        let with_us = encode_reply(&OmarchyCompatReply::ok("field1\x1ffield2"));
+        assert_eq!(with_us, b"OK\x1ffield1\x1ffield2\x1e");
+        let mut cursor = Cursor::new(with_us);
+        let frame = read_frame(&mut cursor, MAX_FRAME_BYTES).expect("read reply with 0x1f");
+        assert_eq!(
+            parse_reply_frame(&frame).expect("parse reply with 0x1f"),
+            OmarchyCompatReply::Ok("field1\x1ffield2".to_owned())
+        );
+
+        // 0x1e within reply output must be stripped so the frame is not prematurely truncated.
+        let with_rs = encode_reply(&OmarchyCompatReply::ok("alpha\x1ebeta\x1e\x1fgamma"));
+        assert_eq!(with_rs, b"OK\x1falphabeta\x1fgamma\x1e");
+        assert_eq!(
+            with_rs
+                .iter()
+                .filter(|&&byte| byte == RECORD_SEPARATOR)
+                .count(),
+            1
+        );
+        let mut cursor = Cursor::new(with_rs);
+        let frame = read_frame(&mut cursor, MAX_FRAME_BYTES).expect("read sanitized reply");
+        assert_eq!(
+            parse_reply_frame(&frame).expect("parse sanitized reply"),
+            OmarchyCompatReply::Ok("alphabeta\x1fgamma".to_owned())
+        );
+    }
+
+    #[test]
     fn wire_framing_rejects_oversized_and_truncated_frames() {
         // Exact boundary succeeds.
         let mut exact = vec![b'a'; 16];
@@ -1078,5 +1208,85 @@ mod tests {
 
         drop(replacement);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn live_server_rejects_oversized_and_truncated_frames_and_keeps_serving() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("omarchy-shell-bad-frames.sock");
+
+        let server = OmarchyCompatServer::bind(&sock_path, |req| {
+            if req.target == "shell" && req.method == "ping" {
+                OmarchyCompatReply::ok("ok")
+            } else {
+                OmarchyCompatReply::Skip
+            }
+        })
+        .expect("bind server");
+
+        // 1. Truncated request (no 0x1e, immediate write shutdown): server closes cleanly.
+        {
+            let mut stream = UnixStream::connect(&sock_path).expect("connect truncated client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .write_all(b"shell\x1fping")
+                .expect("write truncated request");
+            stream.shutdown(Shutdown::Write).expect("shutdown write");
+            let mut reply = Vec::new();
+            stream
+                .read_to_end(&mut reply)
+                .expect("read eof on truncated request");
+            assert!(
+                reply.is_empty(),
+                "server should close without replying on truncated frame"
+            );
+        }
+
+        // 2. Oversized request (> MAX_FRAME_BYTES): server closes cleanly without crashing.
+        {
+            let mut stream = UnixStream::connect(&sock_path).expect("connect oversized client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("set write timeout");
+            let mut payload = vec![b'x'; MAX_FRAME_BYTES + 128];
+            payload.push(RECORD_SEPARATOR);
+            let _ = stream.write_all(&payload);
+            let _ = stream.shutdown(Shutdown::Write);
+            let mut reply = Vec::new();
+            let _ = stream.read_to_end(&mut reply);
+            assert!(
+                reply.is_empty(),
+                "server should close without replying on oversized frame"
+            );
+        }
+
+        // 3. Subsequent valid client request must still succeed.
+        let reply =
+            OmarchyCompatClient::call(&sock_path, "shell", "ping", &[], Duration::from_secs(2))
+                .expect("valid request after malformed frames");
+        assert_eq!(reply, OmarchyCompatReply::ok("ok"));
+
+        drop(server);
+        assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn bind_refuses_to_remove_non_socket_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("not-a-socket.sock");
+        fs::write(&file_path, b"keep-me").expect("write regular file");
+
+        let err = OmarchyCompatServer::bind(&file_path, |_| OmarchyCompatReply::Skip)
+            .expect_err("bind must fail on regular file");
+        assert!(matches!(err, OmarchyCompatError::Bind { .. }));
+        assert_eq!(
+            fs::read(&file_path).expect("regular file preserved"),
+            b"keep-me"
+        );
     }
 }
