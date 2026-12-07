@@ -35,6 +35,9 @@ struct MockState {
     network_stats: serde_json::Value,
     hyprland_monitors: serde_json::Value,
     monitor_state_stdout: String,
+    monitor_state_exit_code: i32,
+    hyprctl_monitors_stdout: String,
+    text_size_stdout: String,
     upower_state: serde_json::Value,
     power_profile_active: String,
     power_profile_list: Vec<String>,
@@ -330,8 +333,28 @@ impl HostBridge for MockHost {
 
         if prog == "omarchy-monitor-state" {
             return Ok(ProcessRunOutput {
-                exit_code: 0,
+                exit_code: s.monitor_state_exit_code,
                 stdout: s.monitor_state_stdout.clone(),
+                stderr: String::new(),
+                timed_out: false,
+            });
+        }
+        if prog == "hyprctl" && args.first().map(String::as_str) == Some("monitors") {
+            return Ok(ProcessRunOutput {
+                exit_code: if s.hyprctl_monitors_stdout.is_empty() {
+                    1
+                } else {
+                    0
+                },
+                stdout: s.hyprctl_monitors_stdout.clone(),
+                stderr: String::new(),
+                timed_out: false,
+            });
+        }
+        if prog == "omarchy-display-text-size" && args.is_empty() {
+            return Ok(ProcessRunOutput {
+                exit_code: 0,
+                stdout: s.text_size_stdout.clone(),
                 stderr: String::new(),
                 timed_out: false,
             });
@@ -835,11 +858,15 @@ fn monitor_wheel_brightness_exact_scale_filter_layout_canvas_and_rotation() {
     host.with_state(|s| {
         let new_runs = &s.process_runs[runs_before..];
         assert!(
-            new_runs
-                .iter()
-                .any(|r| r.program == "omarchy-brightness-display"
-                    && r.args == vec!["eDP-1".to_owned(), "75".to_owned()]),
-            "wheel up must invoke omarchy-brightness-display with 75%, got: {new_runs:?}"
+            new_runs.iter().any(|r| r.program == "omarchy-brightness-display"
+                && r.args
+                    == vec![
+                        "--no-osd".to_owned(),
+                        "--monitor".to_owned(),
+                        "eDP-1".to_owned(),
+                        "75%".to_owned()
+                    ]),
+            "wheel up must invoke omarchy-brightness-display with --no-osd --monitor eDP-1 75%, got: {new_runs:?}"
         );
         assert!(
             !new_runs
@@ -967,11 +994,11 @@ fn monitor_wheel_brightness_exact_scale_filter_layout_canvas_and_rotation() {
     host.with_state(|s| {
         assert!(s.process_runs.iter().any(|r| {
             r.program == "omarchy-hyprland-monitor-rotate"
-                && r.args == vec!["eDP-1".to_owned(), "1".to_owned()]
+                && r.args == vec!["--monitor".to_owned(), "eDP-1".to_owned(), "90".to_owned()]
         }));
         assert!(s.process_runs.iter().any(|r| {
             r.program == "omarchy-hyprland-monitor-internal-mirror"
-                && r.args == vec!["mirror".to_owned()]
+                && r.args == vec!["on".to_owned()]
         }));
     });
 
@@ -1641,7 +1668,15 @@ fn slider_debounce_and_commit_deduplication_for_monitor_and_mv7plus() {
             1,
             "commit with already-written value must be deduplicated, got: {writes:?}"
         );
-        assert_eq!(writes[0].args, vec!["eDP-1".to_owned(), "60".to_owned()]);
+        assert_eq!(
+            writes[0].args,
+            vec![
+                "--no-osd".to_owned(),
+                "--monitor".to_owned(),
+                "eDP-1".to_owned(),
+                "60%".to_owned()
+            ]
+        );
     });
 
     // 2. MV7+ gain slider: rapid gain_change debounced -> gain_commit flushes once, second commit deduped
@@ -1797,5 +1832,431 @@ fn network_timer_cleanup_disconnect_stats_power_top_up_and_malformed_resilience(
             Some(&ExtensionStatus::Active),
             "extension '{id}' must stay Active after malformed JSON and nil payloads"
         );
+    }
+}
+
+#[test]
+fn network_panel_layout_fits_within_inner_width_and_equal_stat_tiles() {
+    let host = MockHost::new();
+    host.with_state(|s| {
+        s.network_snapshot = json!({
+            "available": true,
+            "wireless_enabled": true,
+            "connectivity": "full",
+            "active_kind": "ethernet",
+            "active_iface": "enp5s0",
+            "ethernet_speed_mbps": 1000,
+            "ipv4_address": "192.168.88.248",
+            "gateway": "192.168.88.1",
+            "devices": [
+                {
+                    "iface": "enp5s0",
+                    "kind": "ethernet",
+                    "connected": true,
+                    "speed_mbps": 1000,
+                    "ipv4_address": "192.168.88.248",
+                    "gateway": "192.168.88.1"
+                }
+            ],
+            "access_points": [
+                {
+                    "ssid": "MikroTik-6B468A",
+                    "bssid": "AA:BB:CC:DD:EE:01",
+                    "strength": 57,
+                    "frequency_mhz": 5180,
+                    "band": "5ghz",
+                    "secured": true,
+                    "active": true,
+                    "known": true
+                },
+                {
+                    "ssid": "MikroTik-6B468A-IoT",
+                    "bssid": "AA:BB:CC:DD:EE:02",
+                    "strength": 94,
+                    "frequency_mhz": 2437,
+                    "band": "2.4ghz",
+                    "secured": true,
+                    "active": false,
+                    "known": false
+                }
+            ],
+            "stats": {
+                "iface": "enp5s0",
+                "rx_bytes": 42_734_924_595_u64,
+                "tx_bytes": 10_737_418_240_u64,
+                "rx_bytes_per_sec": 0.0,
+                "tx_bytes_per_sec": 0.0
+            }
+        });
+    });
+
+    let mut mgr = load_all_extensions(host);
+    let panel_ctx = PanelCtx {
+        width: 380.0,
+        ..PanelCtx::default()
+    };
+    let expected_inner_w = 352.0_f32;
+    let panel = mgr
+        .render_panel("omarchy.network", &panel_ctx)
+        .expect("network panel renders");
+
+    // 1. Root col fits inside panel_card_frame (width - 28px padding), with no double padding or bg
+    match &panel {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.events.key.as_deref(), Some("network_panel_root"));
+            assert_eq!(props.style.width, Some(expected_inner_w));
+            assert_eq!(
+                props.style.padding, None,
+                "panel_card_frame already applies outer padding"
+            );
+            assert_eq!(
+                props.style.bg, None,
+                "panel_card_frame already paints outer card background"
+            );
+        }
+        other => panic!("expected root Col, got {other:?}"),
+    }
+
+    // 2. Hero header fits strictly within inner_width and Wi-Fi toggle has compact explicit width
+    match find_by_key(&panel, "network_hero").expect("network_hero") {
+        ViewNode::Row { props, .. } => {
+            assert_eq!(props.style.width, Some(expected_inner_w));
+        }
+        other => panic!("expected Row for network_hero, got {other:?}"),
+    }
+    match find_by_key(&panel, "wifi_radio_toggle").expect("wifi_radio_toggle") {
+        ViewNode::Toggle { props, label, .. } => {
+            assert_eq!(label, "Wi-Fi");
+            let toggle_w = props
+                .style
+                .width
+                .expect("wifi_radio_toggle must carry explicit compact width");
+            assert!(
+                toggle_w <= 96.0,
+                "wifi_radio_toggle width {toggle_w} must stay compact inside header"
+            );
+        }
+        other => panic!("expected Toggle for wifi_radio_toggle, got {other:?}"),
+    }
+
+    // 3. 4 metric tiles (Ping, Loss, RX, TX) are equal-width spanning full inner_width
+    match find_by_key(&panel, "network_stats_grid").expect("network_stats_grid") {
+        ViewNode::Grid {
+            props,
+            columns,
+            col_gap,
+            children,
+            ..
+        } => {
+            assert_eq!(*columns, 4);
+            assert_eq!(props.style.width, Some(expected_inner_w));
+            assert_eq!(children.len(), 4);
+            let gap = col_gap.unwrap_or(6.0);
+            let expected_tile_w = (expected_inner_w - gap * 3.0) / 4.0;
+            for (idx, child) in children.iter().enumerate() {
+                match child {
+                    ViewNode::Col { props, .. } => {
+                        let w = props
+                            .style
+                            .width
+                            .expect("each stat tile must specify equal width");
+                        assert!(
+                            (w - expected_tile_w).abs() < 0.01,
+                            "stat tile {idx} width {w} != expected {expected_tile_w}"
+                        );
+                    }
+                    other => panic!("expected Col stat card, got {other:?}"),
+                }
+            }
+        }
+        other => panic!("expected Grid for network_stats_grid, got {other:?}"),
+    }
+
+    // 4. Addr pills, Band pills, DNS pills, and Scroll list all fit strictly within inner_width
+    for key in [
+        "network_addr_row",
+        "wifi_band_pills",
+        "dns_pills",
+        "wifi_list_scroll",
+        "ap:MikroTik-6B468A",
+        "ap:MikroTik-6B468A-IoT",
+    ] {
+        let node = find_by_key(&panel, key).unwrap_or_else(|| panic!("missing node {key}"));
+        let style_w = match node {
+            ViewNode::Row { props, .. } | ViewNode::Scroll { props, .. } => props.style.width,
+            _ => None,
+        };
+        assert_eq!(
+            style_w,
+            Some(expected_inner_w),
+            "node '{key}' width must match inner_width {expected_inner_w}"
+        );
+    }
+}
+
+#[test]
+fn monitor_panel_real_omarchy_state_layout_and_cli_commands() {
+    let host = MockHost::new();
+    let displays_json = json!([
+        {
+            "name": "DP-3",
+            "make": "LG Electronics",
+            "model": "UltraGear 32",
+            "enabled": true,
+            "focused": true,
+            "width": 3840,
+            "height": 2160,
+            "physicalWidth": 700,
+            "physicalHeight": 390,
+            "refreshRate": 144.05,
+            "scale": 1.0,
+            "x": 0,
+            "y": 0,
+            "transform": 0,
+            "mirrorOf": "none",
+            "availableModes": [
+                "3840x2160@240.08Hz",
+                "3840x2160@144.05Hz",
+                "3840x2160@95.03Hz",
+                "3840x2160@60.00Hz",
+                "2560x1440@144.00Hz",
+                "1920x1080@60.00Hz"
+            ],
+            "brightness": null
+        }
+    ])
+    .to_string();
+    // Exact 9-line format produced by `/usr/share/omarchy/bin/omarchy-monitor-state`
+    let real_nine_line_state = format!("\n\nDP-3\n\n\nDP-3\n1\n{displays_json}\n\n");
+
+    host.with_state(|s| {
+        s.hyprland_monitors = json!([
+            {
+                "id": 0,
+                "name": "DP-3",
+                "width": 3840,
+                "height": 2160,
+                "scale": 1.0,
+                "active_workspace_id": 1,
+                "focused": true
+            }
+        ]);
+        s.monitor_state_stdout = real_nine_line_state;
+        s.text_size_stdout =
+            "text size: 14 px\ngtk text-scaling-factor: 1.1818\nterminal font: 11 pt\n".to_owned();
+    });
+
+    let mut mgr = load_all_extensions(host.clone());
+    let panel_ctx = PanelCtx {
+        width: 380.0,
+        ..PanelCtx::default()
+    };
+    let expected_inner_w = 352.0_f32;
+    let panel = mgr
+        .render_panel("omarchy.monitor", &panel_ctx)
+        .expect("monitor panel renders");
+
+    // 1. Root container fits inside panel_card_frame without redundant outer padding or bg
+    match &panel {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.events.key.as_deref(), Some("monitor_panel_root"));
+            assert_eq!(props.style.width, Some(expected_inner_w));
+            assert_eq!(props.style.padding, None);
+            assert_eq!(props.style.bg, None);
+        }
+        other => panic!("expected root Col, got {other:?}"),
+    }
+
+    // 2. Hero title uses model name and subtitle shows real resolution, 144 Hz, and PPI
+    let texts = collect_all_texts(&panel);
+    assert!(
+        texts.iter().any(|t| t == "UltraGear 32"),
+        "hero title must use display model, got: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "3840×2160 · 144 Hz · 140 ppi" || t == "3840×2160 · 144 Hz · 139 ppi"),
+        "hero subtitle must include real 3840×2160 · 144 Hz · ppi, got: {texts:?}"
+    );
+
+    // 3. Brightness slider is hidden when monitor reports brightness: null (no DDC/CI)
+    assert!(
+        find_by_key(&panel, "brightness_slider").is_none(),
+        "brightness slider must be hidden when monitor reports null brightness"
+    );
+
+    // 4. Text Size slider reads 14px from omarchy-display-text-size and renders "14px" (not stop index "5")
+    match find_by_key(&panel, "text_size_value").expect("text_size_value") {
+        ViewNode::Text { text, .. } => assert_eq!(text, "14px"),
+        other => panic!("expected Text for text_size_value, got {other:?}"),
+    }
+    match find_by_key(&panel, "text_size_slider").expect("text_size_slider") {
+        ViewNode::Slider {
+            label,
+            unit,
+            value,
+            props,
+            ..
+        } => {
+            assert_eq!(
+                *label, None,
+                "slider must omit built-in label so it never prints raw stop index"
+            );
+            assert_eq!(*unit, None);
+            assert_eq!(*value, 5.0, "14px is stop index 5 in [9,10,11,12,14,16,20]");
+            assert_eq!(props.style.width, Some(expected_inner_w));
+        }
+        other => panic!("expected Slider for text_size_slider, got {other:?}"),
+    }
+
+    // 5. Resolution pills sorted highest-to-lowest: 4K, 1440p, 1080p
+    match find_by_key(&panel, "resolution_pills").expect("resolution_pills") {
+        ViewNode::Row {
+            children, props, ..
+        } => {
+            assert_eq!(props.style.width, Some(expected_inner_w));
+            let labels: Vec<&str> = children
+                .iter()
+                .filter_map(|c| match c {
+                    ViewNode::Button { label, .. } => Some(label.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, vec!["4K", "1440p", "1080p"]);
+        }
+        other => panic!("expected Row for resolution_pills, got {other:?}"),
+    }
+
+    // 6. Refresh Rate pills parsed from availableModes & sorted highest-to-lowest: 240, 144, 95, 60 Hz
+    match find_by_key(&panel, "refresh_pills").expect("refresh_pills") {
+        ViewNode::Row {
+            children, props, ..
+        } => {
+            assert_eq!(props.style.width, Some(expected_inner_w));
+            let labels: Vec<&str> = children
+                .iter()
+                .filter_map(|c| match c {
+                    ViewNode::Button { label, .. } => Some(label.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, vec!["240 Hz", "144 Hz", "95 Hz", "60 Hz"]);
+        }
+        other => panic!("expected Row for refresh_pills, got {other:?}"),
+    }
+
+    // 7. Arrangement canvas matches inner_width cleanly
+    match find_by_key(&panel, "monitor_layout_canvas").expect("monitor_layout_canvas") {
+        ViewNode::Canvas { width, .. } => assert_eq!(*width, expected_inner_w),
+        other => panic!("expected Canvas, got {other:?}"),
+    }
+
+    // 8. Dispatching real Omarchy CLI commands for scale, resolution, refresh rate, and rotation
+    mgr.on_action(
+        "omarchy.monitor",
+        "set_scale",
+        json!({ "monitor": "DP-3", "scale": "1.6", "value": 1.6 }),
+    )
+    .expect("set_scale");
+    mgr.on_action(
+        "omarchy.monitor",
+        "set_resolution",
+        json!({ "monitor": "DP-3", "width": 2560, "height": 1440 }),
+    )
+    .expect("set_resolution");
+    mgr.on_action(
+        "omarchy.monitor",
+        "set_refresh",
+        json!({ "monitor": "DP-3", "width": 3840, "height": 2160, "refresh": 240.08, "rate_str": "240.08" }),
+    )
+    .expect("set_refresh");
+    mgr.on_action(
+        "omarchy.monitor",
+        "set_rotation",
+        json!({ "monitor": "DP-3", "transform": 3, "degrees": 270 }),
+    )
+    .expect("set_rotation");
+
+    host.with_state(|s| {
+        assert!(
+            s.process_runs.iter().any(|r| {
+                r.program == "omarchy-hyprland-monitor-scaling"
+                    && r.args == vec!["--monitor".to_owned(), "DP-3".to_owned(), "1.6".to_owned()]
+            }),
+            "set_scale must pass --monitor DP-3 1.6, got: {:?}",
+            s.process_runs
+        );
+        assert!(
+            s.process_runs.iter().any(|r| {
+                r.program == "omarchy-hyprland-monitor-resolution"
+                    && r.args
+                        == vec![
+                            "--monitor".to_owned(),
+                            "DP-3".to_owned(),
+                            "2560x1440".to_owned(),
+                        ]
+            }),
+            "set_resolution must pass --monitor DP-3 2560x1440 (no @rate), got: {:?}",
+            s.process_runs
+        );
+        assert!(
+            s.process_runs.iter().any(|r| {
+                r.program == "omarchy-hyprland-monitor-resolution"
+                    && r.args
+                        == vec![
+                            "--monitor".to_owned(),
+                            "DP-3".to_owned(),
+                            "3840x2160@240.08".to_owned(),
+                        ]
+            }),
+            "set_refresh must pass exact mode rate --monitor DP-3 3840x2160@240.08, got: {:?}",
+            s.process_runs
+        );
+        assert!(
+            s.process_runs.iter().any(|r| {
+                r.program == "omarchy-hyprland-monitor-rotate"
+                    && r.args == vec!["--monitor".to_owned(), "DP-3".to_owned(), "270".to_owned()]
+            }),
+            "set_rotation must pass degrees --monitor DP-3 270, got: {:?}",
+            s.process_runs
+        );
+    });
+
+    // 9. Fallback to `hyprctl monitors -j` when omarchy-monitor-state fails
+    host.with_state(|s| {
+        s.monitor_state_exit_code = 1;
+        s.monitor_state_stdout.clear();
+        s.hyprctl_monitors_stdout = json!([
+            {
+                "id": 0,
+                "name": "DP-3",
+                "model": "UltraGear 32",
+                "width": 3840,
+                "height": 2160,
+                "refreshRate": 240.08,
+                "scale": 1.6,
+                "x": 0,
+                "y": 0,
+                "transform": 1,
+                "focused": true,
+                "disabled": false,
+                "availableModes": ["3840x2160@240.08Hz", "3840x2160@144.05Hz", "3840x2160@60.00Hz"]
+            }
+        ])
+        .to_string();
+    });
+    mgr.on_event("hyprland.configreloaded", json!(null));
+    let fallback_panel = mgr
+        .render_panel("omarchy.monitor", &panel_ctx)
+        .expect("fallback monitor panel");
+    let fallback_texts = collect_all_texts(&fallback_panel);
+    assert!(
+        fallback_texts.iter().any(|t| t.contains("240 Hz")),
+        "hyprctl monitors -j fallback must populate 240 Hz, got: {fallback_texts:?}"
+    );
+    match find_by_key(&fallback_panel, "rotate_btn").expect("rotate_btn") {
+        ViewNode::Button { label, .. } => assert_eq!(label, "90°"),
+        other => panic!("expected Button for rotate_btn, got {other:?}"),
     }
 }

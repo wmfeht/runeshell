@@ -5,12 +5,14 @@ export type MonitorMode = {
 	width: number,
 	height: number,
 	refresh: number,
+	rate_str: string?,
 }
 
 export type MonitorInfo = {
 	id: number,
 	name: string,
 	description: string,
+	make: string?,
 	model: string?,
 	internal: boolean,
 	focused: boolean,
@@ -22,6 +24,8 @@ export type MonitorInfo = {
 	y: number,
 	transform: number, -- 0=0°, 1=90°, 2=180°, 3=270°
 	brightness: number,
+	brightness_available: boolean?,
+	mirror_of: string?,
 	ppi: number?,
 	width_mm: number?,
 	height_mm: number?,

@@ -48,12 +48,20 @@ local RESOLUTION_PRESETS: { { label: string, width: number, height: number } } =
 	{ label = "8K", width = 7680, height = 4320 },
 }
 
-local ROTATION_OPTIONS: { { transform: number, label: string } } = {
-	{ transform = 0, label = "0° (Landscape)" },
-	{ transform = 1, label = "90° (Portrait)" },
-	{ transform = 2, label = "180° (Flipped)" },
-	{ transform = 3, label = "270° (Portrait Flipped)" },
+local ROTATION_OPTIONS: { { transform: number, degrees: number, label: string } } = {
+	{ transform = 0, degrees = 0, label = "0° (Landscape)" },
+	{ transform = 1, degrees = 90, label = "90° (Portrait)" },
+	{ transform = 2, degrees = 180, label = "180° (Flipped)" },
+	{ transform = 3, degrees = 270, label = "270° (Portrait Flipped)" },
 }
+
+local function format_rate_str(rate: number): string
+	local rounded = math.floor(rate * 100 + 0.5) / 100
+	local s = string.format("%.2f", rounded)
+	s = string.gsub(s, "0+$", "")
+	s = string.gsub(s, "%.$", "")
+	return s
+end
 
 -- Exact rational divisor check: (width * den) % num == 0 and (height * den) % num == 0
 function Panel.is_exact_scale(width: number, height: number, num: number, den: number): boolean
@@ -93,93 +101,192 @@ local function compute_ppi(mon: MonitorInfo): number?
 	if mon.ppi and mon.ppi > 0 then
 		return math.floor(mon.ppi + 0.5)
 	end
-	if mon.width_mm and mon.height_mm and mon.width_mm > 0 and mon.height_mm > 0 then
-		local diag_px = math.sqrt(mon.width * mon.width + mon.height * mon.height)
-		local diag_in = math.sqrt(mon.width_mm * mon.width_mm + mon.height_mm * mon.height_mm) / 25.4
-		if diag_in > 0 then
-			return math.floor(diag_px / diag_in + 0.5)
+	if mon.width_mm and mon.height_mm and mon.width_mm > 0 and mon.height_mm > 0 and mon.width > 0 and mon.height > 0 then
+		local across = mon.width / (mon.width_mm / 25.4)
+		local down = mon.height / (mon.height_mm / 25.4)
+		local max_axis = math.max(across, down)
+		if max_axis > 0 and math.abs(across - down) / max_axis <= 0.1 then
+			local ppi = math.floor((across + down) / 2 + 0.5)
+			if ppi >= 50 and ppi <= 600 then
+				return ppi
+			end
 		end
 	end
 	return nil
 end
 
 local function resolution_label(w: number, h: number): string
+	if h >= 4320 then
+		return "8K"
+	elseif w >= 6000 then
+		return "6K"
+	elseif w >= 5120 and h >= 2880 then
+		return "5K"
+	elseif w >= 5120 and h >= 2160 then
+		return "5K2K"
+	elseif w >= 3840 and h >= 2160 then
+		return "4K"
+	end
 	for _, preset in ipairs(RESOLUTION_PRESETS) do
 		if preset.width == w and preset.height == h then
 			return preset.label
 		end
 	end
-	return string.format("%dx%d", w, h)
+	return tostring(h) .. "p"
 end
 
 local function available_resolutions(mon: MonitorInfo): { { label: string, width: number, height: number } }
-	local seen: { [string]: boolean } = {}
-	local out: { { label: string, width: number, height: number } } = {}
+	local seen: { [string]: { label: string, width: number, height: number } } = {}
+	local all: { { label: string, width: number, height: number } } = {}
+
 	if mon.modes and #mon.modes > 0 then
 		for _, mode in ipairs(mon.modes) do
-			local key = string.format("%dx%d", mode.width, mode.height)
-			if not seen[key] then
-				seen[key] = true
-				table.insert(out, {
-					label = resolution_label(mode.width, mode.height),
-					width = mode.width,
-					height = mode.height,
-				})
+			if mode.width > 0 and mode.height > 0 then
+				local key = string.format("%dx%d", mode.width, mode.height)
+				if not seen[key] then
+					local entry = {
+						label = resolution_label(mode.width, mode.height),
+						width = mode.width,
+						height = mode.height,
+					}
+					seen[key] = entry
+					table.insert(all, entry)
+				end
 			end
 		end
 	else
-		-- Include current resolution plus standard presets up to current native width
 		local curr_key = string.format("%dx%d", mon.width, mon.height)
-		seen[curr_key] = true
-		table.insert(out, {
+		local curr_entry = {
 			label = resolution_label(mon.width, mon.height),
 			width = mon.width,
 			height = mon.height,
-		})
+		}
+		seen[curr_key] = curr_entry
+		table.insert(all, curr_entry)
 		for _, preset in ipairs(RESOLUTION_PRESETS) do
 			local key = string.format("%dx%d", preset.width, preset.height)
 			if not seen[key] and preset.width <= mon.width then
-				seen[key] = true
-				table.insert(out, preset)
+				local entry = {
+					label = preset.label,
+					width = preset.width,
+					height = preset.height,
+				}
+				seen[key] = entry
+				table.insert(all, entry)
 			end
 		end
 	end
+
+	-- Sort highest resolution first (area descending, then width descending)
+	table.sort(all, function(a, b)
+		local area_a = a.width * a.height
+		local area_b = b.width * b.height
+		if area_a ~= area_b then
+			return area_a > area_b
+		end
+		return a.width > b.width
+	end)
+
+	if #all == 0 then
+		return all
+	end
+
+	local native = all[1]
+	local native_aspect = native.width / native.height
+	local out: { { label: string, width: number, height: number } } = {}
+	local in_out: { [string]: boolean } = {}
+	for _, entry in ipairs(all) do
+		local aspect = entry.width / entry.height
+		if entry.height >= 1080 and math.abs(aspect - native_aspect) < 0.01 then
+			local key = string.format("%dx%d", entry.width, entry.height)
+			in_out[key] = true
+			table.insert(out, entry)
+			if #out >= 5 then
+				break
+			end
+		end
+	end
+
+	-- Always include the current resolution so the active pill is visible
+	local cur_key = string.format("%dx%d", mon.width, mon.height)
+	if not in_out[cur_key] then
+		local cur_entry = seen[cur_key]
+			or {
+				label = resolution_label(mon.width, mon.height),
+				width = mon.width,
+				height = mon.height,
+			}
+		table.insert(out, cur_entry)
+		table.sort(out, function(a, b)
+			local area_a = a.width * a.height
+			local area_b = b.width * b.height
+			if area_a ~= area_b then
+				return area_a > area_b
+			end
+			return a.width > b.width
+		end)
+	end
+
 	return out
 end
 
-local function available_refresh_rates(mon: MonitorInfo): { number }
-	local seen: { [number]: boolean } = {}
-	local out: { number } = {}
+export type RefreshOption = {
+	hz: number,
+	refresh: number,
+	rate_str: string,
+}
+
+local function available_refresh_rates(mon: MonitorInfo): { RefreshOption }
+	local by_whole: { [number]: RefreshOption } = {}
 	if mon.modes and #mon.modes > 0 then
 		for _, mode in ipairs(mon.modes) do
-			if mode.width == mon.width and mode.height == mon.height then
-				local hz = math.floor(mode.refresh + 0.5)
-				if hz > 0 and not seen[hz] then
-					seen[hz] = true
-					table.insert(out, hz)
+			if mode.width == mon.width and mode.height == mon.height and mode.refresh >= 59.5 then
+				local whole = math.floor(mode.refresh + 0.5)
+				local existing = by_whole[whole]
+				if existing == nil or mode.refresh > existing.refresh then
+					by_whole[whole] = {
+						hz = whole,
+						refresh = mode.refresh,
+						rate_str = mode.rate_str or format_rate_str(mode.refresh),
+					}
 				end
 			end
 		end
 	end
-	local cur_hz = math.floor((mon.refresh or 60) + 0.5)
-	if not seen[cur_hz] then
-		table.insert(out, cur_hz)
+
+	local cur_rate = mon.refresh or 60
+	local cur_hz = math.floor(cur_rate + 0.5)
+	if cur_hz > 0 and by_whole[cur_hz] == nil then
+		by_whole[cur_hz] = {
+			hz = cur_hz,
+			refresh = cur_rate,
+			rate_str = format_rate_str(cur_rate),
+		}
 	end
-	table.sort(out)
+
+	local out: { RefreshOption } = {}
+	for _, opt in pairs(by_whole) do
+		table.insert(out, opt)
+	end
+	-- Sort highest refresh rate first (e.g. 240 Hz, 144 Hz, 95 Hz, 60 Hz)
+	table.sort(out, function(a, b)
+		return a.hz > b.hz
+	end)
 	return out
 end
 
 function Panel.render(state: MonitorState, panel_ctx: any): any
 	local mon = state.monitors[state.selected_index] or state.monitors[1]
+	-- panel_card_frame wraps the panel with 14px padding on all sides (28px total horizontal inset).
 	local panel_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 380
+	local inner_width = math.max(200, panel_width - 28)
+	state.canvas_width = inner_width
 
 	if mon == nil then
 		return ui.col({
 			key = "monitor_panel_empty",
-			width = panel_width,
-			padding = 14,
+			width = inner_width,
 			gap = 10,
-			bg = "popup.bg",
 			on_key = "panel_key",
 		}, {
 			ui.panel_hero({
@@ -200,16 +307,41 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		else string.format("%d×%d · %d Hz", mon.width, mon.height, hz_int)
 
 	local children: { any } = {
-		ui.panel_hero({
+		ui.row({
 			key = "monitor_hero",
-			icon = hero_icon,
-			icon_size = 24,
-			title = title,
-			subtitle = subtitle,
-			trailing = ui.button({
+			width = inner_width,
+			align = "center",
+			gap = 8,
+		}, {
+			ui.box({
+				width = 38,
+				height = 38,
+				align = "center",
+				justify = "center",
+				radius = 6,
+				bg = "surface.raised",
+				border_color = "border",
+				border_width = 1,
+			}, {
+				ui.icon({ glyph = hero_icon, size = 20, color = "accent" }),
+			}),
+			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
+				ui.text(title, {
+					font_size = 14,
+					font_weight = "semibold",
+					ellipsize = true,
+				}),
+				ui.text(subtitle, {
+					font_size = 11,
+					opacity = 0.65,
+					ellipsize = true,
+				}),
+			}),
+			ui.button({
 				key = "rotate_btn",
 				label = string.format("%d°", LayoutMap.rotation_degrees(mon.transform)),
 				variant = "pill",
+				padding = { h = 10 },
 				tooltip = "Rotation (r)",
 				on_press = "toggle_rotate_menu",
 			}),
@@ -218,6 +350,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 
 	-- Multi-display switcher
 	if #state.monitors > 1 then
+		local switcher_gap = 6
+		local switcher_w = (inner_width - switcher_gap * (#state.monitors - 1)) / #state.monitors
 		local switcher_btns: { any } = {}
 		for i, m in ipairs(state.monitors) do
 			table.insert(
@@ -227,52 +361,79 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					label = string.format("%d · %s", i, m.name),
 					icon = if m.internal then "󰌢" else "󰍹",
 					variant = "pill",
+					width = switcher_w,
+					padding = { h = 8 },
 					active = (i == state.selected_index),
 					on_press = ui.action("select_monitor", { index = i }),
 				})
 			)
 		end
-		table.insert(children, ui.row({ key = "monitor_switcher", gap = 6 }, switcher_btns))
+		table.insert(
+			children,
+			ui.row({ key = "monitor_switcher", width = inner_width, gap = switcher_gap }, switcher_btns)
+		)
 	end
 
-	-- Brightness slider (1..100%)
-	table.insert(
-		children,
-		ui.slider({
-			key = "brightness_slider",
-			label = "Brightness",
-			min = 1,
-			max = 100,
-			step = 1,
-			unit = "%",
-			value = math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100),
-			on_change = "brightness_change",
-			on_commit = "brightness_commit",
-		})
-	)
+	-- Brightness slider (shown only when the selected display supports brightness control)
+	if mon.brightness_available ~= false then
+		local bright_val = math.clamp(math.floor((mon.brightness or 100) + 0.5), 1, 100)
+		table.insert(
+			children,
+			ui.col({ key = "brightness_section", width = inner_width, gap = 4 }, {
+				ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
+					ui.text("Brightness", { font_size = 11, font_weight = "medium" }),
+					ui.text(string.format("%d%%", bright_val), { font_size = 11, opacity = 0.65 }),
+				}),
+				ui.slider({
+					key = "brightness_slider",
+					width = inner_width,
+					min = 1,
+					max = 100,
+					step = 1,
+					value = bright_val,
+					on_change = "brightness_change",
+					on_commit = "brightness_commit",
+				}),
+			})
+		)
+	end
 
 	-- 7-stop session Text Size slider ([9, 10, 11, 12, 14, 16, 20]px)
+	-- Uses a custom header so the right-side readout shows the actual px size (e.g. "12px")
+	-- instead of the raw stop index (e.g. "4").
 	local text_ticks: { any } = {}
 	for i, stop in ipairs(Panel.TEXT_SIZE_STOPS) do
 		table.insert(text_ticks, { value = i, label = tostring(stop) })
 	end
 	table.insert(
 		children,
-		ui.slider({
-			key = "text_size_slider",
-			label = string.format("Text Size (%dpx)", state.text_size_px),
-			min = 1,
-			max = #Panel.TEXT_SIZE_STOPS,
-			step = 1,
-			value = Panel.text_size_to_stop_index(state.text_size_px),
-			ticks = text_ticks,
-			on_change = "text_size_change",
-			on_commit = "text_size_commit",
+		ui.col({ key = "text_size_section", width = inner_width, gap = 4 }, {
+			ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
+				ui.text("Text Size", { font_size = 11, font_weight = "medium" }),
+				ui.text(string.format("%dpx", state.text_size_px), {
+					key = "text_size_value",
+					font_size = 11,
+					opacity = 0.65,
+				}),
+			}),
+			ui.slider({
+				key = "text_size_slider",
+				width = inner_width,
+				min = 1,
+				max = #Panel.TEXT_SIZE_STOPS,
+				step = 1,
+				value = Panel.text_size_to_stop_index(state.text_size_px),
+				ticks = text_ticks,
+				on_change = "text_size_change",
+				on_commit = "text_size_commit",
+			}),
 		})
 	)
 
 	-- Exact fractional Scale pills
 	local valid_scales = Panel.valid_scales_for(mon)
+	local scale_gap = 6
+	local scale_w = (inner_width - scale_gap * (#valid_scales - 1)) / #valid_scales
 	local scale_btns: { any } = {}
 	for _, sc in ipairs(valid_scales) do
 		local is_active = math.abs((mon.scale or 1) - sc.value) < 0.01
@@ -282,59 +443,89 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				key = "scale:" .. sc.label,
 				label = sc.label .. "×",
 				variant = "pill",
+				width = scale_w,
+				padding = { h = 4 },
 				active = is_active,
 				on_press = ui.action("set_scale", { monitor = mon.name, scale = sc.label, value = sc.value }),
 			})
 		)
 	end
-	table.insert(children, ui.section_header({ title = "Scale" }))
-	table.insert(children, ui.row({ key = "scale_pills", gap = 6 }, scale_btns))
+	table.insert(children, ui.section_header({ width = inner_width, title = "Scale" }))
+	table.insert(children, ui.row({ key = "scale_pills", width = inner_width, gap = scale_gap }, scale_btns))
 
-	-- Resolution pills
-	local res_btns: { any } = {}
-	for _, res in ipairs(available_resolutions(mon)) do
-		local is_active = (mon.width == res.width and mon.height == res.height)
+	-- Resolution pills (highest to lowest)
+	local resolutions = available_resolutions(mon)
+	if #resolutions > 0 then
+		local res_gap = 6
+		local res_w = (inner_width - res_gap * (#resolutions - 1)) / #resolutions
+		local res_btns: { any } = {}
+		for _, res in ipairs(resolutions) do
+			local is_active = (mon.width == res.width and mon.height == res.height)
+			table.insert(
+				res_btns,
+				ui.button({
+					key = string.format("res:%dx%d", res.width, res.height),
+					label = res.label,
+					variant = "pill",
+					width = res_w,
+					padding = { h = 6 },
+					active = is_active,
+					on_press = ui.action("set_resolution", {
+						monitor = mon.name,
+						width = res.width,
+						height = res.height,
+					}),
+				})
+			)
+		end
 		table.insert(
-			res_btns,
-			ui.button({
-				key = string.format("res:%dx%d", res.width, res.height),
-				label = res.label,
-				variant = "pill",
-				active = is_active,
-				on_press = ui.action("set_resolution", {
-					monitor = mon.name,
-					width = res.width,
-					height = res.height,
-					refresh = mon.refresh,
-				}),
+			children,
+			ui.section_header({
+				width = inner_width,
+				title = "Resolution",
+				trailing = ui.text(string.format("%d×%d", mon.width, mon.height), { font_size = 11, opacity = 0.65 }),
 			})
 		)
+		table.insert(children, ui.row({ key = "resolution_pills", width = inner_width, gap = res_gap }, res_btns))
 	end
-	table.insert(children, ui.section_header({ title = "Resolution" }))
-	table.insert(children, ui.row({ key = "resolution_pills", gap = 6 }, res_btns))
 
-	-- Refresh Rate pills
-	local hz_btns: { any } = {}
-	for _, hz in ipairs(available_refresh_rates(mon)) do
-		local is_active = (math.floor((mon.refresh or 60) + 0.5) == hz)
+	-- Refresh Rate pills (highest to lowest, preserving exact mode rate string for Hyprland)
+	local refresh_opts = available_refresh_rates(mon)
+	if #refresh_opts > 0 then
+		local hz_gap = 6
+		local hz_w = (inner_width - hz_gap * (#refresh_opts - 1)) / #refresh_opts
+		local hz_btns: { any } = {}
+		for _, opt in ipairs(refresh_opts) do
+			local is_active = (hz_int == opt.hz)
+			table.insert(
+				hz_btns,
+				ui.button({
+					key = "hz:" .. tostring(opt.hz),
+					label = tostring(opt.hz) .. " Hz",
+					variant = "pill",
+					width = hz_w,
+					padding = { h = 4 },
+					active = is_active,
+					on_press = ui.action("set_refresh", {
+						monitor = mon.name,
+						width = mon.width,
+						height = mon.height,
+						refresh = opt.refresh,
+						rate_str = opt.rate_str,
+					}),
+				})
+			)
+		end
 		table.insert(
-			hz_btns,
-			ui.button({
-				key = "hz:" .. tostring(hz),
-				label = tostring(hz) .. " Hz",
-				variant = "pill",
-				active = is_active,
-				on_press = ui.action("set_refresh", {
-					monitor = mon.name,
-					width = mon.width,
-					height = mon.height,
-					refresh = hz,
-				}),
+			children,
+			ui.section_header({
+				width = inner_width,
+				title = "Refresh Rate",
+				trailing = ui.text(string.format("%d Hz", hz_int), { font_size = 11, opacity = 0.65 }),
 			})
 		)
+		table.insert(children, ui.row({ key = "refresh_pills", width = inner_width, gap = hz_gap }, hz_btns))
 	end
-	table.insert(children, ui.section_header({ title = "Refresh Rate" }))
-	table.insert(children, ui.row({ key = "refresh_pills", gap = 6 }, hz_btns))
 
 	-- Mirror / Extend segmented control (multi-monitor)
 	if #state.monitors > 1 then
@@ -342,6 +533,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			children,
 			ui.segmented({
 				key = "mirror_extend_toggle",
+				width = inner_width,
 				selected = if state.mirror then "mirror" else "extend",
 				options = {
 					{ value = "extend", label = "Extend" },
@@ -356,16 +548,17 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 	table.insert(
 		children,
 		ui.section_header({
+			width = inner_width,
 			title = "Arrangement",
 			trailing = ui.text("Ctrl+hjkl · r rotate", { font_size = 10, opacity = 0.6 }),
 		})
 	)
 	table.insert(
 		children,
-		LayoutMap.render(state.monitors, state.selected_index, state.canvas_width, state.canvas_height, state.mirror)
+		LayoutMap.render(state.monitors, state.selected_index, inner_width, state.canvas_height, state.mirror)
 	)
 
-	-- Quarter-turn rotation menu when opened via right-click or 'r'
+	-- Quarter-turn rotation menu when opened via button, right-click, or 'r'
 	if state.rotate_menu_open then
 		local rot_rows: { any } = {}
 		local cur_t = (mon.transform or 0) % 4
@@ -379,6 +572,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					on_press = ui.action("set_rotation", {
 						monitor = mon.name,
 						transform = opt.transform,
+						degrees = opt.degrees,
 					}),
 				})
 			)
@@ -387,6 +581,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			children,
 			ui.col({
 				key = "rotation_menu",
+				width = inner_width,
 				padding = 6,
 				gap = 2,
 				bg = "surface.raised",
@@ -399,11 +594,9 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 
 	return ui.col({
 		key = "monitor_panel_root",
-		width = panel_width,
+		width = inner_width,
 		max_height = 860,
-		padding = 14,
 		gap = 10,
-		bg = "popup.bg",
 		on_key = "panel_key",
 	}, children)
 end
