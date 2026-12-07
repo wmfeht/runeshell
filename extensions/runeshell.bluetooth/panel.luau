@@ -533,10 +533,11 @@ function Panel.render(state: BluetoothState, panel_ctx: any): any
 			trailing_items,
 			ui.toggle({
 				key = "bt_power_toggle",
-				label = "Power",
-				width = 80,
+				label = "",
+				width = 44,
 				padding = { h = 4 },
-				gap = 4,
+				gap = 0,
+				tooltip = if powered then "Turn Bluetooth off" else "Turn Bluetooth on",
 				checked = powered,
 				on_change = "toggle_power",
 			})
