@@ -3,14 +3,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
+use zbus::fdo::DBusProxy;
+use zbus::names::BusName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 use zeroize::Zeroize;
@@ -255,6 +258,98 @@ fn select_default_identity(identities: &[PolkitIdentity]) -> String {
         .unwrap_or_else(|| "root".to_owned())
 }
 
+/// Validates a block device path for `udisksctl unlock`, rejecting empty values, flag-like
+/// leading dashes, non-`/dev/` paths, parent/current traversal components, whitespace, NUL, or
+/// control characters.
+///
+/// # Errors
+/// Returns [`ServiceError::InvalidArgs`] if `device` fails validation.
+pub fn validate_block_device_path(device: &str) -> Result<&str, ServiceError> {
+    if device.is_empty() {
+        return Err(ServiceError::InvalidArgs(
+            "block device path cannot be empty".to_owned(),
+        ));
+    }
+    if device.starts_with('-') {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid block device path (leading dash): {device}"
+        )));
+    }
+    if !device.starts_with("/dev/") || device.len() <= "/dev/".len() {
+        return Err(ServiceError::InvalidArgs(format!(
+            "block device path must be under /dev/: {device}"
+        )));
+    }
+    if device
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return Err(ServiceError::InvalidArgs(
+            "block device path contains invalid whitespace or control characters".to_owned(),
+        ));
+    }
+    if !device
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+'))
+    {
+        return Err(ServiceError::InvalidArgs(format!(
+            "block device path contains unsupported characters: {device}"
+        )));
+    }
+    let path = Path::new(device);
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err(ServiceError::InvalidArgs(format!(
+                    "block device path must not contain traversal segments: {device}"
+                )));
+            }
+        }
+    }
+    Ok(device)
+}
+
+/// Validates a Polkit authentication cookie (non-empty and free of newlines or NUL).
+///
+/// # Errors
+/// Returns [`ServiceError::InvalidArgs`] if `cookie` is invalid.
+pub fn validate_polkit_cookie(cookie: &str) -> Result<&str, ServiceError> {
+    if cookie.is_empty() || cookie.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return Err(ServiceError::InvalidArgs(
+            "invalid polkit cookie".to_owned(),
+        ));
+    }
+    Ok(cookie)
+}
+
+/// Validates that `username` is a safe Unix username and belongs to the prompt's eligible
+/// `identities`.
+///
+/// # Errors
+/// Returns [`ServiceError::InvalidArgs`] if `username` is malformed or not authorized for the prompt.
+pub fn validate_polkit_username<'a>(
+    username: &'a str,
+    identities: &[PolkitIdentity],
+) -> Result<&'a str, ServiceError> {
+    if username.is_empty()
+        || username.starts_with('-')
+        || username
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid polkit username: {username}"
+        )));
+    }
+    if !identities.iter().any(|id| id.username == username) {
+        return Err(ServiceError::InvalidArgs(format!(
+            "username '{username}' is not in prompt identities"
+        )));
+    }
+    Ok(username)
+}
+
 type Subscriber = Arc<dyn Fn(&PolkitSnapshot) + Send + Sync>;
 
 struct PromptEntry {
@@ -282,7 +377,8 @@ impl PolkitState {
 struct PolkitAgentInner {
     helpers: PolkitHelperConfig,
     state: RwLock<PolkitState>,
-    active_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    next_attempt_id: AtomicU64,
+    active_cancels: Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
     subscribers: Mutex<Vec<Subscriber>>,
     connection: Mutex<Option<Connection>>,
     session_id: Mutex<Option<String>>,
@@ -346,7 +442,7 @@ impl PolkitAgentInner {
     }
 
     fn cancel_prompt(&self, cookie: &str, reason: &str) -> bool {
-        if let Some(cancel_tx) = self
+        if let Some((_, cancel_tx)) = self
             .active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -430,7 +526,7 @@ impl PolkitAgentInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
-            .map(|(_, tx)| tx)
+            .map(|(_, (_, tx))| tx)
             .collect();
         for tx in cancels {
             let _ = tx.send(());
@@ -457,11 +553,39 @@ struct PolkitDbusInterface {
     inner: Arc<PolkitAgentInner>,
 }
 
+async fn verify_sender_is_root(
+    conn: &Connection,
+    header: &zbus::message::Header<'_>,
+) -> Result<(), PolkitDbusError> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| PolkitDbusError::Failed("missing D-Bus sender".to_owned()))?;
+    let dbus = DBusProxy::new(conn)
+        .await
+        .map_err(|e| PolkitDbusError::Failed(format!("DBusProxy failed: {e}")))?;
+    let uid = dbus
+        .get_connection_unix_user(BusName::from(sender.clone()))
+        .await
+        .map_err(|e| PolkitDbusError::Failed(format!("GetConnectionUnixUser failed: {e}")))?;
+    if uid != 0 {
+        return Err(PolkitDbusError::Failed(format!(
+            "unauthorized AuthenticationAgent caller uid {uid} (expected uid 0)"
+        )));
+    }
+    Ok(())
+}
+
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl PolkitDbusInterface {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PolicyKit1 BeginAuthentication D-Bus signature plus zbus connection/header injectors"
+    )]
     #[zbus(name = "BeginAuthentication")]
     async fn begin_authentication(
         &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         action_id: String,
         message: String,
         icon_name: String,
@@ -469,6 +593,10 @@ impl PolkitDbusInterface {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
     ) -> Result<(), PolkitDbusError> {
+        verify_sender_is_root(conn, &header).await?;
+        if validate_polkit_cookie(&cookie).is_err() {
+            return Err(PolkitDbusError::Failed("invalid polkit cookie".to_owned()));
+        }
         let resolved = parse_polkit_identities(&identities);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.inner.enqueue_polkit_prompt(
@@ -488,7 +616,13 @@ impl PolkitDbusInterface {
     }
 
     #[zbus(name = "CancelAuthentication")]
-    async fn cancel_authentication(&self, cookie: String) -> Result<(), PolkitDbusError> {
+    async fn cancel_authentication(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        cookie: String,
+    ) -> Result<(), PolkitDbusError> {
+        verify_sender_is_root(conn, &header).await?;
         self.inner
             .cancel_prompt(&cookie, "Cancelled by polkit authority");
         Ok(())
@@ -519,6 +653,7 @@ impl PolkitAgent {
                     registered: false,
                     prompts: VecDeque::new(),
                 }),
+                next_attempt_id: AtomicU64::new(0),
                 active_cancels: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
                 connection: Mutex::new(None),
@@ -676,8 +811,16 @@ impl PolkitAgent {
 
     /// Queues an encrypted drive unlock prompt (`omarchy-drive-unlock`) returning its cookie.
     /// Duplicate requests for the same `device` reuse the existing cookie.
-    pub fn unlock_drive(&self, device: impl Into<String>, label: impl Into<String>) -> String {
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::InvalidArgs`] if `device` fails strict `/dev/...` path validation.
+    pub fn unlock_drive(
+        &self,
+        device: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Result<String, ServiceError> {
         let device = device.into();
+        let _ = validate_block_device_path(&device)?;
         let label = label.into();
         let cookie = format!("drive-unlock:{device}");
         let inserted = {
@@ -713,7 +856,7 @@ impl PolkitAgent {
         if inserted {
             self.inner.notify();
         }
-        cookie
+        Ok(cookie)
     }
 
     /// Selects a different eligible user identity for the prompt identified by `cookie`.
@@ -769,7 +912,12 @@ impl PolkitAgent {
     ) -> Result<SubmitOutcome, ServiceError> {
         let mut secret = SecretBytes::from_string(password);
 
-        let prompt_kind = {
+        if let Err(err) = validate_polkit_cookie(cookie) {
+            secret.zeroize_now();
+            return Err(err);
+        }
+
+        let prompt_info = {
             let st = self
                 .inner
                 .state
@@ -778,23 +926,41 @@ impl PolkitAgent {
             st.prompts
                 .iter()
                 .find(|e| e.prompt.cookie == cookie)
-                .map(|e| (e.prompt.kind.clone(), e.prompt.selected_identity.clone()))
+                .map(|e| {
+                    (
+                        e.prompt.kind.clone(),
+                        e.prompt.selected_identity.clone(),
+                        e.prompt.identities.clone(),
+                    )
+                })
         }
         .ok_or_else(|| {
             secret.zeroize_now();
             ServiceError::InvalidArgs(format!("unknown polkit prompt cookie: {cookie}"))
         })?;
 
-        let (kind, fallback_user) = prompt_kind;
-        let effective_user = if username.trim().is_empty() {
+        let (kind, fallback_user, identities) = prompt_info;
+        let effective_user = if username.is_empty() {
             fallback_user
         } else {
-            username.trim().to_owned()
+            username.to_owned()
         };
+
+        if matches!(kind, PolkitPromptKind::Polkit)
+            && let Err(err) = validate_polkit_username(&effective_user, &identities)
+        {
+            secret.zeroize_now();
+            return Err(err);
+        }
 
         self.inner
             .mark_prompt_status(cookie, PolkitPromptStatus::Authenticating);
 
+        let attempt_id = self
+            .inner
+            .next_attempt_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         {
             let mut map = self
@@ -802,7 +968,7 @@ impl PolkitAgent {
                 .active_cancels
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = map.insert(cookie.to_owned(), cancel_tx) {
+            if let Some((_, prev)) = map.insert(cookie.to_owned(), (attempt_id, cancel_tx)) {
                 let _ = prev.send(());
             }
         }
@@ -829,12 +995,18 @@ impl PolkitAgent {
             }
         };
 
-        let _ = self
-            .inner
-            .active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cookie);
+        // Only remove our own attempt's cancel sender so an earlier cancelled submit() cannot
+        // strip a newer in-flight submit()'s cancel handle.
+        {
+            let mut map = self
+                .inner
+                .active_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(cookie).is_some_and(|(id, _)| *id == attempt_id) {
+                map.remove(cookie);
+            }
+        }
 
         match outcome {
             Ok(SubmitOutcome::Succeeded) => {
@@ -970,22 +1142,17 @@ async fn run_polkit_helper(
         .kill_on_drop(true)
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut payload = Vec::with_capacity(cookie.len() + secret.as_bytes().len() + 2);
-        payload.extend_from_slice(cookie.as_bytes());
-        payload.push(b'\n');
-        payload.extend_from_slice(secret.as_bytes());
-        payload.push(b'\n');
-        secret.zeroize_now();
-        let write_res = stdin.write_all(&payload).await;
-        payload.zeroize();
-        let flush_res = stdin.flush().await;
-        drop(stdin);
+    let mut stdin = child.stdin.take();
+    if let Some(ref mut s) = stdin {
+        let mut cookie_line = Vec::with_capacity(cookie.len() + 1);
+        cookie_line.extend_from_slice(cookie.as_bytes());
+        cookie_line.push(b'\n');
+        let write_res = s.write_all(&cookie_line).await;
+        let flush_res = s.flush().await;
         if let Err(err) = write_res.and(flush_res) {
-            tracing::debug!(error = %err, "polkit helper closed stdin early");
+            tracing::debug!(error = %err, "polkit helper closed stdin after cookie");
+            let _ = stdin.take();
         }
-    } else {
-        secret.zeroize_now();
     }
 
     let stdout = child
@@ -1001,6 +1168,8 @@ async fn run_polkit_helper(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                secret.zeroize_now();
+                drop(stdin);
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 return Ok(SubmitOutcome::Cancelled);
@@ -1009,6 +1178,21 @@ async fn run_polkit_helper(
                 match next {
                     Ok(Some(line)) => {
                         match parse_helper_line(&line) {
+                            HelperLine::PamPromptEchoOff(_) | HelperLine::PamPromptEchoOn(_) => {
+                                if let Some(mut s) = stdin.take() {
+                                    let mut pw_line = Vec::with_capacity(secret.as_bytes().len() + 1);
+                                    pw_line.extend_from_slice(secret.as_bytes());
+                                    pw_line.push(b'\n');
+                                    secret.zeroize_now();
+                                    let write_res = s.write_all(&pw_line).await;
+                                    pw_line.zeroize();
+                                    let flush_res = s.flush().await;
+                                    drop(s);
+                                    if let Err(err) = write_res.and(flush_res) {
+                                        tracing::debug!(error = %err, "polkit helper closed stdin during password write");
+                                    }
+                                }
+                            }
                             HelperLine::Success => {
                                 saw_success = true;
                                 break;
@@ -1020,15 +1204,15 @@ async fn run_polkit_helper(
                             HelperLine::PamErrorMsg(msg) if !msg.is_empty() => {
                                 last_error = Some(msg);
                             }
-                            HelperLine::PamPromptEchoOff(_)
-                            | HelperLine::PamPromptEchoOn(_)
-                            | HelperLine::PamTextInfo(_)
+                            HelperLine::PamTextInfo(_)
                             | HelperLine::PamErrorMsg(_)
                             | HelperLine::Unknown(_) => {}
                         }
                     }
                     Ok(None) => break,
                     Err(err) => {
+                        secret.zeroize_now();
+                        drop(stdin);
                         let _ = child.start_kill();
                         let _ = child.wait().await;
                         return Err(ServiceError::Io(err));
@@ -1037,6 +1221,9 @@ async fn run_polkit_helper(
             }
         }
     }
+
+    secret.zeroize_now();
+    drop(stdin);
 
     let status = tokio::select! {
         _ = &mut cancel_rx => {
@@ -1047,7 +1234,7 @@ async fn run_polkit_helper(
         st = child.wait() => st?,
     };
 
-    if saw_success || (!saw_failure && status.success()) {
+    if saw_success && !saw_failure && status.success() {
         Ok(SubmitOutcome::Succeeded)
     } else {
         Ok(SubmitOutcome::Failed(
@@ -1062,12 +1249,17 @@ async fn run_udisks_unlock(
     mut secret: SecretBytes,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<SubmitOutcome, ServiceError> {
+    if let Err(err) = validate_block_device_path(device) {
+        secret.zeroize_now();
+        return Err(err);
+    }
+
+    let device_arg = format!("--block-device={device}");
     let mut child = Command::new(program)
         .args([
             "unlock",
             "--no-user-interaction",
-            "-b",
-            device,
+            &device_arg,
             "--key-file",
             "/dev/stdin",
         ])
@@ -1181,8 +1373,8 @@ mod tests {
             "mock-polkit-helper.sh",
             r#"#!/bin/sh
 IFS= read -r cookie
-IFS= read -r password
 echo "PAM_PROMPT_ECHO_OFF Password:"
+IFS= read -r password
 if [ "$cookie" = "cookie-1" ] && [ "$password" = "correct-horse" ]; then
   echo "SUCCESS"
   exit 0
@@ -1263,7 +1455,7 @@ fi
         let helper = write_executable_script(
             &dir,
             "slow-polkit-helper.sh",
-            "#!/bin/sh\nIFS= read -r _cookie\nIFS= read -r _pw\nexec sleep 30\n",
+            "#!/bin/sh\nIFS= read -r _cookie\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _pw\nexec sleep 30\n",
         );
 
         let agent = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
@@ -1337,10 +1529,14 @@ fi
             udisksctl_program: mock_udisks,
         });
 
-        let cookie = agent.unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T");
+        let cookie = agent
+            .unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T")
+            .expect("valid device");
         // Duplicate queue for same device deduplicates cleanly.
         assert_eq!(
-            agent.unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T"),
+            agent
+                .unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T")
+                .expect("dedup device"),
             cookie
         );
         assert_eq!(agent.snapshot().queue.len(), 1);
@@ -1367,11 +1563,163 @@ fi
         let argv_text = fs::read_to_string(&argv_dump).expect("read argv");
         assert!(!argv_text.contains("luks-secret-123"));
         assert!(argv_text.contains("unlock"));
-        assert!(argv_text.contains("/dev/nvme0n1p3"));
+        assert!(argv_text.contains("--block-device=/dev/nvme0n1p3"));
         assert!(argv_text.contains("--key-file"));
         assert!(argv_text.contains("/dev/stdin"));
 
         let stdin_text = fs::read_to_string(&stdin_dump).expect("read stdin");
         assert_eq!(stdin_text, "luks-secret-123");
+    }
+
+    #[test]
+    fn rejects_invalid_and_flag_like_block_device_paths() {
+        let agent = PolkitAgent::offline();
+        for bad in [
+            "",
+            "-b",
+            "--read-only",
+            "/tmp/fake-dev",
+            "/dev/",
+            "/dev/../etc/passwd",
+            "/dev/sda 1",
+            "/dev/sda\n",
+            "/dev/sda\0",
+            "/dev/sda;rm",
+        ] {
+            assert!(
+                validate_block_device_path(bad).is_err(),
+                "expected validate_block_device_path to reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    agent.unlock_drive(bad, "Bad Drive"),
+                    Err(ServiceError::InvalidArgs(_))
+                ),
+                "expected unlock_drive to reject {bad:?}"
+            );
+        }
+        assert!(validate_block_device_path("/dev/mapper/luks-1").is_ok());
+        assert!(validate_block_device_path("/dev/nvme0n1p3").is_ok());
+    }
+
+    #[test]
+    fn validates_username_cookie_strict_success_and_attempt_tagged_cancels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Helper that exits 0 WITHOUT printing SUCCESS MUST fail!
+        let exit0_no_success = write_executable_script(
+            &dir,
+            "exit0-no-success.sh",
+            "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexit 0\n",
+        );
+        let agent1 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+            polkit_helper_program: exit0_no_success,
+            udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+        });
+        let _rx1 = agent1.enqueue_test_prompt(
+            "c1",
+            "org.freedesktop.policykit.exec",
+            "Auth",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Malformed username / unauthorized user / newline cookie rejected with InvalidArgs.
+        assert!(matches!(
+            rt.block_on(agent1.submit("c1\ninjected", "alice", "pw".to_owned())),
+            Err(ServiceError::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            rt.block_on(agent1.submit("c1", "root", "pw".to_owned())),
+            Err(ServiceError::InvalidArgs(_))
+        ));
+        assert!(matches!(
+            rt.block_on(agent1.submit("c1", "-alice", "pw".to_owned())),
+            Err(ServiceError::InvalidArgs(_))
+        ));
+
+        let res1 = rt
+            .block_on(agent1.submit("c1", "alice", "pw".to_owned()))
+            .expect("submit");
+        assert!(
+            matches!(res1, SubmitOutcome::Failed(_)),
+            "exit 0 without SUCCESS must NOT succeed"
+        );
+
+        // 2. Helper that prints SUCCESS but exits non-zero MUST fail!
+        let success_exit1 = write_executable_script(
+            &dir,
+            "success-exit1.sh",
+            "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\necho SUCCESS\nexit 1\n",
+        );
+        let agent2 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+            polkit_helper_program: success_exit1,
+            udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+        });
+        let _rx2 = agent2.enqueue_test_prompt(
+            "c2",
+            "org.freedesktop.policykit.exec",
+            "Auth",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        let res2 = rt
+            .block_on(agent2.submit("c2", "alice", "pw".to_owned()))
+            .expect("submit");
+        assert!(
+            matches!(res2, SubmitOutcome::Failed(_)),
+            "SUCCESS with exit 1 must NOT succeed"
+        );
+
+        // 3. Overlapping submits: cancelled attempt 1 must NOT remove attempt 2's cancel handle!
+        let slow_helper = write_executable_script(
+            &dir,
+            "slow-overlap.sh",
+            "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexec sleep 30\n",
+        );
+        let agent3 = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+            polkit_helper_program: slow_helper,
+            udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+        }));
+        let _rx3 = agent3.enqueue_test_prompt(
+            "c3",
+            "org.freedesktop.policykit.exec",
+            "Overlap",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+
+        let (out1, out2) = rt.block_on(async {
+            let a1 = Arc::clone(&agent3);
+            let t1 = tokio::spawn(async move { a1.submit("c3", "alice", "pw1".to_owned()).await });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let a2 = Arc::clone(&agent3);
+            let t2 = tokio::spawn(async move { a2.submit("c3", "alice", "pw2".to_owned()).await });
+            // Wait for attempt 1 to finish cancelling and attempt 2 to be running.
+            let out1 = t1.await.expect("join t1").expect("t1 ok");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Now cancel("c3") MUST still cancel attempt 2 promptly!
+            assert!(agent3.cancel("c3"));
+            let out2 = t2.await.expect("join t2").expect("t2 ok");
+            (out1, out2)
+        });
+        assert_eq!(out1, SubmitOutcome::Cancelled);
+        assert_eq!(out2, SubmitOutcome::Cancelled);
     }
 }

@@ -347,6 +347,34 @@ fn normalize_address(addr: &str) -> String {
     addr.trim().to_ascii_uppercase()
 }
 
+/// Validates and normalizes a Bluetooth MAC address strictly as `XX:XX:XX:XX:XX:XX` (six
+/// colon-separated two-hex-digit octets).
+///
+/// # Errors
+/// Returns [`ServiceError::InvalidArgs`] if `address` is malformed.
+pub fn validate_bluetooth_address(address: &str) -> Result<String, ServiceError> {
+    let trimmed = address.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 17 {
+        return Err(ServiceError::InvalidArgs(format!(
+            "invalid Bluetooth MAC address (expected XX:XX:XX:XX:XX:XX): {address}"
+        )));
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        let valid = if idx % 3 == 2 {
+            b == b':'
+        } else {
+            b.is_ascii_hexdigit()
+        };
+        if !valid {
+            return Err(ServiceError::InvalidArgs(format!(
+                "invalid Bluetooth MAC address (expected XX:XX:XX:XX:XX:XX): {address}"
+            )));
+        }
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
 /// Derives the owning adapter object path from a BlueZ device object path
 /// (e.g. `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF` -> `/org/bluez/hci0`).
 #[must_use]
@@ -361,6 +389,7 @@ pub fn adapter_path_for_device(device_path: &str) -> Option<String> {
 struct BluetoothServiceInner {
     snapshot: RwLock<BluetoothSnapshot>,
     connection: Mutex<Option<Connection>>,
+    stopped: AtomicBool,
     stop_notify: Notify,
 }
 
@@ -378,6 +407,7 @@ impl BluetoothService {
             inner: Arc::new(BluetoothServiceInner {
                 snapshot: RwLock::new(BluetoothSnapshot::default()),
                 connection: Mutex::new(None),
+                stopped: AtomicBool::new(false),
                 stop_notify: Notify::new(),
             }),
         }
@@ -410,11 +440,16 @@ impl BluetoothService {
         running: Arc<AtomicBool>,
         on_change: impl Fn(BluetoothSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        self.inner.stopped.store(false, Ordering::Release);
         let service = self.clone();
         let on_change: Arc<dyn Fn(BluetoothSnapshot) + Send + Sync> = Arc::new(on_change);
 
         rt.spawn(async move {
-            if !running.load(Ordering::Acquire) {
+            let is_active = || {
+                running.load(Ordering::Acquire) && !service.inner.stopped.load(Ordering::Acquire)
+            };
+
+            if !is_active() {
                 return;
             }
             let conn = match Connection::system().await {
@@ -424,6 +459,9 @@ impl BluetoothService {
                     return;
                 }
             };
+            if !is_active() {
+                return;
+            }
             *service
                 .inner
                 .connection
@@ -477,13 +515,21 @@ impl BluetoothService {
                     return;
                 }
             };
+            if !is_active() {
+                return;
+            }
 
             let mut state = BluetoothState::from_managed_objects(&initial_objects, true);
             service.publish_if_changed(&state.snapshot(), &on_change);
 
-            while running.load(Ordering::Acquire) {
+            while is_active() {
+                let stop_fut = service.inner.stop_notify.notified();
+                tokio::pin!(stop_fut);
+                if !is_active() {
+                    break;
+                }
                 tokio::select! {
-                    () = service.inner.stop_notify.notified() => break,
+                    () = &mut stop_fut => break,
                     maybe_added = added_stream.next() => {
                         let Some(sig) = maybe_added else { break };
                         if let Ok(args) = sig.args() {
@@ -527,6 +573,7 @@ impl BluetoothService {
 
     /// Signals the reactive monitor loop to stop and clears the cached D-Bus connection.
     pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
         self.inner.stop_notify.notify_waiters();
         self.inner
             .connection
@@ -623,8 +670,9 @@ impl BluetoothService {
     /// # Errors
     /// Returns [`ServiceError`] if the device or adapter is unknown or BlueZ fails to remove it.
     pub async fn remove(&self, address: &str) -> Result<(), ServiceError> {
+        let normalized = validate_bluetooth_address(address)?;
         let conn = self.require_connection()?;
-        let device_path = self.device_path_by_address(address)?;
+        let device_path = self.device_path_by_address(&normalized)?;
         let adapter_path = adapter_path_for_device(&device_path)
             .or_else(|| self.default_adapter_path().ok())
             .ok_or_else(|| ServiceError::Dbus("no Bluetooth adapter available".to_owned()))?;
@@ -651,8 +699,9 @@ impl BluetoothService {
     /// # Errors
     /// Returns [`ServiceError`] if the device is unknown or BlueZ rejects the property write.
     pub async fn set_trusted(&self, address: &str, trusted: bool) -> Result<(), ServiceError> {
+        let normalized = validate_bluetooth_address(address)?;
         let conn = self.require_connection()?;
-        let device_path = self.device_path_by_address(address)?;
+        let device_path = self.device_path_by_address(&normalized)?;
         let props = PropertiesProxy::builder(&conn)
             .destination(BLUEZ_BUS_NAME)
             .and_then(|b| b.path(device_path.as_str()))
@@ -709,12 +758,7 @@ impl BluetoothService {
     }
 
     fn device_path_by_address(&self, address: &str) -> Result<String, ServiceError> {
-        let needle = normalize_address(address);
-        if needle.is_empty() {
-            return Err(ServiceError::InvalidArgs(
-                "Bluetooth device address cannot be empty".to_owned(),
-            ));
-        }
+        let needle = validate_bluetooth_address(address)?;
         let snap = self.snapshot();
         snap.devices
             .iter()
@@ -726,8 +770,9 @@ impl BluetoothService {
     }
 
     async fn call_device_method(&self, address: &str, method: &str) -> Result<(), ServiceError> {
+        let normalized = validate_bluetooth_address(address)?;
         let conn = self.require_connection()?;
-        let device_path = self.device_path_by_address(address)?;
+        let device_path = self.device_path_by_address(&normalized)?;
         let proxy = Proxy::new(
             &conn,
             BLUEZ_BUS_NAME,
@@ -924,14 +969,67 @@ mod tests {
     }
 
     #[test]
-    fn offline_service_fails_control_methods_cleanly() {
+    fn offline_service_validates_mac_addresses_and_fails_cleanly() {
         let svc = BluetoothService::offline();
         assert!(!svc.snapshot().available);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("rt");
-        assert!(rt.block_on(svc.set_powered(true)).is_err());
-        assert!(rt.block_on(svc.connect("AA:BB:CC:DD:EE:FF")).is_err());
+
+        assert_eq!(
+            validate_bluetooth_address("aa:bb:cc:dd:ee:ff").expect("valid mac"),
+            "AA:BB:CC:DD:EE:FF"
+        );
+        for bad in [
+            "",
+            "not-a-mac",
+            "AA:BB:CC:DD:EE",
+            "AA-BB-CC-DD-EE-FF",
+            "GG:00:11:22:33:44",
+            "AA:BB:CC:DD:EE:FF:00",
+        ] {
+            assert!(
+                matches!(
+                    validate_bluetooth_address(bad),
+                    Err(ServiceError::InvalidArgs(_))
+                ),
+                "expected invalid MAC {bad:?}"
+            );
+            assert!(matches!(
+                rt.block_on(svc.connect(bad)),
+                Err(ServiceError::InvalidArgs(_))
+            ));
+            assert!(matches!(
+                rt.block_on(svc.disconnect(bad)),
+                Err(ServiceError::InvalidArgs(_))
+            ));
+            assert!(matches!(
+                rt.block_on(svc.pair(bad)),
+                Err(ServiceError::InvalidArgs(_))
+            ));
+            assert!(matches!(
+                rt.block_on(svc.remove(bad)),
+                Err(ServiceError::InvalidArgs(_))
+            ));
+            assert!(matches!(
+                rt.block_on(svc.set_trusted(bad, true)),
+                Err(ServiceError::InvalidArgs(_))
+            ));
+        }
+
+        // Valid MACs while offline fail with Dbus error (not InvalidArgs).
+        assert!(matches!(
+            rt.block_on(svc.set_powered(true)),
+            Err(ServiceError::Dbus(_))
+        ));
+        assert!(matches!(
+            rt.block_on(svc.connect("AA:BB:CC:DD:EE:FF")),
+            Err(ServiceError::Dbus(_))
+        ));
+
+        // stop() sets shutdown flag cleanly without losing wakeup.
+        svc.stop();
+        assert!(svc.inner.stopped.load(Ordering::Acquire));
     }
 }

@@ -328,6 +328,14 @@ impl StopSignal {
         self.condvar.notify_all();
     }
 
+    fn reset(&self) {
+        let mut guard = self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = false;
+    }
+
     /// Waits up to `timeout` or returns early if stopped. Returns `true` if stopped.
     fn wait_timeout(&self, timeout: Duration) -> bool {
         let guard = self
@@ -367,11 +375,7 @@ impl ClipboardHistoryInner {
         Ok(())
     }
 
-    fn persist_entries(&self, entries: &[ClipboardEntry]) -> Result<(), ServiceError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn persist_entries_locked(&self, entries: &[ClipboardEntry]) -> Result<(), ServiceError> {
         self.ensure_dirs()?;
 
         let mut payload = serde_json::to_string_pretty(entries)?;
@@ -455,7 +459,10 @@ impl ClipboardHistoryInner {
         }
     }
 
-    fn insert_entry(&self, entry: ClipboardEntry) -> Result<ClipboardEntry, ServiceError> {
+    fn insert_entry_locked(
+        &self,
+        entry: ClipboardEntry,
+    ) -> Result<(ClipboardEntry, Vec<ClipboardEntry>), ServiceError> {
         let key = entry.dedup_key();
         let (previous, updated) = {
             let mut guard = self
@@ -481,7 +488,18 @@ impl ClipboardHistoryInner {
         };
 
         self.cleanup_orphaned_images(&previous, &updated, false);
-        self.persist_entries(&updated)?;
+        self.persist_entries_locked(&updated)?;
+        Ok((entry, updated))
+    }
+
+    fn insert_entry(&self, entry: ClipboardEntry) -> Result<ClipboardEntry, ServiceError> {
+        let (entry, updated) = {
+            let _tx = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.insert_entry_locked(entry)?
+        };
         self.notify_subscribers(&updated);
         Ok(entry)
     }
@@ -527,15 +545,16 @@ impl ClipboardHistoryInner {
             return Ok(None);
         };
 
-        self.ensure_dirs()?;
         let hash = sha256_hex(bytes);
         let file_path = self.paths.image_dir.join(format!("{hash}.{ext}"));
 
-        {
-            let _guard = self
+        let (entry, updated) = {
+            let _tx = self
                 .write_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_dirs()?;
+
             let mut tmp = NamedTempFile::new_in(&self.paths.image_dir)?;
             let _ = fs::set_permissions(tmp.path(), Permissions::from_mode(0o600));
             tmp.write_all(bytes)?;
@@ -543,30 +562,32 @@ impl ClipboardHistoryInner {
             tmp.persist(&file_path)
                 .map_err(|err| ServiceError::Io(err.error))?;
             let _ = fs::set_permissions(&file_path, Permissions::from_mode(0o600));
-        }
 
-        let inode = fs::metadata(&file_path).ok().map(|m| m.ino().to_string());
-        let generation = {
-            let mut g = self
-                .generation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *g = g.saturating_add(1);
-            *g
-        };
+            let inode = fs::metadata(&file_path).ok().map(|m| m.ino().to_string());
+            let generation = {
+                let mut g = self
+                    .generation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *g = g.saturating_add(1);
+                *g
+            };
 
-        let mut entry = ClipboardEntry {
-            id: String::new(),
-            entry_type: ClipboardEntryType::Image,
-            text: None,
-            path: Some(file_path.to_string_lossy().into_owned()),
-            mime: Some(mime.trim().to_owned()),
-            captured_at: Some(Local::now().format("%A %H:%M").to_string()),
-            inode,
-            generation: Some(generation),
+            let mut entry = ClipboardEntry {
+                id: String::new(),
+                entry_type: ClipboardEntryType::Image,
+                text: None,
+                path: Some(file_path.to_string_lossy().into_owned()),
+                mime: Some(mime.trim().to_owned()),
+                captured_at: Some(Local::now().format("%A %H:%M").to_string()),
+                inode,
+                generation: Some(generation),
+            };
+            entry.id = entry.compute_id();
+            self.insert_entry_locked(entry)?
         };
-        entry.id = entry.compute_id();
-        Ok(Some(self.insert_entry(entry)?))
+        self.notify_subscribers(&updated);
+        Ok(Some(entry))
     }
 }
 
@@ -760,26 +781,41 @@ impl ClipboardHistoryService {
     /// # Errors
     /// Returns [`ServiceError`] if persisting the updated history fails.
     pub fn delete_entry(&self, id: &str) -> Result<bool, ServiceError> {
-        let (previous, updated, removed) = {
-            let mut guard = self
+        let updated_if_removed = {
+            let _tx = self
                 .inner
-                .entries
-                .write()
+                .write_lock
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = guard.clone();
-            let before = guard.len();
-            guard.retain(|e| e.id != id);
-            let removed = guard.len() != before;
-            (previous, guard.clone(), removed)
+            let (previous, updated, removed) = {
+                let mut guard = self
+                    .inner
+                    .entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let previous = guard.clone();
+                let before = guard.len();
+                guard.retain(|e| e.id != id);
+                let removed = guard.len() != before;
+                (previous, guard.clone(), removed)
+            };
+
+            if removed {
+                self.inner
+                    .cleanup_orphaned_images(&previous, &updated, false);
+                self.inner.persist_entries_locked(&updated)?;
+                Some(updated)
+            } else {
+                None
+            }
         };
 
-        if removed {
-            self.inner
-                .cleanup_orphaned_images(&previous, &updated, false);
-            self.inner.persist_entries(&updated)?;
+        if let Some(updated) = updated_if_removed {
             self.inner.notify_subscribers(&updated);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(removed)
     }
 
     /// Clears all clipboard history entries, deletes orphaned images, and persists an empty list.
@@ -787,16 +823,23 @@ impl ClipboardHistoryService {
     /// # Errors
     /// Returns [`ServiceError`] if persisting the empty history fails.
     pub fn clear(&self) -> Result<(), ServiceError> {
-        let previous = {
-            let mut guard = self
+        {
+            let _tx = self
                 .inner
-                .entries
-                .write()
+                .write_lock
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        self.inner.cleanup_orphaned_images(&previous, &[], true);
-        self.inner.persist_entries(&[])?;
+            let previous = {
+                let mut guard = self
+                    .inner
+                    .entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            self.inner.cleanup_orphaned_images(&previous, &[], true);
+            self.inner.persist_entries_locked(&[])?;
+        }
         self.inner.notify_subscribers(&[]);
         Ok(())
     }
@@ -807,6 +850,7 @@ impl ClipboardHistoryService {
         if self.inner.running.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.inner.stop_signal.reset();
         let mut threads = self
             .threads
             .lock()
@@ -959,25 +1003,32 @@ fn run_watcher_loop(
     }
 }
 
-fn capture_current_selection(inner: &ClipboardHistoryInner, kind: WatcherKind) {
-    let Ok(types_bytes) = run_wl_paste_bounded(
-        &inner.wl_paste_program,
+fn query_offered_types(wl_paste_program: &str) -> Option<Vec<String>> {
+    let types_bytes = run_wl_paste_bounded(
+        wl_paste_program,
         &["--list-types"],
         WL_PASTE_TIMEOUT,
         64 * 1024,
-    ) else {
-        return;
-    };
+    )
+    .ok()?;
     let types_str = String::from_utf8_lossy(&types_bytes);
     if should_redact_clipboard_types(&types_str) {
-        return;
+        return None;
     }
-    let offered: Vec<String> = types_str
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
+    Some(
+        types_str
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn capture_current_selection(inner: &ClipboardHistoryInner, kind: WatcherKind) {
+    let Some(offered) = query_offered_types(&inner.wl_paste_program) else {
+        return;
+    };
 
     match kind {
         WatcherKind::Text => {
@@ -993,8 +1044,13 @@ fn capture_current_selection(inner: &ClipboardHistoryInner, kind: WatcherKind) {
                 WL_PASTE_TIMEOUT,
                 MAX_TEXT_BYTES,
             ) {
+                // Re-verify `--list-types` after reading payload to close the TOCTOU window if a
+                // password manager replaced the selection mid-read.
+                let Some(post_offered) = query_offered_types(&inner.wl_paste_program) else {
+                    return;
+                };
                 let text = decode_clipboard_text(&raw);
-                let _ = inner.record_text(&text, &offered);
+                let _ = inner.record_text(&text, &post_offered);
             }
         }
         WatcherKind::Image => {
@@ -1010,7 +1066,11 @@ fn capture_current_selection(inner: &ClipboardHistoryInner, kind: WatcherKind) {
                 WL_PASTE_TIMEOUT,
                 MAX_IMAGE_BYTES,
             ) {
-                let _ = inner.record_image(mime, &raw, &offered);
+                // Re-verify `--list-types` after reading payload to close the TOCTOU window.
+                let Some(post_offered) = query_offered_types(&inner.wl_paste_program) else {
+                    return;
+                };
+                let _ = inner.record_image(mime, &raw, &post_offered);
             }
         }
     }
@@ -1074,10 +1134,12 @@ fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), Se
     if let Some(m) = mime {
         cmd.args(["--type", m]);
     }
+    // Redirect BOTH stdout and stderr to `/dev/null` so `wl-copy`'s background daemon never holds
+    // a pipe open and hangs `wait()`.
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -1085,14 +1147,9 @@ fn run_wl_copy(program: &str, mime: Option<&str>, bytes: &[u8]) -> Result<(), Se
         stdin.flush()?;
     }
 
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ServiceError::Watch(format!(
-            "wl-copy failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(ServiceError::Watch(format!("wl-copy failed ({status})")));
     }
     Ok(())
 }
@@ -1469,5 +1526,225 @@ exit 1
             drop_start.elapsed() < Duration::from_secs(2),
             "dropping ClipboardHistoryService must terminate watchers promptly"
         );
+    }
+
+    #[test]
+    fn copy_entry_returns_promptly_when_wl_copy_forks_daemon_inheriting_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ClipboardHistoryPaths::from_root(dir.path().to_path_buf());
+        let copy_out = dir.path().join("daemon-copy.txt");
+        let bg_pid_file = dir.path().join("daemon.pid");
+        let mock_wl_copy = dir.path().join("mock-wl-copy-daemon.sh");
+        // Emulate real `wl-copy`: read stdin, fork a background daemon inheriting stderr, exit 0.
+        fs::write(
+            &mock_wl_copy,
+            format!(
+                "#!/bin/sh\ncat > '{}'\nsleep 20 </dev/null >/dev/null &\necho $! > '{}'\nexit 0\n",
+                copy_out.display(),
+                bg_pid_file.display()
+            ),
+        )
+        .expect("write mock wl-copy");
+        fs::set_permissions(&mock_wl_copy, Permissions::from_mode(0o755)).expect("chmod");
+
+        let svc = ClipboardHistoryService::offline_with_programs(
+            paths,
+            DEFAULT_MAX_ENTRIES,
+            mock_wl_copy.to_string_lossy(),
+            "wl-paste",
+        );
+        let entry = svc
+            .record_text("copy-me-fast", &["text/plain"])
+            .expect("record")
+            .expect("entry");
+
+        let start = Instant::now();
+        svc.copy_entry(&entry.id).expect("copy_entry");
+        let elapsed = start.elapsed();
+
+        // Clean up forked sleeper from test.
+        if let Ok(pid_str) = fs::read_to_string(&bg_pid_file) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "copy_entry must not hang on background wl-copy daemon inheriting stderr (took {elapsed:?})"
+        );
+        assert_eq!(
+            fs::read_to_string(&copy_out).expect("read copied"),
+            "copy-me-fast"
+        );
+    }
+
+    #[test]
+    fn watcher_redacts_password_manager_hint_on_toctou_and_enforces_private_perms_and_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = ClipboardHistoryPaths::from_root(dir.path().to_path_buf());
+
+        // 1. Verify private 0600/0700 permissions on history JSON, image dir, and image blob.
+        let perm_svc = ClipboardHistoryService::offline(paths.clone(), DEFAULT_MAX_ENTRIES);
+        let img = perm_svc
+            .record_image("image/png", b"png-bytes", &["image/png"])
+            .expect("record img")
+            .expect("entry");
+        let history_mode = fs::metadata(&paths.history_file)
+            .expect("history stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        let dir_mode = fs::metadata(&paths.image_dir)
+            .expect("dir stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        let img_mode = fs::metadata(img.path.as_deref().expect("img path"))
+            .expect("img stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(history_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(img_mode, 0o600);
+        perm_svc.clear().expect("clear");
+
+        // 2. TOCTOU watcher test: pre-read `--list-types` returns benign text+image, but post-read
+        // `--list-types` returns `x-kde-passwordManagerHint` -> BOTH text and image MUST be dropped!
+        let counter_file = dir.path().join("list-calls.count");
+        let mock_toctou = dir.path().join("mock-wl-paste-toctou.sh");
+        fs::write(
+            &mock_toctou,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--list-types" ]; then
+  if [ -f '{}' ]; then
+    printf 'text/plain\nimage/png\nx-kde-passwordManagerHint\n'
+  else
+    : > '{}'
+    printf 'text/plain\nimage/png\n'
+  fi
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--watch" ]; then
+    printf 'changed\n'
+    exec sleep 30
+  fi
+done
+if [ "$1" = "--type" ] && [ "$2" = "text" ]; then
+  printf 'leaked-password'
+  exit 0
+fi
+if [ "$1" = "--type" ] && [ "$2" = "image/png" ]; then
+  printf 'leaked-secret-png'
+  exit 0
+fi
+exit 1
+"#,
+                counter_file.display(),
+                counter_file.display()
+            ),
+        )
+        .expect("write toctou mock");
+        fs::set_permissions(&mock_toctou, Permissions::from_mode(0o755)).expect("chmod");
+
+        let toctou_svc = ClipboardHistoryService::offline_with_programs(
+            paths.clone(),
+            DEFAULT_MAX_ENTRIES,
+            "wl-copy",
+            mock_toctou.to_string_lossy(),
+        );
+        toctou_svc.start_watchers();
+        thread::sleep(Duration::from_millis(250));
+        toctou_svc.stop_watchers();
+        assert!(
+            toctou_svc.list().is_empty(),
+            "post-read x-kde-passwordManagerHint must block recording for both text and image"
+        );
+
+        // 3. Restarting watchers after `stop_watchers()` must reset StopSignal and work cleanly.
+        let restart_flag = dir.path().join("restarted.txt");
+        let mock_restart = dir.path().join("mock-wl-paste-restart.sh");
+        fs::write(
+            &mock_restart,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--list-types" ]; then
+  printf 'text/plain\n'
+  exit 0
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--watch" ]; then
+    printf 'changed\n'
+    exec sleep 30
+  fi
+done
+if [ "$1" = "--type" ] && [ "$2" = "text" ]; then
+  if [ -f '{}' ]; then
+    printf 'second-run-entry'
+  else
+    printf 'first-run-entry'
+  fi
+  exit 0
+fi
+exit 1
+"#,
+                restart_flag.display()
+            ),
+        )
+        .expect("write restart mock");
+        fs::set_permissions(&mock_restart, Permissions::from_mode(0o755)).expect("chmod");
+
+        let restart_svc = ClipboardHistoryService::offline_with_programs(
+            paths,
+            DEFAULT_MAX_ENTRIES,
+            "wl-copy",
+            mock_restart.to_string_lossy(),
+        );
+        restart_svc.start_watchers();
+        let deadline1 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline1 {
+            if restart_svc
+                .list()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("first-run-entry"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            restart_svc
+                .list()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("first-run-entry"))
+        );
+        restart_svc.stop_watchers();
+
+        // Flip flag and restart watchers.
+        fs::write(&restart_flag, b"1").expect("write restart flag");
+        restart_svc.start_watchers();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if restart_svc
+                .list()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("second-run-entry"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            restart_svc
+                .list()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("second-run-entry")),
+            "watchers must resume cleanly after stop_watchers() + start_watchers()"
+        );
+        restart_svc.stop_watchers();
     }
 }
