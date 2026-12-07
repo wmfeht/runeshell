@@ -188,6 +188,7 @@ pub enum ServiceDomain {
     Hyprland,
     Launcher,
     Hokum,
+    Notifications,
     Tray,
     Mpris,
     Network,
@@ -212,6 +213,7 @@ impl ServiceDomain {
             Self::Hyprland => Capability::Hyprland,
             Self::Launcher => Capability::Launcher,
             Self::Hokum => Capability::Hokum,
+            Self::Notifications => Capability::Notifications,
             Self::Tray => Capability::Tray,
             Self::Mpris => Capability::Mpris,
             Self::Network => Capability::Network,
@@ -470,6 +472,118 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Hokum, method, params)
+    }
+
+    fn notifications_call(
+        &self,
+        ext_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        self.service_call(ext_id, ServiceDomain::Notifications, method, params)
+    }
+
+    /// Returns native notification daemon status (`owned_dbus`, `owner_name`, `dnd`,
+    /// `active_count`, `history_count`, `unread_count`, `muted_apps`).
+    fn notifications_status(&self, _ext_id: &str) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported("notifications_status".to_owned()))
+    }
+
+    /// Returns currently active (on-screen) notification items.
+    fn notifications_list_active(&self, _ext_id: &str) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported(
+            "notifications_list_active".to_owned(),
+        ))
+    }
+
+    /// Returns notification history items (newest first), optionally capped at `limit`.
+    fn notifications_list_history(
+        &self,
+        _ext_id: &str,
+        _limit: Option<usize>,
+    ) -> HostResult<serde_json::Value> {
+        Err(HostError::Unsupported(
+            "notifications_list_history".to_owned(),
+        ))
+    }
+
+    /// Returns whether Do Not Disturb mode is currently enabled.
+    fn notifications_is_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Err(HostError::Unsupported("notifications_is_dnd".to_owned()))
+    }
+
+    /// Sets Do Not Disturb mode and returns the resulting DND state.
+    fn notifications_set_dnd(&self, _ext_id: &str, _enabled: bool) -> HostResult<bool> {
+        Err(HostError::Unsupported("notifications_set_dnd".to_owned()))
+    }
+
+    /// Toggles Do Not Disturb mode and returns the resulting DND state.
+    fn notifications_toggle_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Err(HostError::Unsupported(
+            "notifications_toggle_dnd".to_owned(),
+        ))
+    }
+
+    /// Dismisses an active notification by `id` (or the newest active when `None`).
+    fn notifications_dismiss(&self, _ext_id: &str, _id: Option<u32>) -> HostResult<bool> {
+        Err(HostError::Unsupported("notifications_dismiss".to_owned()))
+    }
+
+    /// Dismisses all active notifications and returns the count dismissed.
+    fn notifications_dismiss_all(&self, _ext_id: &str) -> HostResult<usize> {
+        Err(HostError::Unsupported(
+            "notifications_dismiss_all".to_owned(),
+        ))
+    }
+
+    /// Invokes the default action / focuses the sender for notification `id` (or newest when `None`).
+    fn notifications_invoke(&self, _ext_id: &str, _id: Option<u32>) -> HostResult<bool> {
+        Err(HostError::Unsupported("notifications_invoke".to_owned()))
+    }
+
+    /// Invokes a specific action `key` on notification `id`.
+    fn notifications_invoke_action(&self, _ext_id: &str, _id: u32, _key: &str) -> HostResult<bool> {
+        Err(HostError::Unsupported(
+            "notifications_invoke_action".to_owned(),
+        ))
+    }
+
+    /// Marks all notifications in history as read (resets `unread_count` to `0`).
+    fn notifications_mark_all_read(&self, _ext_id: &str) -> HostResult<()> {
+        Err(HostError::Unsupported(
+            "notifications_mark_all_read".to_owned(),
+        ))
+    }
+
+    /// Removes a single notification entry from history by `id`.
+    fn notifications_remove_history(&self, _ext_id: &str, _id: u32) -> HostResult<bool> {
+        Err(HostError::Unsupported(
+            "notifications_remove_history".to_owned(),
+        ))
+    }
+
+    /// Clears all entries from notification history.
+    fn notifications_clear_history(&self, _ext_id: &str) -> HostResult<()> {
+        Err(HostError::Unsupported(
+            "notifications_clear_history".to_owned(),
+        ))
+    }
+
+    /// Sets or clears mute status for notifications from `app_name`.
+    fn notifications_set_app_muted(
+        &self,
+        _ext_id: &str,
+        _app_name: &str,
+        _muted: bool,
+    ) -> HostResult<()> {
+        Err(HostError::Unsupported(
+            "notifications_set_app_muted".to_owned(),
+        ))
+    }
+
+    /// Sends a local test notification and returns its assigned notification ID.
+    fn notifications_send_test(&self, _ext_id: &str) -> HostResult<u32> {
+        Err(HostError::Unsupported("notifications_send_test".to_owned()))
     }
 
     fn tray_call(

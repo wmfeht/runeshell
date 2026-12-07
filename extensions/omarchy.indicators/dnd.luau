@@ -1,6 +1,7 @@
 --!strict
 -- omarchy.indicators/dnd.luau (WI-13)
--- Revealable Do Not Disturb indicator wired directly to `shell.hokum`.
+-- Revealable Do Not Disturb indicator wired to native `shell.notifications`
+-- (with legacy `shell.hokum` fallback for older mocks until Hokum removal).
 
 export type SubState = {
 	active: boolean,
@@ -31,18 +32,35 @@ end
 
 function M.init(): SubState
 	local sub: SubState = { active = false }
-	pcall(shell.hokum.on_change)
+	if type(shell.notifications) == "table" and type(shell.notifications.on_change) == "function" then
+		pcall(shell.notifications.on_change)
+	end
+	if type(shell.hokum) == "table" and type(shell.hokum.on_change) == "function" then
+		pcall(shell.hokum.on_change)
+	end
 	M.refresh(sub)
 	return sub
 end
 
 function M.refresh(sub: SubState)
-	local ok, res = pcall(shell.hokum.is_dnd)
-	if ok then
-		local dnd = extract_dnd(res)
-		if dnd ~= nil then
-			sub.active = dnd
-			return
+	if type(shell.notifications) == "table" and type(shell.notifications.is_dnd) == "function" then
+		local ok, res = pcall(shell.notifications.is_dnd)
+		if ok then
+			local dnd = extract_dnd(res)
+			if dnd ~= nil then
+				sub.active = dnd
+				return
+			end
+		end
+	end
+	if type(shell.hokum) == "table" and type(shell.hokum.is_dnd) == "function" then
+		local ok, res = pcall(shell.hokum.is_dnd)
+		if ok then
+			local dnd = extract_dnd(res)
+			if dnd ~= nil then
+				sub.active = dnd
+				return
+			end
 		end
 	end
 	sub.active = false
@@ -65,19 +83,33 @@ function M.render(sub: SubState, opacity: number): any
 end
 
 function M.on_click(sub: SubState)
-	local ok, res = pcall(shell.hokum.toggle_dnd)
-	if ok then
-		local dnd = extract_dnd(res)
-		if dnd ~= nil then
-			sub.active = dnd
-		else
-			M.refresh(sub)
+	if type(shell.notifications) == "table" and type(shell.notifications.toggle_dnd) == "function" then
+		local ok, res = pcall(shell.notifications.toggle_dnd)
+		if ok then
+			local dnd = extract_dnd(res)
+			if dnd ~= nil then
+				sub.active = dnd
+			else
+				M.refresh(sub)
+			end
+			return
+		end
+	end
+	if type(shell.hokum) == "table" and type(shell.hokum.toggle_dnd) == "function" then
+		local ok, res = pcall(shell.hokum.toggle_dnd)
+		if ok then
+			local dnd = extract_dnd(res)
+			if dnd ~= nil then
+				sub.active = dnd
+			else
+				M.refresh(sub)
+			end
 		end
 	end
 end
 
 function M.on_event(sub: SubState, topic: string, payload: any)
-	if topic == "hokum.changed" then
+	if topic == "notifications.changed" or topic == "hokum.changed" then
 		local dnd = extract_dnd(payload)
 		if dnd ~= nil then
 			sub.active = dnd

@@ -1,0 +1,30 @@
+id = "runeshell.notifications"
+name = "Notifications"
+version = "1.0.0"
+description = "Notification Center bar widget and popup history panel with Do Not Disturb, per-app grouping, and live actions"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["notifications", "ui", "ipc"]
+
+[panel]
+kind = "popup_card"
+width = 380
+max_height = 560
+
+[defaults]
+showUnreadCount = false
+groupByApp = true
+
+[[settings_schema]]
+key = "showUnreadCount"
+label = "Show unread count"
+description = "Display the unread notification count next to the bar bell icon"
+section = "Bar"
+type = "bool"
+
+[[settings_schema]]
+key = "groupByApp"
+label = "Group by application"
+description = "Default Notification Center view to collapsible per-application groups"
+section = "Panel"
+type = "bool"

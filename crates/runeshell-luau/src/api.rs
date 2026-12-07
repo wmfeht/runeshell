@@ -113,6 +113,8 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<Capability> {
         Some(Capability::Launcher)
     } else if matches_ns("hokum") {
         Some(Capability::Hokum)
+    } else if matches_ns("notifications") {
+        Some(Capability::Notifications)
     } else if matches_ns("tray") {
         Some(Capability::Tray)
     } else if matches_ns("mpris") {
@@ -270,6 +272,7 @@ pub(crate) fn register_shell_module_with_budget(
     shell.set("hyprland", build_hyprland_table(lua, &ctx)?)?;
     shell.set("launcher", build_launcher_table(lua, &ctx)?)?;
     shell.set("hokum", build_hokum_table(lua, &ctx)?)?;
+    shell.set("notifications", build_notifications_table(lua, &ctx)?)?;
     shell.set("tray", build_tray_table(lua, &ctx)?)?;
     shell.set("mpris", build_mpris_table(lua, &ctx)?)?;
     shell.set("network", build_network_table(lua, &ctx)?)?;
@@ -610,6 +613,30 @@ fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                 let res = c
                     .host
                     .ui_command(&c.ext_id, UiCommand::HideTooltip)
+                    .map_err(host_err)?;
+                to_lua_json(lua, &res)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "open_settings",
+            lua.create_function(move |lua, page: Option<String>| {
+                c.require_cap(Capability::Ui, "shell.ui.open_settings")?;
+                let payload = match page {
+                    Some(p) if !p.trim().is_empty() => serde_json::json!({ "page": p }),
+                    _ => serde_json::Value::Null,
+                };
+                let res = c
+                    .host
+                    .ui_command(
+                        &c.ext_id,
+                        UiCommand::Custom {
+                            name: "open_settings".to_owned(),
+                            payload,
+                        },
+                    )
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -1474,6 +1501,9 @@ fn invoke_service(
             ServiceDomain::Hyprland => ctx.host.hyprland_call(&ctx.ext_id, method, params),
             ServiceDomain::Launcher => ctx.host.launcher_call(&ctx.ext_id, method, params),
             ServiceDomain::Hokum => ctx.host.hokum_call(&ctx.ext_id, method, params),
+            ServiceDomain::Notifications => {
+                ctx.host.notifications_call(&ctx.ext_id, method, params)
+            }
             ServiceDomain::Tray => ctx.host.tray_call(&ctx.ext_id, method, params),
             ServiceDomain::Mpris => ctx.host.mpris_call(&ctx.ext_id, method, params),
             ServiceDomain::Network => ctx.host.network_call(&ctx.ext_id, method, params),
@@ -1636,6 +1666,228 @@ fn build_hokum_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         &["is_dnd", "set_dnd", "toggle_dnd", "notify"],
         "hokum.changed",
     )
+}
+
+fn build_notifications_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+
+    {
+        let c = ctx.clone();
+        t.set(
+            "call",
+            lua.create_function(move |lua, (method, params): (String, Option<Value>)| {
+                let json_params = match params {
+                    Some(v) => from_lua_json(lua, v)?,
+                    None => serde_json::Value::Null,
+                };
+                invoke_service(lua, &c, ServiceDomain::Notifications, &method, json_params)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "on_change",
+            lua.create_function(move |lua, cb: Option<Function>| {
+                c.require_cap(Capability::Notifications, "shell.notifications.on_change")?;
+                c.subscribe(lua, "notifications.changed".to_owned(), cb)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "status",
+            lua.create_function(move |lua, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.status")?;
+                let res = c
+                    .with_host_io(|| c.host.notifications_status(&c.ext_id))
+                    .map_err(host_err)?;
+                to_lua_json(lua, &res)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "list_active",
+            lua.create_function(move |lua, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.list_active")?;
+                let res = c
+                    .with_host_io(|| c.host.notifications_list_active(&c.ext_id))
+                    .map_err(host_err)?;
+                to_lua_json(lua, &res)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "list_history",
+            lua.create_function(move |lua, limit: Option<usize>| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.list_history",
+                )?;
+                let res = c
+                    .with_host_io(|| c.host.notifications_list_history(&c.ext_id, limit))
+                    .map_err(host_err)?;
+                to_lua_json(lua, &res)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "is_dnd",
+            lua.create_function(move |_, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.is_dnd")?;
+                c.with_host_io(|| c.host.notifications_is_dnd(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "set_dnd",
+            lua.create_function(move |_, enabled: bool| {
+                c.require_cap(Capability::Notifications, "shell.notifications.set_dnd")?;
+                c.with_host_io(|| c.host.notifications_set_dnd(&c.ext_id, enabled))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "toggle_dnd",
+            lua.create_function(move |_, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.toggle_dnd")?;
+                c.with_host_io(|| c.host.notifications_toggle_dnd(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "dismiss",
+            lua.create_function(move |_, id: Option<u32>| {
+                c.require_cap(Capability::Notifications, "shell.notifications.dismiss")?;
+                c.with_host_io(|| c.host.notifications_dismiss(&c.ext_id, id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "dismiss_all",
+            lua.create_function(move |_, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.dismiss_all")?;
+                c.with_host_io(|| c.host.notifications_dismiss_all(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "invoke",
+            lua.create_function(move |_, id: Option<u32>| {
+                c.require_cap(Capability::Notifications, "shell.notifications.invoke")?;
+                c.with_host_io(|| c.host.notifications_invoke(&c.ext_id, id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "invoke_action",
+            lua.create_function(move |_, (id, key): (u32, String)| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.invoke_action",
+                )?;
+                c.with_host_io(|| c.host.notifications_invoke_action(&c.ext_id, id, &key))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "mark_all_read",
+            lua.create_function(move |_, ()| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.mark_all_read",
+                )?;
+                c.with_host_io(|| c.host.notifications_mark_all_read(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "remove_history",
+            lua.create_function(move |_, id: u32| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.remove_history",
+                )?;
+                c.with_host_io(|| c.host.notifications_remove_history(&c.ext_id, id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "clear_history",
+            lua.create_function(move |_, ()| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.clear_history",
+                )?;
+                c.with_host_io(|| c.host.notifications_clear_history(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "set_app_muted",
+            lua.create_function(move |_, (app_name, muted): (String, bool)| {
+                c.require_cap(
+                    Capability::Notifications,
+                    "shell.notifications.set_app_muted",
+                )?;
+                c.with_host_io(|| {
+                    c.host
+                        .notifications_set_app_muted(&c.ext_id, &app_name, muted)
+                })
+                .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "send_test",
+            lua.create_function(move |_, ()| {
+                c.require_cap(Capability::Notifications, "shell.notifications.send_test")?;
+                c.with_host_io(|| c.host.notifications_send_test(&c.ext_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+
+    Ok(t)
 }
 
 fn build_tray_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
