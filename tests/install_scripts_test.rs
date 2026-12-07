@@ -7,8 +7,10 @@
 //! the host desktop session and user home directory are never touched.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -154,7 +156,7 @@ impl TestSandbox {
     fn install_hermetic_coreutils(&self) {
         const ALLOWED_TOOLS: &[&str] = &[
             "awk", "bash", "cat", "chmod", "cmp", "cp", "dirname", "grep", "install", "jq", "ln",
-            "mktemp", "mv", "rm", "touch",
+            "md5sum", "mktemp", "mv", "rm", "sleep", "socat", "touch",
         ];
 
         for tool in ALLOWED_TOOLS {
@@ -221,8 +223,20 @@ impl TestSandbox {
         );
 
         write_executable(
+            &self.fake_bin.join("pgrep"),
+            &format!("#!/usr/bin/env bash\nprintf 'pgrep %s\\n' \"$*\" >> '{log}'\nexit 1\n"),
+        );
+
+        write_executable(
             &self.fake_bin.join("quickshell"),
-            &format!("#!/usr/bin/env bash\nprintf 'quickshell %s\\n' \"$*\" >> '{log}'\nexit 0\n"),
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 printf 'quickshell %s\\n' \"$*\" >> '{log}'\n\
+                 if [[ \"${{1:-}}\" == \"list\" ]]; then\n\
+                   printf '[]\\n'\n\
+                 fi\n\
+                 exit 0\n"
+            ),
         );
     }
 
@@ -254,6 +268,17 @@ impl TestSandbox {
         hypr_sig: Option<&str>,
         include_bin_dir_first: bool,
     ) -> Output {
+        self.run_script_with_env(script_name, args, hypr_sig, include_bin_dir_first, &[])
+    }
+
+    fn run_script_with_env(
+        &self,
+        script_name: &str,
+        args: &[&str],
+        hypr_sig: Option<&str>,
+        include_bin_dir_first: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
         let script = repo_root().join("scripts").join(script_name);
         let isolated_path = if include_bin_dir_first {
             format!("{}:{}", self.bin_dir.display(), self.fake_bin.display())
@@ -266,6 +291,7 @@ impl TestSandbox {
             .arg(&script)
             .args(args)
             .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("RUNESHELL_SOCKET")
@@ -280,6 +306,9 @@ impl TestSandbox {
 
         if let Some(sig) = hypr_sig {
             cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
 
         cmd.output().expect("execute install/uninstall script")
@@ -759,6 +788,7 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     assert!(fs::symlink_metadata(sb.bar_off_path()).is_err());
 
     // 6. hyprland.lua decoupled cleanly with reversible original marker (comment untouched)
+    //    AND appends PATH-precedence block placing `$bin_dir` ahead of `$OMARCHY_PATH/bin`.
     assert_eq!(file_mode(&sb.hyprland_lua_path()), 0o644);
     let hyprland_text = fs::read_to_string(sb.hyprland_lua_path()).expect("read hyprland.lua");
     assert!(
@@ -770,6 +800,13 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     assert!(
         hyprland_text.contains("-- runeshell: key-visualizer-hook start\n-- runeshell: key-visualizer-hook original: local kc_path = os.getenv(\"HOME\") .. \"/.config/omarchy/plugins/felixzsh.key-visualizer/key-visualizer.lua\"\nlocal kc_path = os.getenv(\"HOME\") .. \"/.local/share/runeshell/hooks/key-visualizer.lua\"\n-- runeshell: key-visualizer-hook end"),
         "unexpected hyprland.lua:\n{hyprland_text}"
+    );
+    assert!(
+        hyprland_text.contains("-- runeshell: path-precedence start")
+            && hyprland_text.contains(&format!("local rs_bin = \"{}\"", sb.bin_dir.display()))
+            && hyprland_text.contains("hl.env(\"PATH\", table.concat(kept, \":\"))")
+            && hyprland_text.contains("-- runeshell: path-precedence end"),
+        "expected PATH-precedence block in hyprland.lua:\n{hyprland_text}"
     );
 
     // 7. bindings.lua replaced old startmenu block with full runeshell block & preserved 0644 mode
@@ -929,6 +966,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
 #[test]
 fn install_local_handles_spaces_and_special_chars_in_paths() {
     let sb = TestSandbox::with_dir_names("my o'brien bin 100%", "my share data %dir");
+    write_file(
+        &sb.hyprland_lua_path(),
+        "require(\"default.hypr.omarchy\")\n",
+    );
 
     let out = sb.run_script(
         "install-local.sh",
@@ -1014,6 +1055,11 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     // Newly created shell.json & bindings.lua get mode 0644 (not mktemp's 0600).
     assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     assert_eq!(file_mode(&sb.bindings_lua_path()), 0o644);
+    let hypr_text = fs::read_to_string(sb.hyprland_lua_path()).expect("read hyprland.lua");
+    assert!(
+        hypr_text.contains(&format!("local rs_bin = \"{}\"", sb.bin_dir.display())),
+        "expected rs_bin path in hyprland.lua:\n{hypr_text}"
+    );
 }
 
 #[test]
@@ -1845,11 +1891,11 @@ o.rebind(\"SUPER + CTRL + B\", \"Bluetooth\", \"/home/user/.local/bin/hokum bt\"
     assert!(sb.bin_dir.join("omarchy-launch-shell").is_file());
     assert!(sb.bin_dir.join("omarchy-restart-shell").is_file());
     assert!(sb.key_visualizer_hook_path().is_file());
-    assert!(
-        fs::read_to_string(sb.hyprland_lua_path())
-            .expect("read updated hyprland.lua")
-            .contains("/.local/share/runeshell/hooks/key-visualizer.lua")
-    );
+    let updated_hypr =
+        fs::read_to_string(sb.hyprland_lua_path()).expect("read updated hyprland.lua");
+    assert!(updated_hypr.contains("/.local/share/runeshell/hooks/key-visualizer.lua"));
+    assert!(updated_hypr.contains("-- runeshell: path-precedence start"));
+    assert!(updated_hypr.contains(&format!("local rs_bin = \"{}\"", sb.bin_dir.display())));
 
     // Uninstall with bin_dir STILL ahead of fake_bin in PATH: managed shims MUST be removed BEFORE
     // stock omarchy-restart-shell is called, so the stock stub runs (NOT the runeshell shim)!
@@ -1928,8 +1974,14 @@ o.rebind(\"SUPER + CTRL + B\", \"Bluetooth\", \"/home/user/.local/bin/hokum bt\"
 #[test]
 fn keep_quickshell_flag_switches_back_from_quickshell_free_and_preserves_coexistence() {
     let sb = TestSandbox::new();
+    let base_hypr = "\
+require(\"default.hypr.omarchy\")
+require(\"hypr.bindings\")
+";
+    write_file(&sb.hyprland_lua_path(), base_hypr);
 
-    // First run default Quickshell-free install (creates managed shims).
+    // First run default Quickshell-free install (creates managed shims, PATH-precedence block,
+    // and Quickshell-free A/B/V/X/ALT+SPACE bindings).
     let out_free = sb.run_script(
         "install-local.sh",
         &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
@@ -1938,9 +1990,22 @@ fn keep_quickshell_flag_switches_back_from_quickshell_free_and_preserves_coexist
     assert!(out_free.status.success());
     assert!(sb.bin_dir.join("omarchy-launch-shell").is_file());
     assert!(sb.bin_dir.join("omarchy-restart-shell").is_file());
+    assert!(
+        fs::read_to_string(sb.hyprland_lua_path())
+            .expect("read hyprland.lua after free install")
+            .contains("-- runeshell: path-precedence start")
+    );
+    let free_bindings =
+        fs::read_to_string(sb.bindings_lua_path()).expect("read bindings.lua after free install");
+    assert!(free_bindings.contains("SUPER + CTRL + A"));
+    assert!(free_bindings.contains("SUPER + CTRL + B"));
+    assert!(free_bindings.contains("SUPER + CTRL + V"));
+    assert!(free_bindings.contains("SUPER + CTRL + X"));
 
-    // Now re-run with `--keep-quickshell` (with bin_dir first in PATH!): managed shims must be
-    // removed so stock `omarchy-restart-shell` runs, and `local.runeshell-bar` must be installed.
+    // Now re-run with `--keep-quickshell` (with bin_dir first in PATH!): managed shims and
+    // PATH-precedence block must be removed, stock `omarchy-restart-shell` must run,
+    // `local.runeshell-bar` must be installed, and `bindings.lua` must NOT bind A/B/V/X to
+    // `runeshell.*` while Quickshell owns the socket.
     sb.clear_log();
     let out_keep = sb.run_script_with_bin_in_path(
         "install-local.sh",
@@ -1966,6 +2031,38 @@ fn keep_quickshell_flag_switches_back_from_quickshell_free_and_preserves_coexist
     assert_eq!(sb.read_shell_json()["bar"]["id"], "local.runeshell-bar");
     assert!(sb.key_visualizer_hook_path().is_file());
 
+    // PATH-precedence block must be stripped in `--keep-quickshell` mode.
+    assert_eq!(
+        fs::read_to_string(sb.hyprland_lua_path())
+            .expect("read hyprland.lua after --keep-quickshell"),
+        base_hypr
+    );
+
+    // Bindings in `--keep-quickshell` mode keep ONLY Start Menu + theme/background pickers.
+    let keep_bindings = fs::read_to_string(sb.bindings_lua_path())
+        .expect("read bindings.lua after --keep-quickshell");
+    assert!(keep_bindings.contains("SUPER + SPACE"));
+    assert!(keep_bindings.contains("SUPER + CTRL + T"));
+    assert!(keep_bindings.contains("SUPER + SHIFT + CTRL + SPACE"));
+    assert!(keep_bindings.contains("SUPER + CTRL + W"));
+    assert!(keep_bindings.contains("SUPER + CTRL + SPACE"));
+    for forbidden in [
+        "SUPER + ALT + SPACE",
+        "SUPER + CTRL + A",
+        "SUPER + CTRL + B",
+        "SUPER + CTRL + V",
+        "SUPER + CTRL + X",
+        "runeshell.audio",
+        "runeshell.bluetooth",
+        "runeshell.clipboard",
+        "runeshell.agents",
+    ] {
+        assert!(
+            !keep_bindings.contains(forbidden),
+            "`--keep-quickshell` bindings.lua must not contain `{forbidden}`:\n{keep_bindings}"
+        );
+    }
+
     let calls = sb.invocations();
     let pos_restart_omarchy = calls
         .iter()
@@ -1978,6 +2075,218 @@ fn keep_quickshell_flag_switches_back_from_quickshell_free_and_preserves_coexist
     assert!(pos_restart_omarchy < pos_restart_runeshell);
     assert!(!calls.iter().any(|c| c.starts_with("pkill")));
     assert!(!calls.iter().any(|c| c.starts_with("quickshell")));
+}
+
+#[test]
+fn quickshell_free_cutover_waits_for_quickshell_exit_and_compat_socket_close_before_restart() {
+    let sb = TestSandbox::new();
+    let runtime_dir = sb._temp.path().join("runtime");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    let wayland_display = "wayland-test-cutover";
+
+    // Derive exact `omarchy-shell-<md5[:16]>.sock` path matching `/usr/bin/omarchy-shell`.
+    let md5_out = Command::new("md5sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.as_mut().expect("md5sum stdin").write_all(
+                format!("{}/shell\n{wayland_display}", sb.omarchy_path.display()).as_bytes(),
+            )?;
+            child.wait_with_output()
+        })
+        .expect("compute md5sum");
+    assert!(md5_out.status.success());
+    let hash_hex = String::from_utf8(md5_out.stdout).expect("utf8 md5sum");
+    let sock_path = runtime_dir.join(format!("omarchy-shell-{}.sock", &hash_hex[..16]));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock omarchy-shell compat socket");
+
+    // Stub `pgrep` to report `omarchy-launch-shell` alive on the first probe, then gone.
+    let pgrep_counter = sb._temp.path().join("pgrep-count");
+    let log = sb.log_file.display();
+    write_executable(
+        &sb.fake_bin.join("pgrep"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [[ \"$*\" == *'/omarchy-launch-shell$'* ]]; then\n\
+               if [[ ! -f '{cnt}' ]]; then\n\
+                 touch '{cnt}'\n\
+                 printf 'pgrep-launch-alive\\n' >> '{log}'\n\
+                 exit 0\n\
+               fi\n\
+               printf 'pgrep-launch-gone\\n' >> '{log}'\n\
+             fi\n\
+             exit 1\n",
+            cnt = pgrep_counter.display(),
+        ),
+    );
+
+    // Stub `quickshell`: on `list`, report `$omarchy_path/shell/shell.qml` alive on first probe,
+    // then `[]` on subsequent probes.
+    let qs_counter = sb._temp.path().join("qs-list-count");
+    let shell_qml = format!("{}/shell/shell.qml", sb.omarchy_path.display());
+    write_executable(
+        &sb.fake_bin.join("quickshell"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf 'quickshell %s\\n' \"$*\" >> '{log}'\n\
+             if [[ \"${{1:-}}\" == \"list\" ]]; then\n\
+               if [[ ! -f '{cnt}' ]]; then\n\
+                 touch '{cnt}'\n\
+                 printf 'qs-list-alive\\n' >> '{log}'\n\
+                 printf '[{{\"pid\":4242,\"config_path\":\"{shell_qml}\"}}]\\n'\n\
+               else\n\
+                 printf 'qs-list-gone\\n' >> '{log}'\n\
+                 printf '[]\\n'\n\
+               fi\n\
+             fi\n\
+             exit 0\n",
+            cnt = qs_counter.display(),
+        ),
+    );
+
+    // Hold the compat UNIX socket open briefly, log right before closing it (race-free: the
+    // script's wait loop cannot exit while `listener` is still bound and accepting), then drop.
+    let log_for_thread = sb.log_file.clone();
+    let close_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_for_thread)
+            .expect("open log file for socket-closing marker");
+        writeln!(f, "compat-socket-closing").expect("write socket-closing marker");
+        f.flush().expect("flush log");
+        drop(listener);
+    });
+
+    let out = sb.run_script_with_env(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+        false,
+        &[
+            ("XDG_RUNTIME_DIR", runtime_dir.to_str().expect("utf8 path")),
+            ("WAYLAND_DISPLAY", wayland_display),
+        ],
+    );
+    close_thread.join().expect("join socket-closing thread");
+    assert!(
+        out.status.success(),
+        "install-local.sh failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let calls = sb.invocations();
+    let pos_pgrep_alive = calls
+        .iter()
+        .position(|c| c == "pgrep-launch-alive")
+        .unwrap_or_else(|| panic!("expected pgrep-launch-alive in {calls:?}"));
+    let pos_qs_alive = calls
+        .iter()
+        .position(|c| c == "qs-list-alive")
+        .unwrap_or_else(|| panic!("expected qs-list-alive in {calls:?}"));
+    let pos_sock_closing = calls
+        .iter()
+        .position(|c| c == "compat-socket-closing")
+        .unwrap_or_else(|| panic!("expected compat-socket-closing in {calls:?}"));
+    let pos_restart = calls
+        .iter()
+        .position(|c| c == "systemctl --user restart runeshell.service")
+        .unwrap_or_else(|| panic!("expected restart runeshell.service in {calls:?}"));
+
+    assert!(
+        pos_pgrep_alive < pos_qs_alive
+            && pos_qs_alive < pos_sock_closing
+            && pos_sock_closing < pos_restart,
+        "wait loop must wait for supervisor exit, quickshell exit, and compat socket close BEFORE restarting runeshell.service; calls: {calls:?}"
+    );
+}
+
+#[test]
+fn omarchy_restart_shell_shim_refuses_when_session_locked_and_allows_unlocked_or_failsafe() {
+    let sb = TestSandbox::new();
+    let inst = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(inst.status.success());
+
+    let locked_flag = sb._temp.path().join("session-locked");
+    let lock_status_file = sb._temp.path().join("lock-status.json");
+    write_executable(
+        &sb.fake_bin.join("omarchy-hyprland-session-locked"),
+        &format!(
+            "#!/usr/bin/env bash\n[[ -f '{}' ]]\n",
+            locked_flag.display()
+        ),
+    );
+    write_executable(
+        &sb.fake_bin.join("omarchy-shell"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [[ \"${{1:-}}\" == \"lock\" && \"${{2:-}}\" == \"status\" && -f '{status}' ]]; then\n\
+               cat '{status}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            status = lock_status_file.display(),
+        ),
+    );
+
+    // 1. Locked session with `.secure == true` -> MUST refuse (exit 1) and NOT restart runeshell.
+    write_file(&locked_flag, "1\n");
+    write_file(&lock_status_file, r#"{"secure":true,"requested":false}"#);
+    sb.clear_log();
+    let locked_secure = sb.run_installed_shim("omarchy-restart-shell");
+    assert!(
+        !locked_secure.status.success(),
+        "omarchy-restart-shell shim must fail when session is securely locked"
+    );
+    assert!(
+        String::from_utf8_lossy(&locked_secure.stderr)
+            .contains("Refusing to restart Omarchy shell while the session is locked."),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&locked_secure.stderr)
+    );
+    assert!(
+        sb.invocations().is_empty(),
+        "must not invoke systemctl when locked: {:?}",
+        sb.invocations()
+    );
+
+    // 2. Locked session with `.requested == true` -> MUST also refuse (exit 1).
+    write_file(&lock_status_file, r#"{"secure":false,"requested":true}"#);
+    sb.clear_log();
+    let locked_requested = sb.run_installed_shim("omarchy-restart-shell");
+    assert!(!locked_requested.status.success());
+    assert!(sb.invocations().is_empty());
+
+    // 3. Session behind failsafe with no active lock client (`.secure == false && .requested == false`)
+    //    -> MUST allow restart for failsafe recovery.
+    write_file(&lock_status_file, r#"{"secure":false,"requested":false}"#);
+    sb.clear_log();
+    let failsafe_out = sb.run_installed_shim("omarchy-restart-shell");
+    assert!(
+        failsafe_out.status.success(),
+        "expected failsafe recovery restart to succeed: {}",
+        String::from_utf8_lossy(&failsafe_out.stderr)
+    );
+    assert_eq!(
+        sb.invocations(),
+        vec!["systemctl --user restart runeshell.service".to_owned()]
+    );
+
+    // 4. Unlocked session -> proceeds normally.
+    fs::remove_file(&locked_flag).expect("clear locked flag");
+    sb.clear_log();
+    let unlocked_out = sb.run_installed_shim("omarchy-restart-shell");
+    assert!(unlocked_out.status.success());
+    assert_eq!(
+        sb.invocations(),
+        vec!["systemctl --user restart runeshell.service".to_owned()]
+    );
 }
 
 #[test]

@@ -122,6 +122,8 @@ KV_HOOK_ORIG_PREFIX="-- runeshell: key-visualizer-hook original: "
 KV_HOOK_END_MARKER="-- runeshell: key-visualizer-hook end"
 KV_LEGACY_PATH="/.config/omarchy/plugins/felixzsh.key-visualizer/key-visualizer.lua"
 KV_BUNDLED_PATH="/.local/share/runeshell/hooks/key-visualizer.lua"
+PATH_PREC_START_MARKER="-- runeshell: path-precedence start"
+PATH_PREC_END_MARKER="-- runeshell: path-precedence end"
 
 if [[ -n "$binary_override" ]]; then
   source_binary="$binary_override"
@@ -226,6 +228,73 @@ remove_managed_shim() {
     rm -f "$target"
     hash -r 2>/dev/null || true
   fi
+}
+
+quickshell_instance_alive() {
+  local shell_dir="$omarchy_path/shell"
+  local shell_qml="$shell_dir/shell.qml"
+  if command -v quickshell >/dev/null 2>&1; then
+    local qs_json
+    if qs_json="$(quickshell list -a -j 2>/dev/null)" && [[ -n "$qs_json" ]]; then
+      if printf '%s' "$qs_json" | jq -e --arg cfg "$shell_qml" \
+        'type == "array" and any(.[]; (.config_path // "") == $cfg)' >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    local escaped_dir
+    escaped_dir="$(printf '%s' "$shell_dir" | awk '{ gsub(/[][.^$*+?(){}|\\]/, "\\\\&"); print }')"
+    if pgrep -f "quickshell.*${escaped_dir}" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+unix_socket_accepting() {
+  local sock="$1"
+  [[ -S "$sock" ]] || return 1
+  if command -v socat >/dev/null 2>&1; then
+    socat -u -T 0.2 OPEN:/dev/null "UNIX-CONNECT:$sock" >/dev/null 2>&1
+    return $?
+  fi
+  return 0
+}
+
+wait_for_quickshell_shutdown() {
+  local max_iters=60
+  local iter=0
+  local compat_sock=""
+
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -n "${WAYLAND_DISPLAY:-}" ]] && command -v md5sum >/dev/null 2>&1; then
+    local socket_id
+    socket_id="$(printf '%s\n%s' "$omarchy_path/shell" "$WAYLAND_DISPLAY" | md5sum)"
+    compat_sock="$XDG_RUNTIME_DIR/omarchy-shell-${socket_id:0:16}.sock"
+  fi
+
+  while ((iter < max_iters)); do
+    local still_running=0
+    if command -v pgrep >/dev/null 2>&1 && pgrep -f '/omarchy-launch-shell$' >/dev/null 2>&1; then
+      still_running=1
+    elif quickshell_instance_alive; then
+      still_running=1
+    elif [[ -n "$compat_sock" ]] && unix_socket_accepting "$compat_sock"; then
+      still_running=1
+    fi
+
+    if ((still_running == 0)); then
+      return 0
+    fi
+
+    if command -v sleep >/dev/null 2>&1; then
+      sleep 0.1
+    fi
+    iter=$((iter + 1))
+  done
+
+  printf 'warning: timed out waiting for Quickshell / omarchy-shell socket to close; continuing\n' >&2
+  return 0
 }
 
 # Render systemd/runeshell.service substituting @BIN@ and @EXTENSIONS_DIR@ and exporting
@@ -531,12 +600,10 @@ else
     fi
     dry "Would clean $shell_json (clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins, drop $dropped_plugins, migrate omarchy.agents/audio/bluetooth -> runeshell.*, and ensure runeshell.audio & runeshell.bluetooth are wired in .bar.layout)"
     dry "Would remove $bar_off_toggle if present"
-    dry "Would stop live Quickshell: pkill -TERM -f '/omarchy-launch-shell$' && quickshell kill -p $omarchy_path/shell --any-display"
+    dry "Would stop live Quickshell: pkill -TERM -f '/omarchy-launch-shell$' && quickshell kill -p $omarchy_path/shell --any-display (and wait for shutdown + omarchy-shell socket release)"
   else
     log "Installing RuneShell-managed Omarchy shell shims in $bin_dir"
-    launch_shim_content="$(cat <<EOF
-#!/usr/bin/env bash
-$SHIM_MARKER
+    launch_shim_content="$(printf '#!/usr/bin/env bash\n%s\n' "$SHIM_MARKER"; cat <<'EOF'
 # Omarchy shell launcher shim installed by RuneShell.
 # Starts runeshell.service instead of launching Quickshell.
 # Run scripts/uninstall-local.sh to remove this shim and restore stock Quickshell.
@@ -544,13 +611,24 @@ set -euo pipefail
 systemctl --user start runeshell.service
 EOF
 )"
-    restart_shim_content="$(cat <<EOF
-#!/usr/bin/env bash
-$SHIM_MARKER
+    restart_shim_content="$(printf '#!/usr/bin/env bash\n%s\n' "$SHIM_MARKER"; cat <<'EOF'
 # Omarchy shell restart shim installed by RuneShell.
 # Restarts runeshell.service instead of restarting Quickshell.
 # Run scripts/uninstall-local.sh to remove this shim and restore stock Quickshell.
 set -euo pipefail
+
+# Refuse to restart while a live lock client owns the session (mirrors stock omarchy-restart-shell).
+if command -v omarchy-hyprland-session-locked >/dev/null 2>&1 \
+  && command -v omarchy-shell >/dev/null 2>&1 \
+  && command -v jq >/dev/null 2>&1 \
+  && omarchy-hyprland-session-locked; then
+  locking="$(OMARCHY_SHELL_IPC_TIMEOUT=0.5s omarchy-shell lock status 2>/dev/null | jq -r '.secure or .requested' 2>/dev/null || true)"
+  if [[ "$locking" == "true" ]]; then
+    printf 'Refusing to restart Omarchy shell while the session is locked.\n' >&2
+    exit 1
+  fi
+fi
+
 systemctl --user restart runeshell.service
 EOF
 )"
@@ -670,6 +748,7 @@ EOF
     if command -v quickshell >/dev/null 2>&1; then
       quickshell kill -p "$omarchy_path/shell" --any-display >/dev/null 2>&1 || true
     fi
+    wait_for_quickshell_shutdown
   fi
 fi
 
@@ -693,6 +772,7 @@ end_marker="-- runeshell: bindings end"
 
 quoted_bin="$(shell_quote_if_needed "$bin_path")"
 quoted_startmenu="$(shell_quote_if_needed "$startmenu_link")"
+lua_bin_dir="$(escape_lua_string "$bin_dir")"
 lua_rebind_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-launcher")"
 lua_apps_cmd="$(escape_lua_string "$quoted_startmenu toggle apps")"
 lua_theme_picker_cmd="$(escape_lua_string "$quoted_bin picker theme")"
@@ -701,58 +781,114 @@ lua_clipboard_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-modal 
 
 if ((dry_run)); then
   dry "Would decouple key-visualizer hook in $hyprland_lua ($KV_LEGACY_PATH -> $KV_BUNDLED_PATH) if present"
-  dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents"
+  if ((keep_quickshell)); then
+    dry "Would strip RuneShell PATH-precedence block from $hyprland_lua (if present)"
+    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background"
+  else
+    dry "Would ensure $bin_dir precedes \$OMARCHY_PATH/bin in Hyprland PATH via $hyprland_lua (if present)"
+    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents"
+  fi
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
-  if [[ -f "$hyprland_lua" ]] && grep -Fq -e "$KV_LEGACY_PATH" "$hyprland_lua"; then
-    log "Decoupling key-visualizer hook in $hyprland_lua"
-    tmp_hypr="$(mktemp "$hyprland_lua.tmp.XXXXXX")"
-    CLEANUP_PATHS+=("$tmp_hypr")
+  if [[ -f "$hyprland_lua" ]]; then
+    need_hypr_update=0
+    if grep -Fq -e "$KV_LEGACY_PATH" "$hyprland_lua"; then
+      need_hypr_update=1
+    fi
+    if ((!keep_quickshell)) || grep -Fqx -e "$PATH_PREC_START_MARKER" "$hyprland_lua"; then
+      need_hypr_update=1
+    fi
 
-    awk \
-      -v s="$KV_HOOK_START_MARKER" \
-      -v p="$KV_HOOK_ORIG_PREFIX" \
-      -v e="$KV_HOOK_END_MARKER" \
-      -v old_path="$KV_LEGACY_PATH" \
-      -v new_path="$KV_BUNDLED_PATH" '
-      function replace_all(str, needle, repl,    idx, out, nlen) {
-        out = ""
-        nlen = length(needle)
-        while ((idx = index(str, needle)) > 0) {
-          out = out substr(str, 1, idx - 1) repl
-          str = substr(str, idx + nlen)
-        }
-        return out str
-      }
-      $0 == s {
-        in_block = 1
-        print
-        next
-      }
-      in_block {
-        print
-        if ($0 == e) {
-          in_block = 0
-        }
-        next
-      }
-      {
-        if ($0 !~ /^[[:space:]]*--/ && index($0, old_path) > 0) {
-          print s
-          print p $0
-          print replace_all($0, old_path, new_path)
-          print e
-        } else {
-          print
-        }
-      }
-    ' "$hyprland_lua" > "$tmp_hypr"
+    if ((need_hypr_update)); then
+      log "Updating Hyprland hooks and PATH precedence in $hyprland_lua"
+      tmp_hypr="$(mktemp "$hyprland_lua.tmp.XXXXXX")"
+      CLEANUP_PATHS+=("$tmp_hypr")
 
-    set_temp_mode "$hyprland_lua" "$tmp_hypr"
-    if ! cmp -s "$hyprland_lua" "$tmp_hypr"; then
-      mv "$tmp_hypr" "$hyprland_lua"
+      awk \
+        -v s="$KV_HOOK_START_MARKER" \
+        -v p="$KV_HOOK_ORIG_PREFIX" \
+        -v e="$KV_HOOK_END_MARKER" \
+        -v ps="$PATH_PREC_START_MARKER" \
+        -v pe="$PATH_PREC_END_MARKER" \
+        -v old_path="$KV_LEGACY_PATH" \
+        -v new_path="$KV_BUNDLED_PATH" \
+        -v append_path_block="$((1 - keep_quickshell))" '
+        function replace_all(str, needle, repl,    idx, out, nlen) {
+          out = ""
+          nlen = length(needle)
+          while ((idx = index(str, needle)) > 0) {
+            out = out substr(str, 1, idx - 1) repl
+            str = substr(str, idx + nlen)
+          }
+          return out str
+        }
+        $0 == ps {
+          skip_path = 1
+          next
+        }
+        skip_path {
+          if ($0 == pe) {
+            skip_path = 0
+          }
+          next
+        }
+        $0 == s {
+          in_kv = 1
+          lines[++n] = $0
+          next
+        }
+        in_kv {
+          lines[++n] = $0
+          if ($0 == e) {
+            in_kv = 0
+          }
+          next
+        }
+        {
+          if ($0 !~ /^[[:space:]]*--/ && index($0, old_path) > 0) {
+            lines[++n] = s
+            lines[++n] = p $0
+            lines[++n] = replace_all($0, old_path, new_path)
+            lines[++n] = e
+          } else {
+            lines[++n] = $0
+          }
+        }
+        END {
+          while (n > 0 && lines[n] == "") n--
+          for (i = 1; i <= n; i++) print lines[i]
+          if (append_path_block && n > 0) print ""
+        }
+      ' "$hyprland_lua" > "$tmp_hypr"
+
+      if ((!keep_quickshell)); then
+        cat >> "$tmp_hypr" <<EOF
+$PATH_PREC_START_MARKER
+do
+  local rs_bin = "$lua_bin_dir"
+  local om_bin = (os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/bin"
+  local kept = {}
+  for entry in (os.getenv("PATH") or "/usr/local/bin:/usr/bin"):gmatch("[^:]+") do
+    if entry ~= rs_bin and entry ~= om_bin then
+      table.insert(kept, entry)
+    end
+  end
+  if rs_bin ~= om_bin then
+    table.insert(kept, 1, om_bin)
+  end
+  table.insert(kept, 1, rs_bin)
+  hl.env("PATH", table.concat(kept, ":"))
+end
+$PATH_PREC_END_MARKER
+EOF
+      fi
+
+      set_temp_mode "$hyprland_lua" "$tmp_hypr"
+      if ! cmp -s "$hyprland_lua" "$tmp_hypr"; then
+        mv "$tmp_hypr" "$hyprland_lua"
+      fi
     fi
   fi
 
@@ -779,7 +915,18 @@ else
     ' "$bindings_file" > "$tmp_bind"
   fi
 
-  cat >> "$tmp_bind" <<EOF
+  if ((keep_quickshell)); then
+    cat >> "$tmp_bind" <<EOF
+$start_marker
+o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
+o.rebind("SUPER + CTRL + T", "Theme picker", "$lua_theme_picker_cmd")
+o.rebind("SUPER + SHIFT + CTRL + SPACE", "Theme picker", "$lua_theme_picker_cmd")
+o.rebind("SUPER + CTRL + W", "Background picker", "$lua_bg_picker_cmd")
+o.rebind("SUPER + CTRL + SPACE", "Background picker", "$lua_bg_picker_cmd")
+$end_marker
+EOF
+  else
+    cat >> "$tmp_bind" <<EOF
 $start_marker
 o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
 o.rebind("SUPER + ALT + SPACE", "Apps", "$lua_apps_cmd")
@@ -793,6 +940,7 @@ o.rebind("SUPER + CTRL + V", "Clipboard manager", "$lua_clipboard_cmd")
 o.rebind("SUPER + CTRL + X", "Agents", "omarchy-shell shell toggle runeshell.agents")
 $end_marker
 EOF
+  fi
 
   set_temp_mode "$bindings_file" "$tmp_bind"
   if [[ ! -f "$bindings_file" ]] || ! cmp -s "$bindings_file" "$tmp_bind"; then

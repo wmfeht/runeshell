@@ -80,6 +80,8 @@ SHIM_MARKER="# managed-by: runeshell"
 KV_HOOK_START_MARKER="-- runeshell: key-visualizer-hook start"
 KV_HOOK_ORIG_PREFIX="-- runeshell: key-visualizer-hook original: "
 KV_HOOK_END_MARKER="-- runeshell: key-visualizer-hook end"
+PATH_PREC_START_MARKER="-- runeshell: path-precedence start"
+PATH_PREC_END_MARKER="-- runeshell: path-precedence end"
 
 CLEANUP_PATHS=()
 cleanup() {
@@ -184,21 +186,33 @@ legacy_end_marker="-- omarchy-startmenu: super-space end"
 hypr_failed=0
 
 if ((dry_run)); then
-  dry "Would restore original key-visualizer hook in $hyprland_lua (if modified by RuneShell)"
+  dry "Would restore original key-visualizer hook and strip RuneShell PATH-precedence block in $hyprland_lua (if modified by RuneShell)"
   dry "Would strip runeshell and omarchy-startmenu blocks from $bindings_file (if present)"
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
   fi
 else
-  if [[ -f "$hyprland_lua" ]] && grep -Fqx -e "$KV_HOOK_START_MARKER" "$hyprland_lua"; then
-    log "Restoring original key-visualizer hook in $hyprland_lua"
+  if [[ -f "$hyprland_lua" ]] && grep -Fqx -e "$KV_HOOK_START_MARKER" -e "$PATH_PREC_START_MARKER" "$hyprland_lua"; then
+    log "Reverting RuneShell hook and PATH-precedence edits in $hyprland_lua"
     tmp_hypr="$(mktemp "$hyprland_lua.tmp.XXXXXX")"
     CLEANUP_PATHS+=("$tmp_hypr")
 
     awk \
       -v s="$KV_HOOK_START_MARKER" \
       -v p="$KV_HOOK_ORIG_PREFIX" \
-      -v e="$KV_HOOK_END_MARKER" '
+      -v e="$KV_HOOK_END_MARKER" \
+      -v ps="$PATH_PREC_START_MARKER" \
+      -v pe="$PATH_PREC_END_MARKER" '
+      $0 == ps {
+        skip_path = 1
+        next
+      }
+      skip_path {
+        if ($0 == pe) {
+          skip_path = 0
+        }
+        next
+      }
       $0 == s {
         in_block = 1
         next
@@ -209,11 +223,15 @@ else
           next
         }
         if (index($0, p) == 1) {
-          print substr($0, length(p) + 1)
+          lines[++n] = substr($0, length(p) + 1)
         }
         next
       }
-      { print }
+      { lines[++n] = $0 }
+      END {
+        while (n > 0 && lines[n] == "") n--
+        for (i = 1; i <= n; i++) print lines[i]
+      }
     ' "$hyprland_lua" > "$tmp_hypr"
 
     set_temp_mode "$hyprland_lua" "$tmp_hypr"
