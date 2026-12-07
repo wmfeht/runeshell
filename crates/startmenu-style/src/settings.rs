@@ -415,6 +415,9 @@ pub struct LauncherSettings {
     /// Accent glow vertical offset in logical pixels (`-24.0..=24.0`).
     #[serde(default = "default_glow_offset_y")]
     pub glow_offset_y: f32,
+    /// Apply the configured accent glow to the status bar.
+    #[serde(default)]
+    pub bar_glow: bool,
     /// Show drop shadow behind the launcher panel and floating shell surfaces.
     #[serde(default)]
     pub element_shadow: bool,
@@ -430,6 +433,12 @@ pub struct LauncherSettings {
     /// Drop shadow vertical offset in logical pixels (`-24.0..=24.0`).
     #[serde(default = "default_shadow_offset_y")]
     pub shadow_offset_y: f32,
+    /// Apply the configured drop shadow to the status bar.
+    #[serde(default)]
+    pub bar_shadow: bool,
+    /// Draw a 1px border along the bar's inner edge when docked, or all sides when floating.
+    #[serde(default)]
+    pub bar_border: bool,
     /// Surface transparency and frosted glass settings (flattened at top-level in TOML).
     #[serde(default, flatten)]
     pub transparency: TransparencySettings,
@@ -452,11 +461,14 @@ impl Default for LauncherSettings {
             glow_spread: DEFAULT_GLOW_SPREAD,
             glow_offset_x: DEFAULT_GLOW_OFFSET_X,
             glow_offset_y: DEFAULT_GLOW_OFFSET_Y,
+            bar_glow: false,
             element_shadow: false,
             shadow_blur: DEFAULT_SHADOW_BLUR,
             shadow_spread: DEFAULT_SHADOW_SPREAD,
             shadow_offset_x: DEFAULT_SHADOW_OFFSET_X,
             shadow_offset_y: DEFAULT_SHADOW_OFFSET_Y,
+            bar_shadow: false,
+            bar_border: false,
             transparency: TransparencySettings::default(),
         }
     }
@@ -591,6 +603,9 @@ impl LauncherSettings {
         if let Some(val) = table.get("glow_offset_y").and_then(toml_as_f32) {
             settings.glow_offset_y = normalized_effect_offset(val, DEFAULT_GLOW_OFFSET_Y);
         }
+        if let Some(bar_glow) = table.get("bar_glow").and_then(toml::Value::as_bool) {
+            settings.bar_glow = bar_glow;
+        }
         if let Some(shadow) = table.get("element_shadow").and_then(toml::Value::as_bool) {
             settings.element_shadow = shadow;
         }
@@ -605,6 +620,12 @@ impl LauncherSettings {
         }
         if let Some(val) = table.get("shadow_offset_y").and_then(toml_as_f32) {
             settings.shadow_offset_y = normalized_effect_offset(val, DEFAULT_SHADOW_OFFSET_Y);
+        }
+        if let Some(bar_shadow) = table.get("bar_shadow").and_then(toml::Value::as_bool) {
+            settings.bar_shadow = bar_shadow;
+        }
+        if let Some(bar_border) = table.get("bar_border").and_then(toml::Value::as_bool) {
+            settings.bar_border = bar_border;
         }
         if let Some(enabled) = table
             .get("transparency_enabled")
@@ -836,11 +857,14 @@ unknown_strata_key = "ignored"
         assert!((legacy.glow_spread - DEFAULT_GLOW_SPREAD).abs() < f32::EPSILON);
         assert!((legacy.glow_offset_x - DEFAULT_GLOW_OFFSET_X).abs() < f32::EPSILON);
         assert!((legacy.glow_offset_y - DEFAULT_GLOW_OFFSET_Y).abs() < f32::EPSILON);
+        assert!(!legacy.bar_glow);
         assert!(!legacy.element_shadow);
         assert!((legacy.shadow_blur - DEFAULT_SHADOW_BLUR).abs() < f32::EPSILON);
         assert!((legacy.shadow_spread - DEFAULT_SHADOW_SPREAD).abs() < f32::EPSILON);
         assert!((legacy.shadow_offset_x - DEFAULT_SHADOW_OFFSET_X).abs() < f32::EPSILON);
         assert!((legacy.shadow_offset_y - DEFAULT_SHADOW_OFFSET_Y).abs() < f32::EPSILON);
+        assert!(!legacy.bar_shadow);
+        assert!(!legacy.bar_border);
 
         // Save + load roundtrip with custom negative/positive spread and offsets.
         let custom = LauncherSettings {
@@ -849,11 +873,14 @@ unknown_strata_key = "ignored"
             glow_spread: 4.0,
             glow_offset_x: -3.0,
             glow_offset_y: 5.0,
+            bar_glow: true,
             element_shadow: true,
             shadow_blur: 32.0,
             shadow_spread: -4.0,
             shadow_offset_x: 2.0,
             shadow_offset_y: 12.0,
+            bar_shadow: true,
+            bar_border: true,
             ..LauncherSettings::default()
         };
         custom.save_to(&path).expect("save custom glow/shadow");
@@ -869,22 +896,28 @@ glow_blur = 120.0
 glow_spread = -99
 glow_offset_x = 80
 glow_offset_y = -80.5
+bar_glow = true
 element_shadow = true
 shadow_blur = -10.0
 shadow_spread = 99.0
 shadow_offset_x = -40
 shadow_offset_y = 40
+bar_shadow = true
+bar_border = true
 "#,
         );
         assert!((clamped.glow_blur - MAX_EFFECT_BLUR).abs() < f32::EPSILON);
         assert!((clamped.glow_spread - MIN_EFFECT_SPREAD).abs() < f32::EPSILON);
         assert!((clamped.glow_offset_x - MAX_EFFECT_OFFSET).abs() < f32::EPSILON);
         assert!((clamped.glow_offset_y - MIN_EFFECT_OFFSET).abs() < f32::EPSILON);
+        assert!(clamped.bar_glow);
         assert!(clamped.element_shadow);
         assert!((clamped.shadow_blur - MIN_EFFECT_BLUR).abs() < f32::EPSILON);
         assert!((clamped.shadow_spread - MAX_EFFECT_SPREAD).abs() < f32::EPSILON);
         assert!((clamped.shadow_offset_x - MIN_EFFECT_OFFSET).abs() < f32::EPSILON);
         assert!((clamped.shadow_offset_y - MAX_EFFECT_OFFSET).abs() < f32::EPSILON);
+        assert!(clamped.bar_shadow);
+        assert!(clamped.bar_border);
 
         // Non-finite values recover to defaults cleanly.
         let non_finite = LauncherSettings {

@@ -143,6 +143,20 @@ impl SurfacePlacement {
         prefs: &ShellPrefs,
         exclusive_zone_active: bool,
     ) -> ((f32, f32), OverlayPlacement) {
+        self.resolve_with_bleed(monitor_size, prefs, exclusive_zone_active, 0.0)
+    }
+
+    /// Computes `(size, OverlayPlacement)` with an additional transparent `shadow_bleed` expansion
+    /// (in logical pixels) along the bar's inward thickness axis so drop shadows and accent glow
+    /// render unclipped without expanding the Wayland exclusive zone.
+    #[must_use]
+    pub fn resolve_with_bleed(
+        &self,
+        monitor_size: (f32, f32),
+        prefs: &ShellPrefs,
+        exclusive_zone_active: bool,
+        shadow_bleed: f32,
+    ) -> ((f32, f32), OverlayPlacement) {
         let width = if monitor_size.0.is_finite() && monitor_size.0 >= 320.0 {
             monitor_size.0
         } else {
@@ -160,7 +174,7 @@ impl SurfacePlacement {
                 height,
                 floating_margin_x,
                 floating_margin_y,
-            } => resolve_bar_geometry(
+            } => resolve_bar_geometry_with_bleed(
                 BarEdge::from_screen_edge(edge),
                 height,
                 floating_margin_x,
@@ -168,13 +182,14 @@ impl SurfacePlacement {
                 (width, height_mon),
                 prefs,
                 exclusive_zone_active,
+                shadow_bleed,
             ),
             Self::BarEdge {
                 edge,
                 thickness,
                 floating_margin_x,
                 floating_margin_y,
-            } => resolve_bar_geometry(
+            } => resolve_bar_geometry_with_bleed(
                 edge,
                 thickness,
                 floating_margin_x,
@@ -182,6 +197,7 @@ impl SurfacePlacement {
                 (width, height_mon),
                 prefs,
                 exclusive_zone_active,
+                shadow_bleed,
             ),
             Self::Edge {
                 edge,
@@ -338,7 +354,97 @@ fn compute_zone_px(
     (px > 0).then_some((edge, px))
 }
 
-fn resolve_bar_geometry(
+/// Resolved outward bleed padding (in logical pixels) around the visible bar strip inside its
+/// Wayland layer-shell surface buffer.
+///
+/// - `inward`: bleed toward the desktop workspace (`shadow_bleed` when active).
+/// - `outer`: bleed toward the screen edge (`0.0` when docked; `shadow_bleed.min(outer_margin)`
+///   when floating).
+/// - `side`: symmetric bleed along both ends of the bar's main axis (`0.0` when docked;
+///   `shadow_bleed.min(side_margin)` when floating).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarBleedInsets {
+    pub inward: f32,
+    pub outer: f32,
+    pub side: f32,
+}
+
+/// Computes the exact `(inward, outer, side)` shadow/glow bleed padding for a bar on `edge`.
+///
+/// Docked bars expand only along the `inward` axis facing the desktop workspace. Floating bars
+/// expand inward by `shadow_bleed`, outward toward the screen edge by up to the outer floating
+/// margin, and symmetrically on both ends by up to the available horizontal/vertical floating
+/// margin so drop shadows and accent glow render unclipped on all four sides.
+#[must_use]
+pub fn compute_bar_bleed_insets(
+    edge: BarEdge,
+    monitor_size: (f32, f32),
+    floating_margins: Option<(f32, f32)>,
+    shadow_bleed: f32,
+) -> BarBleedInsets {
+    let bleed = if shadow_bleed.is_finite() {
+        shadow_bleed.max(0.0)
+    } else {
+        0.0
+    };
+    if bleed <= 0.0 {
+        return BarBleedInsets::default();
+    }
+    let Some((fx_raw, fy_raw)) = floating_margins else {
+        return BarBleedInsets {
+            inward: bleed,
+            outer: 0.0,
+            side: 0.0,
+        };
+    };
+    let fx = if fx_raw.is_finite() {
+        fx_raw.max(0.0)
+    } else {
+        0.0
+    };
+    let fy = if fy_raw.is_finite() {
+        fy_raw.max(0.0)
+    } else {
+        0.0
+    };
+    let mon_w = if monitor_size.0.is_finite() && monitor_size.0 >= 320.0 {
+        monitor_size.0
+    } else {
+        DEFAULT_MONITOR_WIDTH
+    };
+    let mon_h = if monitor_size.1.is_finite() && monitor_size.1 >= 240.0 {
+        monitor_size.1
+    } else {
+        DEFAULT_MONITOR_HEIGHT
+    };
+
+    match edge {
+        BarEdge::Top | BarEdge::Bottom => {
+            let bar_w = (mon_w - 2.0 * fx).max(320.0).min(mon_w);
+            let avail_side = ((mon_w - bar_w) * 0.5).max(0.0);
+            BarBleedInsets {
+                inward: bleed,
+                outer: bleed.min(fy),
+                side: bleed.min(avail_side),
+            }
+        }
+        BarEdge::Left | BarEdge::Right => {
+            let bar_h = (mon_h - 2.0 * fy).max(240.0).min(mon_h);
+            let avail_side = ((mon_h - bar_h) * 0.5).max(0.0);
+            BarBleedInsets {
+                inward: bleed,
+                outer: bleed.min(fx),
+                side: bleed.min(avail_side),
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal bar geometry helper takes explicit edge, thickness, margins, monitor, prefs, strut flag, and shadow bleed"
+)]
+fn resolve_bar_geometry_with_bleed(
     edge: BarEdge,
     thickness: f32,
     floating_margin_x: f32,
@@ -346,8 +452,23 @@ fn resolve_bar_geometry(
     monitor_size: (f32, f32),
     prefs: &ShellPrefs,
     exclusive_zone_active: bool,
+    shadow_bleed: f32,
 ) -> ((f32, f32), OverlayPlacement) {
     let (width, height_mon) = monitor_size;
+    let fx = if floating_margin_x.is_finite() {
+        floating_margin_x.max(0.0)
+    } else {
+        0.0
+    };
+    let fy = if floating_margin_y.is_finite() {
+        floating_margin_y.max(0.0)
+    } else {
+        0.0
+    };
+    let floating_margins = prefs.floating_bar.then_some((fx, fy));
+    let insets =
+        compute_bar_bleed_insets(edge, (width, height_mon), floating_margins, shadow_bleed);
+
     match edge {
         BarEdge::Top | BarEdge::Bottom => {
             let screen_edge = match edge {
@@ -357,23 +478,27 @@ fn resolve_bar_geometry(
             };
             let (bar_w, desired_margin) = if prefs.floating_bar {
                 (
-                    (width - 2.0 * floating_margin_x).max(320.0),
-                    floating_margin_y,
+                    (width - 2.0 * fx).max(320.0).min(width),
+                    (fy - insets.outer).max(0.0),
                 )
             } else {
                 (width, 0.0)
             };
+            let surface_w = bar_w + 2.0 * insets.side;
+            let surface_h = thickness + insets.outer + insets.inward;
             // Rune overlays use `exclusive_zone = 0`, so the compositor pushes them inward past
-            // our strut's reserved zone. Pulling back by `-zone_px` lands the bar flush inside
-            // its own reserved space while tiled windows remain clear of the strut.
+            // our strut's reserved zone. Pulling back by `-zone_px` (strictly based on `thickness`
+            // and `fy`, never `shadow_bleed`) lands the bar strip flush inside its own reserved
+            // space while tiled windows remain clear of the strut and the transparent bleed
+            // overlaps cleanly around the bar.
             let zone_offset = if exclusive_zone_active {
-                compute_zone_px(edge, thickness, floating_margin_y, prefs)
+                compute_zone_px(edge, thickness, fy, prefs)
                     .map_or(0.0, |(_, zone_px)| zone_px as f32)
             } else {
                 0.0
             };
             (
-                (bar_w, thickness),
+                (surface_w, surface_h),
                 OverlayPlacement::Edge {
                     edge: screen_edge,
                     margin: desired_margin - zone_offset,
@@ -384,26 +509,26 @@ fn resolve_bar_geometry(
         }
         BarEdge::Left | BarEdge::Right => {
             let (bar_h, margin_x, margin_y) = if prefs.floating_bar {
-                (
-                    (height_mon - 2.0 * floating_margin_y).max(240.0),
-                    floating_margin_x,
-                    floating_margin_y,
-                )
+                let h = (height_mon - 2.0 * fy).max(240.0).min(height_mon);
+                let eff_y = ((height_mon - h) * 0.5).max(0.0);
+                (h, fx, (eff_y - insets.side).max(0.0))
             } else {
                 (height_mon, 0.0, 0.0)
             };
+            let surface_w = thickness + insets.outer + insets.inward;
+            let surface_h = bar_h + 2.0 * insets.side;
             let x = match edge {
-                BarEdge::Left => margin_x,
-                BarEdge::Right => (width - thickness - margin_x).max(0.0),
+                BarEdge::Left => (margin_x - insets.outer).max(0.0),
+                BarEdge::Right => (width - thickness - insets.inward - margin_x).max(0.0),
                 BarEdge::Top | BarEdge::Bottom => unreachable!(),
             };
             (
-                (thickness, bar_h),
+                (surface_w, surface_h),
                 OverlayPlacement::Rect {
                     x,
                     y: margin_y,
-                    width: thickness,
-                    height: bar_h,
+                    width: surface_w,
+                    height: surface_h,
                 },
             )
         }
@@ -573,6 +698,9 @@ pub struct SurfaceContext {
     pub monitor_global_id: Option<u32>,
     /// Logical `(width, height)` in Wayland points of this surface's monitor.
     pub monitor_size: (f32, f32),
+    /// Live floating bar `(margin_x, margin_y)` insets from runtime settings (used when
+    /// `prefs.floating_bar` is enabled for 4-sided shadow bleed and coordinate translation).
+    pub floating_margins: (f32, f32),
     /// Whether the shell bar is globally hidden via `bar-off`.
     pub bar_hidden: bool,
     /// Whether a fullscreen window currently covers this surface's monitor.

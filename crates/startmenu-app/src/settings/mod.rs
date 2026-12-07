@@ -2638,6 +2638,153 @@ mod tests {
     }
 
     #[test]
+    fn bar_glow_shadow_and_border_switches_toggle_persist_and_propagate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let state = SettingsState::new(
+            LauncherSettings::default(),
+            Some(path.clone()),
+            None,
+            true,
+            None,
+        );
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+
+        // Global search finds Appearance for "bar glow"/"bar shadow" and Bar for "border"/"bar border".
+        for (query, page) in [
+            ("bar glow", SettingsPage::Appearance),
+            ("bar shadow", SettingsPage::Appearance),
+            ("border", SettingsPage::Bar),
+            ("bar border", SettingsPage::Bar),
+        ] {
+            rt.state.search_query = TextEdit::new(query);
+            assert!(
+                rt.state.matching_pages().contains(&page),
+                "expected `{page:?}` to match `{query}`"
+            );
+        }
+
+        // Filter Appearance to "bar glow" -> click Apply to bar under Element glow.
+        rt.state.navigate_to(SettingsPage::Appearance);
+        rt.state.search_query = TextEdit::new("bar glow");
+        rt.frame(1.0 / 60.0);
+
+        let bar_glow_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-bar-glow"))
+            .map(|e| e.rect)
+            .expect("settings-switch-bar-glow rect");
+        assert!(!rt.state.settings.bar_glow);
+        assert!(!rt.state.look.effects.for_bar().glow_on);
+
+        let cx = bar_glow_rect[0] + bar_glow_rect[2] * 0.5;
+        let cy = bar_glow_rect[1] + bar_glow_rect[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.bar_glow);
+        assert!(rt.state.look.effects.for_bar().glow_on);
+        assert!(rt.state.look.effects.for_bar().max_bleed_px() > 0.0);
+
+        // Drop shadow's Apply to bar is disabled while element_shadow is false.
+        rt.update(|s, _| s.search_query = TextEdit::new("drop shadow"));
+        rt.frame(1.0 / 60.0);
+        let bar_shadow_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-bar-shadow"))
+            .map(|e| e.rect)
+            .expect("settings-switch-bar-shadow rect");
+        rt.pointer_down(
+            bar_shadow_rect[0] + bar_shadow_rect[2] * 0.5,
+            bar_shadow_rect[1] + bar_shadow_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            bar_shadow_rect[0] + bar_shadow_rect[2] * 0.5,
+            bar_shadow_rect[1] + bar_shadow_rect[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.settings.bar_shadow,
+            "Apply to bar under Drop shadow must stay disabled when Drop shadow is off"
+        );
+
+        // Enable Drop shadow first, then toggle its Apply to bar switch.
+        let drop_shadow_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-drop-shadow"))
+            .map(|e| e.rect)
+            .expect("settings-switch-drop-shadow rect");
+        rt.pointer_down(
+            drop_shadow_rect[0] + drop_shadow_rect[2] * 0.5,
+            drop_shadow_rect[1] + drop_shadow_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            drop_shadow_rect[0] + drop_shadow_rect[2] * 0.5,
+            drop_shadow_rect[1] + drop_shadow_rect[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.element_shadow);
+
+        let bar_shadow_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-bar-shadow"))
+            .map(|e| e.rect)
+            .expect("enabled settings-switch-bar-shadow rect");
+        rt.pointer_down(
+            bar_shadow_rect[0] + bar_shadow_rect[2] * 0.5,
+            bar_shadow_rect[1] + bar_shadow_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            bar_shadow_rect[0] + bar_shadow_rect[2] * 0.5,
+            bar_shadow_rect[1] + bar_shadow_rect[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.bar_shadow);
+        assert!(rt.state.look.effects.for_bar().shadow_on);
+
+        // Switch to Bar page and toggle Bar border (off by default).
+        rt.update(|s, _| {
+            s.navigate_to(SettingsPage::Bar);
+            s.search_query = TextEdit::new("border");
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.bar_border);
+        assert!(!rt.state.look.effects.bar_border);
+
+        let bar_border_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-bar-border"))
+            .map(|e| e.rect)
+            .expect("settings-switch-bar-border rect");
+        rt.pointer_down(
+            bar_border_rect[0] + bar_border_rect[2] * 0.5,
+            bar_border_rect[1] + bar_border_rect[3] * 0.5,
+        );
+        rt.pointer_up(
+            bar_border_rect[0] + bar_border_rect[2] * 0.5,
+            bar_border_rect[1] + bar_border_rect[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.bar_border);
+        assert!(rt.state.look.effects.bar_border);
+
+        let persisted = LauncherSettings::load_from(&path);
+        assert!(persisted.bar_glow);
+        assert!(persisted.bar_shadow);
+        assert!(persisted.bar_border);
+    }
+
+    #[test]
     fn strata_typography_weights_and_dark_card_contrast_match_expectations() {
         let everforest = (
             "everforest".to_owned(),

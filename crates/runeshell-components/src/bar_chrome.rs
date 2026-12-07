@@ -338,8 +338,18 @@ pub struct FiveZoneBarOptions<'a> {
     pub notch_floor: Option<f32>,
     /// Gap between adjacent items within each zone.
     pub item_gap: f32,
-    /// Optional live glow/shadow effects applied when the bar is floating.
+    /// Optional live glow/shadow effects applied to the status bar.
     pub effects: Option<SurfaceEffects>,
+    /// Transparent inward bleed (in logical pixels) reserved inside the Wayland bar surface so
+    /// glow and drop-shadow effects render unclipped while clicks pass through the bleed zone.
+    pub shadow_bleed: f32,
+    /// Transparent outer-edge bleed (in logical pixels) for floating bars (`0.0` when docked).
+    pub shadow_bleed_outer: f32,
+    /// Transparent symmetric main-axis side bleed (in logical pixels) for floating bars (`0.0`
+    /// when docked).
+    pub shadow_bleed_side: f32,
+    /// Whether to draw the bar's border (inner edge only when docked, all 4 sides when floating).
+    pub show_border: bool,
 }
 
 impl Default for FiveZoneBarOptions<'_> {
@@ -355,7 +365,41 @@ impl Default for FiveZoneBarOptions<'_> {
             notch_floor: None,
             item_gap: 2.0,
             effects: None,
+            shadow_bleed: 0.0,
+            shadow_bleed_outer: 0.0,
+            shadow_bleed_side: 0.0,
+            show_border: false,
         }
+    }
+}
+
+/// Resolves the `[top, right, bottom, left]` border widths for a status bar given its screen edge,
+/// docked/floating mode, configured border width, and `show_border` toggle.
+///
+/// - When `show_border == false` or `border_width <= 0.0`: returns `None`.
+/// - When `floating == true`: returns `Some([bw, bw, bw, bw])` (all 4 sides).
+/// - When `floating == false` (docked): returns only the single inner edge facing the workspace
+///   (bottom edge for `Top` bar, top edge for `Bottom` bar, right edge for `Left` bar, left edge
+///   for `Right` bar).
+#[must_use]
+pub const fn bar_border_sides(
+    edge: BarEdge,
+    floating: bool,
+    border_width: f32,
+    show_border: bool,
+) -> Option<[f32; 4]> {
+    if !show_border || border_width <= 0.0 {
+        return None;
+    }
+    if floating {
+        Some([border_width, border_width, border_width, border_width])
+    } else {
+        Some(match edge {
+            BarEdge::Top => [0.0, 0.0, border_width, 0.0],
+            BarEdge::Bottom => [border_width, 0.0, 0.0, 0.0],
+            BarEdge::Left => [0.0, border_width, 0.0, 0.0],
+            BarEdge::Right => [0.0, 0.0, 0.0, border_width],
+        })
     }
 }
 
@@ -536,33 +580,81 @@ pub fn compose_five_zone_bar(
     bar = bar.radius(radius).fill(palette.bg);
 
     let bw = options.metrics.border_width;
-    if bw > 0.0 && palette.border.a > 0.0 {
+    if palette.border.a > 0.0
+        && let Some(sides) =
+            bar_border_sides(options.edge, options.floating, bw, options.show_border)
+    {
         bar = if options.floating {
             bar.border(bw, palette.border)
         } else {
-            let sides = match options.edge {
-                BarEdge::Top => [0.0, 0.0, bw, 0.0],
-                BarEdge::Bottom => [bw, 0.0, 0.0, 0.0],
-                BarEdge::Left => [0.0, bw, 0.0, 0.0],
-                BarEdge::Right => [0.0, 0.0, 0.0, bw],
-            };
             bar.border_sides(sides, palette.border)
         };
     }
 
-    if options.floating {
-        if let Some(fx) = options.effects {
+    if let Some(fx) = options.effects {
+        if fx.glow_on || fx.shadow_on {
             bar = fx.apply_to(bar);
-        } else if look.glow.on {
-            bar = bar.shadow(
-                2.0,
-                look.glow.radius * 0.75,
-                look.glow.color.alpha(look.glow.opacity * 0.7),
-            );
         }
+    } else if options.floating && look.glow.on {
+        bar = bar.shadow(
+            2.0,
+            look.glow.radius * 0.75,
+            look.glow.color.alpha(look.glow.opacity * 0.7),
+        );
     }
 
-    bar
+    let inward = if options.shadow_bleed.is_finite() {
+        options.shadow_bleed.max(0.0)
+    } else {
+        0.0
+    };
+    let outer = if options.floating && options.shadow_bleed_outer.is_finite() {
+        options.shadow_bleed_outer.max(0.0)
+    } else {
+        0.0
+    };
+    let side = if options.floating && options.shadow_bleed_side.is_finite() {
+        options.shadow_bleed_side.max(0.0)
+    } else {
+        0.0
+    };
+
+    if inward > 0.0 || outer > 0.0 || side > 0.0 {
+        bar = bar.hit();
+        if options.edge.is_horizontal() {
+            let total_h = thickness + outer + inward;
+            let (pad_top, pad_bottom) = match options.edge {
+                BarEdge::Top => (outer, inward),
+                BarEdge::Bottom => (inward, outer),
+                BarEdge::Left | BarEdge::Right => unreachable!(),
+            };
+            col()
+                .key(format!("{}-bleed-wrap", options.key))
+                .w_full()
+                .h(total_h)
+                .px(side)
+                .pt(pad_top)
+                .pb(pad_bottom)
+                .child(bar)
+        } else {
+            let total_w = thickness + outer + inward;
+            let (pad_left, pad_right) = match options.edge {
+                BarEdge::Left => (outer, inward),
+                BarEdge::Right => (inward, outer),
+                BarEdge::Top | BarEdge::Bottom => unreachable!(),
+            };
+            row()
+                .key(format!("{}-bleed-wrap", options.key))
+                .h_full()
+                .w(total_w)
+                .py(side)
+                .pl(pad_left)
+                .pr(pad_right)
+                .child(bar)
+        }
+    } else {
+        bar
+    }
 }
 
 // ============================================================================

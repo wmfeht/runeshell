@@ -171,6 +171,7 @@ pub struct SurfaceEffects {
     pub glow_spread: f32,
     pub glow_offset_x: f32,
     pub glow_offset_y: f32,
+    pub bar_glow: bool,
     pub shadow_on: bool,
     pub shadow_color: Color,
     pub shadow_opacity: f32,
@@ -178,6 +179,8 @@ pub struct SurfaceEffects {
     pub shadow_spread: f32,
     pub shadow_offset_x: f32,
     pub shadow_offset_y: f32,
+    pub bar_shadow: bool,
+    pub bar_border: bool,
 }
 
 impl SurfaceEffects {
@@ -200,6 +203,7 @@ impl SurfaceEffects {
             glow_spread: normalized_effect_spread(settings.glow_spread, DEFAULT_GLOW_SPREAD),
             glow_offset_x: normalized_effect_offset(settings.glow_offset_x, DEFAULT_GLOW_OFFSET_X),
             glow_offset_y: normalized_effect_offset(settings.glow_offset_y, DEFAULT_GLOW_OFFSET_Y),
+            bar_glow: settings.bar_glow,
             shadow_on: settings.element_shadow,
             shadow_color: Color::BLACK,
             shadow_opacity: if is_light { 0.24 } else { 0.45 },
@@ -213,7 +217,67 @@ impl SurfaceEffects {
                 settings.shadow_offset_y,
                 DEFAULT_SHADOW_OFFSET_Y,
             ),
+            bar_shadow: settings.bar_shadow,
+            bar_border: settings.bar_border,
         }
+    }
+
+    /// Returns a copy of these effects gated for the status bar (`bar_glow` / `bar_shadow`),
+    /// preserving all configured blur, spread, offset, color, and opacity fields.
+    #[must_use]
+    pub const fn for_bar(&self) -> Self {
+        Self {
+            glow_on: self.glow_on && self.bar_glow,
+            shadow_on: self.shadow_on && self.bar_shadow,
+            ..*self
+        }
+    }
+
+    /// Computes the maximum outward bleed distance (in logical pixels, clamped to `0.0..=64.0`)
+    /// needed so active glow and drop-shadow effects render unclipped inside a layer surface.
+    #[must_use]
+    pub fn max_bleed_px(&self) -> f32 {
+        if !self.glow_on && !self.shadow_on {
+            return 0.0;
+        }
+        let extent = |blur: f32, spread: f32, offset_x: f32, offset_y: f32| -> f32 {
+            let b = if blur.is_finite() { blur.max(0.0) } else { 0.0 };
+            let s = if spread.is_finite() {
+                spread.max(0.0)
+            } else {
+                0.0
+            };
+            let ox = if offset_x.is_finite() {
+                offset_x.abs()
+            } else {
+                0.0
+            };
+            let oy = if offset_y.is_finite() {
+                offset_y.abs()
+            } else {
+                0.0
+            };
+            b * 1.5 + s + ox.max(oy)
+        };
+
+        let mut max_ext = 0.0_f32;
+        if self.glow_on {
+            max_ext = max_ext.max(extent(
+                self.glow_blur,
+                self.glow_spread,
+                self.glow_offset_x,
+                self.glow_offset_y,
+            ));
+        }
+        if self.shadow_on {
+            max_ext = max_ext.max(extent(
+                self.shadow_blur,
+                self.shadow_spread,
+                self.shadow_offset_x,
+                self.shadow_offset_y,
+            ));
+        }
+        max_ext.ceil().clamp(0.0, 64.0)
     }
 
     /// Applies configured drop shadow and accent glow box-shadows to `el`.
@@ -925,5 +989,88 @@ mod tests {
 
         // Smoke-test applying both shadow and glow onto an element.
         let _panel = look.effects.apply_to(rune::el().size(200.0, 100.0));
+    }
+
+    #[test]
+    fn surface_effects_for_bar_gates_effects_and_computes_bleed() {
+        // Default: element_glow=true, bar_glow=false, element_shadow=false, bar_shadow=false -> no bar effects.
+        let default_look = Look::resolve(&LauncherSettings::default(), None, true);
+        assert!(!default_look.effects.bar_border);
+        let default_bar = default_look.effects.for_bar();
+        assert!(!default_bar.glow_on);
+        assert!(!default_bar.shadow_on);
+        assert!(!default_bar.bar_border);
+        assert_eq!(default_bar.max_bleed_px(), 0.0);
+
+        // Parent disabled while bar_* is true must stay inactive.
+        let gated_off = LauncherSettings {
+            element_glow: false,
+            bar_glow: true,
+            element_shadow: false,
+            bar_shadow: true,
+            ..LauncherSettings::default()
+        };
+        let gated_bar = Look::resolve(&gated_off, None, true).effects.for_bar();
+        assert!(!gated_bar.glow_on);
+        assert!(!gated_bar.shadow_on);
+        assert_eq!(gated_bar.max_bleed_px(), 0.0);
+
+        // Small blur=5 + offset_y=6 + spread=0 -> ceil(5 * 1.5 + 0 + 6) = 14px.
+        let small_shadow = LauncherSettings {
+            element_glow: false,
+            element_shadow: true,
+            bar_shadow: true,
+            shadow_blur: 5.0,
+            shadow_spread: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 6.0,
+            ..LauncherSettings::default()
+        };
+        let small_bar = Look::resolve(&small_shadow, None, true).effects.for_bar();
+        assert!(!small_bar.glow_on);
+        assert!(small_bar.shadow_on);
+        assert_eq!(small_bar.max_bleed_px(), 14.0);
+
+        // Medium blur=20 + offset_y=12 + negative spread=-4 (clamped to 0) -> 42px.
+        let med_shadow = LauncherSettings {
+            element_glow: true,
+            bar_glow: false,
+            element_shadow: true,
+            bar_shadow: true,
+            shadow_blur: 20.0,
+            shadow_spread: -4.0,
+            shadow_offset_x: -2.0,
+            shadow_offset_y: 12.0,
+            ..LauncherSettings::default()
+        };
+        let med_bar = Look::resolve(&med_shadow, None, true).effects.for_bar();
+        assert!(!med_bar.glow_on);
+        assert!(med_bar.shadow_on);
+        assert_eq!(med_bar.max_bleed_px(), 42.0);
+        assert!((med_bar.shadow_blur - 20.0).abs() < f32::EPSILON);
+        assert!((med_bar.shadow_spread - (-4.0)).abs() < f32::EPSILON);
+        assert!((med_bar.shadow_offset_x - (-2.0)).abs() < f32::EPSILON);
+        assert!((med_bar.shadow_offset_y - 12.0).abs() < f32::EPSILON);
+
+        // Large glow + shadow clamps max_bleed_px cleanly at 64px.
+        let huge = LauncherSettings {
+            element_glow: true,
+            bar_glow: true,
+            glow_blur: 48.0,
+            glow_spread: 24.0,
+            glow_offset_x: 24.0,
+            glow_offset_y: -24.0,
+            element_shadow: true,
+            bar_shadow: true,
+            shadow_blur: 40.0,
+            shadow_spread: 12.0,
+            shadow_offset_x: 10.0,
+            shadow_offset_y: 10.0,
+            ..LauncherSettings::default()
+        };
+        let huge_bar = Look::resolve(&huge, None, true).effects.for_bar();
+        assert!(huge_bar.glow_on);
+        assert!(huge_bar.shadow_on);
+        assert_eq!(huge_bar.max_bleed_px(), 64.0);
     }
 }
