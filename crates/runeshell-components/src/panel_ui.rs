@@ -18,6 +18,195 @@ pub enum ActionTone {
     Danger,
 }
 
+/// Minimum WCAG non-text / UI component contrast ratio enforced across rest, hover, and press
+/// states on both dark and light themes.
+const MIN_INTERACTIVE_CONTRAST: f32 = 3.0;
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Composites `fg` over opaque linear `bg` using sRGB alpha blending (matching Rune's render
+/// target compositing) and returns the resulting opaque linear [`Color`].
+#[must_use]
+pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out_srgb = linear_to_srgb(f) * a + linear_to_srgb(b) * (1.0 - a);
+        srgb_to_linear(out_srgb)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two opaque linear RGB colors.
+#[must_use]
+pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks a foreground ink for an accent-tinted control that maintains at least `3.0:1` WCAG
+/// contrast across `rest_fill`, `hover_fill`, and `press_fill` composited over `backdrop`.
+///
+/// Prefers `look.kit.c.text_accent` (preserving Strata's crisp accent ink on dark themes like
+/// Everforest and Catppuccin Mocha), and falls back to the highest-contrast readable ink
+/// (`text_strong` / `text_inverse`) on light or low-contrast themes where accent-on-accent-tint
+/// would otherwise dip below `3.0:1`.
+#[must_use]
+pub(crate) fn readable_accent_ink(
+    look: &Look,
+    backdrop: Color,
+    rest_fill: Color,
+    hover_fill: Color,
+    press_fill: Color,
+) -> Color {
+    let c = &look.kit.c;
+    let opaque_backdrop = composite_srgb_over(backdrop, Color::BLACK);
+    let surfaces = [
+        composite_srgb_over(rest_fill, opaque_backdrop),
+        composite_srgb_over(hover_fill, opaque_backdrop),
+        composite_srgb_over(press_fill, opaque_backdrop),
+    ];
+    let min_contrast = |ink: Color| -> f32 {
+        surfaces
+            .into_iter()
+            .map(|bg| linear_contrast_ratio(ink, bg))
+            .fold(f32::INFINITY, f32::min)
+    };
+
+    if min_contrast(c.text_accent) >= MIN_INTERACTIVE_CONTRAST {
+        return c.text_accent;
+    }
+
+    // Tier 1: pick the highest-contrast theme-palette ink that meets >= 3.0:1 before
+    // considering raw black/white extrema.
+    let best_of = |candidates: &[Color]| -> (Color, f32) {
+        let mut best = candidates[0];
+        let mut best_ratio = min_contrast(best);
+        for &candidate in &candidates[1..] {
+            let ratio = min_contrast(candidate);
+            if ratio > best_ratio {
+                best = candidate;
+                best_ratio = ratio;
+            }
+        }
+        (best, best_ratio)
+    };
+
+    let (theme_ink, theme_ratio) = best_of(&[c.text_strong, c.text_inverse]);
+    if theme_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return theme_ink;
+    }
+
+    // Tier 2: raw black/white fallback only if no theme-palette ink reaches 3.0:1.
+    let (extreme_ink, extreme_ratio) = best_of(&[Color::BLACK, Color::WHITE]);
+    if extreme_ratio > theme_ratio {
+        extreme_ink
+    } else {
+        theme_ink
+    }
+}
+
+/// Resolves a checked toggle's `(track_fill, track_border, knob_fill)` so the knob remains at
+/// least `3.0:1` contrast against the track across rest, hovered, and pressed row states on both
+/// dark and light themes.
+#[must_use]
+fn readable_checked_toggle_colors(look: &Look) -> (Color, Color, Color) {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let base_bg = composite_srgb_over(c.bg_base, Color::BLACK);
+    let row_states = [
+        base_bg,
+        composite_srgb_over(c.hover, base_bg),
+        composite_srgb_over(c.pressed, base_bg),
+    ];
+
+    let translucent_fill = kit.alpha(c.bg_accent, 0.25);
+    let translucent_border = kit.alpha(c.bg_accent, 0.65);
+    let min_over_track = |track_fill: Color, knob: Color| -> f32 {
+        row_states
+            .into_iter()
+            .map(|row_bg| linear_contrast_ratio(knob, composite_srgb_over(track_fill, row_bg)))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let best_over_track = |track_fill: Color, candidates: &[Color]| -> (Color, f32) {
+        let mut best = candidates[0];
+        let mut best_ratio = min_over_track(track_fill, best);
+        for &candidate in &candidates[1..] {
+            let ratio = min_over_track(track_fill, candidate);
+            if ratio > best_ratio {
+                best = candidate;
+                best_ratio = ratio;
+            }
+        }
+        (best, best_ratio)
+    };
+
+    // Prefer Strata's translucent accent track + accent thumb whenever it holds >= 3.0:1.
+    if min_over_track(translucent_fill, c.bg_accent) >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, c.bg_accent);
+    }
+
+    // Tier 1: keep Strata's translucent track with the highest-contrast theme-palette knob
+    // (works cleanly on light themes such as omarchy-light, catppuccin-latte, everforest-light).
+    let (theme_translucent, theme_translucent_ratio) = best_over_track(
+        translucent_fill,
+        &[
+            c.text_strong,
+            look.transparency.opaque(c.surface_raised),
+            c.text_inverse,
+        ],
+    );
+    if theme_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, theme_translucent);
+    }
+
+    // Tier 2: solid accent track with highest-contrast theme-palette knob.
+    let (theme_solid, theme_solid_ratio) = best_over_track(
+        c.bg_accent,
+        &[
+            c.text_inverse,
+            c.text_strong,
+            look.transparency.opaque(c.surface_raised),
+        ],
+    );
+    if theme_solid_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (c.bg_accent, c.bg_accent, theme_solid);
+    }
+
+    // Tier 3: raw black/white fallback only if no theme-palette knob reaches 3.0:1.
+    let (extreme_translucent, extreme_translucent_ratio) =
+        best_over_track(translucent_fill, &[Color::BLACK, Color::WHITE]);
+    if extreme_translucent_ratio >= MIN_INTERACTIVE_CONTRAST {
+        return (translucent_fill, translucent_border, extreme_translucent);
+    }
+
+    let (extreme_solid, _) = best_over_track(c.bg_accent, &[Color::WHITE, Color::BLACK]);
+    (c.bg_accent, c.bg_accent, extreme_solid)
+}
+
 /// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelStyle {
@@ -110,11 +299,18 @@ pub fn panel_card_frame(
     children: impl IntoIterator<Item = El>,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let safe_radius = if corner_radius.is_finite() {
         corner_radius.max(0.0)
     } else {
         0.0
     };
+    let card_fill = if look.transparency.enabled {
+        look.transparency.overlay_color(c.bg_base)
+    } else {
+        kit.alpha(c.bg_base, 0.98)
+    };
+    let card_border = kit.alpha(c.std_border, c.std_border.a * 0.65);
     let mut card = col()
         .key(key)
         .role("dialog")
@@ -123,8 +319,8 @@ pub fn panel_card_frame(
         .padding(14.0)
         .gap(10.0)
         .radius(safe_radius)
-        .fill(kit.alpha(kit.c.bg_base, 0.96))
-        .border(border_width, kit.c.border_base)
+        .fill(card_fill)
+        .border(border_width, card_border)
         .children(children);
 
     if look.glow.on {
@@ -282,32 +478,34 @@ pub fn toggle_switch_styled<S: 'static>(
     on_toggle: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let track_w = 34.0;
     let track_h = 18.0;
     let knob_d = 12.0;
     let knob_x = if checked { track_w - knob_d - 3.0 } else { 3.0 };
 
-    let track_fill = if checked {
-        kit.c.bg_accent
+    let (track_fill, track_border, knob_fill) = if checked {
+        readable_checked_toggle_colors(look)
     } else {
-        kit.c.layer_02
+        let base_bg = composite_srgb_over(c.bg_base, Color::BLACK);
+        let track_bg = composite_srgb_over(look.fill.muted, base_bg);
+        let knob = if linear_contrast_ratio(c.text_muted, track_bg) >= MIN_INTERACTIVE_CONTRAST {
+            c.text_muted
+        } else {
+            c.text_strong
+        };
+        (look.fill.muted, c.border_strong, knob)
     };
-    let knob_fill = if checked { kit.c.knob_on } else { kit.c.knob };
 
     let pill = el()
+        .key(format!("{key}-track"))
         .size(track_w, track_h)
         .radius(resolve_pill_radius(track_h * 0.5, style.corner_radius))
         .fill(track_fill)
-        .border(
-            1.0,
-            if checked {
-                kit.c.bg_accent
-            } else {
-                kit.c.border_muted
-            },
-        )
+        .border(1.0, track_border)
         .child(
-            el().absolute(knob_x, (track_h - knob_d) * 0.5)
+            el().key(format!("{key}-knob"))
+                .absolute(knob_x, (track_h - knob_d) * 0.5)
                 .size(knob_d, knob_d)
                 .radius(resolve_pill_radius(knob_d * 0.5, style.corner_radius))
                 .fill(knob_fill),
@@ -324,6 +522,7 @@ pub fn toggle_switch_styled<S: 'static>(
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .hover_fill(kit.c.hover)
+        .press_fill(kit.c.pressed)
         .cursor(Cursor::Pointer)
         .on_press(on_toggle)
         .child(
@@ -373,6 +572,7 @@ pub fn segmented_control_styled<S: 'static>(
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
     let kit = &look.kit;
+    let c = &kit.c;
     let mut bar = row()
         .key(key)
         .role("radiogroup")
@@ -381,11 +581,17 @@ pub fn segmented_control_styled<S: 'static>(
         .gap(2.0)
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted);
+        .fill(look.fill.muted)
+        .border(1.0, kit.alpha(c.std_border, c.std_border.a * 0.55));
 
     let seg_radius = resolve_panel_radius(look.round(4.0), style.corner_radius);
     let seg_font = scale_text_style(kit.ty.small_medium, style.font_scale);
+    let active_fill = kit.alpha(c.bg_accent, 0.20);
+    let active_hover = kit.alpha(c.bg_accent, 0.26);
+    let active_press = kit.alpha(c.bg_accent, 0.31);
+    let seg_backdrop = composite_srgb_over(look.fill.muted, c.bg_base);
+    let active_ink =
+        readable_accent_ink(look, seg_backdrop, active_fill, active_hover, active_press);
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
@@ -401,21 +607,18 @@ pub fn segmented_control_styled<S: 'static>(
             .center()
             .radius(seg_radius)
             .fill(if active {
-                kit.c.bg_accent
+                active_fill
             } else {
-                kit.alpha(kit.c.bg_base, 0.0)
+                Color::TRANSPARENT
             })
-            .hover_fill(if active { kit.c.bg_accent } else { kit.c.hover })
+            .hover_fill(if active { active_hover } else { c.hover })
+            .press_fill(if active { active_press } else { c.pressed })
             .cursor(Cursor::Pointer)
             .on_press(move |state: &mut S| cb(state, idx))
             .child(
                 text(opt.label)
                     .font(seg_font)
-                    .color(if active {
-                        kit.c.text_inverse
-                    } else {
-                        kit.c.text_base
-                    })
+                    .color(if active { active_ink } else { c.text_muted })
                     .truncate(),
             );
         bar = bar.child(seg);
@@ -494,6 +697,8 @@ pub fn panel_slider_styled<S: 'static>(
         );
     }
 
+    let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
+    let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
     let mut track = el()
         .key(format!("{}-track", spec.key))
         .role("slider")
@@ -510,7 +715,8 @@ pub fn panel_slider_styled<S: 'static>(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
                 .radius(track_r)
-                .fill(kit.c.layer_02),
+                .fill(track_fill)
+                .border(1.0, track_border),
         )
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
@@ -536,8 +742,8 @@ pub fn panel_slider_styled<S: 'static>(
         el().absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
             .radius(knob_r)
-            .fill(kit.c.knob_on)
-            .border(1.0, kit.c.border_strong),
+            .fill(look.transparency.opaque(kit.c.surface_raised))
+            .border(2.0, kit.c.border_active),
     );
 
     col()
@@ -582,27 +788,32 @@ pub fn panel_action_button_styled<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
-    let (fill, hover, border, ink): (Color, Color, Color, Color) = match tone {
+    let c = &kit.c;
+    let (fill, hover, press, border, ink): (Color, Color, Color, Color, Color) = match tone {
         ActionTone::Neutral => (
-            kit.c.layer_01,
-            kit.c.hover,
-            kit.c.border_muted,
-            kit.c.text_base,
+            look.fill.muted,
+            c.hover,
+            c.pressed,
+            kit.alpha(c.std_border, c.std_border.a * 0.85),
+            c.text_base,
         ),
-        ActionTone::Accent => (
-            kit.c.bg_accent,
-            kit.c.submit_hover,
-            kit.c.bg_accent,
-            kit.c.text_inverse,
-        ),
+        ActionTone::Accent => {
+            let fill = kit.alpha(c.bg_accent, 0.20);
+            let hover = kit.alpha(c.bg_accent, 0.28);
+            let press = kit.alpha(c.bg_accent, 0.36);
+            let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+            (fill, hover, press, kit.alpha(c.bg_accent, 0.65), ink)
+        }
         ActionTone::Danger => (
-            kit.c.danger.bg,
-            kit.alpha(kit.c.danger.fg, 0.22),
-            kit.c.danger.border,
-            kit.c.danger.fg,
+            c.danger.bg,
+            kit.alpha(c.danger.fg, 0.22),
+            kit.alpha(c.danger.fg, 0.30),
+            c.danger.border,
+            c.danger.fg,
         ),
     };
 
+    let icon_only = label.is_empty() && glyph.is_some();
     let metrics = BarMetrics::default();
     let mut btn = row()
         .key(key)
@@ -610,27 +821,36 @@ pub fn panel_action_button_styled<S: 'static>(
         .label(label)
         .w_full()
         .h(32.0)
-        .px(10.0)
-        .gap(8.0)
+        .px(if icon_only { 0.0 } else { 10.0 })
+        .gap(if icon_only { 0.0 } else { 8.0 })
         .items_center()
         .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .fill(fill)
         .hover_fill(hover)
+        .press_fill(press)
         .press_scale(0.98)
         .border(1.0, border)
         .cursor(Cursor::Pointer)
         .on_press(on_press);
 
+    if icon_only {
+        btn = btn.justify_center();
+    }
+
     if let Some(g) = glyph {
         btn = btn.child(optical_glyph(g, &metrics, ink));
     }
 
-    btn.child(
-        text(label)
-            .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
-            .color(ink)
-            .truncate(),
-    )
+    if !icon_only {
+        btn = btn.child(
+            text(label)
+                .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
+                .color(ink)
+                .truncate(),
+        );
+    }
+
+    btn
 }
 
 /// Configuration for [`menu_row`].

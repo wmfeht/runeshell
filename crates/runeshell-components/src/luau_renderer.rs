@@ -35,8 +35,8 @@ use crate::bar_chrome::{
 use crate::panel_ui::{
     ActionTone, MenuRowSpec, PanelStyle, SegmentOption, clamp_font_scale, menu_row_styled,
     normalize_slider_position, panel_action_button_styled, panel_hero_styled,
-    panel_section_header_styled, panel_separator, resolve_panel_radius, resolve_pill_radius,
-    scale_text_style, segmented_control_styled, toggle_switch_styled,
+    panel_section_header_styled, panel_separator, readable_accent_ink, resolve_panel_radius,
+    resolve_pill_radius, scale_text_style, segmented_control_styled, toggle_switch_styled,
 };
 
 /// Default logical pixel delta per discrete detent step on high-resolution touchpads.
@@ -593,6 +593,7 @@ pub fn resolve_color(token: &str, look: &Look) -> Option<Color> {
         "tooltip.fg" => Some(c.text_base),
         "tooltip.border" => Some(c.border_base),
         "accent" => Some(c.bg_accent),
+        "accent.bg" => Some(kit.alpha(c.bg_accent, 0.18)),
         "accent.fg" | "text.accent" => Some(c.text_accent),
         "urgent" | "danger" | "error" => Some(c.danger.fg),
         "urgent.bg" | "danger.bg" => Some(c.danger.bg),
@@ -605,7 +606,7 @@ pub fn resolve_color(token: &str, look: &Look) -> Option<Color> {
         "subtle" | "faint" | "text.faint" => Some(c.text_faint),
         "inverse" | "text.inverse" => Some(c.text_inverse),
         "surface" => Some(c.layer_01),
-        "surface.raised" => Some(c.layer_02),
+        "surface.raised" | "surface.card" | "surface.tile" => Some(look.fill.muted),
         "surface.deep" => Some(c.bg_deep),
         "border" => Some(c.border_base),
         "border.muted" => Some(c.border_muted),
@@ -2249,6 +2250,13 @@ fn render_button_node(
     });
 
     let kit = &look.kit;
+    let c = &kit.c;
+    let icon_only = label.is_empty() && glyph.is_some();
+    let a11y_label = if label.is_empty() {
+        props.events.tooltip.as_deref().unwrap_or("")
+    } else {
+        label
+    };
     let press_action = props.events.on_press.clone();
     let sink = Arc::clone(dispatch);
     let ext = ext_id.to_owned();
@@ -2261,7 +2269,7 @@ fn render_button_node(
                 ButtonVariant::Default if active => ActionTone::Accent,
                 _ => ActionTone::Neutral,
             };
-            panel_action_button_styled(
+            let mut action_btn = panel_action_button_styled(
                 node_key,
                 label,
                 glyph,
@@ -2277,71 +2285,100 @@ fn render_button_node(
                         );
                     }
                 },
-            )
+            );
+            if label.is_empty() && !a11y_label.is_empty() {
+                action_btn = action_btn.label(a11y_label);
+            }
+            action_btn
         }
         _ => {
-            let (fill, hover, border, ink, radius) = match variant {
+            let (fill, hover, press, border, ink, radius) = match variant {
+                ButtonVariant::Ghost if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.14);
+                    let hover = kit.alpha(c.bg_accent, 0.24);
+                    let press = kit.alpha(c.bg_accent, 0.32);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.35),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Ghost => (
-                    if active {
-                        kit.alpha(kit.c.bg_accent, 0.14)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    kit.c.hover,
-                    if active {
-                        kit.alpha(kit.c.bg_accent, 0.35)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    if active {
-                        kit.c.text_accent
-                    } else {
-                        kit.c.text_base
-                    },
+                    Color::TRANSPARENT,
+                    c.hover,
+                    c.pressed,
+                    Color::TRANSPARENT,
+                    c.text_base,
                     ctx.effective_radius(look.round(6.0)),
                 ),
+                ButtonVariant::Pill if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(999.0),
+                    )
+                }
                 ButtonVariant::Pill => (
-                    if active {
-                        kit.c.bg_accent
-                    } else {
-                        kit.c.layer_01
-                    },
-                    if active {
-                        kit.c.submit_hover
-                    } else {
-                        kit.c.hover
-                    },
-                    if active {
-                        kit.c.bg_accent
-                    } else {
-                        kit.c.border_muted
-                    },
-                    if active {
-                        kit.c.text_inverse
-                    } else {
-                        kit.c.text_base
-                    },
+                    kit.alpha(look.fill.muted, 0.75),
+                    c.hover,
+                    c.pressed,
+                    kit.alpha(c.std_border, c.std_border.a * 0.55),
+                    c.text_base,
                     ctx.effective_radius(999.0),
                 ),
-                ButtonVariant::Primary => (
-                    kit.c.bg_accent,
-                    kit.c.submit_hover,
-                    kit.c.bg_accent,
-                    kit.c.text_inverse,
-                    ctx.effective_radius(look.round(6.0)),
-                ),
+                ButtonVariant::Primary => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Danger => (
-                    kit.c.danger.bg,
-                    kit.alpha(kit.c.danger.fg, 0.22),
-                    kit.c.danger.border,
-                    kit.c.danger.fg,
+                    c.danger.bg,
+                    kit.alpha(c.danger.fg, 0.22),
+                    kit.alpha(c.danger.fg, 0.30),
+                    c.danger.border,
+                    c.danger.fg,
                     ctx.effective_radius(look.round(6.0)),
                 ),
+                ButtonVariant::Default if active => {
+                    let fill = kit.alpha(c.bg_accent, 0.20);
+                    let hover = kit.alpha(c.bg_accent, 0.28);
+                    let press = kit.alpha(c.bg_accent, 0.36);
+                    let ink = readable_accent_ink(look, c.bg_base, fill, hover, press);
+                    (
+                        fill,
+                        hover,
+                        press,
+                        kit.alpha(c.bg_accent, 0.65),
+                        ink,
+                        ctx.effective_radius(look.round(6.0)),
+                    )
+                }
                 ButtonVariant::Default => (
-                    kit.c.layer_01,
-                    kit.c.hover,
-                    kit.c.border_muted,
-                    kit.c.text_base,
+                    look.fill.muted,
+                    c.hover,
+                    c.pressed,
+                    kit.alpha(c.std_border, c.std_border.a * 0.85),
+                    c.text_base,
                     ctx.effective_radius(look.round(6.0)),
                 ),
             };
@@ -2349,18 +2386,20 @@ fn render_button_node(
             let mut el_btn = row()
                 .key(node_key)
                 .role("button")
-                .label(label)
+                .label(a11y_label)
                 .h(if variant == ButtonVariant::Pill {
                     26.0
                 } else {
                     32.0
                 })
-                .px(if variant == ButtonVariant::Pill {
+                .px(if icon_only {
+                    0.0
+                } else if variant == ButtonVariant::Pill {
                     12.0
                 } else {
                     10.0
                 })
-                .gap(6.0)
+                .gap(if icon_only { 0.0 } else { 6.0 })
                 .items_center()
                 .justify_center()
                 .radius(radius)
@@ -2373,7 +2412,12 @@ fn render_button_node(
                 .as_deref()
                 .and_then(|tok| resolve_color(tok, look))
                 .unwrap_or(ink);
-            let mut btn_font = ctx.scale_text_style(kit.ty.ui_compact);
+            let default_ty = if variant == ButtonVariant::Pill {
+                kit.ty.small_medium
+            } else {
+                kit.ty.ui_compact
+            };
+            let mut btn_font = ctx.scale_text_style(default_ty);
             if let Some(sz) = props.style.font_size.filter(|v| v.is_finite() && *v > 0.0) {
                 let weight = props
                     .style
@@ -2390,13 +2434,16 @@ fn render_button_node(
             if let Some(g) = glyph {
                 el_btn = el_btn.child(optical_glyph(g, &BarMetrics::default(), btn_ink));
             }
-            el_btn = el_btn.child(text(label).font(btn_font).color(btn_ink).truncate());
+            if !icon_only {
+                el_btn = el_btn.child(text(label).font(btn_font).color(btn_ink).truncate());
+            }
 
             if disabled {
                 el_btn = el_btn.disabled(true).opacity(0.45);
             } else {
                 el_btn = el_btn
                     .hover_fill(hover)
+                    .press_fill(press)
                     .press_scale(0.98)
                     .cursor(Cursor::Pointer)
                     .on_press(move |_host: &mut SurfaceHost| {
@@ -2560,6 +2607,8 @@ fn render_slider_node(
     let sink = Arc::clone(dispatch);
     let ext = ext_id.to_owned();
 
+    let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
+    let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
     let mut track = el()
         .key(format!("{node_key}-track"))
         .role("slider")
@@ -2571,7 +2620,8 @@ fn render_slider_node(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
                 .radius(track_r)
-                .fill(kit.c.layer_02),
+                .fill(track_fill)
+                .border(1.0, track_border),
         )
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
@@ -2595,8 +2645,8 @@ fn render_slider_node(
         el().absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
             .radius(knob_r)
-            .fill(kit.c.knob_on)
-            .border(1.0, kit.c.border_strong),
+            .fill(look.transparency.opaque(kit.c.surface_raised))
+            .border(2.0, kit.c.border_active),
     );
 
     if disabled {
@@ -2692,8 +2742,8 @@ fn render_dropdown_node(
         .gap(8.0)
         .items_center()
         .radius(ctx.effective_radius(look.round(6.0)))
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
+        .fill(look.fill.muted)
+        .border(1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.90))
         .child(
             text(display_text)
                 .font(ctx.scale_text_style(kit.ty.ui_compact))
@@ -2929,13 +2979,13 @@ fn render_text_field_node(
         .px(10.0)
         .items_center()
         .radius(ctx.effective_radius(look.round(6.0)))
-        .fill(kit.c.layer_01)
+        .fill(look.fill.muted)
         .border(
             1.0,
             if autofocus {
                 kit.c.border_focus
             } else {
-                kit.c.border_muted
+                kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.90)
             },
         )
         .focus_border(kit.c.border_focus)
@@ -3070,8 +3120,8 @@ fn render_number_field_node(
             .size(26.0, 26.0)
             .center()
             .radius(ctx.effective_radius(look.round(5.0)))
-            .fill(kit.c.layer_02)
-            .border(1.0, kit.c.border_muted)
+            .fill(look.fill.muted)
+            .border(1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.75))
             .child(
                 text(sym)
                     .font(ctx.scale_text_style(kit.ty.ui_medium))
@@ -3109,8 +3159,8 @@ fn render_number_field_node(
                 .px(8.0)
                 .center()
                 .radius(ctx.effective_radius(look.round(5.0)))
-                .fill(kit.c.layer_01)
-                .border(1.0, kit.c.border_muted)
+                .fill(look.fill.muted)
+                .border(1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.90))
                 .child(
                     text(&readout)
                         .font(ctx.scale_text_style(kit.ty.small_medium))
@@ -3222,7 +3272,7 @@ fn render_progress_node(
     let bg_fill = track_color
         .or(props.style.bg.as_deref())
         .and_then(|tok| resolve_color(tok, look))
-        .unwrap_or(kit.c.layer_02);
+        .unwrap_or(look.fill.muted);
 
     let pulse_alpha = if pulsing && !ctx.reduce_motion && ctx.elapsed_secs.is_finite() {
         0.65 + 0.35 * (ctx.elapsed_secs * 3.0).sin().abs()

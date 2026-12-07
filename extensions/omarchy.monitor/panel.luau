@@ -323,26 +323,30 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			gap = 8,
 		}, {
 			ui.box({
+				key = "monitor_hero_badge",
 				width = 38,
 				height = 38,
 				align = "center",
 				justify = "center",
 				radius = 6,
-				bg = "surface.raised",
-				border_color = "border",
+				bg = "accent.bg",
+				border_color = "accent",
 				border_width = 1,
 			}, {
-				ui.icon({ glyph = hero_icon, size = 20, color = "accent" }),
+				ui.icon({ glyph = hero_icon, size = 18, color = "accent.fg" }),
 			}),
 			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
 				ui.text(title, {
+					key = "monitor_hero_title",
 					font_size = 14,
 					font_weight = "semibold",
+					color = "text.strong",
 					ellipsize = true,
 				}),
 				ui.text(subtitle, {
+					key = "monitor_hero_subtitle",
 					font_size = 11,
-					opacity = 0.65,
+					color = "text.muted",
 					ellipsize = true,
 				}),
 			}),
@@ -350,6 +354,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				key = "rotate_btn",
 				label = string.format("%d°", LayoutMap.rotation_degrees(mon.transform)),
 				variant = "pill",
+				font_size = 11,
 				padding = { h = 10 },
 				tooltip = "Rotation (r)",
 				on_press = "toggle_rotate_menu",
@@ -371,7 +376,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					icon = if m.internal then "󰌢" else "󰍹",
 					variant = "pill",
 					width = switcher_w,
-					padding = { h = 8 },
+					font_size = 11,
+					padding = { h = 6 },
 					active = (i == state.selected_index),
 					on_press = ui.action("select_monitor", { index = i }),
 				})
@@ -391,7 +397,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			ui.col({ key = "brightness_section", width = inner_width, gap = 4 }, {
 				ui.row({ width = inner_width, align = "center", justify = "space-between" }, {
 					ui.text("Brightness", { font_size = 11, font_weight = "medium" }),
-					ui.text(string.format("%d%%", bright_val), { font_size = 11, opacity = 0.65 }),
+					ui.text(string.format("%d%%", bright_val), { font_size = 11, color = "text.muted" }),
 				}),
 				ui.slider({
 					key = "brightness_slider",
@@ -422,7 +428,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				ui.text(string.format("%dpx", state.text_size_px), {
 					key = "text_size_value",
 					font_size = 11,
-					opacity = 0.65,
+					color = "text.muted",
 				}),
 			}),
 			ui.slider({
@@ -453,6 +459,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				label = sc.label .. "×",
 				variant = "pill",
 				width = scale_w,
+				font_size = 11,
 				padding = { h = 4 },
 				active = is_active,
 				on_press = ui.action("set_scale", { monitor = mon.name, scale = sc.label, value = sc.value }),
@@ -477,7 +484,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					label = res.label,
 					variant = "pill",
 					width = res_w,
-					padding = { h = 6 },
+					font_size = 11,
+					padding = { h = 4 },
 					active = is_active,
 					on_press = ui.action("set_resolution", {
 						monitor = mon.name,
@@ -492,7 +500,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			ui.section_header({
 				width = inner_width,
 				title = "Resolution",
-				trailing = ui.text(string.format("%d×%d", mon.width, mon.height), { font_size = 11, opacity = 0.65 }),
+				trailing = ui.text(string.format("%d×%d", mon.width, mon.height), { font_size = 11, color = "text.muted" }),
 			})
 		)
 		table.insert(children, ui.row({ key = "resolution_pills", width = inner_width, gap = res_gap }, res_btns))
@@ -513,6 +521,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					label = tostring(opt.hz) .. " Hz",
 					variant = "pill",
 					width = hz_w,
+					font_size = 11,
 					padding = { h = 4 },
 					active = is_active,
 					on_press = ui.action("set_refresh", {
@@ -530,7 +539,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 			ui.section_header({
 				width = inner_width,
 				title = "Refresh Rate",
-				trailing = ui.text(string.format("%d Hz", hz_int), { font_size = 11, opacity = 0.65 }),
+				trailing = ui.text(string.format("%d Hz", hz_int), { font_size = 11, color = "text.muted" }),
 			})
 		)
 		table.insert(children, ui.row({ key = "refresh_pills", width = inner_width, gap = hz_gap }, hz_btns))
@@ -559,7 +568,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 		ui.section_header({
 			width = inner_width,
 			title = "Arrangement",
-			trailing = ui.text("Ctrl+hjkl · r rotate", { font_size = 10, opacity = 0.6 }),
+			trailing = ui.text("Ctrl+hjkl · r rotate", { font_size = 10, color = "text.muted" }),
 		})
 	)
 	table.insert(
@@ -596,7 +605,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				bg = "surface.raised",
 				border_color = "accent",
 				border_width = 1,
-				radius = 4,
+				radius = 6,
 			}, rot_rows)
 		)
 	end

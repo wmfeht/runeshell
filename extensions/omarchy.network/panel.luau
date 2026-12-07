@@ -217,21 +217,36 @@ function Panel.ordered_access_points(state: NetworkState): ({ AccessPoint }, { A
 	return known, other
 end
 
-local function stat_card(title: string, primary: string, secondary: string?, card_w: number): any
+local function stat_card(
+	key_suffix: string,
+	title: string,
+	primary: string,
+	secondary: string?,
+	card_w: number
+): any
 	local children: { any } = {
-		ui.text(title, { font_size = 10, opacity = 0.65, ellipsize = true }),
-		ui.text(primary, { font_size = 12, font_weight = "semibold", ellipsize = true }),
+		ui.text(title, { font_size = 10, color = "text.muted", ellipsize = true }),
+		ui.text(primary, {
+			key = "stat_value:" .. key_suffix,
+			font_size = 11.5,
+			font_weight = "semibold",
+			color = "text.strong",
+			ellipsize = true,
+		}),
 	}
 	if secondary and secondary ~= "" then
-		table.insert(children, ui.text(secondary, { font_size = 10, opacity = 0.65, ellipsize = true }))
+		table.insert(children, ui.text(secondary, { font_size = 10, color = "text.muted", ellipsize = true }))
 	end
 	return ui.col({
+		key = "stat:" .. key_suffix,
 		width = card_w,
-		min_height = 54,
-		padding = { v = 6, h = 8 },
+		min_height = 56,
+		padding = { v = 8, h = 8 },
 		gap = 2,
 		bg = "surface.raised",
-		radius = 4,
+		border_color = "border.muted",
+		border_width = 1,
+		radius = 6,
 	}, children)
 end
 
@@ -248,15 +263,15 @@ local function build_ap_row(
 	local meta = string.format("%d%% · %s%s", math.floor(ap.strength), ap.band ~= "" and ap.band or "wifi", lock_suffix)
 
 	local row_children: { any } = {
-		ui.icon({ glyph = glyph, size = 14, color = if ap.active then "accent" else nil }),
+		ui.icon({ glyph = glyph, size = 14, color = if ap.active then "accent.fg" else nil }),
 		ui.col({ flex = 1, min_width = 0, gap = 1 }, {
 			ui.text(ap.ssid, {
 				font_size = 12,
 				font_weight = if ap.active then "semibold" else "normal",
-				color = if ap.active then "accent" else nil,
+				color = if ap.active then "accent.fg" else nil,
 				ellipsize = true,
 			}),
-			ui.text(meta, { font_size = 10, opacity = 0.65, ellipsize = true }),
+			ui.text(meta, { font_size = 10, color = "text.muted", ellipsize = true }),
 		}),
 	}
 
@@ -300,8 +315,6 @@ local function build_ap_row(
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = { h = 2 },
-				gap = 0,
 				tooltip = "Forget " .. ap.ssid,
 				on_press = ui.action("forget_wifi", { ssid = ap.ssid }),
 			})
@@ -313,11 +326,11 @@ local function build_ap_row(
 		width = row_w,
 		align = "center",
 		gap = 8,
-		padding = { v = 6, h = 8 },
-		bg = if focused then "hover" else nil,
-		border_color = if focused then "accent" else nil,
-		border_width = if focused then 1 else nil,
-		radius = 4,
+		padding = { v = 7, h = 10 },
+		bg = if ap.active then "accent.bg" else "surface.raised",
+		border_color = if ap.active or focused then "accent" else "border.muted",
+		border_width = 1,
+		radius = 6,
 		on_press = ui.action("select_ap", {
 			ssid = ap.ssid,
 			bssid = ap.bssid,
@@ -374,8 +387,6 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): an
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = { h = 2 },
-				gap = 0,
 				tooltip = if state.show_password then "Hide passphrase" else "Show passphrase",
 				on_press = "toggle_password_visibility",
 			}),
@@ -408,7 +419,7 @@ local function build_passphrase_prompt(state: NetworkState, inner_w: number): an
 		bg = "surface.raised",
 		border_color = "accent",
 		border_width = 1,
-		radius = 4,
+		radius = 6,
 	}, children)
 end
 
@@ -429,8 +440,6 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				variant = "ghost",
 				width = 28,
 				height = 28,
-				padding = { h = 2 },
-				gap = 0,
 				tooltip = "Share Wi-Fi QR",
 				on_press = "open_qr",
 			})
@@ -445,8 +454,6 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			variant = "ghost",
 			width = 28,
 			height = 28,
-			padding = { h = 2 },
-			gap = 0,
 			tooltip = "Speed Test",
 			on_press = "speed_test",
 		})
@@ -473,30 +480,34 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			on_press = "cycle_meta",
 		}, {
 			ui.box({
+				key = "network_hero_badge",
 				width = 38,
 				height = 38,
 				align = "center",
 				justify = "center",
 				radius = 6,
-				bg = "surface.raised",
-				border_color = "border",
+				bg = if glyph_color == "urgent" then "urgent.bg" else "accent.bg",
+				border_color = glyph_color or "accent",
 				border_width = 1,
 			}, {
 				ui.icon({
 					glyph = glyph,
-					size = 20,
-					color = glyph_color or "accent",
+					size = 18,
+					color = glyph_color or "accent.fg",
 				}),
 			}),
 			ui.col({ flex = 1, min_width = 0, gap = 2 }, {
 				ui.text(Panel.hero_title(state), {
+					key = "network_hero_title",
 					font_size = 14,
 					font_weight = "semibold",
+					color = "text.strong",
 					ellipsize = true,
 				}),
 				ui.text(Panel.cycling_subtitle(state), {
+					key = "network_hero_subtitle",
 					font_size = 11,
-					opacity = 0.65,
+					color = "text.muted",
 					ellipsize = true,
 				}),
 			}),
@@ -517,7 +528,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				bg = "urgent.bg",
 				border_color = "urgent",
 				border_width = 1,
-				radius = 4,
+				radius = 6,
 			}, {
 				ui.text("Captive portal detected — sign in required", {
 					flex = 1,
@@ -555,10 +566,10 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			col_gap = stat_gap,
 			row_gap = stat_gap,
 		}, {
-			stat_card("Ping", ping_str, nil, stat_w),
-			stat_card("Loss", loss_str, nil, stat_w),
-			stat_card("RX", rx_rate, rx_total, stat_w),
-			stat_card("TX", tx_rate, tx_total, stat_w),
+			stat_card("ping", "Ping", ping_str, nil, stat_w),
+			stat_card("loss", "Loss", loss_str, nil, stat_w),
+			stat_card("rx", "RX", rx_rate, rx_total, stat_w),
+			stat_card("tx", "TX", tx_rate, tx_total, stat_w),
 		})
 	)
 
@@ -594,6 +605,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 					label = entry.label,
 					variant = "pill",
 					width = addr_w,
+					font_size = 11,
 					padding = { h = 8 },
 					tooltip = entry.tooltip,
 					on_press = ui.action("copy_text", { field = entry.field, text = entry.text }),
@@ -615,7 +627,8 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				label = opt.label,
 				variant = "pill",
 				width = band_w,
-				padding = { h = 4 },
+				font_size = 11,
+				padding = { h = 6 },
 				active = (state.selected_band == opt.value),
 				on_press = ui.action("set_band", { band = opt.value }),
 			})
@@ -638,6 +651,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 				label = opt.label,
 				variant = "pill",
 				width = dns_w,
+				font_size = 11,
 				padding = { h = dns_pad_h },
 				active = (state.selected_dns == opt.value),
 				on_press = ui.action("set_dns", { mode = opt.value }),
@@ -696,7 +710,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 	local flat_idx = 0
 
 	if #known > 0 then
-		table.insert(list_children, ui.text("KNOWN", { font_size = 10, font_weight = "semibold", opacity = 0.6 }))
+		table.insert(list_children, ui.text("KNOWN", { font_size = 10, font_weight = "semibold", color = "text.muted" }))
 		for _, ap in ipairs(known) do
 			flat_idx += 1
 			table.insert(list_children, build_ap_row(state, ap, flat_idx, true, inner_width))
@@ -709,7 +723,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 			ui.text("OTHER", {
 				font_size = 10,
 				font_weight = "semibold",
-				opacity = 0.6,
+				color = "text.muted",
 				margin = if #known > 0 then { top = 6 } else nil,
 			})
 		)
@@ -721,7 +735,7 @@ function Panel.render(state: NetworkState, panel_ctx: any): any
 
 	if #list_children == 0 then
 		local empty_msg = if state.wireless_enabled then "No Wi-Fi networks found" else "Wi-Fi radio is turned off"
-		table.insert(list_children, ui.text(empty_msg, { font_size = 11, opacity = 0.6 }))
+		table.insert(list_children, ui.text(empty_msg, { font_size = 11, color = "text.muted" }))
 	end
 
 	table.insert(

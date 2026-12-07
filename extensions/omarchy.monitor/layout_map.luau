@@ -379,10 +379,10 @@ function LayoutMap.render(
 			y = 0,
 			width = canvas_w,
 			height = canvas_h,
-			fill = "surface.raised",
-			stroke = "popup.border",
+			fill = "surface.deep",
+			stroke = "border.muted",
 			stroke_width = 1,
-			radius = 4,
+			radius = 6,
 		}),
 	}
 
@@ -423,9 +423,9 @@ function LayoutMap.render(
 	for _, r in ipairs(proj.rects) do
 		local mon = monitors[r.index]
 		local is_selected = (r.index == selected_idx)
-		local fill = if is_selected then "accent" else "surface"
-		local stroke = if is_selected then "bar.fg" else "popup.border"
-		local stroke_w = if is_selected then 2 else 1
+		local fill = if is_selected then "accent.bg" else "surface.raised"
+		local stroke = if is_selected then "accent" else "border"
+		local stroke_w = if is_selected then 1.5 else 1
 
 		table.insert(
 			ops,
@@ -437,7 +437,7 @@ function LayoutMap.render(
 				fill = fill,
 				stroke = stroke,
 				stroke_width = stroke_w,
-				radius = 3,
+				radius = 4,
 			})
 		)
 
@@ -450,7 +450,7 @@ function LayoutMap.render(
 				x = r.x + r.w / 2,
 				y = r.y + r.h / 2 - 4,
 				text = label,
-				color = if is_selected then "text.inverse" else "bar.fg",
+				color = if is_selected then "accent.fg" else "bar.fg",
 				font_size = 10,
 				align = "center",
 			})
@@ -463,7 +463,7 @@ function LayoutMap.render(
 				x = r.x + r.w / 2,
 				y = r.y + r.h / 2 + 8,
 				text = sub,
-				color = if is_selected then "text.inverse" else "bar.fg",
+				color = if is_selected then "bar.fg" else "text.muted",
 				font_size = 9,
 				align = "center",
 			})
@@ -474,6 +474,7 @@ function LayoutMap.render(
 		key = "monitor_layout_canvas",
 		width = canvas_w,
 		height = canvas_h,
+		radius = 6,
 		ops = ops,
 		tooltip = "Drag to arrange · Right-click or 'r' to rotate · Ctrl+h/j/k/l to snap",
 		on_press = "layout_press",
