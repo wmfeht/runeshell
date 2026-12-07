@@ -21,7 +21,9 @@ use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
 use crate::bar_chrome::{
     BarBackgroundMode, BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar,
 };
-use crate::luau_renderer::{LuauActionSink, RenderViewCtx, WheelAccumulator, render_view_node};
+use crate::luau_renderer::{
+    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, render_view_node,
+};
 
 /// Stable surface & IPC ID for the Luau-driven status bar.
 pub const LUAU_STATUS_BAR_ID: &str = "status-bar";
@@ -76,7 +78,7 @@ impl LuauStatusBar {
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
-            image_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
+            image_cache: default_image_cache(),
         }
     }
 

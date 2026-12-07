@@ -165,6 +165,10 @@ fn build_shell_host(
             move |_, _| redraw_bridge.request_redraw()
         }),
     );
+    let image_cache = runeshell_components::luau_renderer::create_image_cache({
+        let redraw_bridge = Arc::clone(&bridge);
+        move || redraw_bridge.request_redraw()
+    });
 
     let mut host = ShellHost::new(hub)
         .with_prefs(ShellPrefs {
@@ -182,27 +186,29 @@ fn build_shell_host(
         let bar_sink = Arc::clone(&sink);
         let bar_cutouts = cutouts;
         let factory_anchors = Arc::clone(&bar_anchors);
+        let bar_image_cache = Arc::clone(&image_cache);
         host = host.with_bar_factory(move |_output| {
             Box::new(
                 LuauStatusBar::new(Arc::clone(&bar_extensions), Arc::clone(&bar_sink))
                     .with_cutouts(bar_cutouts.clone())
-                    .with_bar_anchors(Arc::clone(&factory_anchors)),
+                    .with_bar_anchors(Arc::clone(&factory_anchors))
+                    .with_image_cache(Arc::clone(&bar_image_cache)),
             )
         });
     } else {
         host = host.register(
             LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink))
                 .with_cutouts(cutouts)
-                .with_bar_anchors(bar_anchors),
+                .with_bar_anchors(bar_anchors)
+                .with_image_cache(Arc::clone(&image_cache)),
         );
     }
 
-    host.register(LuauPanelSurface::new(
-        Arc::clone(&extensions),
-        Arc::clone(&sink),
-        popups,
-    ))
-    .register(LuauHudSurface::new(extensions, sink))
+    host.register(
+        LuauPanelSurface::new(Arc::clone(&extensions), Arc::clone(&sink), popups)
+            .with_image_cache(Arc::clone(&image_cache)),
+    )
+    .register(LuauHudSurface::new(extensions, sink).with_image_cache(image_cache))
     .register(QuickPanel::new())
 }
 

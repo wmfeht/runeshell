@@ -2167,13 +2167,26 @@ const VALID_1X1_PNG: &[u8] = &[
 
 #[test]
 fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::luau_renderer::{create_image_cache, default_image_cache, resolve_local_image_path};
+
     let look = test_look();
     let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
 
-    // 1. Default and from_surface_context always provide an ImageCache.
+    // 1. Default, from_surface_context, and surface constructors all reuse the shared lazily
+    //    initialized fallback ImageCache (zero extra thread pools per call).
+    let shared_fallback = default_image_cache();
     assert!(
-        RenderViewCtx::default().image_cache.is_some(),
-        "RenderViewCtx::default() must initialize image_cache"
+        Arc::ptr_eq(
+            RenderViewCtx::default()
+                .image_cache
+                .as_ref()
+                .expect("default image_cache"),
+            &shared_fallback
+        ),
+        "RenderViewCtx::default() must reuse shared default_image_cache()"
     );
     let sctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
     let from_ctx = RenderViewCtx::from_surface_context(
@@ -2184,16 +2197,24 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         Arc::new(Mutex::new(std::collections::HashMap::new())),
     );
     assert!(
-        from_ctx.image_cache.is_some(),
-        "RenderViewCtx::from_surface_context() must populate image_cache"
+        Arc::ptr_eq(
+            from_ctx
+                .image_cache
+                .as_ref()
+                .expect("from_surface_context image_cache"),
+            &shared_fallback
+        ),
+        "RenderViewCtx::from_surface_context() must reuse shared default_image_cache()"
     );
 
-    // 2. LuauStatusBar, LuauPanelSurface, and LuauHudSurface each own a persistent Arc<ImageCache>.
+    // 2. file:// URI normalization (empty authority, localhost authority, percent-encoding, query).
     let tmp = TempDir::new().expect("tempdir");
     let png_path = tmp.path().join("steam.png");
+    let spaced_png_path = tmp.path().join("my album cover.png");
     let svg_path = tmp.path().join("badge.svg");
     let corrupt_path = tmp.path().join("corrupt.png");
     fs::write(&png_path, VALID_1X1_PNG).expect("write png");
+    fs::write(&spaced_png_path, VALID_1X1_PNG).expect("write spaced png");
     fs::write(
         &svg_path,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>"##,
@@ -2202,6 +2223,31 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
     fs::write(&corrupt_path, b"not a valid png file").expect("write corrupt png");
 
     let png_str = png_path.to_string_lossy().into_owned();
+    let encoded_spaced_uri = format!(
+        "file://{}",
+        spaced_png_path.to_string_lossy().replace(' ', "%20")
+    );
+    let localhost_spaced_uri = format!(
+        "file://localhost{}?v=2",
+        spaced_png_path.to_string_lossy().replace(' ', "%20")
+    );
+    assert_eq!(
+        resolve_local_image_path(&encoded_spaced_uri),
+        Some(spaced_png_path.clone())
+    );
+    assert_eq!(
+        resolve_local_image_path(&localhost_spaced_uri),
+        Some(spaced_png_path.clone())
+    );
+    assert_eq!(
+        resolve_local_image_path("file://LOCALHOST/tmp/caf%C3%A9%20art.png"),
+        Some(std::path::PathBuf::from("/tmp/café art.png"))
+    );
+    assert_eq!(
+        resolve_local_image_path("file://remote-host/share/cover.png"),
+        None
+    );
+
     let svg_str = svg_path.to_string_lossy().into_owned();
     let corrupt_str = corrupt_path.to_string_lossy().into_owned();
     let missing_str = tmp
@@ -2210,15 +2256,13 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         .to_string_lossy()
         .into_owned();
 
-    // Direct ImageCache decoding works for PNG & SVG and fails safely for corrupt files.
-    // Keep handles alive at the exact rendered size (18pt) so the cache entry stays warm.
-    let cache = from_ctx.image_cache.as_ref().expect("cache");
-    let png_handle = cache.file(&png_path, 18.0, 1.0);
-    let svg_handle = cache.file(&svg_path, 18.0, 1.0);
-    let corrupt_handle = cache.file(&corrupt_path, 18.0, 1.0);
-    assert_eq!(png_handle.wait(), Ok([1, 1]));
-    assert!(svg_handle.wait().is_ok());
-    assert!(corrupt_handle.wait().is_err());
+    // 3. Dedicated redraw-wired cache via create_image_cache: verify waker fires and valid local
+    //    PNG, %20-encoded file:// & file://localhost/ URIs, and SVG render without placeholder.
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let live_cache = create_image_cache(move || {
+        let _ = wake_tx.send(());
+    });
+    let live_ctx = from_ctx.clone().with_image_cache(Arc::clone(&live_cache));
 
     let image_node = |key: &str, source: String| ViewNode::Image {
         props: NodeProps {
@@ -2235,36 +2279,42 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         fit: ImageFit::Contain,
     };
 
-    let tree = ViewNode::Row {
+    let valid_tree = ViewNode::Row {
         props: NodeProps::default(),
         children: vec![
             image_node("real-png", png_str.clone()),
             image_node("file-uri-png", format!("file://{png_str}")),
+            image_node("percent-uri-png", encoded_spaced_uri),
+            image_node("localhost-uri-png", localhost_spaced_uri),
             image_node("real-svg", svg_str),
-            image_node("corrupt-png", corrupt_str),
             image_node("missing-png", missing_str),
         ],
     };
-    let lowered = render_view_node(&tree, "omarchy.tray", &from_ctx, &look, &sink);
-    let elements = layout_elements(rune::col().w(300.0).h(60.0).child(lowered), (300.0, 60.0));
-
-    let find_el = |key: &str| {
+    let lowered_valid = render_view_node(&valid_tree, "omarchy.tray", &live_ctx, &look, &sink);
+    let valid_elements = layout_elements(
+        rune::col().w(300.0).h(60.0).child(lowered_valid),
+        (300.0, 60.0),
+    );
+    fn find_in<'a>(elements: &'a [rune::ElementInfo], key: &str) -> (usize, &'a rune::ElementInfo) {
         elements
             .iter()
             .enumerate()
             .find(|(_, e)| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing element `{key}`"))
-    };
+    }
 
-    // Real PNG, file:// PNG, and real SVG render directly via Pixels with NO fallback placeholder
-    // border and NO child FileImage icon.
     for key in [
         "omarchy.tray:real-png",
         "omarchy.tray:file-uri-png",
+        "omarchy.tray:percent-uri-png",
+        "omarchy.tray:localhost-uri-png",
         "omarchy.tray:real-svg",
     ] {
-        let (idx, info) = find_el(key);
-        let child_count = elements.iter().filter(|e| e.parent == Some(idx)).count();
+        let (idx, info) = find_in(&valid_elements, key);
+        let child_count = valid_elements
+            .iter()
+            .filter(|e| e.parent == Some(idx))
+            .count();
         assert!(
             info.border_color.is_none() && child_count == 0,
             "{key} should render decoded image pixels directly, not the bordered FileImage placeholder (border={:?}, children={child_count})",
@@ -2272,18 +2322,89 @@ fn image_cache_is_populated_and_renders_local_png_and_svg_without_placeholder() 
         );
     }
 
-    // Missing and already-failed corrupt PNG files cleanly fall back to the bordered FileImage placeholder.
-    for key in ["omarchy.tray:corrupt-png", "omarchy.tray:missing-png"] {
-        let (idx, info) = find_el(key);
-        let child_count = elements.iter().filter(|e| e.parent == Some(idx)).count();
-        assert!(
-            info.border_color.is_some() && child_count == 1,
-            "{key} should fall back safely to bordered placeholder icon (border={:?}, children={child_count})",
-            info.border_color
-        );
-    }
+    let (missing_idx, missing_info) = find_in(&valid_elements, "omarchy.tray:missing-png");
+    let missing_children = valid_elements
+        .iter()
+        .filter(|e| e.parent == Some(missing_idx))
+        .count();
+    assert!(
+        missing_info.border_color.is_some() && missing_children == 1,
+        "missing PNG should render bordered FileImage placeholder"
+    );
 
-    // 3. End-to-end verification through LuauStatusBar, LuauPanelSurface, and LuauHudSurface.
+    // 4. Corrupt-file lifecycle WITHOUT holding an external Image handle alive:
+    //    Pass 1 queues decode -> waker fires on failure -> Pass 2 records failure and falls back ->
+    //    Pass 1 El is dropped (evicting Weak<State>) -> Pass 3 STILL renders fallback immediately
+    //    with zero blank flash and zero re-decode wake!
+    while wake_rx.try_recv().is_ok() {}
+    let corrupt_node = image_node("corrupt-png", corrupt_str);
+
+    // Pass 1: mount initial element (keeps Weak<State> alive until Pass 2, matching Rune's runtime).
+    let corrupt_el_pass1 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("image cache waker must notify when corrupt file decode finishes");
+
+    // Pass 2: rebuild while Pass 1 El is still alive -> records failed fingerprint & returns placeholder.
+    let corrupt_el_pass2 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    drop(corrupt_el_pass1); // Evict Weak<State> from ImageCache::entries (no external Image handle!).
+    let pass2_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(corrupt_el_pass2),
+        (80.0, 40.0),
+    );
+    let (p2_idx, p2_info) = find_in(&pass2_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        p2_info.border_color.is_some()
+            && pass2_elements
+                .iter()
+                .filter(|e| e.parent == Some(p2_idx))
+                .count()
+                == 1,
+        "pass 2 must fall back to bordered FileImage placeholder after async decode failure"
+    );
+
+    // Pass 3: with zero live Image handles, corrupt file stays on placeholder with NO re-decode!
+    while wake_rx.try_recv().is_ok() {}
+    let corrupt_el_pass3 = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    let pass3_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(corrupt_el_pass3),
+        (80.0, 40.0),
+    );
+    let (p3_idx, p3_info) = find_in(&pass3_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        p3_info.border_color.is_some()
+            && pass3_elements
+                .iter()
+                .filter(|e| e.parent == Some(p3_idx))
+                .count()
+                == 1,
+        "pass 3 must stay on bordered FileImage placeholder without flashing blank or re-decoding"
+    );
+    assert!(
+        wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "corrupt file must not trigger a re-decode wake loop on subsequent frames"
+    );
+
+    // Replacing the corrupt file with a valid PNG invalidates the cached failure fingerprint.
+    fs::write(&corrupt_path, VALID_1X1_PNG).expect("overwrite with valid png");
+    let recovered_el = render_view_node(&corrupt_node, "omarchy.tray", &live_ctx, &look, &sink);
+    let recovered_elements = layout_elements(
+        rune::col().w(80.0).h(40.0).child(recovered_el),
+        (80.0, 40.0),
+    );
+    let (rec_idx, rec_info) = find_in(&recovered_elements, "omarchy.tray:corrupt-png");
+    assert!(
+        rec_info.border_color.is_none()
+            && recovered_elements
+                .iter()
+                .filter(|e| e.parent == Some(rec_idx))
+                .count()
+                == 0,
+        "replacing corrupt file on disk must invalidate failed-file cache and decode valid PNG"
+    );
+
+    // 5. End-to-end verification through LuauStatusBar, LuauPanelSurface, and LuauHudSurface
+    //    sharing one ImageCache (and defaulting to the shared fallback cache).
     let ext_root = TempDir::new().expect("ext tempdir");
     let escaped_png = png_str.replace('\\', "\\\\").replace('"', "\\\"");
     write_ext(
@@ -2321,12 +2442,19 @@ return M
     let extensions = Arc::new(Mutex::new(manager));
 
     let bar = LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink));
-    assert!(Arc::ptr_eq(&bar.image_cache(), &bar.image_cache()));
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
     let panel = LuauPanelSurface::new(Arc::clone(&extensions), Arc::clone(&sink), popups);
-    assert!(Arc::ptr_eq(&panel.image_cache(), &panel.image_cache()));
     let hud = LuauHudSurface::new(Arc::clone(&extensions), Arc::clone(&sink));
-    assert!(Arc::ptr_eq(&hud.image_cache(), &hud.image_cache()));
+    assert!(Arc::ptr_eq(&bar.image_cache(), &shared_fallback));
+    assert!(Arc::ptr_eq(&panel.image_cache(), &shared_fallback));
+    assert!(Arc::ptr_eq(&hud.image_cache(), &shared_fallback));
+
+    let bar = bar.with_image_cache(Arc::clone(&live_cache));
+    let panel = panel.with_image_cache(Arc::clone(&live_cache));
+    let hud = hud.with_image_cache(Arc::clone(&live_cache));
+    assert!(Arc::ptr_eq(&bar.image_cache(), &live_cache));
+    assert!(Arc::ptr_eq(&panel.image_cache(), &live_cache));
+    assert!(Arc::ptr_eq(&hud.image_cache(), &live_cache));
 
     let mut cfg = ShellConfig::default();
     cfg.bar.layout.right.push(WidgetEntry::new("test.tray_img"));
@@ -2334,11 +2462,7 @@ return M
     bar_ctx.active_popout_owner = Some("test.tray_img".to_owned());
 
     let bar_elements = layout_elements(bar.compose_bar_el(&bar_ctx), (1280.0, 26.0));
-    let (bar_img_idx, bar_img) = bar_elements
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.key.as_deref() == Some("test.tray_img:bar-steam"))
-        .expect("bar steam image element");
+    let (bar_img_idx, bar_img) = find_in(&bar_elements, "test.tray_img:bar-steam");
     assert!(
         bar_img.border_color.is_none()
             && bar_elements
@@ -2346,15 +2470,11 @@ return M
                 .filter(|e| e.parent == Some(bar_img_idx))
                 .count()
                 == 0,
-        "LuauStatusBar must render real local PNG via its persistent ImageCache"
+        "LuauStatusBar must render real local PNG via its shared ImageCache"
     );
 
     let panel_elements = layout_elements(panel.compose_panel_el(&bar_ctx), (1280.0, 720.0));
-    let (panel_img_idx, panel_img) = panel_elements
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.key.as_deref() == Some("test.tray_img:panel-art"))
-        .expect("panel art image element");
+    let (panel_img_idx, panel_img) = find_in(&panel_elements, "test.tray_img:panel-art");
     assert!(
         panel_img.border_color.is_none()
             && panel_elements
@@ -2362,15 +2482,11 @@ return M
                 .filter(|e| e.parent == Some(panel_img_idx))
                 .count()
                 == 0,
-        "LuauPanelSurface must render real local PNG via its persistent ImageCache"
+        "LuauPanelSurface must render real local PNG via its shared ImageCache"
     );
 
     let hud_elements = layout_elements(hud.compose_hud_el(&bar_ctx), (1280.0, 720.0));
-    let (hud_img_idx, hud_img) = hud_elements
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.key.as_deref() == Some("test.tray_img:hud-img"))
-        .expect("hud image element");
+    let (hud_img_idx, hud_img) = find_in(&hud_elements, "test.tray_img:hud-img");
     assert!(
         hud_img.border_color.is_none()
             && hud_elements
@@ -2378,7 +2494,7 @@ return M
                 .filter(|e| e.parent == Some(hud_img_idx))
                 .count()
                 == 0,
-        "LuauHudSurface must render real local PNG via its persistent ImageCache"
+        "LuauHudSurface must render real local PNG via its shared ImageCache"
     );
 }
 
@@ -2615,6 +2731,29 @@ fn square_corners_setting_zeroes_all_panel_controls_and_preserves_dot_and_rounde
                 symbolic_tint: false,
                 fit: ImageFit::Contain,
             },
+            ViewNode::Marquee {
+                props: key_props("marquee-track", Some(6.0)),
+                text: "Track Title — Artist Name".to_owned(),
+                max_width: Some(160.0),
+                speed_px_per_sec: Some(24.0),
+                paused: true,
+                gap: Some(16.0),
+            },
+            ViewNode::Canvas {
+                props: key_props("layout-canvas", Some(6.0)),
+                width: 120.0,
+                height: 60.0,
+                ops: vec![CanvasOp::Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 112.0,
+                    height: 52.0,
+                    fill: Some("surface".to_owned()),
+                    stroke: Some("border".to_owned()),
+                    stroke_width: Some(1.0),
+                    radius: Some(4.0),
+                }],
+            },
             ViewNode::Dot {
                 props: key_props("rgb-dot", None),
                 diameter: 10.0,
@@ -2692,6 +2831,8 @@ fn square_corners_setting_zeroes_all_panel_controls_and_preserves_dot_and_rounde
         "test.rd:menu-std",
         "test.rd:menu-danger",
         "test.rd:img-fallback",
+        "test.rd:marquee-track",
+        "test.rd:layout-canvas",
     ] {
         let info = rounded_elements
             .iter()
@@ -2700,6 +2841,117 @@ fn square_corners_setting_zeroes_all_panel_controls_and_preserves_dot_and_rounde
         assert!(
             info.radius > 0.0,
             "{expected_rounded_key} should remain rounded when corner_radius == 8.0, got {}",
+            info.radius
+        );
+    }
+
+    // 3. End-to-end LuauPanelSurface::compose_panel_el (panel_card_frame + inner controls)
+    //    verifying square corners (0.0) vs rounded corners (8.0).
+    let ext_root = TempDir::new().expect("panel corners tempdir");
+    write_ext(
+        ext_root.path(),
+        "corner_panel",
+        r#"
+id = "test.corners"
+name = "Corner Test Panel"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_panel(_state, _p)
+    return ui.col({
+        key = "root",
+        gap = 6,
+        children = {
+            ui.panel_hero({ key = "hero", icon = "wifi", title = "Network", subtitle = "Connected" }),
+            ui.button({ key = "pill", label = "Auto", variant = "pill", active = true }),
+            ui.toggle({ key = "sw", label = "Wi-Fi", checked = true }),
+            ui.segmented({
+                key = "seg",
+                selected = "a",
+                options = { { value = "a", label = "A" }, { value = "b", label = "B" } },
+            }),
+            ui.marquee({ key = "mq", text = "Now Playing", max_width = 160, paused = true, radius = 4 }),
+            ui.canvas({
+                key = "cv",
+                width = 120,
+                height = 48,
+                radius = 4,
+                ops = {
+                    { op = "rect", x = 2, y = 2, width = 116, height = 44, fill = "surface", stroke = "border", radius = 4 },
+                },
+            }),
+        },
+    })
+end
+return M
+"#,
+    );
+    let mut manager = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(manager.discover_and_load().is_empty());
+    let panel_surface = LuauPanelSurface::new(
+        Arc::new(Mutex::new(manager)),
+        Arc::clone(&sink),
+        Arc::new(Mutex::new(PopupCoordinator::new())),
+    );
+
+    let mut sq_ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+    sq_ctx.active_popout_owner = Some("test.corners".to_owned());
+    sq_ctx.snapshot.geometry.corner_radius = 0.0;
+    let sq_panel_elements =
+        layout_elements(panel_surface.compose_panel_el(&sq_ctx), (1280.0, 800.0));
+    let sq_card = sq_panel_elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("luau-panel-card-test.corners"))
+        .expect("panel_card_frame element");
+    assert!(
+        sq_card.radius.abs() < 1e-4,
+        "panel_card_frame must have 0px square corners, got {}",
+        sq_card.radius
+    );
+    for elem in &sq_panel_elements {
+        assert!(
+            elem.radius.abs() < 1e-4,
+            "LuauPanelSurface element `{:?}` (role={}, path={}) must have 0px square corners, got {}",
+            elem.key,
+            elem.role,
+            elem.path,
+            elem.radius
+        );
+    }
+
+    let mut rd_ctx = sq_ctx;
+    rd_ctx.snapshot.geometry.corner_radius = 8.0;
+    let rd_panel_elements =
+        layout_elements(panel_surface.compose_panel_el(&rd_ctx), (1280.0, 800.0));
+    let rd_card = rd_panel_elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("luau-panel-card-test.corners"))
+        .expect("rounded panel_card_frame element");
+    assert!(
+        (rd_card.radius - 8.0).abs() < 1e-4,
+        "panel_card_frame must retain 8px rounding when corner_radius == 8.0, got {}",
+        rd_card.radius
+    );
+    for key in [
+        "test.corners:pill",
+        "test.corners:seg",
+        "test.corners:mq",
+        "test.corners:cv",
+    ] {
+        let info = rd_panel_elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing `{key}`"));
+        assert!(
+            info.radius > 0.0,
+            "{key} inside LuauPanelSurface should be rounded when corner_radius == 8.0, got {}",
             info.radius
         );
     }

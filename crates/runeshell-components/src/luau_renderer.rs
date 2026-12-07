@@ -7,8 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use rune::el::{Phase, PointerPress, ScrollSpec};
 use rune::{
@@ -42,6 +43,135 @@ use crate::panel_ui::{
 pub const DEFAULT_WHEEL_STEP_THRESHOLD: f32 = 24.0;
 /// Maximum number of distinct dynamic font family strings cached in the bounded interner.
 const MAX_INTERNED_FONT_FAMILIES: usize = 64;
+/// Maximum number of failed local image fingerprints retained to avoid corrupt-file re-decode loops.
+const MAX_FAILED_IMAGE_ENTRIES: usize = 256;
+
+/// Returns a process-wide lazily initialized fallback [`ImageCache`].
+///
+/// Using a shared fallback avoids spawning fresh `"rune-images"` decoder threads per render or
+/// surface construction. Live daemon surfaces should prefer [`create_image_cache`] wired to the
+/// host's redraw trigger so completed decodes and corrupt-file fallbacks request a redraw promptly.
+#[must_use]
+pub fn default_image_cache() -> Arc<ImageCache> {
+    static FALLBACK_CACHE: OnceLock<Arc<ImageCache>> = OnceLock::new();
+    Arc::clone(FALLBACK_CACHE.get_or_init(|| Arc::new(ImageCache::new(Arc::new(|| {})))))
+}
+
+/// Creates a shared [`ImageCache`] whose waker invokes `on_ready` whenever an image decode
+/// finishes (succeeding or failing).
+#[must_use]
+pub fn create_image_cache(on_ready: impl Fn() + Send + Sync + 'static) -> Arc<ImageCache> {
+    Arc::new(ImageCache::new(Arc::new(on_ready)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedImageFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn failed_image_cache() -> &'static Mutex<HashMap<PathBuf, FailedImageFingerprint>> {
+    static FAILED_IMAGES: OnceLock<Mutex<HashMap<PathBuf, FailedImageFingerprint>>> =
+        OnceLock::new();
+    FAILED_IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn image_file_key_and_fingerprint(path: &Path) -> Option<(PathBuf, FailedImageFingerprint)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some((
+        key,
+        FailedImageFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        },
+    ))
+}
+
+fn is_known_failed_image(key: &Path, fp: FailedImageFingerprint) -> bool {
+    let mut cache = failed_image_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match cache.get(key).copied() {
+        Some(cached) if cached == fp => true,
+        Some(_) => {
+            cache.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_failed_image(key: PathBuf, fp: FailedImageFingerprint) {
+    let mut cache = failed_image_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.contains_key(&key) && cache.len() >= MAX_FAILED_IMAGE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, fp);
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolves a local image source string (plain filesystem path or RFC 8089 `file://` /
+/// `file://localhost/` URI with `%XX` UTF-8 percent-encoding) into a local [`PathBuf`].
+#[must_use]
+pub fn resolve_local_image_path(source: &str) -> Option<PathBuf> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let uri_path = if rest.starts_with('/') {
+            rest
+        } else if rest.len() >= 10
+            && rest[..9].eq_ignore_ascii_case("localhost")
+            && rest.as_bytes()[9] == b'/'
+        {
+            &rest[9..]
+        } else {
+            return None;
+        };
+        let path_part = uri_path.split(['?', '#']).next().unwrap_or(uri_path);
+        let decoded = percent_decode_utf8(path_part)?;
+        return (!decoded.is_empty()).then(|| PathBuf::from(decoded));
+    }
+    Some(PathBuf::from(trimmed))
+}
 
 /// Action dispatch & layout/tooltip callback sink for lowered Luau [`ViewNode`] trees.
 pub trait LuauActionSink: Send + Sync + 'static {
@@ -244,7 +374,7 @@ impl Default for RenderViewCtx {
             elapsed_secs: 0.0,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
-            image_cache: Some(Arc::new(ImageCache::new(Arc::new(|| {})))),
+            image_cache: Some(default_image_cache()),
             default_slider_width: 240.0,
             slot_nodes: HashMap::new(),
         }
@@ -252,9 +382,9 @@ impl Default for RenderViewCtx {
 }
 
 impl RenderViewCtx {
-    /// Builds a [`RenderViewCtx`] synchronized to a live [`SurfaceContext`], creating a fresh
-    /// [`ImageCache`]. Long-lived surfaces should prefer [`Self::from_surface_context_with_cache`]
-    /// with a persistent `Arc<ImageCache>`.
+    /// Builds a [`RenderViewCtx`] synchronized to a live [`SurfaceContext`] backed by the shared
+    /// lazily initialized fallback [`ImageCache`]. Long-lived daemon surfaces should prefer
+    /// [`Self::from_surface_context_with_cache`] with a redraw-wired `Arc<ImageCache>`.
     #[must_use]
     pub fn from_surface_context(
         ctx: &SurfaceContext,
@@ -269,7 +399,7 @@ impl RenderViewCtx {
             metrics,
             layout_rects,
             wheel_accum,
-            Arc::new(ImageCache::new(Arc::new(|| {}))),
+            default_image_cache(),
         )
     }
 
@@ -2051,12 +2181,12 @@ fn render_image_node(
         return img_el;
     }
 
-    let local_path = source.strip_prefix("file://").unwrap_or(source);
     if let Some(cache) = &ctx.image_cache
-        && !local_path.is_empty()
-        && Path::new(local_path).is_file()
+        && let Some(local_path) = resolve_local_image_path(source)
+        && let Some((canonical_key, fp)) = image_file_key_and_fingerprint(&local_path)
+        && !is_known_failed_image(&canonical_key, fp)
     {
-        let img = cache.file(local_path, w.max(h), ctx.scale);
+        let img = cache.file(&local_path, w.max(h), ctx.scale);
         if img.error().is_none() {
             let mut img_el = el().size(w, h).pixels_fit(img.pixels(), surface_fit);
             if symbolic_tint {
@@ -2064,6 +2194,7 @@ fn render_image_node(
             }
             return img_el;
         }
+        record_failed_image(canonical_key, fp);
     }
 
     if let Some(named) = resolve_named_icon(source, look) {

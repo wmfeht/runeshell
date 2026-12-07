@@ -26,7 +26,8 @@ use runeshell_luau::{
 use crate::bar_chrome::BarMetrics;
 use crate::luau_bar::bar_position_to_edge;
 use crate::luau_renderer::{
-    LuauActionSink, RenderViewCtx, WheelAccumulator, key_event_to_json, render_view_node,
+    LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, key_event_to_json,
+    render_view_node,
 };
 use crate::panel_ui::panel_card_frame;
 
@@ -116,7 +117,7 @@ impl LuauPanelSurface {
             default_max_height: DEFAULT_PANEL_MAX_HEIGHT,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
-            image_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
+            image_cache: default_image_cache(),
         }
     }
 
@@ -552,7 +553,7 @@ impl LuauHudSurface {
             visible_on_start: true,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
-            image_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
+            image_cache: default_image_cache(),
         }
     }
 
