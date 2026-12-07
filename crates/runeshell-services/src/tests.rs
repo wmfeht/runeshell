@@ -14,7 +14,7 @@ fn tracks_slice_revisions_and_dirty_domains() {
     assert_eq!(base.hyprland, 1);
     assert_eq!(base.theme, 1);
     assert_eq!(base.clock, 1);
-    assert_eq!(base.hokum, 1);
+    assert_eq!(base.notifications, 1);
     assert_eq!(base.launcher, 1);
     assert_eq!(base.config, 1);
     assert_eq!(base.geometry, 1);
@@ -67,12 +67,12 @@ fn service_hub_selective_subscribers_and_async_runtime_helpers() {
         theme_dir,
     );
 
-    // Offline constructor never probes live Hyprland, launcher, or Hokum.
+    // Offline constructor never probes live Hyprland or launcher.
     assert!(hub.hyprland_client().is_none());
     let snap0 = hub.snapshot();
     assert!(!snap0.hyprland.connected);
     assert!(!snap0.launcher.available);
-    assert!(!snap0.hokum.available);
+    assert!(!snap0.notifications.dbus_owned);
 
     // Async runtime handle + spawn_task + spawn_blocking work cleanly.
     let task_result = hub.runtime_handle().block_on(async {
@@ -400,7 +400,7 @@ fn service_hub_offline_mode_skips_live_dbus_and_dispatches_all_domains() {
     );
     assert_eq!(hub.snapshot().slices.idle, 2);
 
-    // Power, Network, PipeWire, Fcitx5, Hyprland, Hokum read queries succeed cleanly offline.
+    // Power, Network, PipeWire, Fcitx5, Hyprland, Notifications read queries succeed cleanly offline.
     assert!(
         hub.query_domain("network", "status", serde_json::Value::Null)
             .is_ok()
@@ -430,8 +430,12 @@ fn service_hub_offline_mode_skips_live_dbus_and_dispatches_all_domains() {
             .is_ok()
     );
     assert!(
-        hub.query_domain("hokum", "is_dnd", serde_json::Value::Null)
+        hub.query_domain("notifications", "is_dnd", serde_json::Value::Null)
             .is_ok()
+    );
+    assert!(
+        hub.query_domain("hokum", "is_dnd", serde_json::Value::Null)
+            .is_err()
     );
     assert!(
         hub.query_domain("unknown_domain", "state", serde_json::Value::Null)
@@ -496,16 +500,13 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
     )
     .expect("write current colors");
 
-    let hokum_cfg = dir.path().join("hokum-cfg");
-    let hokum_kdl = hokum_cfg.join("hokum/themes/runeshell.kdl");
-    let hub = ServiceHub::with_explicit_paths_catalog_and_hokum(
+    let hub = ServiceHub::with_explicit_paths_and_catalog(
         ThemeSource::OmarchyLive,
         true,
         shell_json,
         shell_toml,
         None,
         catalog_paths.clone(),
-        Some(hokum_cfg),
     );
 
     assert_eq!(hub.snapshot().theme.id, "mirai");
@@ -536,12 +537,8 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
     assert!(preview_border.is_gradient());
     assert!((preview_border.angle_deg - 90.0).abs() < 0.001);
 
-    // Disk state (including Hokum's runeshell.kdl) MUST remain untouched during preview.
+    // Disk state MUST remain untouched during preview.
     std::thread::sleep(Duration::from_millis(60));
-    assert!(
-        !hokum_kdl.exists(),
-        "set_theme_preview must never write Hokum's runeshell.kdl"
-    );
     assert_eq!(
         fs::read_to_string(catalog_paths.current_dir.join("theme.name"))
             .expect("read disk theme.name")
@@ -549,31 +546,6 @@ hyprland_active_border = "#a7c080 #83c092 90deg"
         "mirai"
     );
 
-    // Toggling `set_hokum_theme_sync(true)` while a preview is active must sync the real active
-    // theme (`mirai`), never the transient preview (`everforest`).
-    hub.set_hokum_theme_sync(false);
-    hub.set_hokum_theme_sync(true);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let synced_kdl = loop {
-        if let Ok(content) = fs::read_to_string(&hokum_kdl)
-            && !content.is_empty()
-        {
-            break content;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for Hokum sync on set_hokum_theme_sync(true)"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert!(
-        synced_kdl.contains("`mirai`"),
-        "expected Hokum sync during preview to write real active theme `mirai`, got:\n{synced_kdl}"
-    );
-    assert!(
-        !synced_kdl.contains("`everforest`"),
-        "Hokum sync must never write transient preview theme `everforest`:\n{synced_kdl}"
-    );
     // Active snapshot still displays the transient preview until cleared.
     assert_eq!(hub.preview_theme_slug().as_deref(), Some("everforest"));
     assert_eq!(hub.snapshot().theme.id, "everforest");
@@ -850,4 +822,69 @@ fn offline_service_hub_wires_wave1_domains_and_slices() {
     assert!(hub.snapshot().notifications.active_toasts.is_empty());
 
     hub.stop();
+}
+
+#[test]
+fn match_notification_window_address_follows_pid_desktop_entry_app_name_precedence() {
+    let mk =
+        |addr: &str, pid: i32, initial_class: &str, class: &str, mapped: bool| HyprlandClientInfo {
+            address: addr.to_owned(),
+            mapped,
+            hidden: false,
+            at: (0, 0),
+            size: (800, 600),
+            workspace_id: 1,
+            workspace_name: "1".to_owned(),
+            floating: false,
+            monitor: 0,
+            class: class.to_owned(),
+            title: "Window".to_owned(),
+            initial_class: initial_class.to_owned(),
+            initial_title: "Window".to_owned(),
+            pid,
+            pinned: false,
+            fullscreen: 0,
+            fullscreen_client: 0,
+        };
+
+    let clients = vec![
+        mk("0xunmapped", 999, "firefox", "firefox", false),
+        mk("0xff", 1234, "firefox", "firefox", true),
+        mk("0xchrome", 2345, "google-chrome", "Google-chrome", true),
+        mk("0xdiscord", 3456, "discord", "vesktop", true),
+    ];
+
+    // 1. Exact sender_pid takes precedence over desktop_entry and app_name.
+    assert_eq!(
+        match_notification_window_address(&clients, Some(3456), Some("firefox"), "Google Chrome")
+            .as_deref(),
+        Some("0xdiscord")
+    );
+    // Unmapped windows are skipped even on PID match.
+    assert_eq!(
+        match_notification_window_address(&clients, Some(999), None, "").as_deref(),
+        None
+    );
+
+    // 2. desktop_entry matches initialClass / class, including reverse-DNS & .desktop suffix.
+    assert_eq!(
+        match_notification_window_address(
+            &clients,
+            Some(4242),
+            Some("org.mozilla.firefox.desktop"),
+            "Discord"
+        )
+        .as_deref(),
+        Some("0xff")
+    );
+
+    // 3. app_name fallback matches hyphenated class ("Google Chrome" -> "google-chrome").
+    assert_eq!(
+        match_notification_window_address(&clients, None, None, "Google Chrome").as_deref(),
+        Some("0xchrome")
+    );
+    assert_eq!(
+        match_notification_window_address(&clients, None, None, "UnknownApp"),
+        None
+    );
 }

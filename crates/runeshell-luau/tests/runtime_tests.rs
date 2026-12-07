@@ -351,7 +351,7 @@ description = "World clock with 3D globe and astronomical daylight strip"
 kinds = ["bar-widget", "panel", "overlay"]
 capabilities = [
     "hyprland", "tray", "mpris", "network", "upower", "power_profiles",
-    "pipewire", "hokum", "idle", "fcitx5", "launcher", "http", "process",
+    "pipewire", "notifications", "idle", "fcitx5", "launcher", "http", "process",
     "fs", "socket.tcp", "socket.unix", "clipboard", "tz", "ipc", "timer", "ui"
 ]
 
@@ -1617,7 +1617,7 @@ name = "All Capabilities"
 version = "0.1.0"
 kinds = ["bar-widget"]
 capabilities = [
-    "hyprland", "launcher", "hokum", "tray", "mpris", "network",
+    "hyprland", "launcher", "notifications", "tray", "mpris", "network",
     "upower", "power_profiles", "pipewire", "idle", "fcitx5",
     "http", "process", "fs", "clipboard", "tz", "ui"
 ]
@@ -1637,7 +1637,6 @@ function M.init(_ctx)
     shell.clipboard.copy("copied")
 
     shell.launcher.toggle("root")
-    shell.hokum.toggle_dnd()
     shell.tray.items()
     shell.mpris.play_pause()
     shell.network.status()
@@ -1690,7 +1689,6 @@ return M
         domains,
         vec![
             ServiceDomain::Launcher,
-            ServiceDomain::Hokum,
             ServiceDomain::Tray,
             ServiceDomain::Mpris,
             ServiceDomain::Network,

@@ -946,15 +946,6 @@ export type ShellLauncherModule = {
 	on_change: (cb: TopicCallback?) -> (),
 }
 
-export type ShellHokumModule = {
-	call: (method: string, params: JsonValue?) -> JsonValue,
-	is_dnd: () -> boolean,
-	set_dnd: (enabled: boolean) -> JsonValue,
-	toggle_dnd: () -> JsonValue,
-	notify: (payload: JsonValue) -> JsonValue,
-	on_change: (cb: TopicCallback?) -> (),
-}
-
 export type NotificationStatus = {
 	owned_dbus: boolean,
 	dbus_owned: boolean?,
@@ -1263,7 +1254,6 @@ export type ShellModule = {
 	tz: ShellTzModule,
 	hyprland: ShellHyprlandModule,
 	launcher: ShellLauncherModule,
-	hokum: ShellHokumModule,
 	notifications: NotificationsApi,
 	tray: ShellTrayModule,
 	mpris: ShellMprisModule,

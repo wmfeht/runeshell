@@ -16,9 +16,9 @@ use runeshell_luau::{
     Justify, NodeProps, NodeStyle, NoopHostBridge, ScrollAxis, SliderTick, TextAlign, ViewNode,
 };
 use runeshell_services::{
-    BarBackground, BarConfig, BarLayout, BarPosition, ClockSnapshot, HokumSnapshot,
-    HyprlandGeometry, HyprlandMonitor, HyprlandSnapshot, LauncherSnapshot, ShellConfig,
-    ShellSnapshot, ShellStyleConfig, ShellTheme, SliceRevisions, ThemeSource, WidgetEntry,
+    BarBackground, BarConfig, BarLayout, BarPosition, ClockSnapshot, HyprlandGeometry,
+    HyprlandMonitor, HyprlandSnapshot, LauncherSnapshot, ShellConfig, ShellSnapshot,
+    ShellStyleConfig, ShellTheme, SliceRevisions, ThemeSource, WidgetEntry,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -62,7 +62,6 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         hyprland: hypr,
         clock: ClockSnapshot::now(),
         launcher: LauncherSnapshot::unavailable(),
-        hokum: HokumSnapshot::unavailable(),
         theme,
         theme_source: ThemeSource::Bundled {
             id: "catppuccin-mocha".to_owned(),

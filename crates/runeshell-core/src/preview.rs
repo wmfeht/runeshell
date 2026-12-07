@@ -145,8 +145,16 @@ pub fn run_preview(
             ShellAction::InvokeNotification => {
                 let _ = hub_c.invoke_notification();
             }
-            ShellAction::OpenHokum(section) => {
-                let _ = hub_c.open_hokum(section);
+            ShellAction::TogglePanel(_) | ShellAction::SetNotificationKeyboardMode(_) => {}
+            ShellAction::SetNotificationAppMuted { app_name, muted } => {
+                let _ = hub_c.set_notification_app_muted(&app_name, muted);
+            }
+            ShellAction::FocusNotificationWindow {
+                sender_pid,
+                desktop_entry,
+                app_name,
+            } => {
+                hub_c.focus_notification_window(sender_pid, desktop_entry, app_name);
             }
             ShellAction::SendTestNotification => {
                 let _ = hub_c.send_test_notification();

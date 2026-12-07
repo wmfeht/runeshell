@@ -1,5 +1,5 @@
 //! System & Integrations page: `idle.screensaver`/`idle.lock` controls, monitor workspace block
-//! assignments, IPC socket & compatibility mode, and Hokum status (`WI-08`).
+//! assignments, and IPC socket & compatibility mode (`WI-08`).
 
 use rune::{El, col, row, text};
 use startmenu_style::Look;
@@ -11,7 +11,7 @@ use super::controls::{
 };
 
 /// Searchable keywords for global settings search across the System & Integrations page.
-pub const SEARCH_KEYWORDS: &str = "system integrations idle screensaver lock timeout power stayawake monitor workspace blocks ipc socket runeshell.sock compat startmenu hokum notifications dbus";
+pub const SEARCH_KEYWORDS: &str = "system integrations idle screensaver lock timeout power stayawake monitor workspace blocks ipc socket runeshell.sock compat startmenu";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on this page.
 #[must_use]
@@ -24,11 +24,6 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
         .ipc_socket
         .to_ascii_lowercase()
         .contains(needle)
-        || state
-            .diagnostics
-            .hokum_status
-            .to_ascii_lowercase()
-            .contains(needle)
         || state
             .diagnostics
             .monitor_workspace_blocks
@@ -60,8 +55,8 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = ipc_hokum_section(state, look, &needle, &matches) {
-        out.push(section_heading(look, "IPC & HOKUM INTEGRATIONS", first));
+    if let Some(card) = ipc_section(state, look, &needle, &matches) {
+        out.push(section_heading(look, "IPC INTEGRATIONS", first));
         out.push(card);
     }
 
@@ -186,7 +181,7 @@ fn monitors_section(
     group_card(look, rows)
 }
 
-fn ipc_hokum_section(
+fn ipc_section(
     state: &SettingsState,
     look: &Look,
     needle: &str,
@@ -232,40 +227,6 @@ fn ipc_hokum_section(
             |s, on, _| {
                 s.set_compat_startmenu_socket(on);
             },
-        )));
-    }
-
-    if matches("hokum notifications audio bluetooth control center status dbus")
-        || (!needle.is_empty()
-            && state
-                .diagnostics
-                .hokum_status
-                .to_ascii_lowercase()
-                .contains(needle))
-    {
-        let tone = if state
-            .diagnostics
-            .hokum_status
-            .to_ascii_lowercase()
-            .contains("ready")
-            || state
-                .diagnostics
-                .hokum_status
-                .to_ascii_lowercase()
-                .contains("connected")
-        {
-            BadgeTone::Accent
-        } else {
-            BadgeTone::Muted
-        };
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "hokum-status",
-                "Hokum notifications & OSD",
-                "Desktop notification daemon and audio/Bluetooth control center integration.",
-            ),
-            badge_pill(look, state.diagnostics.hokum_status.clone(), tone),
         )));
     }
 

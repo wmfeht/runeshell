@@ -1112,3 +1112,93 @@ fn spawn_validated_argv_reaps_child_and_async_persistence_runs_outside_store_loc
     // Dirty flag must still be preserved so a subsequent retry still attempts to write.
     assert!(bad_svc.flush_persistence().is_err());
 }
+
+#[test]
+fn timers_paused_clears_when_active_toasts_empty_so_future_toasts_expire() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("pause-clear");
+    let cfg = NotificationsConfig {
+        default_timeout_ms: 4_000,
+        pause_on_hover: true,
+        ..NotificationsConfig::default()
+    };
+    let svc = NotificationService::offline(cfg, &state_dir);
+    let t0 = Instant::now();
+
+    // Pausing an empty stack is a no-op.
+    svc.pause_timers_at(t0);
+    assert!(!svc.snapshot().timers_paused);
+
+    // 1. Single toast paused, then dismissed by ID -> timers_paused must reset to false.
+    let n1 = svc.ingest_at(simple_incoming("App", "One", "body"), t0);
+    svc.pause_timers_at(t0 + Duration::from_millis(500));
+    assert!(svc.snapshot().timers_paused);
+    assert!(svc.dismiss(n1.id));
+    assert!(svc.snapshot().active_toasts.is_empty());
+    assert!(
+        !svc.snapshot().timers_paused,
+        "dismissing last active toast must clear timers_paused"
+    );
+
+    // 2. Subsequent toast must NOT inherit a stuck pause and must expire normally!
+    let t1 = t0 + Duration::from_secs(1);
+    let n2 = svc.ingest_at(simple_incoming("App", "Two", "body"), t1);
+    assert!(
+        svc.next_expiry_deadline().is_some(),
+        "new toast after empty stack must schedule an expiry deadline"
+    );
+    let expired = svc.expire_due_at(t1 + Duration::from_millis(4_500));
+    assert_eq!(expired, vec![n2.id]);
+    assert!(svc.snapshot().active_toasts.is_empty());
+    assert!(!svc.snapshot().timers_paused);
+
+    // 3. dismiss_all and dismiss_by_summary also clear timers_paused when emptying active stack.
+    let _ = svc.ingest_at(simple_incoming("App", "Alpha", "body"), t1);
+    svc.pause_timers_at(t1 + Duration::from_millis(100));
+    assert!(svc.snapshot().timers_paused);
+    assert_eq!(svc.dismiss_by_summary("alpha").len(), 1);
+    assert!(!svc.snapshot().timers_paused);
+
+    let _ = svc.ingest_at(simple_incoming("App", "Beta", "body"), t1);
+    svc.pause_timers_at(t1 + Duration::from_millis(200));
+    assert!(svc.snapshot().timers_paused);
+    assert_eq!(svc.dismiss_all().len(), 1);
+    assert!(!svc.snapshot().timers_paused);
+}
+
+#[test]
+fn update_config_reconciles_runtime_muted_apps_even_when_config_unchanged() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("reconcile-mutes");
+    let svc = NotificationService::offline(NotificationsConfig::default(), &state_dir);
+
+    let notify_count = Arc::new(AtomicUsize::new(0));
+    let notify_count_cb = Arc::clone(&notify_count);
+    svc.subscribe(move |_| {
+        notify_count_cb.fetch_add(1, Ordering::AcqRel);
+    });
+
+    // Runtime-mute an app while config.muted_apps is still empty.
+    assert!(svc.set_app_muted("Slack", true));
+    assert_eq!(svc.snapshot().muted_apps, vec!["slack".to_owned()]);
+    let count_before = notify_count.load(Ordering::Acquire);
+
+    // Passing identical NotificationsConfig::default() (with empty muted_apps) MUST reconcile
+    // runtime_muted_apps and broadcast the updated snapshot so unmute from Settings takes effect.
+    svc.update_config(NotificationsConfig::default());
+    assert!(
+        svc.snapshot().muted_apps.is_empty(),
+        "update_config must clear stale runtime_muted_apps not present in config"
+    );
+    assert!(
+        notify_count.load(Ordering::Acquire) > count_before,
+        "reconciling runtime_muted_apps must notify subscribers even when config fields matched"
+    );
+
+    // Calling update_config again with identical config and no runtime mutes is a no-op.
+    let count_after = notify_count.load(Ordering::Acquire);
+    svc.update_config(NotificationsConfig::default());
+    assert_eq!(notify_count.load(Ordering::Acquire), count_after);
+}

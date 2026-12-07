@@ -625,23 +625,29 @@ impl NotificationStore {
         true
     }
 
-    /// Updates runtime configuration (clamping values and enforcing updated history limit).
+    /// Updates runtime configuration (clamping values, reconciling runtime mute overrides, and
+    /// enforcing updated history limit).
     pub fn update_config(&mut self, next: NotificationsConfig) -> bool {
         let clamped = next.clamped();
-        if self.config == clamped {
+        let config_changed = self.config != clamped;
+        let had_runtime_mutes = !self.runtime_muted_apps.is_empty();
+        self.runtime_muted_apps.clear();
+        if !config_changed && !had_runtime_mutes {
             return false;
         }
-        self.config = clamped;
-        while self.history.len() > self.config.history_limit {
-            if let Some(dropped) = self.history.pop_back()
-                && !dropped.read
-            {
-                self.unread_count = self.unread_count.saturating_sub(1);
+        if config_changed {
+            self.config = clamped;
+            while self.history.len() > self.config.history_limit {
+                if let Some(dropped) = self.history.pop_back()
+                    && !dropped.read
+                {
+                    self.unread_count = self.unread_count.saturating_sub(1);
+                }
+                self.history_dirty = true;
             }
-            self.history_dirty = true;
-        }
-        if !self.config.pause_on_hover && self.timers_paused {
-            self.resume_timers(Instant::now());
+            if !self.config.pause_on_hover && self.timers_paused {
+                self.resume_timers(Instant::now());
+            }
         }
         true
     }
@@ -956,6 +962,7 @@ impl NotificationStore {
         } else if let Some(idx) = existing_idx {
             // Replaced notification is now silenced (e.g. rule/DND changed): remove live card.
             self.active.remove(idx);
+            self.clear_pause_if_empty();
         }
 
         let should_play_sound = decision.show_toast && !overlay.suppress_sound && !is_replacement;
@@ -992,9 +999,15 @@ impl NotificationStore {
         })
     }
 
+    fn clear_pause_if_empty(&mut self) {
+        if self.active.is_empty() {
+            self.timers_paused = false;
+        }
+    }
+
     /// Pauses all active toast expiry timers (e.g. while pointer hovers over the toast stack).
     pub fn pause_timers(&mut self, now: Instant) -> bool {
-        if !self.config.pause_on_hover || self.timers_paused {
+        if !self.config.pause_on_hover || self.timers_paused || self.active.is_empty() {
             return false;
         }
         self.timers_paused = true;
@@ -1046,6 +1059,7 @@ impl NotificationStore {
             }
             true
         });
+        self.clear_pause_if_empty();
         expired
     }
 
@@ -1053,6 +1067,7 @@ impl NotificationStore {
     pub fn remove_active(&mut self, id: u32) -> bool {
         if let Some(pos) = self.active.iter().position(|e| e.toast.record.id == id) {
             self.active.remove(pos);
+            self.clear_pause_if_empty();
             true
         } else {
             false
@@ -1061,7 +1076,9 @@ impl NotificationStore {
 
     /// Dismisses the newest active toast and returns its ID.
     pub fn dismiss_newest(&mut self) -> Option<u32> {
-        self.active.pop_front().map(|e| e.toast.record.id)
+        let id = self.active.pop_front().map(|e| e.toast.record.id);
+        self.clear_pause_if_empty();
+        id
     }
 
     /// Dismisses all active toasts whose summary contains `query` (case-insensitive substring).
@@ -1085,12 +1102,15 @@ impl NotificationStore {
                 true
             }
         });
+        self.clear_pause_if_empty();
         dismissed
     }
 
     /// Dismisses all active toasts and returns their IDs.
     pub fn dismiss_all(&mut self) -> Vec<u32> {
-        self.active.drain(..).map(|e| e.toast.record.id).collect()
+        let ids = self.active.drain(..).map(|e| e.toast.record.id).collect();
+        self.clear_pause_if_empty();
+        ids
     }
 
     /// Resolves default invocation for `id` (or newest active toast if `None`).

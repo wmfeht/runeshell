@@ -187,7 +187,6 @@ pub struct HttpResponse {
 pub enum ServiceDomain {
     Hyprland,
     Launcher,
-    Hokum,
     Notifications,
     Tray,
     Mpris,
@@ -212,7 +211,6 @@ impl ServiceDomain {
         match self {
             Self::Hyprland => Capability::Hyprland,
             Self::Launcher => Capability::Launcher,
-            Self::Hokum => Capability::Hokum,
             Self::Notifications => Capability::Notifications,
             Self::Tray => Capability::Tray,
             Self::Mpris => Capability::Mpris,
@@ -463,15 +461,6 @@ pub trait HostBridge: Send + Sync + 'static {
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
         self.service_call(ext_id, ServiceDomain::Launcher, method, params)
-    }
-
-    fn hokum_call(
-        &self,
-        ext_id: &str,
-        method: &str,
-        params: serde_json::Value,
-    ) -> HostResult<serde_json::Value> {
-        self.service_call(ext_id, ServiceDomain::Hokum, method, params)
     }
 
     fn notifications_call(

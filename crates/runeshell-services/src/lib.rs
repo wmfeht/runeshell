@@ -7,7 +7,6 @@ pub mod clock;
 pub mod config;
 pub mod fcitx5;
 pub mod fs_watch;
-pub mod hokum;
 pub mod hyprland;
 pub mod icon_lookup;
 pub mod idle;
@@ -28,7 +27,7 @@ pub mod tz;
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,7 +47,6 @@ pub use config::{
 };
 pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{WatchGuard, WatchTarget};
-pub use hokum::{HokumClient, HokumSection, HokumSnapshot};
 pub use hyprland::{
     HyprlandClient, HyprlandClientInfo, HyprlandDevices, HyprlandEventBatch, HyprlandKeyboard,
     HyprlandMonitor, HyprlandMouse, HyprlandSnapshot, HyprlandWindow, HyprlandWorkspace,
@@ -76,7 +74,8 @@ pub use notifications::{
     ActiveToast, IncomingNotification, InvokeTarget, MarkupSpan, NotificationAction,
     NotificationCloseReason, NotificationImageData, NotificationOverlayHint, NotificationPaths,
     NotificationRecord, NotificationService, NotificationSnapshot, NotifyOutcome, ParsedBody,
-    RawImageData, RuleDecision, SoundPlayer, SoundRequest, spawn_validated_argv,
+    RawImageData, RuleDecision, SoundPlayer, SoundRequest, match_notification_window_address,
+    spawn_validated_argv,
 };
 pub use pam::{
     DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE, MockPamAuthenticator,
@@ -132,10 +131,6 @@ pub enum ServiceError {
     LauncherUnavailable,
     #[error("launcher returned an error: {0}")]
     LauncherReply(String),
-    #[error("Hokum binary is unavailable")]
-    HokumUnavailable,
-    #[error("Hokum command failed: {0}")]
-    HokumReply(String),
     #[error("JSON serialization/deserialization error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("TOML parse error: {0}")]
@@ -163,7 +158,6 @@ pub enum ServiceSlice {
     Hyprland,
     Theme,
     Clock,
-    Hokum,
     Launcher,
     Config,
     Geometry,
@@ -183,11 +177,10 @@ pub enum ServiceSlice {
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::Hyprland,
         Self::Theme,
         Self::Clock,
-        Self::Hokum,
         Self::Launcher,
         Self::Config,
         Self::Geometry,
@@ -212,7 +205,6 @@ pub struct SliceRevisions {
     pub hyprland: u64,
     pub theme: u64,
     pub clock: u64,
-    pub hokum: u64,
     pub launcher: u64,
     pub config: u64,
     pub geometry: u64,
@@ -238,7 +230,6 @@ impl SliceRevisions {
             hyprland: 1,
             theme: 1,
             clock: 1,
-            hokum: 1,
             launcher: 1,
             config: 1,
             geometry: 1,
@@ -263,7 +254,6 @@ impl SliceRevisions {
             ServiceSlice::Hyprland => &mut self.hyprland,
             ServiceSlice::Theme => &mut self.theme,
             ServiceSlice::Clock => &mut self.clock,
-            ServiceSlice::Hokum => &mut self.hokum,
             ServiceSlice::Launcher => &mut self.launcher,
             ServiceSlice::Config => &mut self.config,
             ServiceSlice::Geometry => &mut self.geometry,
@@ -290,7 +280,6 @@ impl SliceRevisions {
             ServiceSlice::Hyprland => self.hyprland,
             ServiceSlice::Theme => self.theme,
             ServiceSlice::Clock => self.clock,
-            ServiceSlice::Hokum => self.hokum,
             ServiceSlice::Launcher => self.launcher,
             ServiceSlice::Config => self.config,
             ServiceSlice::Geometry => self.geometry,
@@ -333,7 +322,6 @@ pub struct ShellSnapshot {
     pub hyprland: HyprlandSnapshot,
     pub clock: ClockSnapshot,
     pub launcher: LauncherSnapshot,
-    pub hokum: HokumSnapshot,
     pub theme: ShellTheme,
     pub theme_source: ThemeSource,
     pub config: ShellConfig,
@@ -373,7 +361,6 @@ impl ShellSnapshot {
             ),
         };
         let launcher = LauncherClient::discover().snapshot();
-        let hokum = HokumClient::discover().snapshot();
         let theme = ShellTheme::load(&theme_source);
         let config = ShellConfig::load_default();
         let style = ShellStyleConfig::load_default();
@@ -384,7 +371,6 @@ impl ShellSnapshot {
             hyprland,
             clock: ClockSnapshot::now(),
             launcher,
-            hokum,
             theme,
             theme_source,
             config,
@@ -577,10 +563,6 @@ struct ServiceHubInner {
     subscribers: Mutex<Vec<SubscriberEntry>>,
     hyprland: Option<HyprlandClient>,
     launcher: LauncherClient,
-    hokum: HokumClient,
-    hokum_theme_sync: Arc<AtomicBool>,
-    hokum_sync_gen: Arc<AtomicU64>,
-    hokum_sync_lock: Arc<Mutex<()>>,
     tray: TrayService,
     media: MediaService,
     network: NetworkService,
@@ -812,7 +794,9 @@ impl ServiceHubInner {
         };
 
         let mut updated_idle_cfg: Option<IdleConfig> = None;
-        let mut updated_notif_cfg: Option<NotificationsConfig> = None;
+        let reloaded_notif_cfg = next_config
+            .as_ref()
+            .map(ShellConfig::effective_notifications);
         self.mutate_slice(ServiceSlice::Config, |snap| {
             let mut changed = false;
             if let Some(cfg) = next_config
@@ -820,9 +804,6 @@ impl ServiceHubInner {
             {
                 if snap.config.idle != cfg.idle {
                     updated_idle_cfg = Some(cfg.idle.clone());
-                }
-                if snap.config.notifications != cfg.notifications {
-                    updated_notif_cfg = Some(cfg.effective_notifications());
                 }
                 snap.config = cfg;
                 changed = true;
@@ -835,7 +816,7 @@ impl ServiceHubInner {
             }
             changed
         });
-        if let Some(notif_cfg) = updated_notif_cfg {
+        if let Some(notif_cfg) = reloaded_notif_cfg {
             self.notifications.update_config(notif_cfg);
         }
         if let Some(idle_cfg) = updated_idle_cfg {
@@ -850,34 +831,6 @@ impl ServiceHubInner {
         }
     }
 
-    fn sync_hokum_theme_if_enabled(&self, theme: &ShellTheme, reason: &'static str) {
-        if !self.hokum_theme_sync.load(Ordering::Acquire) {
-            return;
-        }
-        let sync_gen = self
-            .hokum_sync_gen
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let hokum = self.hokum.clone();
-        let hokum_theme_sync = Arc::clone(&self.hokum_theme_sync);
-        let hokum_sync_gen = Arc::clone(&self.hokum_sync_gen);
-        let hokum_sync_lock = Arc::clone(&self.hokum_sync_lock);
-        let theme_for_hokum = theme.clone();
-        self.runtime_handle.spawn_blocking(move || {
-            let _guard = hokum_sync_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if sync_gen != hokum_sync_gen.load(Ordering::Acquire)
-                || !hokum_theme_sync.load(Ordering::Acquire)
-            {
-                return;
-            }
-            if let Err(err) = hokum.sync_theme(&theme_for_hokum) {
-                tracing::warn!(error = %err, reason, "failed to sync Hokum theme");
-            }
-        });
-    }
-
     fn reload_theme(&self) {
         *self
             .preview_theme_slug
@@ -886,7 +839,6 @@ impl ServiceHubInner {
         let source = self.snapshot().theme_source;
         let next = self.config_paths.load_theme(&source);
         self.notifications.invalidate_icon_cache();
-        self.sync_hokum_theme_if_enabled(&next, "reload");
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next;
             true
@@ -922,8 +874,7 @@ impl ServiceHubInner {
 }
 
 /// Thread-safe reactive service bus coordinating Hyprland IPC, config & theme `inotify` watchers,
-/// launcher IPC, Hokum D-Bus notifications/control center, and local clock on a lean background
-/// Tokio runtime.
+/// launcher IPC, native D-Bus notifications, and local clock on a lean background Tokio runtime.
 #[derive(Clone)]
 pub struct ServiceHub {
     inner: Arc<ServiceHubInner>,
@@ -931,14 +882,13 @@ pub struct ServiceHub {
 }
 
 impl ServiceHub {
-    /// Creates a new [`ServiceHub`] capturing initial compositor, config, launcher, Hokum, clock,
-    /// and theme state.
+    /// Creates a new [`ServiceHub`] capturing initial compositor, config, launcher, clock,
+    /// notifications, and theme state.
     #[must_use]
     pub fn new(theme_source: ThemeSource, demo_if_disconnected: bool) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
         let hyprland = HyprlandClient::discover();
         let launcher = LauncherClient::discover();
-        let hokum = HokumClient::discover();
         let tray = TrayService::offline();
         let media = MediaService::offline();
         let network = NetworkService::offline();
@@ -978,10 +928,6 @@ impl ServiceHub {
             subscribers: Mutex::new(Vec::new()),
             hyprland,
             launcher,
-            hokum,
-            hokum_theme_sync: Arc::new(AtomicBool::new(true)),
-            hokum_sync_gen: Arc::new(AtomicU64::new(0)),
-            hokum_sync_lock: Arc::new(Mutex::new(())),
             tray,
             media,
             network,
@@ -1016,7 +962,7 @@ impl ServiceHub {
     }
 
     /// Creates an offline [`ServiceHub`] pinned to explicit config/theme paths without probing
-    /// live host Hyprland, D-Bus, PipeWire, launcher, or Hokum sockets/binaries (ideal for
+    /// live host Hyprland, D-Bus, PipeWire, or launcher sockets/binaries (ideal for
     /// deterministic headless tests even when run inside a live Hyprland session).
     #[must_use]
     pub fn with_explicit_paths(
@@ -1056,7 +1002,6 @@ impl ServiceHub {
             theme_dir,
             settings_path,
             None,
-            None,
         )
     }
 
@@ -1079,57 +1024,10 @@ impl ServiceHub {
             shell_toml,
             theme_dir,
             settings_path,
-            None,
             Some(catalog_paths),
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_explicit_paths_catalog_and_hokum(
-        theme_source: ThemeSource,
-        demo_if_disconnected: bool,
-        shell_json: PathBuf,
-        shell_toml: PathBuf,
-        settings_path: Option<PathBuf>,
-        catalog_paths: ThemeCatalogPaths,
-        hokum_config_home: Option<PathBuf>,
-    ) -> Self {
-        let theme_dir = catalog_paths.current_dir.clone();
-        Self::with_explicit_paths_inner(
-            theme_source,
-            demo_if_disconnected,
-            shell_json,
-            shell_toml,
-            theme_dir,
-            settings_path,
-            hokum_config_home,
-            Some(catalog_paths),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_explicit_paths_and_hokum_config_home(
-        theme_source: ThemeSource,
-        demo_if_disconnected: bool,
-        shell_json: PathBuf,
-        shell_toml: PathBuf,
-        theme_dir: PathBuf,
-        settings_path: Option<PathBuf>,
-        hokum_config_home: Option<PathBuf>,
-    ) -> Self {
-        Self::with_explicit_paths_inner(
-            theme_source,
-            demo_if_disconnected,
-            shell_json,
-            shell_toml,
-            theme_dir,
-            settings_path,
-            hokum_config_home,
-            None,
-        )
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "internal test-isolation builder")]
     fn with_explicit_paths_inner(
         theme_source: ThemeSource,
         demo_if_disconnected: bool,
@@ -1137,12 +1035,10 @@ impl ServiceHub {
         shell_toml: PathBuf,
         theme_dir: PathBuf,
         settings_path: Option<PathBuf>,
-        hokum_config_home: Option<PathBuf>,
         explicit_catalog: Option<ThemeCatalogPaths>,
     ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
         let launcher = LauncherClient::from_paths(None, false, None);
-        let hokum = HokumClient::from_paths(None, hokum_config_home);
         let state_root = shell_json
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -1199,7 +1095,6 @@ impl ServiceHub {
             hyprland: hypr_snap,
             clock: ClockSnapshot::now(),
             launcher: launcher.snapshot(),
-            hokum: hokum.snapshot(),
             theme,
             theme_source,
             config,
@@ -1226,10 +1121,6 @@ impl ServiceHub {
             subscribers: Mutex::new(Vec::new()),
             hyprland: None,
             launcher,
-            hokum,
-            hokum_theme_sync: Arc::new(AtomicBool::new(true)),
-            hokum_sync_gen: Arc::new(AtomicU64::new(0)),
-            hokum_sync_lock: Arc::new(Mutex::new(())),
             tray,
             media,
             network,
@@ -1330,8 +1221,8 @@ impl ServiceHub {
     }
 
     /// Starts background service workers (coalesced Hyprland `.socket2.sock` stream, aligned clock
-    /// ticker, `inotify` theme and config watchers, launcher readiness, Hokum DND). Safe to call
-    /// once; subsequent calls are no-ops.
+    /// ticker, `inotify` theme and config watchers, launcher readiness, native D-Bus services).
+    /// Safe to call once; subsequent calls are no-ops.
     pub fn start(&self) {
         if self.inner.running.swap(true, Ordering::AcqRel) {
             return;
@@ -1536,29 +1427,8 @@ impl ServiceHub {
             self.record_task(task);
         }
 
-        // 6. Hokum initial theme sync (non-blocking) & DND watcher
+        // 6. Native D-Bus & system host services (skipped in `with_explicit_paths` offline mode)
         if !self.inner.offline_mode {
-            {
-                let theme = self.snapshot().theme;
-                self.inner.sync_hokum_theme_if_enabled(&theme, "initial");
-            }
-            {
-                let inner = Arc::clone(&self.inner);
-                self.inner
-                    .hokum
-                    .spawn_dnd_watcher(Arc::clone(&self.inner.running), move |next| {
-                        inner.mutate_slice(ServiceSlice::Hokum, |snap| {
-                            if snap.hokum != next {
-                                snap.hokum = next;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    });
-            }
-
-            // 7. Native D-Bus & system host services (skipped in `with_explicit_paths` offline mode)
             {
                 let inner = Arc::clone(&self.inner);
                 let task =
@@ -1914,32 +1784,6 @@ impl ServiceHub {
         self.inner.reload_theme();
     }
 
-    /// Enables or disables live synchronization of RuneShell's theme into Hokum's
-    /// `themes/runeshell.kdl`. Enabling immediately writes the real active theme (never a
-    /// transient in-memory preview theme).
-    pub fn set_hokum_theme_sync(&self, enabled: bool) {
-        self.inner
-            .hokum_theme_sync
-            .store(enabled, Ordering::Release);
-        if enabled {
-            let theme = if self.preview_theme_slug().is_some() {
-                let source = self.snapshot().theme_source;
-                self.inner.config_paths.load_theme(&source)
-            } else {
-                self.snapshot().theme
-            };
-            self.inner.sync_hokum_theme_if_enabled(&theme, "enable");
-        } else {
-            self.inner.hokum_sync_gen.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    /// Returns whether live Hokum theme synchronization is currently enabled.
-    #[must_use]
-    pub fn hokum_theme_sync(&self) -> bool {
-        self.inner.hokum_theme_sync.load(Ordering::Acquire)
-    }
-
     /// Switches to a new [`ThemeSource`] and broadcasts immediately across all surfaces.
     pub fn set_theme_source(&self, source: ThemeSource) {
         *self
@@ -1948,7 +1792,7 @@ impl ServiceHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let next = self.inner.config_paths.load_theme(&source);
-        self.inner.sync_hokum_theme_if_enabled(&next, "switch");
+        self.inner.notifications.invalidate_icon_cache();
         self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme_source = source;
             snap.theme = next;
@@ -1956,8 +1800,7 @@ impl ServiceHub {
         });
     }
 
-    /// Applies or clears a transient in-memory theme preview without mutating any files on disk
-    /// (nor writing Hokum's theme file).
+    /// Applies or clears a transient in-memory theme preview without mutating any files on disk.
     ///
     /// - `Some(slug)` loads the previewed theme's `colors.toml` from [`ThemeCatalogService`] into
     ///   [`ShellTheme`] and publishes a [`ServiceSlice::Theme`] update.
@@ -2126,58 +1969,131 @@ impl ServiceHub {
         self.inner.launcher.quit_if_isolated();
     }
 
-    /// Toggles Hokum Do Not Disturb and broadcasts the updated state immediately.
+    /// Toggles native Do Not Disturb and broadcasts the updated state immediately.
     ///
     /// # Errors
-    /// Returns [`ServiceError`] if Hokum is unavailable or rejects the toggle.
+    /// Infallible on the native service (returns `Result` for caller ergonomics).
     pub fn toggle_dnd(&self) -> Result<bool, ServiceError> {
-        let next_dnd = self.inner.hokum.toggle_dnd()?;
-        self.inner.mutate_slice(ServiceSlice::Hokum, |snap| {
-            let next = HokumSnapshot {
-                available: true,
-                daemon_ready: true,
-                dnd: next_dnd,
-            };
-            if snap.hokum != next {
-                snap.hokum = next;
+        Ok(self.inner.notifications.toggle_dnd())
+    }
+
+    /// Dismisses the newest active notification toast, or all toasts when `all` is `true`.
+    ///
+    /// # Errors
+    /// Infallible on the native service.
+    pub fn dismiss_notification(&self, all: bool) -> Result<(), ServiceError> {
+        if all {
+            let _ = self.inner.notifications.dismiss_all();
+        } else {
+            let _ = self.inner.notifications.dismiss_newest();
+        }
+        Ok(())
+    }
+
+    /// Mutes or unmutes `app_name` in the live [`NotificationService`] and persists the updated
+    /// `notifications.mutedApps` list atomically to `shell.json` (when configured or live).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `shell.json` atomically fails.
+    pub fn set_notification_app_muted(
+        &self,
+        app_name: &str,
+        muted: bool,
+    ) -> Result<bool, ServiceError> {
+        let changed_live = self.inner.notifications.set_app_muted(app_name, muted);
+        let desired_muted = self.inner.notifications.snapshot().muted_apps;
+        let mut persisted_change = false;
+        if self.inner.config_paths.shell_json.is_some() || !self.inner.offline_mode {
+            let _ = self.update_shell_config(|next| {
+                let mut notif = next.effective_notifications();
+                if notif.muted_apps == desired_muted {
+                    return false;
+                }
+                notif.muted_apps = desired_muted.clone();
+                next.notifications = Some(notif);
+                persisted_change = true;
                 true
-            } else {
-                false
+            })?;
+        }
+        Ok(changed_live || persisted_change)
+    }
+
+    /// Attempts to focus the Hyprland window belonging to a notification sender matching
+    /// `sender_pid` → `desktop_entry` → `app_name` (`initialClass` / `class`).
+    pub fn focus_notification_window(
+        &self,
+        sender_pid: Option<u32>,
+        desktop_entry: Option<String>,
+        app_name: String,
+    ) {
+        if self.inner.offline_mode {
+            return;
+        }
+        let Some(client) = self.inner.hyprland.clone() else {
+            return;
+        };
+        self.spawn_blocking(move || {
+            let clients = match client.clients() {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to query Hyprland clients for notification focus");
+                    return;
+                }
+            };
+            if let Some(addr) = match_notification_window_address(
+                &clients,
+                sender_pid,
+                desktop_entry.as_deref(),
+                &app_name,
+            ) && let Err(err) = client.focus_window(&addr)
+            {
+                tracing::debug!(
+                    address = %addr,
+                    error = %err,
+                    "failed to focus notification sender window"
+                );
             }
         });
-        Ok(next_dnd)
     }
 
-    /// Dismisses the newest Hokum notification card, or all cards when `all` is `true`.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if Hokum cannot be reached.
-    pub fn dismiss_notification(&self, all: bool) -> Result<(), ServiceError> {
-        self.inner.hokum.dismiss(all)
+    /// Executes post-invoke side effects for an [`InvokeTarget`]: spawns validated
+    /// `omarchy-exec-argv` when present, or attempts to focus the sender window via Hyprland.
+    pub fn execute_invoke_target(&self, target: &InvokeTarget) {
+        if let Some(argv) = target.omarchy_argv.as_deref() {
+            if let Err(err) = spawn_validated_argv(argv) {
+                tracing::warn!(
+                    id = target.id,
+                    error = %err,
+                    "failed to spawn omarchy notification exec argv"
+                );
+            }
+        } else {
+            self.focus_notification_window(
+                target.sender_pid,
+                target.desktop_entry.clone(),
+                target.app_name.clone(),
+            );
+        }
     }
 
-    /// Invokes the newest Hokum notification card's default action.
+    /// Invokes the newest active notification toast's default action and focuses its sender window
+    /// (or runs its validated `omarchy-exec-argv`).
     ///
     /// # Errors
-    /// Returns [`ServiceError`] if Hokum cannot be reached.
+    /// Infallible on the native service.
     pub fn invoke_notification(&self) -> Result<(), ServiceError> {
-        self.inner.hokum.invoke()
+        if let Some(target) = self.inner.notifications.invoke(None, None) {
+            self.execute_invoke_target(&target);
+        }
+        Ok(())
     }
 
-    /// Opens Hokum's Control Center window on `section` (`Notifications`, `Sound`, `Bluetooth`).
+    /// Sends a local sample test notification via [`NotificationService`].
     ///
     /// # Errors
-    /// Returns [`ServiceError`] if Hokum is unavailable or fails to spawn.
-    pub fn open_hokum(&self, section: HokumSection) -> Result<(), ServiceError> {
-        self.inner.hokum.open(section)
-    }
-
-    /// Sends a sample notification via `notify-send` for testing Hokum cards.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError`] if `notify-send` fails.
-    pub fn send_test_notification(&self) -> Result<(), ServiceError> {
-        self.inner.hokum.send_test_notification()
+    /// Infallible on the native service.
+    pub fn send_test_notification(&self) -> Result<u32, ServiceError> {
+        Ok(self.inner.notifications.send_test())
     }
 
     /// Returns `true` when constructed via [`Self::with_explicit_paths`] (offline/headless mode).
@@ -2354,8 +2270,8 @@ impl ServiceHub {
     }
 
     /// Dispatches a JSON domain call matching `runeshell-luau::ServiceDomain` (`hyprland`,
-    /// `launcher`, `hokum`, `tray`, `mpris`, `network`, `upower`, `power_profiles`, `pipewire`,
-    /// `idle`, `fcitx5`).
+    /// `launcher`, `notifications`, `tray`, `mpris`, `network`, `upower`, `power_profiles`,
+    /// `pipewire`, `idle`, `fcitx5`, ...).
     ///
     /// # Errors
     /// Returns [`ServiceError`] if the domain or method is unsupported, arguments are invalid, or
@@ -2371,7 +2287,6 @@ impl ServiceHub {
         match domain.as_str() {
             "hyprland" => self.query_hyprland(method, &args),
             "launcher" => self.query_launcher(method, &args),
-            "hokum" => self.query_hokum(method, &args),
             "tray" => self.query_tray(method, &args),
             "mpris" | "media" => self.query_media(method, &args),
             "network" => self.query_network(method, &args),
@@ -2503,33 +2418,6 @@ impl ServiceHub {
             "is_visible" => Ok(serde_json::Value::Bool(false)),
             "close" => Ok(serde_json::Value::Bool(true)),
             _ => Err(ServiceError::Unsupported(format!("launcher.{method}"))),
-        }
-    }
-
-    fn query_hokum(
-        &self,
-        method: &str,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value, ServiceError> {
-        match method {
-            "state" => Ok(serde_json::to_value(self.snapshot().hokum)?),
-            "is_dnd" => Ok(serde_json::Value::Bool(self.snapshot().hokum.dnd)),
-            "toggle_dnd" => Ok(serde_json::Value::Bool(self.toggle_dnd()?)),
-            "set_dnd" => {
-                let want = arg_bool(args, 0, "enabled").ok_or_else(|| {
-                    ServiceError::InvalidArgs("hokum.set_dnd requires boolean".to_owned())
-                })?;
-                if self.snapshot().hokum.dnd != want {
-                    let next = self.toggle_dnd()?;
-                    return Ok(serde_json::Value::Bool(next));
-                }
-                Ok(serde_json::Value::Bool(want))
-            }
-            "notify" => {
-                self.send_test_notification()?;
-                Ok(serde_json::Value::Bool(true))
-            }
-            _ => Err(ServiceError::Unsupported(format!("hokum.{method}"))),
         }
     }
 
@@ -3359,8 +3247,11 @@ impl ServiceHub {
             "dismiss_all" => Ok(serde_json::to_value(svc.dismiss_all())?),
             "invoke" => {
                 let id = arg_u32(args, 0, "id");
-                let invoked = svc.invoke(id, None).is_some();
-                Ok(serde_json::Value::Bool(invoked))
+                let target = svc.invoke(id, None);
+                if let Some(ref t) = target {
+                    self.execute_invoke_target(t);
+                }
+                Ok(serde_json::Value::Bool(target.is_some()))
             }
             "invoke_action" => {
                 let id = arg_u32(args, 0, "id").ok_or_else(|| {
@@ -3369,8 +3260,11 @@ impl ServiceHub {
                 let key = arg_str(args, 1, "key").ok_or_else(|| {
                     ServiceError::InvalidArgs("notifications.invoke_action requires key".to_owned())
                 })?;
-                let invoked = svc.invoke_action(id, &key, None).is_some();
-                Ok(serde_json::Value::Bool(invoked))
+                let target = svc.invoke_action(id, &key, None);
+                if let Some(ref t) = target {
+                    self.execute_invoke_target(t);
+                }
+                Ok(serde_json::Value::Bool(target.is_some()))
             }
             "mark_all_read" => {
                 svc.mark_all_read();
