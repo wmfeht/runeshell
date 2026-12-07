@@ -935,7 +935,7 @@ fn sample_clipboard_entries() -> Vec<Value> {
         json!({
             "id": "entry-3",
             "type": "text",
-            "text": "café latte recipe",
+            "text": "touché latte recipe",
             "capturedAt": "Monday 14:10"
         }),
     ]
@@ -1070,23 +1070,23 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
     assert_eq!(st_fuzzy["filtered"], 1);
     assert_eq!(st_fuzzy["selected_id"], "entry-1");
 
-    // Ctrl+U clears query, then UTF-8 typing + Backspace ("café" -> Backspace -> "caf")
+    // Ctrl+U clears query, then UTF-8 typing + Backspace ("touché" -> Backspace -> "touch")
     assert!(mgr.on_modal_key("runeshell.clipboard", key_ev_mods("u", false, true)));
     assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["filtered"], 3);
-    type_string(&mut mgr, "runeshell.clipboard", "café");
+    type_string(&mut mgr, "runeshell.clipboard", "touché");
     assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["filtered"], 1);
     assert_eq!(
         ipc_state(&mut mgr, "runeshell.clipboard")["selected_id"],
         "entry-3"
     );
     assert!(mgr.on_modal_key("runeshell.clipboard", key_ev("Backspace")));
-    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "caf");
+    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "touch");
     assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["filtered"], 1);
 
     // Embedded control bytes in clipboard query text must be rejected
     assert!(!mgr.on_modal_key("runeshell.clipboard", text_key_ev("bad\nquery")));
     assert!(!mgr.on_modal_key("runeshell.clipboard", text_key_ev("null\0byte")));
-    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "caf");
+    assert_eq!(ipc_state(&mut mgr, "runeshell.clipboard")["query"], "touch");
 
     // Verify selected-row contrast uses `accent.bg` and unselected rows use `hover`
     let rendered = mgr

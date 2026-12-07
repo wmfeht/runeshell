@@ -33,7 +33,7 @@ use runeshell_services::{
 use serde_json::json;
 use startmenu_app::settings::{ExtensionHealth, ShellSettingsHost};
 
-/// All 18 real bundled `.luau` extensions forming the complete Omarchy shell parity suite.
+/// All 27 real bundled `.luau` extensions forming the complete Quickshell-free RuneShell suite.
 const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "local.omarchy-startmenu",
     "omarchy.workspaces",
@@ -53,6 +53,15 @@ const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "io.github.ilkaydnc.omargb",
     "omarchy.theme-picker",
     "omarchy.background-picker",
+    "runeshell.agents",
+    "runeshell.audio",
+    "runeshell.bluetooth",
+    "runeshell.clipboard",
+    "runeshell.emojis",
+    "runeshell.menu-dialog",
+    "runeshell.osd",
+    "runeshell.polkit",
+    "runeshell.reminders",
 ];
 
 fn bundled_extensions_dir() -> PathBuf {
@@ -81,6 +90,9 @@ fn build_omarchy_parity_shell_config() -> ShellConfig {
             WidgetEntry::new("omarchy.keyboard-layout"),
             WidgetEntry::new("omarchy.media"),
             WidgetEntry::new("omarchy.network"),
+            WidgetEntry::new("runeshell.audio"),
+            WidgetEntry::new("runeshell.bluetooth"),
+            WidgetEntry::new("runeshell.agents"),
             WidgetEntry::new("omarchy.mv7plus"),
             WidgetEntry::new("omarchy.power"),
             WidgetEntry::new("omarchy.monitor"),
@@ -249,6 +261,12 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
         "omarchy.power",
         "io.github.ilkaydnc.omargb",
         "felixzsh.key-visualizer",
+        "runeshell.agents",
+        "runeshell.audio",
+        "runeshell.bluetooth",
+        "runeshell.clipboard",
+        "runeshell.emojis",
+        "runeshell.osd",
     ] {
         let desc = listed
             .iter()
@@ -299,6 +317,8 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
     assert_eq!(center_end_ids, vec!["omarchy.elsewhen"]);
     assert!(right_ids.contains(&"omarchy.tray"));
     assert!(right_ids.contains(&"omarchy.network"));
+    assert!(right_ids.contains(&"runeshell.audio"));
+    assert!(right_ids.contains(&"runeshell.bluetooth"));
     assert!(right_ids.contains(&"omarchy.monitor"));
     assert!(right_ids.contains(&"io.github.ilkaydnc.omargb"));
 
@@ -338,6 +358,9 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
         "omarchy.monitor",
         "io.github.ilkaydnc.omargb",
         "felixzsh.key-visualizer",
+        "runeshell.agents",
+        "runeshell.audio",
+        "runeshell.bluetooth",
     ] {
         popups.lock().expect("lock popups").request_popout(
             PopoutKind::KeyboardPanel(KeyboardPanelSpec {
@@ -397,6 +420,11 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
     for (gen_idx, (alias, expected_id)) in [
         ("picker.theme", "omarchy.theme-picker"),
         ("picker.background", "omarchy.background-picker"),
+        ("clipboard", "runeshell.clipboard"),
+        ("emojis", "runeshell.emojis"),
+        ("reminders", "runeshell.reminders"),
+        ("menu-dialog", "runeshell.menu-dialog"),
+        ("polkit", "runeshell.polkit"),
     ]
     .into_iter()
     .enumerate()
@@ -469,12 +497,16 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
             ("omarchy.elsewhen", "status", vec![]),
             ("omarchy.weather", "status", vec![]),
             ("omarchy.workspaces", "refresh", vec![]),
+            ("runeshell.agents", "status", vec![]),
+            ("runeshell.audio", "status", vec![]),
+            ("runeshell.bluetooth", "status", vec![]),
+            ("osd", "ping", vec![]),
         ] {
             let res = mgr.on_ipc(target, action, args);
             assert!(res.is_ok(), "IPC call `{target}.{action}` failed: {res:?}");
         }
 
-        // Verify all 16 extensions remain healthy Active after renders & IPC!
+        // Verify all 27 extensions remain healthy Active after renders & IPC!
         for &expected_id in ALL_BUNDLED_EXTENSION_IDS {
             assert_eq!(
                 mgr.extension_status(expected_id),
