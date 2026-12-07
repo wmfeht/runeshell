@@ -16,7 +16,7 @@ Unified Rust + Luau Wayland desktop shell built on [Rune](https://github.com/ano
 | `extensions/*/` | 16 bundled `--!strict` `.luau` extensions implementing the full Omarchy bar & panels (`local.omarchy-startmenu`, `omarchy.workspaces`, `omarchy.indicators`, `omarchy.weather`, `felixzsh.key-visualizer`, `omarchy.system-update`, `omarchy.clock`, `omarchy.elsewhen`, `omarchy.tray`, `omarchy.keyboard-layout`, `omarchy.media`, `omarchy.network`, `omarchy.mv7plus`, `omarchy.power`, `omarchy.monitor`, `io.github.ilkaydnc.omargb`). |
 | `types/runeshell.d.luau` | Strict Luau type definitions for `shell.*` and `ui.*` (`luau-lsp` / `luau-analyze`). |
 | `systemd/runeshell.service` | Single `Type=notify` systemd user unit replacing Quickshell and `omarchy-startmenu.service`. |
-| `dev/hyprland/hyprland-dev.conf` & `scripts/hyprland-dev.sh` | Isolated nested Hyprland (`WL-1`) development harness hosting the unified `runeshell daemon` + Hokum without touching the host compositor. |
+| `dev/hyprland/hyprland-dev.lua` & `scripts/hyprland-dev.sh` | Isolated nested Hyprland (`WAYLAND-1`) development harness hosting the unified `runeshell daemon` + Hokum without touching the host compositor. |
 
 ## `.luau` Extensions & Live Hot-Reload
 
@@ -84,7 +84,7 @@ mise run hypr-dev
 ./scripts/hyprland-dev.sh
 ```
 
-This opens a resizable nested Hyprland window (`WL-1`, default `1440x900@60`) running the single unified `runeshell daemon` with `RUNESHELL_EXTENSIONS_DIR=./extensions` and embedded Start Menu.
+This opens a resizable nested Hyprland window (`WAYLAND-1`, default `1440x900@60`) running the single unified `runeshell daemon` with `RUNESHELL_EXTENSIONS_DIR=./extensions` and embedded Start Menu.
 
 ### Nested Hyprland Keybindings (`ALT` modifier)
 
@@ -121,5 +121,5 @@ mise run check                # fmt, compile, clippy, test, ext-test, luau-check
 mise run test                 # Isolated headless workspace test suite
 mise run ext-test             # Full 16-extension end-to-end integration test
 mise run install-scripts-test # Isolated TempDir tests for install-local.sh and uninstall-local.sh
-mise run hypr-verify          # Validate dev/hyprland/hyprland-dev.conf with Hyprland --verify-config
+mise run hypr-verify          # Validate dev/hyprland/hyprland-dev.lua with Hyprland --verify-config
 ```

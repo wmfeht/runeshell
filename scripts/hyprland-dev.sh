@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-base_config="$repo_root/dev/hyprland/hyprland-dev.conf"
+base_config="$repo_root/dev/hyprland/hyprland-dev.lua"
 
 build_profile="debug"
 do_build=1
@@ -17,7 +17,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/hyprland-dev.sh [options]
 
-Launches an isolated, windowed development instance of Hyprland (Aquamarine WL-1)
+Launches an isolated, windowed development instance of Hyprland (Aquamarine WAYLAND-1)
 with its own private D-Bus session hosting the single unified `runeshell daemon`
 (Luau bar, panels, HUD, in-process Start Menu, Unified Settings) and Anomalyco's
 Hokum (notifications, sound, Bluetooth).
@@ -172,25 +172,11 @@ trap cleanup EXIT INT TERM
 printf '%s\n' "$dev_socket" > "$pointer_file"
 
 launch_cfg="$base_config"
-if [[ "$resolution" != "1440x900@60" ]]; then
-  launch_cfg="$dev_dir/hyprland-dev-override.conf"
-  cat > "$launch_cfg" <<EOF
-source = $base_config
-monitor = WL-1, $resolution, 0x0, 1
-EOF
-fi
-
-extra_flags=""
-if (( floating )); then
-  extra_flags+=" --floating"
-fi
-if [[ -n "$theme_arg" ]]; then
-  extra_flags+=" --theme $theme_arg"
-fi
 
 cat <<EOF
 Starting isolated nested Hyprland dev instance:
   Config:     $launch_cfg
+  Resolution: $resolution
   Binary:     $runeshell_bin (unified daemon + embedded Start Menu)
   Extensions: $extensions_dir
   IPC socket: $dev_socket
@@ -218,12 +204,14 @@ env \
   -u HYPRLAND_CMD \
   -u SWAYSOCK \
   -u I3SOCK \
+  RUNESHELL_DEV_RES="$resolution" \
   RUNESHELL_BIN="$runeshell_bin" \
   RUNESHELL_SOCKET="$dev_socket" \
   RUNESHELL_EXTENSIONS_DIR="$extensions_dir" \
+  RUNESHELL_FLOATING="$floating" \
+  RUNESHELL_THEME="$theme_arg" \
   RUNESHELL_HOKUM_BIN="$hokum_bin" \
   RUNESHELL_HOKUM_CONFIG_HOME="$hokum_config_home" \
-  RUNESHELL_FLAGS="$extra_flags" \
   RUNESHELL_TERMINAL="$terminal_bin" \
   RUST_LOG="${RUST_LOG:-runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info}" \
   "${hypr_cmd[@]}"
