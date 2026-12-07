@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use runeshell::cli::{
-    ParsedIpcInvocation, discover_bundled_extensions_dir, discover_user_extensions_dir,
-    is_startmenu_shim_argv0, parse_debug_lock_args, parse_ipc_args, parse_picker_args,
-    parse_settings_args, parse_startmenu_shim_args,
+    DebugLockCommand, ParsedIpcInvocation, discover_bundled_extensions_dir,
+    discover_user_extensions_dir, is_startmenu_shim_argv0, parse_debug_lock_args, parse_ipc_args,
+    parse_picker_args, parse_settings_args, parse_startmenu_shim_args,
 };
 use runeshell::debug_lock::run_debug_lock;
 use runeshell_components::{
@@ -250,15 +250,13 @@ fn run_preview(args: &[String]) -> Result<()> {
 }
 
 fn run_debug_lock_cmd(args: &[String]) -> Result<()> {
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
-    {
-        print_debug_lock_usage();
-        return Ok(());
+    match parse_debug_lock_args(args)? {
+        DebugLockCommand::Help => {
+            print_debug_lock_usage();
+            Ok(())
+        }
+        DebugLockCommand::Run(opts) => run_debug_lock(opts),
     }
-    let opts = parse_debug_lock_args(args)?;
-    run_debug_lock(opts)
 }
 
 fn run_settings(args: &[String]) -> Result<()> {

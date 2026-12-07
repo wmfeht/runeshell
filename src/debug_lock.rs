@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Local;
+use chrono::{Local, Timelike};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, Pixels, SurfaceFit, Tx, col, el, row, spacer,
     text,
@@ -39,6 +39,88 @@ pub const MOCK_WRONG_PASSWORD_MESSAGE: &str = "Wrong password";
 
 /// Mock toast message displayed when submitting `"unlock"` in preview mode.
 pub const MOCK_UNLOCKED_TOAST: &str = "Unlocked (preview)";
+
+/// Maximum texture side accepted by Rune's interactive `ImageAtlas` / `Pixels` surface.
+///
+/// Headless `--out` PNG export still honors [`MAX_TARGET_RENDER_DIM`], whereas interactive
+/// window buffers aspect-clamp to `<= MAX_INTERACTIVE_PIXELS_DIM`.
+pub const MAX_INTERACTIVE_PIXELS_DIM: u32 = 8192;
+
+/// Converts premultiplied RGBA8888 pixels (as returned by `tiny_skia::Pixmap::data`) into
+/// straight-alpha RGBA8888 pixels suitable for `rune::Pixels::set` and PNG encoding.
+///
+/// Uses a fast pass-through for opaque pixels (`a == 255`), zeroes RGB for fully transparent
+/// pixels (`a == 0`), and rounds translucent channels via `(c * 255 + a / 2) / a` clamped to 255.
+#[must_use]
+pub fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
+    let mut out = premul.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            continue;
+        }
+        let a32 = u32::from(a);
+        let half = a32 / 2;
+        px[0] = ((u32::from(px[0]) * 255 + half) / a32).min(255) as u8;
+        px[1] = ((u32::from(px[1]) * 255 + half) / a32).min(255) as u8;
+        px[2] = ((u32::from(px[2]) * 255 + half) / a32).min(255) as u8;
+    }
+    out
+}
+
+/// Clamps interactive preview pixel dimensions to `1..=MAX_INTERACTIVE_PIXELS_DIM` while
+/// preserving aspect ratio when either axis exceeds [`MAX_INTERACTIVE_PIXELS_DIM`].
+#[must_use]
+pub fn aspect_clamp_interactive_dims(width: u32, height: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    if w <= MAX_INTERACTIVE_PIXELS_DIM && h <= MAX_INTERACTIVE_PIXELS_DIM {
+        return (w, h);
+    }
+    let max_dim = f64::from(MAX_INTERACTIVE_PIXELS_DIM);
+    let scale = (max_dim / f64::from(w)).min(max_dim / f64::from(h));
+    let next_w = ((f64::from(w) * scale).round() as u32).clamp(1, MAX_INTERACTIVE_PIXELS_DIM);
+    let next_h = ((f64::from(h) * scale).round() as u32).clamp(1, MAX_INTERACTIVE_PIXELS_DIM);
+    (next_w, next_h)
+}
+
+/// Converts a Rune layout rect `[x, y, width, height]` and HiDPI display scale into clamped
+/// interactive `Pixels` dimensions, returning `None` for non-finite or `< 1.0` layout boxes.
+#[must_use]
+pub fn layout_rect_to_interactive_dims(rect: [f32; 4], scale: f32) -> Option<(u32, u32)> {
+    let w = rect[2];
+    let h = rect[3];
+    if !w.is_finite() || !h.is_finite() || !scale.is_finite() || w < 1.0 || h < 1.0 || scale <= 0.0
+    {
+        return None;
+    }
+    let clamped_scale = f64::from(scale.clamp(1.0, 2.0));
+    let raw_w = (f64::from(w) * clamped_scale).round();
+    let raw_h = (f64::from(h) * clamped_scale).round();
+    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 1.0 || raw_h < 1.0 {
+        return None;
+    }
+    let px_w = raw_w.min(f64::from(u32::MAX)) as u32;
+    let px_h = raw_h.min(f64::from(u32::MAX)) as u32;
+    Some(aspect_clamp_interactive_dims(px_w, px_h))
+}
+
+/// Computes the sleep duration until the next wall-clock minute boundary from the current second
+/// (`0..=59`) and subsecond millisecond (`0..=999`), floored at `10ms` to avoid busy spinning.
+#[must_use]
+pub fn duration_until_next_minute_from(secs_into_min: u32, subsec_millis: u32) -> Duration {
+    let clamped_secs = u64::from(secs_into_min.min(59));
+    let clamped_ms = u64::from(subsec_millis.min(999));
+    let elapsed_ms = clamped_secs * 1000 + clamped_ms;
+    let remaining_ms = 60_000u64.saturating_sub(elapsed_ms).max(10);
+    Duration::from_millis(remaining_ms)
+}
 
 /// Resolves the live Omarchy still wallpaper path, preferring `BackgroundPaths::live()`
 /// (`$XDG_STATE_HOME/omarchy/current/background` with fallback to
@@ -151,9 +233,10 @@ fn render_debug_lock_png_with(
             .with_context(|| format!("failed to create output directory `{}`", parent.display()))?;
     }
 
+    let straight_rgba = unpremultiply_rgba(pixmap.data());
     image::save_buffer_with_format(
         out_path,
-        pixmap.data(),
+        &straight_rgba,
         pixmap.width(),
         pixmap.height(),
         image::ColorType::Rgba8,
@@ -250,9 +333,10 @@ impl DebugLockModel {
         date_text: String,
     ) -> Self {
         let initial_bullets = opts.bullets.min(MAX_PASSWORD_CHARS);
+        let (width, height) = aspect_clamp_interactive_dims(opts.width, opts.height);
         Self {
-            width: opts.width.clamp(1, MAX_TARGET_RENDER_DIM),
-            height: opts.height.clamp(1, MAX_TARGET_RENDER_DIM),
+            width,
+            height,
             is_primary: !opts.secondary,
             username: config.username.clone(),
             time_text,
@@ -294,10 +378,10 @@ impl DebugLockModel {
         }
     }
 
-    /// Updates the rendered pixel dimensions. Returns `true` if dimensions changed.
+    /// Updates the rendered interactive pixel dimensions (aspect-clamped to
+    /// [`MAX_INTERACTIVE_PIXELS_DIM`]). Returns `true` if dimensions changed.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let clamped_w = width.clamp(1, MAX_TARGET_RENDER_DIM);
-        let clamped_h = height.clamp(1, MAX_TARGET_RENDER_DIM);
+        let (clamped_w, clamped_h) = aspect_clamp_interactive_dims(width, height);
         if self.width == clamped_w && self.height == clamped_h {
             return false;
         }
@@ -578,9 +662,10 @@ impl DebugLockTimerWorker {
                         last_clock = next_clock.clone();
                     }
 
-                    let ms_to_next_sec = 1000u64
-                        .saturating_sub(u64::from(now_local.timestamp_subsec_millis().min(999)));
-                    let mut wait_dur = Duration::from_millis(ms_to_next_sec.max(10));
+                    let mut wait_dur = duration_until_next_minute_from(
+                        now_local.second(),
+                        now_local.timestamp_subsec_millis(),
+                    );
                     if let Some((deadline, _, _)) = guard.pending_auth {
                         wait_dur = wait_dur.min(deadline.saturating_duration_since(now_inst));
                     }
@@ -627,8 +712,10 @@ impl DebugLockTimerWorker {
             handle,
         )
     }
+}
 
-    fn stop(mut self) {
+impl Drop for DebugLockTimerWorker {
+    fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
         {
             let mut guard = lock
@@ -655,8 +742,11 @@ impl DebugLockAppState {
     fn redraw_lock_frame(&mut self) {
         let params = self.model.render_params();
         if let Some(pixmap) = self.renderer.render_pixmap(&params) {
-            self.pixels
-                .set(pixmap.width(), pixmap.height(), pixmap.data().to_vec());
+            self.pixels.set(
+                pixmap.width(),
+                pixmap.height(),
+                unpremultiply_rgba(pixmap.data()),
+            );
         }
     }
 
@@ -692,11 +782,16 @@ fn run_interactive_debug_lock(opts: DebugLockOptions) -> Result<()> {
     let initial_clock = (time_text.clone(), date_text.clone());
 
     let model = DebugLockModel::new(&opts, &config, time_text, date_text);
+    let initial_window_size = (model.width as f32, model.height as f32);
     let mut renderer = LockScreenRenderer::new(config.wallpaper_path.clone());
     let pixels = Pixels::new();
     let initial_params = model.render_params();
     if let Some(pixmap) = renderer.render_pixmap(&initial_params) {
-        pixels.set(pixmap.width(), pixmap.height(), pixmap.data().to_vec());
+        pixels.set(
+            pixmap.width(),
+            pixmap.height(),
+            unpremultiply_rgba(pixmap.data()),
+        );
     }
 
     let fonts = shell_fonts();
@@ -707,7 +802,7 @@ fn run_interactive_debug_lock(opts: DebugLockOptions) -> Result<()> {
         on_key: Some(on_debug_lock_key),
         ..AppSpec::new(
             "RuneShell Lock Screen (Debug Preview)",
-            (opts.width as f32, opts.height as f32),
+            initial_window_size,
             unused_init,
             render_debug_lock_view,
         )
@@ -716,7 +811,7 @@ fn run_interactive_debug_lock(opts: DebugLockOptions) -> Result<()> {
     .args(std::iter::empty::<String>());
 
     let handle = app.handle();
-    let (timer_worker, timer_handle) = DebugLockTimerWorker::spawn(handle, initial_clock);
+    let (_timer_worker, timer_handle) = DebugLockTimerWorker::spawn(handle, initial_clock);
 
     let app = app.init(move || DebugLockAppState {
         model,
@@ -727,7 +822,6 @@ fn run_interactive_debug_lock(opts: DebugLockOptions) -> Result<()> {
     });
 
     let result = app.try_run();
-    timer_worker.stop();
     result.map_err(|err| anyhow!("debug-lock preview window exited with error: {err}"))
 }
 
@@ -776,13 +870,28 @@ fn render_debug_lock_view(state: &DebugLockAppState, _cx: &mut Cx<DebugLockAppSt
         );
         overlay = overlay.child(
             row()
-                .key("debug-lock-hint")
-                .px(12.0)
-                .py(6.0)
-                .radius(state.theme.look.round(8.0))
-                .fill(kit.alpha(kit.c.bg_base, 0.78))
-                .border(1.0, kit.alpha(kit.c.border_muted, 0.75))
-                .child(text(hint_line).font(kit.ty.small).color(kit.c.text_muted)),
+                .key("debug-lock-hint-slot")
+                .w_full()
+                .min_w(0.0)
+                .justify_center()
+                .child(
+                    row()
+                        .key("debug-lock-hint")
+                        .shrink()
+                        .min_w(0.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(state.theme.look.round(8.0))
+                        .fill(kit.alpha(kit.c.bg_base, 0.78))
+                        .border(1.0, kit.alpha(kit.c.border_muted, 0.75))
+                        .child(
+                            text(hint_line)
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
+                                .truncate()
+                                .min_w(0.0),
+                        ),
+                ),
         );
     }
 
@@ -798,10 +907,11 @@ fn render_debug_lock_view(state: &DebugLockAppState, _cx: &mut Cx<DebugLockAppSt
                 .pixels_fit(&state.pixels, SurfaceFit::Fill)
                 .on_layout_tx(
                     |state: &mut DebugLockAppState, rect: [f32; 4], tx: &mut Tx| {
-                        let scale = tx.scale().clamp(1.0, 2.0);
-                        let next_w = (rect[2] * scale).round().max(1.0) as u32;
-                        let next_h = (rect[3] * scale).round().max(1.0) as u32;
-                        if state.model.resize(next_w, next_h) {
+                        tx.live_only();
+                        if let Some((next_w, next_h)) =
+                            layout_rect_to_interactive_dims(rect, tx.scale())
+                            && state.model.resize(next_w, next_h)
+                        {
                             state.redraw_lock_frame();
                         }
                     },
@@ -1176,6 +1286,200 @@ mod tests {
         assert_eq!(
             model.complete_mock_auth(generation, false),
             MockAuthCompletion::Ignored
+        );
+    }
+
+    #[test]
+    fn unpremultiply_rgba_handles_opaque_transparent_translucent_and_clamped_channels() {
+        let input = [
+            // Opaque pixel (fast path, unchanged).
+            12, 34, 56, 255, // Fully transparent pixel with non-zero RGB (must zero RGB).
+            200, 150, 100, 0, // 50% translucent pixel: (64 * 255 + 64) / 128 = 128.
+            64, 32, 128, 128,
+            // Invalid over-bright premultiplied channel (c > a) must clamp cleanly to 255.
+            250, 1, 0, 10,
+        ];
+
+        let out = unpremultiply_rgba(&input);
+        assert_eq!(
+            out,
+            vec![
+                12, 34, 56, 255, // opaque
+                0, 0, 0, 0, // transparent
+                128, 64, 255, 128, // 50% translucent
+                255, 26, 0, 10, // clamped + rounded: (1*255 + 5)/10 = 26
+            ]
+        );
+    }
+
+    #[test]
+    fn aspect_clamp_interactive_dims_and_layout_rect_guards_bounds_and_degenerate_rects() {
+        // Under cap: preserved verbatim.
+        assert_eq!(aspect_clamp_interactive_dims(1920, 1080), (1920, 1080));
+        assert_eq!(aspect_clamp_interactive_dims(8192, 8192), (8192, 8192));
+        assert_eq!(aspect_clamp_interactive_dims(0, 0), (1, 1));
+
+        // Over 8192 cap: aspect-clamped down to <= 8192.
+        assert_eq!(aspect_clamp_interactive_dims(16_384, 8192), (8192, 4096));
+        assert_eq!(aspect_clamp_interactive_dims(4096, 16_384), (2048, 8192));
+
+        // Model also applies the interactive 8192 cap on init and resize.
+        let mut model = test_model(&DebugLockOptions {
+            width: 12_000,
+            height: 6000,
+            ..DebugLockOptions::default()
+        });
+        assert_eq!((model.width, model.height), (8192, 4096));
+        assert!(!model.resize(12_000, 6000));
+        assert!(model.resize(1000, 500));
+        assert_eq!((model.width, model.height), (1000, 500));
+
+        // Degenerate or non-finite layout rects/scales are rejected cleanly.
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 0.0, 720.0], 1.0),
+            None
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 1280.0, 0.5], 1.0),
+            None
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, f32::NAN, 720.0], 1.0),
+            None
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 1280.0, f32::INFINITY], 1.0),
+            None
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 1280.0, 720.0], 0.0),
+            None
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 1280.0, 720.0], f32::NAN),
+            None
+        );
+
+        // Valid HiDPI layout rects scale and clamp to <= 8192.
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 1280.0, 720.0], 2.0),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            layout_rect_to_interactive_dims([0.0, 0.0, 6000.0, 3000.0], 2.0),
+            Some((8192, 4096))
+        );
+    }
+
+    #[test]
+    fn duration_until_next_minute_from_aligns_to_minute_boundary_with_floor() {
+        assert_eq!(
+            duration_until_next_minute_from(0, 0),
+            Duration::from_millis(60_000)
+        );
+        assert_eq!(
+            duration_until_next_minute_from(30, 250),
+            Duration::from_millis(29_750)
+        );
+        assert_eq!(
+            duration_until_next_minute_from(59, 995),
+            Duration::from_millis(10)
+        );
+        // Leap-second / out-of-range values clamp safely.
+        assert_eq!(
+            duration_until_next_minute_from(60, 1500),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
+    fn debug_lock_view_narrow_window_truncates_hint_and_resize_uses_live_only() {
+        let opts = DebugLockOptions {
+            width: 480,
+            height: 320,
+            authenticating: true,
+            caps_lock: true,
+            error: Some("Authentication failed".to_owned()),
+            no_wallpaper: true,
+            ..DebugLockOptions::default()
+        };
+        let theme = ShellTheme::load_from_dir(
+            &ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            Path::new("/nonexistent-omarchy-dir"),
+        );
+        let cfg = LockRuntimeConfig {
+            palette: LockThemePalette::from_shell_theme(&theme),
+            wallpaper_path: None,
+            username: "tester".to_owned(),
+        };
+        let model = DebugLockModel::new(
+            &opts,
+            &cfg,
+            "14:32".to_owned(),
+            "Monday, December 7".to_owned(),
+        );
+        let timer = DebugLockTimerHandle {
+            shared: Arc::new((
+                Mutex::new(TimerState {
+                    stop: false,
+                    pending_auth: None,
+                    pending_toast_clear: None,
+                }),
+                Condvar::new(),
+            )),
+        };
+        let state = DebugLockAppState {
+            model,
+            renderer: LockScreenRenderer::deterministic(None),
+            pixels: Pixels::new(),
+            theme,
+            timer,
+        };
+
+        let mut rt = rune::Runtime::new(
+            state,
+            render_debug_lock_view,
+            (480.0, 320.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let (hint_rect, _) = rt
+            .presented("debug-lock-hint")
+            .expect("debug-lock-hint must be laid out");
+        assert!(
+            hint_rect[0] >= 0.0,
+            "hint pill left edge must stay inside viewport: {hint_rect:?}"
+        );
+        assert!(
+            hint_rect[0] + hint_rect[2] <= 480.5,
+            "hint pill must not overflow narrow 480px window: {hint_rect:?}"
+        );
+
+        // Simulate 60fps drag-resize steps and verify `on_layout_tx` updates model dimensions via
+        // `tx.live_only()` without tripping layout-feedback echoes or stale-view warnings.
+        for (idx, (w, h)) in [
+            (520.0, 340.0),
+            (600.0, 380.0),
+            (640.0, 400.0),
+            (700.0, 420.0),
+            (760.0, 440.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.set_viewport((w, h), 1.0);
+            rt.frame(0.016 * (idx + 1) as f64);
+        }
+        // Flush the final layout-observer callback queued during the last resize frame.
+        rt.frame(0.5);
+        assert_eq!((rt.state.model.width, rt.state.model.height), (760, 440));
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "on_layout_tx live_only() should emit zero stale-view warnings: {:?}",
+            rt.live_only_warnings()
         );
     }
 }

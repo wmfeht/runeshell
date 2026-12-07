@@ -33,6 +33,15 @@ pub struct DebugLockOptions {
     pub username: Option<String>,
 }
 
+/// Result of parsing `runeshell debug-lock` CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugLockCommand {
+    /// `-h` or `--help` appeared in flag position.
+    Help,
+    /// Run the interactive preview or headless PNG export with the parsed options.
+    Run(DebugLockOptions),
+}
+
 impl Default for DebugLockOptions {
     fn default() -> Self {
         Self {
@@ -257,21 +266,26 @@ pub fn parse_ipc_args(args: &[String]) -> Result<ParsedIpcInvocation> {
     Ok(ParsedIpcInvocation { socket, request })
 }
 
-/// Parses `runeshell debug-lock` CLI flags into [`DebugLockOptions`].
+/// Parses `runeshell debug-lock` CLI flags into a [`DebugLockCommand`].
 ///
 /// Supported flags:
-/// `--width <px>`, `--height <px>`, `--size <WxH>`, `--bullets <N>`, `--error <msg>`,
-/// `--authenticating`, `--caps-lock`, `--out <path.png>`, `--theme <id|omarchy>`,
-/// `--wallpaper <path>`, `--no-wallpaper`, `--secondary`, `--username <name>`.
+/// `-h`, `--help`, `--width <px>`, `--height <px>`, `--size <WxH>`, `--bullets <N>`,
+/// `--error <msg>`, `--authenticating`, `--caps-lock`, `--out <path.png>`,
+/// `--theme <id|omarchy>`, `--wallpaper <path>`, `--no-wallpaper`, `--secondary`,
+/// `--username <name>`.
+///
+/// `-h` and `--help` are recognized only in flag position, so values such as `--error -h` or
+/// `--username --help` are preserved verbatim.
 ///
 /// # Errors
 /// Returns an error if a flag is unknown, missing its value, or has an invalid/out-of-bounds value.
-pub fn parse_debug_lock_args(args: &[String]) -> Result<DebugLockOptions> {
+pub fn parse_debug_lock_args(args: &[String]) -> Result<DebugLockCommand> {
     let mut opts = DebugLockOptions::default();
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => return Ok(DebugLockCommand::Help),
             "--width" => {
                 i += 1;
                 let raw = args
@@ -381,7 +395,7 @@ pub fn parse_debug_lock_args(args: &[String]) -> Result<DebugLockOptions> {
         i += 1;
     }
 
-    Ok(opts)
+    Ok(DebugLockCommand::Run(opts))
 }
 
 fn parse_debug_lock_dimension(raw: &str, flag: &str) -> Result<u32> {
@@ -621,7 +635,11 @@ mod tests {
 
     #[test]
     fn parse_debug_lock_args_defaults_and_full_flags() {
-        let defaults = parse_debug_lock_args(&s(&[])).expect("default debug-lock args");
+        let DebugLockCommand::Run(defaults) =
+            parse_debug_lock_args(&s(&[])).expect("default debug-lock args")
+        else {
+            panic!("expected DebugLockCommand::Run for empty args");
+        };
         assert_eq!(defaults, DebugLockOptions::default());
         assert_eq!(defaults.width, DEFAULT_DEBUG_LOCK_WIDTH);
         assert_eq!(defaults.height, DEFAULT_DEBUG_LOCK_HEIGHT);
@@ -636,7 +654,7 @@ mod tests {
         assert!(!defaults.secondary);
         assert_eq!(defaults.username, None);
 
-        let full = parse_debug_lock_args(&s(&[
+        let DebugLockCommand::Run(full) = parse_debug_lock_args(&s(&[
             "--size",
             "1920x1080",
             "--bullets",
@@ -655,7 +673,9 @@ mod tests {
             "--username",
             "alice",
         ]))
-        .expect("full debug-lock args");
+        .expect("full debug-lock args") else {
+            panic!("expected DebugLockCommand::Run for full args");
+        };
         assert_eq!(full.width, 1920);
         assert_eq!(full.height, 1080);
         assert_eq!(full.bullets, 8);
@@ -674,7 +694,7 @@ mod tests {
         assert!(full.secondary);
         assert_eq!(full.username.as_deref(), Some("alice"));
 
-        let explicit_dims = parse_debug_lock_args(&s(&[
+        let DebugLockCommand::Run(explicit_dims) = parse_debug_lock_args(&s(&[
             "--size",
             "1600X900",
             "--width",
@@ -685,12 +705,39 @@ mod tests {
             "omarchy",
             "--no-wallpaper",
         ]))
-        .expect("explicit width/height overrides --size");
+        .expect("explicit width/height overrides --size") else {
+            panic!("expected DebugLockCommand::Run for explicit dims");
+        };
         assert_eq!(explicit_dims.width, 1440);
         assert_eq!(explicit_dims.height, 810);
         assert_eq!(explicit_dims.theme, ThemeSource::OmarchyLive);
         assert!(explicit_dims.no_wallpaper);
         assert_eq!(explicit_dims.wallpaper, None);
+    }
+
+    #[test]
+    fn parse_debug_lock_args_recognizes_help_only_in_flag_position() {
+        assert_eq!(
+            parse_debug_lock_args(&s(&["-h"])).expect("-h"),
+            DebugLockCommand::Help
+        );
+        assert_eq!(
+            parse_debug_lock_args(&s(&["--help"])).expect("--help"),
+            DebugLockCommand::Help
+        );
+        assert_eq!(
+            parse_debug_lock_args(&s(&["--size", "640x360", "--help"])).expect("trailing --help"),
+            DebugLockCommand::Help
+        );
+
+        let DebugLockCommand::Run(opts) =
+            parse_debug_lock_args(&s(&["--error", "-h", "--username", "--help"]))
+                .expect("flag values matching -h / --help must be preserved")
+        else {
+            panic!("expected DebugLockCommand::Run when -h/--help are flag values");
+        };
+        assert_eq!(opts.error.as_deref(), Some("-h"));
+        assert_eq!(opts.username.as_deref(), Some("--help"));
     }
 
     #[test]
