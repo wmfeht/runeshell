@@ -153,9 +153,9 @@ hl.bind(mod .. " + F", hl.dsp.exec_cmd(runeshell_ipc("call status-bar toggle-flo
 hl.bind(mod .. " + R", hl.dsp.exec_cmd(runeshell_ipc("reload")))
 
 -- Native RuneShell notifications & control panels (Omarchy-style comma binds + quick panel toggles)
-hl.bind(mod .. " + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell dismiss-notification")))
-hl.bind(mod .. " + SHIFT + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell dismiss-notification all")))
-hl.bind(mod .. " + CTRL + comma", hl.dsp.exec_cmd(runeshell_ipc("call shell toggle-dnd")))
+hl.bind(mod .. " + comma", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.notifications dismiss")))
+hl.bind(mod .. " + SHIFT + comma", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.notifications dismiss_all")))
+hl.bind(mod .. " + CTRL + comma", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.notifications toggle_dnd")))
 hl.bind(mod .. " + N", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.notifications toggle")))
 hl.bind(mod .. " + SHIFT + N", hl.dsp.exec_cmd(runeshell_ipc("call shell test-notification")))
 hl.bind(mod .. " + V", hl.dsp.exec_cmd(runeshell_ipc("call runeshell.audio toggle")))

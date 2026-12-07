@@ -2648,6 +2648,38 @@ o.rebind(\"SUPER + CTRL + comma\", \"Hokum center\", \"/home/u/.local/bin/hokum 
         rs_dbus_text
     );
 
+    // 2b. If a Hokum upgrade recreates app.hokum.Notifications.service while `.runeshell-bak`
+    //     already exists, re-running install removes the duplicate while preserving the original
+    //     `.runeshell-bak` untouched so D-Bus never sees duplicate org.freedesktop.Notifications.
+    write_file(
+        &hokum_dbus,
+        "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/upgraded/hokum service\n",
+    );
+    let out2b = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out2b.status.success(),
+        "install 2b failed: {}",
+        String::from_utf8_lossy(&out2b.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out2b.stderr).trim().is_empty(),
+        "expected zero stderr when removing duplicate Hokum D-Bus service, got:\n{}",
+        String::from_utf8_lossy(&out2b.stderr)
+    );
+    assert!(
+        !hokum_dbus.exists(),
+        "duplicate app.hokum.Notifications.service must be removed when .runeshell-bak already exists"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_dbus_bak).expect("read preserved hokum dbus backup"),
+        hokum_dbus_body,
+        "existing app.hokum.Notifications.service.runeshell-bak must be preserved untouched"
+    );
+
     // 3. Uninstall (even with --purge-config): removes managed D-Bus file, restores
     //    app.hokum.Notifications.service, unmasks & re-enables hokum.service, restores user
     //    Hokum bindings, and NEVER touches ~/.config/hokum/.

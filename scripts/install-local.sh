@@ -520,7 +520,7 @@ if ((dry_run)); then
   dry "Would run: systemctl --user stop hokum.service"
   dry "Would run: systemctl --user disable hokum.service"
   dry "Would run: systemctl --user mask hokum.service"
-  dry "Would back up $hokum_dbus_service -> $hokum_dbus_backup (if present and backup absent)"
+  dry "Would back up $hokum_dbus_service -> $hokum_dbus_backup (or remove duplicate $hokum_dbus_service if backup already exists)"
   dry "Would install managed D-Bus activation file: $runeshell_dbus_service (Name=org.freedesktop.Notifications, Exec=$(shell_quote_if_needed "$bin_path") daemon, SystemdService=runeshell.service)"
 else
   log "Disabling standalone omarchy-startmenu.service (if present)"
@@ -546,9 +546,14 @@ else
   systemctl --user mask hokum.service 2>/dev/null || true
   wait_for_hokum_shutdown
 
-  if [[ ( -e "$hokum_dbus_service" || -L "$hokum_dbus_service" ) && ! ( -e "$hokum_dbus_backup" || -L "$hokum_dbus_backup" ) ]]; then
-    log "Backing up Hokum D-Bus activation file to $hokum_dbus_backup"
-    mv "$hokum_dbus_service" "$hokum_dbus_backup"
+  if [[ -e "$hokum_dbus_service" || -L "$hokum_dbus_service" ]]; then
+    if [[ ! ( -e "$hokum_dbus_backup" || -L "$hokum_dbus_backup" ) ]]; then
+      log "Backing up Hokum D-Bus activation file to $hokum_dbus_backup"
+      mv "$hokum_dbus_service" "$hokum_dbus_backup"
+    else
+      log "Removing duplicate Hokum D-Bus activation file $hokum_dbus_service (preserving existing backup $hokum_dbus_backup)"
+      rm -f "$hokum_dbus_service"
+    fi
   fi
 
   log "Installing RuneShell D-Bus activation file to $runeshell_dbus_service"
