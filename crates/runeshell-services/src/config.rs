@@ -17,6 +17,15 @@ const DEFAULT_IDLE_SCREENSAVER_SECS: u64 = 150;
 const DEFAULT_IDLE_LOCK_SECS: u64 = 300;
 const DEFAULT_GAPS_OUT: f32 = 8.0;
 
+/// Quickshell no-op bar placeholder ID selected in `shell.json` (`bar.id`) when RuneShell owns
+/// the bar.
+pub const RUNESHELL_QUICKSHELL_BAR_ID: &str = "local.runeshell-bar";
+
+/// Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces and keeps
+/// suppressed in `disabledPlugins` alongside `runeshellOwnedPlugins` while RuneShell owns the bar.
+pub const QUICKSHELL_DEDUPED_PLUGINS: &[&str] =
+    &["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"];
+
 /// Screen edge where the shell bar is anchored (`bar.position`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -244,6 +253,14 @@ pub struct BarConfig {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl BarConfig {
+    /// Returns the configured Quickshell bar plugin ID (`bar.id`), if present.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        self.extra.get("id").and_then(serde_json::Value::as_str)
+    }
+}
+
 /// Idle / screensaver / lock timeout configuration (`idle` section of `shell.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -360,13 +377,36 @@ impl ShellConfig {
 
     /// Marks `plugin_id` as disabled or enabled in `shell.json`.
     ///
-    /// When disabling a plugin, any matching entry in `runeshellOwnedPlugins` is also removed so
-    /// RuneShell honors the explicit disable. When enabling a plugin that is already owned by
-    /// RuneShell (`runeshellOwnedPlugins`), `disabledPlugins` is left intact so Quickshell's
-    /// duplicate overlay/service stays suppressed.
+    /// - When disabling a plugin, any matching entry in `runeshellOwnedPlugins` is removed and
+    ///   `plugin_id` is added to `disabledPlugins` so both RuneShell and Quickshell disable it.
+    /// - When enabling a Quickshell-deduped plugin (`felixzsh.key-visualizer` or
+    ///   `io.github.ilkaydnc.omargb`) while RuneShell owns the Quickshell bar
+    ///   (`bar.id == "local.runeshell-bar"`), `plugin_id` is recorded in `runeshellOwnedPlugins`
+    ///   and kept in `disabledPlugins` so Quickshell stays suppressed and `uninstall-local.sh`
+    ///   still restores it cleanly.
+    /// - When enabling any other plugin that is already owned by RuneShell
+    ///   (`runeshellOwnedPlugins`), `disabledPlugins` is left intact; otherwise `plugin_id` is
+    ///   removed from `disabledPlugins`.
     pub fn set_plugin_disabled(&mut self, plugin_id: &str, disabled: bool) {
         if disabled {
             self.runeshell_owned_plugins.retain(|id| id != plugin_id);
+            if !self.disabled_plugins.iter().any(|id| id == plugin_id) {
+                self.disabled_plugins.push(plugin_id.to_owned());
+            }
+            return;
+        }
+
+        let is_quickshell_deduped = QUICKSHELL_DEDUPED_PLUGINS.contains(&plugin_id);
+        let runeshell_owns_bar = self.bar.id() == Some(RUNESHELL_QUICKSHELL_BAR_ID);
+
+        if is_quickshell_deduped && runeshell_owns_bar {
+            if !self
+                .runeshell_owned_plugins
+                .iter()
+                .any(|id| id == plugin_id)
+            {
+                self.runeshell_owned_plugins.push(plugin_id.to_owned());
+            }
             if !self.disabled_plugins.iter().any(|id| id == plugin_id) {
                 self.disabled_plugins.push(plugin_id.to_owned());
             }

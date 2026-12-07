@@ -266,11 +266,7 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
 
     fn set_extension_enabled(&self, ext_id: &str, enabled: bool) -> Result<(), String> {
         let mut cfg = self.hub.snapshot().config;
-        if enabled {
-            cfg.disabled_plugins.retain(|id| id != ext_id);
-        } else if !cfg.disabled_plugins.iter().any(|id| id == ext_id) {
-            cfg.disabled_plugins.push(ext_id.to_owned());
-        }
+        cfg.set_plugin_disabled(ext_id, !enabled);
         cfg.save_atomic(&self.shell_json_path)
             .map_err(|err| format!("failed to persist disabledPlugins: {err}"))?;
         self.hub.reload_config();
@@ -732,4 +728,95 @@ pub fn parse_monitor_workspace_blocks(raw: &str) -> Vec<(String, String)> {
             Some((block.to_owned(), connector.to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::{Arc, Mutex, Weak};
+
+    use runeshell_services::{ServiceHub, ShellConfig, ThemeSource};
+    use startmenu_app::settings::ShellSettingsHost;
+
+    use super::{RuntimeShellSettings, ShellControllerSettingsHost};
+
+    #[test]
+    fn set_extension_enabled_toggles_owned_plugin_off_and_back_on_preserving_quickshell_dedup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_json = dir.path().join("shell.json");
+        let shell_toml = dir.path().join("shell.toml");
+        let theme_dir = dir.path().join("theme");
+        fs::write(
+            &shell_json,
+            r#"{
+  "bar": { "id": "local.runeshell-bar" },
+  "disabledPlugins": ["omarchy.notifications", "felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"],
+  "runeshellOwnedPlugins": ["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"]
+}
+"#,
+        )
+        .expect("write initial shell.json");
+
+        let hub = ServiceHub::with_explicit_paths(
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            false,
+            shell_json.clone(),
+            shell_toml.clone(),
+            theme_dir,
+        );
+        let host = ShellControllerSettingsHost::new(
+            Weak::new(),
+            hub.clone(),
+            None,
+            Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            "test.sock".to_owned(),
+        )
+        .with_config_paths(shell_json.clone(), shell_toml);
+
+        // Disable owned plugin -> removed from runeshellOwnedPlugins, kept in disabledPlugins.
+        host.set_extension_enabled("felixzsh.key-visualizer", false)
+            .expect("disable owned plugin");
+        let disabled_cfg = ShellConfig::load_from_path(&shell_json).expect("reload disabled");
+        assert!(disabled_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+        assert!(
+            !disabled_cfg
+                .runeshell_owned_plugins
+                .iter()
+                .any(|id| id == "felixzsh.key-visualizer")
+        );
+        assert!(
+            disabled_cfg
+                .disabled_plugins
+                .iter()
+                .any(|id| id == "felixzsh.key-visualizer")
+        );
+        assert!(
+            !disabled_cfg.is_plugin_disabled("io.github.ilkaydnc.omargb"),
+            "sibling owned plugin must remain enabled"
+        );
+
+        // Re-enable owned plugin under local.runeshell-bar -> re-owned in runeshellOwnedPlugins
+        // while staying in disabledPlugins so Quickshell does not mount a duplicate overlay.
+        host.set_extension_enabled("felixzsh.key-visualizer", true)
+            .expect("re-enable owned plugin");
+        let reenabled_cfg = ShellConfig::load_from_path(&shell_json).expect("reload re-enabled");
+        assert!(!reenabled_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+        assert!(
+            reenabled_cfg
+                .runeshell_owned_plugins
+                .iter()
+                .any(|id| id == "felixzsh.key-visualizer")
+        );
+        assert!(
+            reenabled_cfg
+                .disabled_plugins
+                .iter()
+                .any(|id| id == "felixzsh.key-visualizer")
+        );
+        assert!(reenabled_cfg.is_plugin_disabled("omarchy.notifications"));
+
+        hub.stop();
+    }
 }

@@ -375,3 +375,104 @@ fn runeshell_owned_plugins_overrides_disabled_plugins_and_round_trips() {
     let serialized_empty = cfg.to_json_string_pretty().expect("serialize empty owned");
     assert!(!serialized_empty.contains("runeshellOwnedPlugins"));
 }
+
+#[test]
+fn set_plugin_disabled_re_enables_quickshell_deduped_plugins_with_or_without_runeshell_bar() {
+    // 1. With `bar.id == "local.runeshell-bar"`, disabling then re-enabling a Quickshell-deduped
+    //    plugin re-records it in `runeshellOwnedPlugins` and keeps it in `disabledPlugins`.
+    let mut owned_bar_cfg = ShellConfig::from_json_str(
+        r#"{
+  "bar": { "id": "local.runeshell-bar" },
+  "disabledPlugins": ["omarchy.notifications", "felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"],
+  "runeshellOwnedPlugins": ["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"]
+}"#,
+    )
+    .expect("parse runeshell-bar config");
+
+    assert_eq!(owned_bar_cfg.bar.id(), Some("local.runeshell-bar"));
+    owned_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", true);
+    assert!(owned_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        !owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+    assert!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer")
+    );
+
+    owned_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", false);
+    assert!(!owned_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under local.runeshell-bar must restore ownership"
+    );
+    assert!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under local.runeshell-bar must keep Quickshell duplicate suppressed"
+    );
+    assert_eq!(
+        owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .filter(|id| id.as_str() == "felixzsh.key-visualizer")
+            .count(),
+        1
+    );
+
+    // Non-deduped plugins are simply removed from disabledPlugins when re-enabled.
+    owned_bar_cfg.set_plugin_disabled("omarchy.notifications", false);
+    assert!(!owned_bar_cfg.is_plugin_disabled("omarchy.notifications"));
+    assert!(
+        !owned_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "omarchy.notifications")
+    );
+    assert!(
+        !owned_bar_cfg
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == "omarchy.notifications")
+    );
+
+    // 2. With stock `bar.id == "omarchy.bar"`, disabling then re-enabling removes the plugin from
+    //    `disabledPlugins` without re-adding `runeshellOwnedPlugins`.
+    let mut stock_bar_cfg = ShellConfig::from_json_str(
+        r#"{
+  "bar": { "id": "omarchy.bar" },
+  "disabledPlugins": ["felixzsh.key-visualizer"],
+  "runeshellOwnedPlugins": ["felixzsh.key-visualizer"]
+}"#,
+    )
+    .expect("parse omarchy.bar config");
+
+    assert_eq!(stock_bar_cfg.bar.id(), Some("omarchy.bar"));
+    stock_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", true);
+    assert!(stock_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(stock_bar_cfg.runeshell_owned_plugins.is_empty());
+
+    stock_bar_cfg.set_plugin_disabled("felixzsh.key-visualizer", false);
+    assert!(!stock_bar_cfg.is_plugin_disabled("felixzsh.key-visualizer"));
+    assert!(
+        !stock_bar_cfg
+            .disabled_plugins
+            .iter()
+            .any(|id| id == "felixzsh.key-visualizer"),
+        "re-enabling under stock omarchy.bar must remove from disabledPlugins"
+    );
+    assert!(
+        stock_bar_cfg.runeshell_owned_plugins.is_empty(),
+        "re-enabling under stock omarchy.bar must not add to runeshellOwnedPlugins"
+    );
+}

@@ -621,11 +621,7 @@ impl ShellSettingsHost for StandaloneSettingsHost {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if enabled {
-            guard.config.disabled_plugins.retain(|id| id != ext_id);
-        } else if !guard.config.disabled_plugins.iter().any(|id| id == ext_id) {
-            guard.config.disabled_plugins.push(ext_id.to_owned());
-        }
+        guard.config.set_plugin_disabled(ext_id, !enabled);
         let Some(ext) = guard.extensions.iter_mut().find(|e| e.id == ext_id) else {
             return Err(format!("unknown extension `{ext_id}`"));
         };
