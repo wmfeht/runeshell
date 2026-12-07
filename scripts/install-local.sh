@@ -887,9 +887,17 @@ quoted_startmenu="$(shell_quote_if_needed "$startmenu_link")"
 lua_bin_dir="$(escape_lua_string "$bin_dir")"
 lua_rebind_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-launcher")"
 lua_apps_cmd="$(escape_lua_string "$quoted_startmenu toggle apps")"
+lua_capture_cmd="$(escape_lua_string "$quoted_startmenu toggle capture")"
+lua_toggle_cmd="$(escape_lua_string "$quoted_startmenu toggle toggle")"
+lua_hardware_cmd="$(escape_lua_string "$quoted_startmenu toggle hardware")"
+lua_system_cmd="$(escape_lua_string "$quoted_startmenu toggle system")"
+lua_keybindings_cmd="$(escape_lua_string "$quoted_startmenu toggle learn.keybindings")"
+lua_share_cmd="$(escape_lua_string "$quoted_startmenu toggle share")"
 lua_theme_picker_cmd="$(escape_lua_string "$quoted_bin picker theme")"
 lua_bg_picker_cmd="$(escape_lua_string "$quoted_bin picker background")"
 lua_clipboard_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-modal runeshell.clipboard")"
+lua_emojis_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-modal runeshell.emojis")"
+lua_reminders_cmd="$(escape_lua_string "$quoted_bin ipc call shell toggle-modal runeshell.reminders")"
 
 if ((dry_run)); then
   dry "Would decouple key-visualizer hook in $hyprland_lua ($KV_LEGACY_PATH -> $KV_BUNDLED_PATH) if present"
@@ -898,7 +906,7 @@ if ((dry_run)); then
     dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background"
   else
     dry "Would ensure $bin_dir precedes \$OMARCHY_PATH/bin in Hyprland PATH via $hyprland_lua (if present)"
-    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents, and SUPER + [ALT|SHIFT|CTRL|CTRL+ALT|SHIFT+ALT] + comma -> omarchy-shell notifications / runeshell.notifications"
+    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and rebind Omarchy shell/menu/panel/modal/media/notification shortcuts (SUPER + SPACE, SUPER + ALT + SPACE, SUPER + CTRL + [A|B|C|D|E|H|N|O|P|R|S|T|V|W|X|1..9], SUPER + CTRL + ALT + [D|E], SUPER + ESCAPE, SUPER + K, SUPER + [ALT|SHIFT|CTRL|CTRL+ALT|SHIFT+ALT] + comma, XF86Audio*/XF86MonBrightness*/XF86PowerOff) to RuneShell / omarchy-shell"
   fi
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
@@ -1041,21 +1049,54 @@ EOF
     cat >> "$tmp_bind" <<EOF
 $start_marker
 o.rebind("SUPER + SPACE", "Start menu", "$lua_rebind_cmd")
+o.rebind("SUPER + SHIFT + code:201", "Start menu", "$lua_rebind_cmd")
 o.rebind("SUPER + ALT + SPACE", "Apps", "$lua_apps_cmd")
+o.rebind("SUPER + CTRL + C", "Capture menu", "$lua_capture_cmd")
+o.rebind("SUPER + CTRL + O", "Toggle menu", "$lua_toggle_cmd")
+o.rebind("SUPER + CTRL + H", "Hardware menu", "$lua_hardware_cmd")
+o.rebind("SUPER + ESCAPE", "System menu", "$lua_system_cmd")
+o.rebind("XF86PowerOff", "Power menu", "$lua_system_cmd", { locked = true })
+o.rebind("SUPER + K", "Keybindings", "$lua_keybindings_cmd")
+o.rebind("SUPER + CTRL + S", "Share", "$lua_share_cmd")
 o.rebind("SUPER + CTRL + T", "Theme picker", "$lua_theme_picker_cmd")
 o.rebind("SUPER + SHIFT + CTRL + SPACE", "Theme picker", "$lua_theme_picker_cmd")
 o.rebind("SUPER + CTRL + W", "Background picker", "$lua_bg_picker_cmd")
 o.rebind("SUPER + CTRL + SPACE", "Background picker", "$lua_bg_picker_cmd")
 o.rebind("SUPER + CTRL + A", "Audio", "omarchy-shell shell toggle runeshell.audio")
 o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell shell toggle runeshell.bluetooth")
+o.rebind("SUPER + CTRL + D", "Display", "omarchy-shell shell toggle omarchy.monitor")
+o.rebind("SUPER + CTRL + ALT + D", "Calendar", "omarchy-shell shell toggle omarchy.clock")
+o.rebind("SUPER + CTRL + E", "Emojis", "$lua_emojis_cmd")
+o.rebind("SUPER + CTRL + ALT + E", "World clock", "omarchy-shell shell toggle omarchy.elsewhen")
+o.rebind("SUPER + CTRL + N", "Network", "omarchy-shell shell toggle omarchy.network")
+o.rebind("SUPER + CTRL + P", "Power", "omarchy-shell shell toggle omarchy.power")
+o.rebind("SUPER + CTRL + R", "Set reminder", "$lua_reminders_cmd")
 o.rebind("SUPER + CTRL + V", "Clipboard manager", "$lua_clipboard_cmd")
 o.rebind("SUPER + CTRL + X", "Agents", "omarchy-shell shell toggle runeshell.agents")
+for panel = 1, 9 do
+  o.rebind(
+    "SUPER + CTRL + code:" .. tostring(panel + 9),
+    "Bar panel " .. panel,
+    "omarchy-shell -q shell togglePanelAt right " .. panel
+  )
+end
 o.rebind("SUPER + comma", "Invoke newest notification", "omarchy-shell notifications act")
 o.rebind("SUPER + ALT + comma", "Dismiss notification", "omarchy-shell notifications dismissOne")
 o.rebind("SUPER + SHIFT + comma", "Dismiss all notifications", "omarchy-shell notifications dismissAll")
 o.rebind("SUPER + CTRL + ALT + comma", "Toggle Do Not Disturb", "omarchy-shell notifications toggleDnd")
 o.rebind("SUPER + CTRL + comma", "Notification center", "omarchy-shell shell toggle runeshell.notifications")
 o.rebind("SUPER + SHIFT + ALT + comma", "Notification history", "omarchy-shell notifications showHistory")
+o.rebind("XF86AudioRaiseVolume", "Volume up", "omarchy-audio-output-volume raise", { locked = true, repeating = true })
+o.rebind("XF86AudioLowerVolume", "Volume down", "omarchy-audio-output-volume lower", { locked = true, repeating = true })
+o.rebind("XF86AudioMute", "Mute", "omarchy-audio-output-volume mute-toggle", { locked = true })
+o.rebind("XF86MonBrightnessUp", "Brightness up", "omarchy-brightness-display +5%", { locked = true, repeating = true })
+o.rebind("XF86MonBrightnessDown", "Brightness down", "omarchy-brightness-display 5%-", { locked = true, repeating = true })
+o.rebind("XF86AudioNext", "Next track", "omarchy-shell media next", { locked = true })
+o.rebind("ALT + XF86AudioPlay", "Next track", "omarchy-shell media next", { locked = true })
+o.rebind("XF86AudioPause", "Pause", "omarchy-shell media playPause", { locked = true })
+o.rebind("XF86AudioPlay", "Play", "omarchy-shell media playPause", { locked = true })
+o.rebind("XF86AudioPrev", "Previous track", "omarchy-shell media previous", { locked = true })
+o.rebind("ALT + SHIFT + XF86AudioPlay", "Previous track", "omarchy-shell media previous", { locked = true })
 $end_marker
 EOF
   fi

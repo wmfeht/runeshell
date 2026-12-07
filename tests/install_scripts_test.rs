@@ -857,7 +857,39 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             installed_bin.display()
         ),
         format!(
+            "o.rebind(\"SUPER + SHIFT + code:201\", \"Start menu\", \"{} ipc call shell toggle-launcher\")",
+            installed_bin.display()
+        ),
+        format!(
             "o.rebind(\"SUPER + ALT + SPACE\", \"Apps\", \"{} toggle apps\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + CTRL + C\", \"Capture menu\", \"{} toggle capture\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + CTRL + O\", \"Toggle menu\", \"{} toggle toggle\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + CTRL + H\", \"Hardware menu\", \"{} toggle hardware\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + ESCAPE\", \"System menu\", \"{} toggle system\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"XF86PowerOff\", \"Power menu\", \"{} toggle system\", {{ locked = true }})",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + K\", \"Keybindings\", \"{} toggle learn.keybindings\")",
+            startmenu_link.display()
+        ),
+        format!(
+            "o.rebind(\"SUPER + CTRL + S\", \"Share\", \"{} toggle share\")",
             startmenu_link.display()
         ),
         format!(
@@ -880,12 +912,31 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             .to_owned(),
         "o.rebind(\"SUPER + CTRL + B\", \"Bluetooth\", \"omarchy-shell shell toggle runeshell.bluetooth\")"
             .to_owned(),
+        "o.rebind(\"SUPER + CTRL + D\", \"Display\", \"omarchy-shell shell toggle omarchy.monitor\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + CTRL + ALT + D\", \"Calendar\", \"omarchy-shell shell toggle omarchy.clock\")"
+            .to_owned(),
+        format!(
+            "o.rebind(\"SUPER + CTRL + E\", \"Emojis\", \"{} ipc call shell toggle-modal runeshell.emojis\")",
+            installed_bin.display()
+        ),
+        "o.rebind(\"SUPER + CTRL + ALT + E\", \"World clock\", \"omarchy-shell shell toggle omarchy.elsewhen\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + CTRL + N\", \"Network\", \"omarchy-shell shell toggle omarchy.network\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + CTRL + P\", \"Power\", \"omarchy-shell shell toggle omarchy.power\")"
+            .to_owned(),
+        format!(
+            "o.rebind(\"SUPER + CTRL + R\", \"Set reminder\", \"{} ipc call shell toggle-modal runeshell.reminders\")",
+            installed_bin.display()
+        ),
         format!(
             "o.rebind(\"SUPER + CTRL + V\", \"Clipboard manager\", \"{} ipc call shell toggle-modal runeshell.clipboard\")",
             installed_bin.display()
         ),
         "o.rebind(\"SUPER + CTRL + X\", \"Agents\", \"omarchy-shell shell toggle runeshell.agents\")"
             .to_owned(),
+        "\"omarchy-shell -q shell togglePanelAt right \" .. panel".to_owned(),
         "o.rebind(\"SUPER + comma\", \"Invoke newest notification\", \"omarchy-shell notifications act\")"
             .to_owned(),
         "o.rebind(\"SUPER + ALT + comma\", \"Dismiss notification\", \"omarchy-shell notifications dismissOne\")"
@@ -897,6 +948,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         "o.rebind(\"SUPER + CTRL + comma\", \"Notification center\", \"omarchy-shell shell toggle runeshell.notifications\")"
             .to_owned(),
         "o.rebind(\"SUPER + SHIFT + ALT + comma\", \"Notification history\", \"omarchy-shell notifications showHistory\")"
+            .to_owned(),
+        "o.rebind(\"XF86AudioRaiseVolume\", \"Volume up\", \"omarchy-audio-output-volume raise\", { locked = true, repeating = true })"
+            .to_owned(),
+        "o.rebind(\"XF86AudioPlay\", \"Play\", \"omarchy-shell media playPause\", { locked = true })"
             .to_owned(),
         "-- runeshell: bindings end".to_owned(),
     ] {
@@ -1101,12 +1156,20 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     let expected_clip_line = format!(
         "o.rebind(\"SUPER + CTRL + V\", \"Clipboard manager\", \"'{expected_lua_bin}' ipc call shell toggle-modal runeshell.clipboard\")",
     );
+    let expected_emojis_line = format!(
+        "o.rebind(\"SUPER + CTRL + E\", \"Emojis\", \"'{expected_lua_bin}' ipc call shell toggle-modal runeshell.emojis\")",
+    );
+    let expected_reminders_line = format!(
+        "o.rebind(\"SUPER + CTRL + R\", \"Set reminder\", \"'{expected_lua_bin}' ipc call shell toggle-modal runeshell.reminders\")",
+    );
     assert!(
         bindings_text.contains(&expected_line)
             && bindings_text.contains(&expected_apps_line)
             && bindings_text.contains(&expected_theme_line)
             && bindings_text.contains(&expected_bg_line)
-            && bindings_text.contains(&expected_clip_line),
+            && bindings_text.contains(&expected_clip_line)
+            && bindings_text.contains(&expected_emojis_line)
+            && bindings_text.contains(&expected_reminders_line),
         "expected POSIX+Lua-escaped paths in bindings.lua:\nactual:\n{bindings_text}"
     );
     // Newly created shell.json & bindings.lua get mode 0644 (not mktemp's 0600).
@@ -2111,14 +2174,25 @@ require(\"hypr.bindings\")
         "SUPER + ALT + SPACE",
         "SUPER + CTRL + A",
         "SUPER + CTRL + B",
+        "SUPER + CTRL + D",
+        "SUPER + CTRL + E",
+        "SUPER + CTRL + N",
+        "SUPER + CTRL + P",
+        "SUPER + CTRL + R",
         "SUPER + CTRL + V",
         "SUPER + CTRL + X",
+        "SUPER + K",
+        "SUPER + ESCAPE",
+        "XF86AudioRaiseVolume",
         "runeshell.audio",
         "runeshell.bluetooth",
         "runeshell.clipboard",
+        "runeshell.emojis",
+        "runeshell.reminders",
         "runeshell.agents",
         "runeshell.notifications",
         "omarchy-shell notifications",
+        "togglePanelAt",
     ] {
         assert!(
             !keep_bindings.contains(forbidden),
