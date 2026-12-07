@@ -69,6 +69,10 @@ const LAUNCHER_SYNC_SLICES: &[ServiceSlice] = &[
 /// Factory producing a per-monitor bar [`ShellComponent`] for each connected Wayland output.
 pub type BarComponentFactory = Arc<dyn Fn(&OutputInfo) -> Box<dyn ShellComponent> + Send + Sync>;
 
+/// Monitor-aware callback syncing rendered `(owner_id, tooltip_text)` entries into
+/// [`TooltipManager`].
+pub type TooltipSyncHook = Arc<dyn Fn(Option<u32>, &[(String, String)]) + Send + Sync>;
+
 /// Returns the Omarchy `bar-off` toggle file path (`$XDG_STATE_HOME/omarchy/toggles/bar-off` or
 /// `$HOME/.local/state/omarchy/toggles/bar-off`).
 #[must_use]
@@ -224,7 +228,7 @@ pub struct ShellController {
     cutouts: DisplayCutouts,
     socket_label: String,
     socket_path_display: String,
-    tooltips: Mutex<Option<Arc<TooltipManager>>>,
+    tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
     popups: Arc<Mutex<PopupCoordinator>>,
     bar_anchors: Arc<BarAnchorRegistry>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
@@ -394,8 +398,16 @@ impl ShellController {
         (30.0 * snapshot.style.font_scale()).round()
     }
 
-    /// Synchronizes all surfaces and the embedded launcher after a Unified Settings mutation.
+    /// Synchronizes all surfaces, tooltips, and the embedded launcher after a Unified Settings
+    /// mutation.
     pub(crate) fn sync_after_settings_change(&self, snapshot: &ShellSnapshot) {
+        if let Some(tt) = self.tooltip_manager() {
+            tt.set_style(
+                snapshot.theme.look.clone(),
+                TOOLTIP_BORDER_WIDTH,
+                snapshot.geometry.corner_radius.max(0.0),
+            );
+        }
         self.sync_all_surfaces(snapshot);
         self.sync_launcher_from_snapshot_inner(snapshot, true);
     }
@@ -490,6 +502,25 @@ impl ShellController {
         }
     }
 
+    /// Builds the live [`SettingsChangedHook`] wired to Appearance settings edits so launcher
+    /// preferences, `ServiceHub` theme tokens, tooltips, and all mounted bar/panel surfaces
+    /// refresh immediately on change.
+    pub(crate) fn appearance_settings_changed_hook(self: &Arc<Self>) -> SettingsChangedHook {
+        let launcher_opt = self.launcher_handle();
+        let hub_for_settings = self.hub.clone();
+        let ctrl_for_settings = Arc::downgrade(self);
+        Arc::new(move |next: &LauncherSettings| {
+            if let Some(launcher) = &launcher_opt {
+                launcher.apply_settings(next.clone());
+            }
+            hub_for_settings.reload_theme();
+            if let Some(ctrl) = ctrl_for_settings.upgrade() {
+                let snap = hub_for_settings.snapshot();
+                ctrl.sync_after_settings_change(&snap);
+            }
+        })
+    }
+
     /// Opens (or focuses) the Unified Interactive Shell Settings window (`WI-08`) on the Rune UI
     /// thread, dismissing launcher and popouts first for clean focus handoff.
     pub fn open_unified_settings(self: &Arc<Self>, page_arg: Option<&str>) {
@@ -499,12 +530,7 @@ impl ShellController {
             .unwrap_or(SettingsPage::Appearance);
 
         let slot = Arc::clone(&self.settings_window);
-        let launcher_opt = self.launcher_handle();
-        let on_changed: SettingsChangedHook = Arc::new(move |next: &LauncherSettings| {
-            if let Some(launcher) = &launcher_opt {
-                launcher.apply_settings(next.clone());
-            }
-        });
+        let on_changed = self.appearance_settings_changed_hook();
         let settings_host: Arc<dyn ShellSettingsHost> = Arc::new(ShellControllerSettingsHost::new(
             Arc::downgrade(self),
             self.hub.clone(),
@@ -611,7 +637,9 @@ impl ShellController {
             .collect()
     }
 
-    fn tooltip_manager(&self) -> Option<Arc<TooltipManager>> {
+    /// Returns the shared floating [`TooltipManager`] if mounted.
+    #[must_use]
+    pub fn tooltip_manager(&self) -> Option<Arc<TooltipManager>> {
         self.tooltips
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2712,6 +2740,7 @@ pub struct ShellHost {
     luau_bridge: Option<Arc<RealHostBridge>>,
     popups: Option<Arc<Mutex<PopupCoordinator>>>,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
+    tooltips: Arc<Mutex<Option<Arc<TooltipManager>>>>,
 }
 
 impl ShellHost {
@@ -2730,7 +2759,29 @@ impl ShellHost {
             luau_bridge: None,
             popups: None,
             bar_anchors: None,
+            tooltips: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns a thread-safe tooltip synchronization callback wired directly into this host's
+    /// [`TooltipManager`] once mounted on daemon start.
+    ///
+    /// Pass `is_panel = false` for status bars (including multi-monitor `with_bar_factory`
+    /// instances) and `is_panel = true` for anchored panel surfaces so live re-renders update any
+    /// currently visible or pending tooltip on that surface without clobbering tooltips on other
+    /// monitors or surface kinds.
+    #[must_use]
+    pub fn tooltip_sync_callback(&self, is_panel: bool) -> TooltipSyncHook {
+        let tooltips = Arc::clone(&self.tooltips);
+        Arc::new(move |monitor_global_id, updates| {
+            let tt = tooltips
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(tt) = tt {
+                let _ = tt.sync_owner_texts_for_surface(monitor_global_id, is_panel, updates);
+            }
+        })
     }
 
     /// Configures whether the Start Menu overlay is mounted directly in-process (`true` by default).
@@ -2851,6 +2902,10 @@ impl ShellHost {
             TOOLTIP_BORDER_WIDTH,
             initial_snap.geometry.corner_radius.max(0.0),
         );
+        *self
+            .tooltips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tooltip_manager);
         let controller = Arc::new(ShellController {
             app: app_handle.clone(),
             hub: self.hub.clone(),
@@ -2868,7 +2923,7 @@ impl ShellHost {
             cutouts,
             socket_label: socket_label.clone(),
             socket_path_display,
-            tooltips: Mutex::new(Some(tooltip_manager)),
+            tooltips: self.tooltips,
             popups,
             bar_anchors,
             dispatcher: Mutex::new(None),
@@ -3293,7 +3348,7 @@ impl ShellController {
             cutouts,
             socket_label: "test.sock".to_owned(),
             socket_path_display: "/tmp/test.sock".to_owned(),
-            tooltips: Mutex::new(Some(Arc::new(TooltipManager::headless()))),
+            tooltips: Arc::new(Mutex::new(Some(Arc::new(TooltipManager::headless())))),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
             dispatcher: Mutex::new(None),

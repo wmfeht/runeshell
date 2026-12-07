@@ -15,7 +15,7 @@ use runeshell_core::{
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
     SurfaceSpec, bar_zone_to_section, translate_bar_rect_to_monitor,
 };
-use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, ViewNode};
+use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, NodeProps, ViewNode};
 use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
 
 use crate::bar_chrome::{
@@ -51,6 +51,10 @@ pub struct RenderedBarZones {
     pub panel_owners: BTreeSet<String>,
 }
 
+/// Callback invoked after rendering a bar or panel surface with `(monitor_global_id, entries)` so
+/// live hover tooltips refresh in place without requiring a pointer leave/re-enter.
+pub type TooltipSyncCallback = Arc<dyn Fn(Option<u32>, &[(String, String)]) + Send + Sync>;
+
 /// Extension-driven 5-zone Wayland layer-shell status bar implementing [`ShellComponent`].
 pub struct LuauStatusBar {
     extensions: Arc<Mutex<ExtensionManager>>,
@@ -62,6 +66,7 @@ pub struct LuauStatusBar {
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
     image_cache: Arc<ImageCache>,
+    tooltip_sync: Option<TooltipSyncCallback>,
 }
 
 impl LuauStatusBar {
@@ -79,7 +84,30 @@ impl LuauStatusBar {
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: default_image_cache(),
+            tooltip_sync: None,
         }
+    }
+
+    /// Attaches a live tooltip synchronization callback invoked after each bar render with
+    /// `(owner_id, tooltip_text)` entries for all rendered nodes carrying a tooltip.
+    #[must_use]
+    pub fn with_tooltip_sync(
+        mut self,
+        hook: impl Fn(&[(String, String)]) + Send + Sync + 'static,
+    ) -> Self {
+        self.tooltip_sync = Some(Arc::new(move |_, updates| hook(updates)));
+        self
+    }
+
+    /// Attaches a monitor-aware live tooltip synchronization callback receiving this bar's
+    /// `monitor_global_id` alongside rendered `(owner_id, tooltip_text)` entries.
+    #[must_use]
+    pub fn with_monitor_tooltip_sync(
+        mut self,
+        hook: impl Fn(Option<u32>, &[(String, String)]) + Send + Sync + 'static,
+    ) -> Self {
+        self.tooltip_sync = Some(Arc::new(hook));
+        self
     }
 
     /// Replaces the persistent [`ImageCache`] used to decode local tray icons and images.
@@ -292,8 +320,10 @@ impl LuauStatusBar {
             layout_rects: Arc::clone(&self.layout_rects),
         };
         let panel_owners = &rendered.panel_owners;
+        let mut tooltip_updates: Option<Vec<(String, String)>> =
+            self.tooltip_sync.is_some().then(Vec::new);
 
-        let lower_zone = |zone: BarZone, items: Vec<(String, ViewNode)>| -> Vec<El> {
+        let mut lower_zone = |zone: BarZone, items: Vec<(String, ViewNode)>| -> Vec<El> {
             let section = bar_zone_to_section(zone);
             items
                 .into_iter()
@@ -301,6 +331,9 @@ impl LuauStatusBar {
                 .map(|(order, (ext_id, node))| {
                     let has_explicit_slot = ext_id == TRAY_EXTENSION_ID
                         && node_contains_key(&node, TRAY_DRAWER_SLOT_KEY);
+                    if let Some(updates) = tooltip_updates.as_mut() {
+                        collect_view_node_tooltips(&node, &ext_id, &render_ctx.slot_nodes, updates);
+                    }
                     let primary = render_view_node(&node, &ext_id, &render_ctx, look, &self.sink);
 
                     let widget_el = if ext_id == TRAY_EXTENSION_ID
@@ -311,6 +344,14 @@ impl LuauStatusBar {
                             .iter()
                             .enumerate()
                             .map(|(tray_order, (tray_ext_id, tray_node))| {
+                                if let Some(updates) = tooltip_updates.as_mut() {
+                                    collect_view_node_tooltips(
+                                        tray_node,
+                                        tray_ext_id,
+                                        &render_ctx.slot_nodes,
+                                        updates,
+                                    );
+                                }
                                 let tray_el = render_view_node(
                                     tray_node,
                                     tray_ext_id,
@@ -367,6 +408,12 @@ impl LuauStatusBar {
             center_end: lower_zone(BarZone::CenterEnd, rendered.center_end),
             right: lower_zone(BarZone::Right, rendered.right),
         };
+
+        if let (Some(sync), Some(updates)) = (&self.tooltip_sync, tooltip_updates.as_deref())
+            && !updates.is_empty()
+        {
+            sync(ctx.monitor_global_id, updates);
+        }
 
         compose_five_zone_bar(
             FiveZoneBarOptions {
@@ -596,5 +643,400 @@ fn node_contains_key(node: &ViewNode, target: &str) -> bool {
             .as_deref()
             .is_some_and(|t| node_contains_key(t, target)),
         _ => false,
+    }
+}
+
+/// Walks a rendered Luau [`ViewNode`] tree and collects `(owner_id, tooltip_text)` entries for
+/// every node carrying `events.tooltip.is_some()`.
+///
+/// Key construction matches [`crate::luau_renderer::render_view_node`] 1:1 (including explicit
+/// `"{ext_id}:{key}"`, auto-generated `"{ext_id}:n{path}"`, named slot injection
+/// `"{path}.slot.{idx}"`, and `PanelHero`/`SectionHeader` `"{path}.trailing"`).
+pub fn collect_view_node_tooltips(
+    node: &ViewNode,
+    ext_id: &str,
+    slot_nodes: &HashMap<String, Vec<(String, ViewNode)>>,
+    out: &mut Vec<(String, String)>,
+) {
+    collect_tooltips_at(node, ext_id, "0", slot_nodes, out);
+}
+
+fn collect_tooltips_at(
+    node: &ViewNode,
+    ext_id: &str,
+    path: &str,
+    slot_nodes: &HashMap<String, Vec<(String, ViewNode)>>,
+    out: &mut Vec<(String, String)>,
+) {
+    let props = view_node_props(node);
+    if let Some(tooltip) = &props.events.tooltip {
+        let owner_id = tooltip_node_key(ext_id, path, props.events.key.as_deref());
+        out.push((owner_id, tooltip.clone()));
+    }
+
+    match node {
+        ViewNode::Row { props, children }
+        | ViewNode::Col { props, children }
+        | ViewNode::Stack { props, children }
+        | ViewNode::Scroll {
+            props, children, ..
+        }
+        | ViewNode::Grid {
+            props, children, ..
+        }
+        | ViewNode::Box { props, children } => {
+            for (idx, child) in children.iter().enumerate() {
+                collect_tooltips_at(child, ext_id, &format!("{path}.{idx}"), slot_nodes, out);
+            }
+            if let Some(entries) = props.events.key.as_deref().and_then(|k| slot_nodes.get(k)) {
+                let empty_slots = HashMap::new();
+                for (idx, (child_ext_id, child_node)) in entries.iter().enumerate() {
+                    collect_tooltips_at(
+                        child_node,
+                        child_ext_id,
+                        &format!("{path}.slot.{idx}"),
+                        &empty_slots,
+                        out,
+                    );
+                }
+            }
+        }
+        ViewNode::PanelHero { trailing, .. } | ViewNode::SectionHeader { trailing, .. } => {
+            if let Some(t) = trailing.as_deref() {
+                collect_tooltips_at(t, ext_id, &format!("{path}.trailing"), slot_nodes, out);
+            }
+        }
+        ViewNode::Spacer { .. }
+        | ViewNode::BarIconButton { .. }
+        | ViewNode::Text { .. }
+        | ViewNode::Icon { .. }
+        | ViewNode::Marquee { .. }
+        | ViewNode::Image { .. }
+        | ViewNode::Dot { .. }
+        | ViewNode::Button { .. }
+        | ViewNode::Toggle { .. }
+        | ViewNode::Slider { .. }
+        | ViewNode::Dropdown { .. }
+        | ViewNode::Segmented { .. }
+        | ViewNode::TextField { .. }
+        | ViewNode::NumberField { .. }
+        | ViewNode::Progress { .. }
+        | ViewNode::Separator { .. }
+        | ViewNode::MenuRow { .. }
+        | ViewNode::Canvas { .. } => {}
+    }
+}
+
+fn tooltip_node_key(ext_id: &str, path: &str, explicit_key: Option<&str>) -> String {
+    match explicit_key {
+        Some(k) if !k.is_empty() => format!("{ext_id}:{k}"),
+        _ => format!("{ext_id}:n{path}"),
+    }
+}
+
+fn view_node_props(node: &ViewNode) -> &NodeProps {
+    match node {
+        ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Spacer { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Grid { props, .. }
+        | ViewNode::Box { props, .. }
+        | ViewNode::BarIconButton { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Icon { props, .. }
+        | ViewNode::Marquee { props, .. }
+        | ViewNode::Image { props, .. }
+        | ViewNode::Dot { props, .. }
+        | ViewNode::Button { props, .. }
+        | ViewNode::Toggle { props, .. }
+        | ViewNode::Slider { props, .. }
+        | ViewNode::Dropdown { props, .. }
+        | ViewNode::Segmented { props, .. }
+        | ViewNode::TextField { props, .. }
+        | ViewNode::NumberField { props, .. }
+        | ViewNode::Progress { props, .. }
+        | ViewNode::PanelHero { props, .. }
+        | ViewNode::SectionHeader { props, .. }
+        | ViewNode::Separator { props, .. }
+        | ViewNode::MenuRow { props, .. }
+        | ViewNode::Canvas { props, .. } => props,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use runeshell_core::{
+        BarEdge, LogicalRect, ShellPrefs, SurfaceContext, TOOLTIP_INITIAL_DELAY, TooltipManager,
+        TooltipRequest,
+    };
+    use runeshell_luau::{
+        ActionBinding, ExtensionManager, HostBridge, HostResult, ManifestSource, NodeProps,
+        NodeStyle, ProcessRunOutput, ProcessRunRequest, ServiceDomain, TextAlign, ViewNode,
+    };
+    use runeshell_services::{ServiceHub, ThemeSource, WidgetEntry};
+
+    use super::{
+        LUAU_STATUS_BAR_ID, LuauStatusBar, TRAY_DRAWER_SLOT_KEY, collect_view_node_tooltips,
+    };
+    use crate::luau_renderer::NoopActionSink;
+
+    struct WorkspacesMockBridge;
+    impl HostBridge for WorkspacesMockBridge {
+        fn fs_exists(&self, _ext_id: &str, _path: &str) -> HostResult<bool> {
+            Ok(false)
+        }
+
+        fn fs_write_atomic(&self, _ext_id: &str, _path: &str, _data: &[u8]) -> HostResult<()> {
+            Ok(())
+        }
+
+        fn process_run(
+            &self,
+            _ext_id: &str,
+            request: ProcessRunRequest,
+        ) -> HostResult<ProcessRunOutput> {
+            if request.program == "omarchy-hyprland-workspace-layout-current" {
+                return Ok(ProcessRunOutput {
+                    exit_code: 0,
+                    stdout: "master\n".to_owned(),
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+            Ok(ProcessRunOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: ServiceDomain,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            if domain == ServiceDomain::Hyprland {
+                return match method {
+                    "workspaces" => Ok(serde_json::json!([
+                        { "id": 1, "name": "1", "windows": 2, "monitor": "DP-1" },
+                        { "id": 2, "name": "2", "windows": 1, "monitor": "HDMI-A-1" },
+                    ])),
+                    "monitors" => Ok(serde_json::json!([
+                        { "name": "DP-1", "active_workspace_id": 1 },
+                        { "name": "HDMI-A-1", "active_workspace_id": 2 },
+                    ])),
+                    "eval" => Ok(serde_json::json!("ok")),
+                    _ => Ok(serde_json::Value::Null),
+                };
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    fn text_with_tooltip(key: Option<&str>, tooltip: &str) -> ViewNode {
+        ViewNode::Text {
+            props: NodeProps {
+                style: NodeStyle::default(),
+                events: ActionBinding {
+                    key: key.map(str::to_owned),
+                    tooltip: Some(tooltip.to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            text: "x".to_owned(),
+            align: TextAlign::Left,
+        }
+    }
+
+    #[test]
+    fn collect_view_node_tooltips_matches_renderer_key_scheme_for_keyed_unkeyed_slots_and_trailing()
+    {
+        let root = ViewNode::Col {
+            props: NodeProps::default(),
+            children: vec![
+                text_with_tooltip(Some("ws-1"), "Workspace 1 (master)"),
+                text_with_tooltip(None, "Unkeyed child"),
+                ViewNode::Row {
+                    props: NodeProps {
+                        style: NodeStyle::default(),
+                        events: ActionBinding {
+                            key: Some(TRAY_DRAWER_SLOT_KEY.to_owned()),
+                            ..ActionBinding::default()
+                        },
+                    },
+                    children: Vec::new(),
+                },
+                ViewNode::PanelHero {
+                    props: NodeProps::default(),
+                    icon: None,
+                    icon_font_family: None,
+                    icon_size: None,
+                    title: "Hero".to_owned(),
+                    subtitle: None,
+                    trailing: Some(Box::new(text_with_tooltip(None, "Refresh now"))),
+                },
+                ViewNode::SectionHeader {
+                    props: NodeProps::default(),
+                    title: "Section".to_owned(),
+                    trailing: Some(Box::new(text_with_tooltip(Some("clear_btn"), "Clear all"))),
+                },
+            ],
+        };
+
+        let mut slot_nodes = HashMap::new();
+        slot_nodes.insert(
+            TRAY_DRAWER_SLOT_KEY.to_owned(),
+            vec![
+                (
+                    "tray.item".to_owned(),
+                    text_with_tooltip(None, "Tray icon A"),
+                ),
+                (
+                    "tray.item".to_owned(),
+                    text_with_tooltip(Some("custom_key"), "Tray icon B"),
+                ),
+            ],
+        );
+
+        let mut out = Vec::new();
+        collect_view_node_tooltips(&root, "demo.ext", &slot_nodes, &mut out);
+
+        assert_eq!(
+            out,
+            vec![
+                (
+                    "demo.ext:ws-1".to_owned(),
+                    "Workspace 1 (master)".to_owned()
+                ),
+                ("demo.ext:n0.1".to_owned(), "Unkeyed child".to_owned()),
+                ("tray.item:n0.2.slot.0".to_owned(), "Tray icon A".to_owned()),
+                ("tray.item:custom_key".to_owned(), "Tray icon B".to_owned()),
+                (
+                    "demo.ext:n0.3.trailing".to_owned(),
+                    "Refresh now".to_owned()
+                ),
+                ("demo.ext:clear_btn".to_owned(), "Clear all".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn luau_bar_live_syncs_omarchy_workspaces_tooltip_and_isolates_monitors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::with_explicit_paths(
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            false,
+            dir.path().join("shell.json"),
+            dir.path().join("shell.toml"),
+            dir.path().join("theme"),
+        );
+        let mut snapshot = hub.snapshot();
+        hub.stop();
+        snapshot.config.bar.layout.left = vec![WidgetEntry::new("omarchy.workspaces")];
+        snapshot.config.bar.layout.center_begin.clear();
+        snapshot.config.bar.layout.center.clear();
+        snapshot.config.bar.layout.center_end.clear();
+        snapshot.config.bar.layout.right.clear();
+        snapshot.config.bar.layout.tray.clear();
+
+        let ext_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/omarchy.workspaces");
+        let mut mgr = ExtensionManager::new(Arc::new(WorkspacesMockBridge));
+        mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+            .expect("load bundled omarchy.workspaces");
+        let extensions = Arc::new(Mutex::new(mgr));
+
+        let tooltips = Arc::new(TooltipManager::headless());
+        let tt_for_bar = Arc::clone(&tooltips);
+        let bar = LuauStatusBar::new(Arc::clone(&extensions), Arc::new(NoopActionSink))
+            .with_monitor_tooltip_sync(move |mon_gid, updates| {
+                let _ = tt_for_bar.sync_owner_texts_for_surface(mon_gid, false, updates);
+            });
+
+        let make_ctx = |mon_name: &str, mon_gid: u32| SurfaceContext {
+            surface_id: LUAU_STATUS_BAR_ID,
+            snapshot: snapshot.clone(),
+            prefs: ShellPrefs::default(),
+            visible_surfaces: BTreeSet::new(),
+            preview_mode: true,
+            socket_label: "test.sock".to_owned(),
+            monitor_name: Some(mon_name.to_owned()),
+            monitor_global_id: Some(mon_gid),
+            monitor_size: (1920.0, 1080.0),
+            bar_hidden: false,
+            under_fullscreen: false,
+            active_popout_owner: None,
+        };
+
+        let ctx_dp1 = make_ctx("DP-1", 10);
+        let ctx_hdmi = make_ctx("HDMI-A-1", 11);
+
+        // Initial hover on DP-1 active workspace 1 ("Workspace 1 (master)").
+        let t0 = Instant::now();
+        let _ = tooltips.hover_enter(
+            TooltipRequest {
+                owner_id: "omarchy.workspaces:ws-1".to_owned(),
+                text: "Workspace 1 (master)".to_owned(),
+                anchor_rect: LogicalRect {
+                    x: 40.0,
+                    y: 0.0,
+                    width: 24.0,
+                    height: 30.0,
+                },
+                bar_edge: BarEdge::Top,
+                bar_exclusive_zone: 30.0,
+                is_panel: false,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(10),
+            },
+            t0,
+        );
+        let _ = tooltips.tick(t0 + TOOLTIP_INITIAL_DELAY);
+        let before_rect = tooltips.active_rect().expect("visible rect");
+
+        // Trigger layout toggle on workspace 1 (master -> dwindle) and re-render DP-1 bar.
+        extensions
+            .lock()
+            .expect("lock")
+            .on_action(
+                "omarchy.workspaces",
+                "toggle_layout",
+                serde_json::json!({ "id": 1, "monitor": "DP-1" }),
+            )
+            .expect("toggle_layout");
+        let _ = bar.compose_bar_el(&ctx_dp1);
+
+        assert_eq!(
+            tooltips
+                .pending_or_visible_request()
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Workspace 1 (dwindle)")
+        );
+        let after_rect = tooltips.active_rect().expect("resized rect");
+        assert!(after_rect.width > before_rect.width);
+
+        // Re-rendering HDMI-A-1 (where ws-1 is inactive and has tooltip "Workspace 1") MUST NOT
+        // clobber DP-1's active hovered tooltip!
+        let _ = bar.compose_bar_el(&ctx_hdmi);
+        assert_eq!(
+            tooltips
+                .pending_or_visible_request()
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Workspace 1 (dwindle)")
+        );
     }
 }

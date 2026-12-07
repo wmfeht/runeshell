@@ -181,6 +181,9 @@ fn build_shell_host(
         .with_bar_anchors(Arc::clone(&bar_anchors))
         .with_cutouts(cutouts.clone());
 
+    let bar_tooltip_sync = host.tooltip_sync_callback(false);
+    let panel_tooltip_sync = host.tooltip_sync_callback(true);
+
     if multi_monitor_bars {
         let bar_extensions = Arc::clone(&extensions);
         let bar_sink = Arc::clone(&sink);
@@ -188,25 +191,32 @@ fn build_shell_host(
         let factory_anchors = Arc::clone(&bar_anchors);
         let bar_image_cache = Arc::clone(&image_cache);
         host = host.with_bar_factory(move |_output| {
+            let sync = Arc::clone(&bar_tooltip_sync);
             Box::new(
                 LuauStatusBar::new(Arc::clone(&bar_extensions), Arc::clone(&bar_sink))
                     .with_cutouts(bar_cutouts.clone())
                     .with_bar_anchors(Arc::clone(&factory_anchors))
-                    .with_image_cache(Arc::clone(&bar_image_cache)),
+                    .with_image_cache(Arc::clone(&bar_image_cache))
+                    .with_monitor_tooltip_sync(move |mon_gid, updates| sync(mon_gid, updates)),
             )
         });
     } else {
+        let sync = Arc::clone(&bar_tooltip_sync);
         host = host.register(
             LuauStatusBar::new(Arc::clone(&extensions), Arc::clone(&sink))
                 .with_cutouts(cutouts)
                 .with_bar_anchors(bar_anchors)
-                .with_image_cache(Arc::clone(&image_cache)),
+                .with_image_cache(Arc::clone(&image_cache))
+                .with_monitor_tooltip_sync(move |mon_gid, updates| sync(mon_gid, updates)),
         );
     }
 
     host.register(
         LuauPanelSurface::new(Arc::clone(&extensions), Arc::clone(&sink), popups)
-            .with_image_cache(Arc::clone(&image_cache)),
+            .with_image_cache(Arc::clone(&image_cache))
+            .with_monitor_tooltip_sync(move |mon_gid, updates| {
+                panel_tooltip_sync(mon_gid, updates);
+            }),
     )
     .register(LuauHudSurface::new(extensions, sink).with_image_cache(image_cache))
     .register(QuickPanel::new())

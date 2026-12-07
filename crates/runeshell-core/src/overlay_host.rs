@@ -279,6 +279,76 @@ impl TooltipStateMachine {
         }
     }
 
+    /// Synchronizes an active **pending** or **visible** tooltip's text against freshly rendered
+    /// `(owner_id, tooltip_text)` updates.
+    ///
+    /// - Returns `(false, TooltipCommand::Noop)` if idle/cooldown, no matching `owner_id` exists
+    ///   in `updates`, or the trimmed text is unchanged.
+    /// - Dismisses cleanly if the matching update's trimmed text is empty.
+    /// - Updates `request.text` in place without resetting the delay when **pending**.
+    /// - Updates `request.text` in place and returns `TooltipCommand::Show(updated)` when
+    ///   **visible** so the host recomputes placement/size and redraws live.
+    pub fn sync_owner_texts(
+        &mut self,
+        updates: &[(String, String)],
+        now: Instant,
+    ) -> (bool, TooltipCommand) {
+        self.sync_active_text(
+            None,
+            None,
+            |active_owner| {
+                updates
+                    .iter()
+                    .find(|(id, _)| id == active_owner)
+                    .map(|(_, text)| text.as_str())
+            },
+            now,
+        )
+    }
+
+    fn sync_active_text<'a>(
+        &mut self,
+        monitor_global_id: Option<u32>,
+        is_panel: Option<bool>,
+        lookup: impl FnOnce(&str) -> Option<&'a str>,
+        now: Instant,
+    ) -> (bool, TooltipCommand) {
+        let next_text = match &self.phase {
+            TooltipPhase::Pending { request, .. } | TooltipPhase::Visible { request, .. } => {
+                if !tooltip_request_matches_filter(request, monitor_global_id, is_panel) {
+                    return (false, TooltipCommand::Noop);
+                }
+                let Some(raw) = lookup(&request.owner_id) else {
+                    return (false, TooltipCommand::Noop);
+                };
+                let next_trimmed = raw.trim();
+                if next_trimmed == request.text.trim() {
+                    return (false, TooltipCommand::Noop);
+                }
+                next_trimmed.to_owned()
+            }
+            TooltipPhase::Idle | TooltipPhase::Cooldown { .. } => {
+                return (false, TooltipCommand::Noop);
+            }
+        };
+
+        if next_text.is_empty() {
+            return (true, self.dismiss(now, false));
+        }
+
+        match &mut self.phase {
+            TooltipPhase::Pending { request, .. } => {
+                request.text = next_text;
+                (true, TooltipCommand::Noop)
+            }
+            TooltipPhase::Visible { request, .. } => {
+                request.text = next_text;
+                (true, TooltipCommand::Show(request.clone()))
+            }
+            TooltipPhase::Idle | TooltipPhase::Cooldown { .. } => (false, TooltipCommand::Noop),
+        }
+    }
+
     /// Immediately dismisses any pending or visible tooltip (e.g. when opening a popup/panel).
     pub fn dismiss(&mut self, now: Instant, preserve_warm: bool) -> TooltipCommand {
         let was_visible = self.is_visible();
@@ -580,6 +650,7 @@ pub struct TooltipManager {
     closed: AtomicBool,
     generation: Arc<AtomicU64>,
     dispatch_lock: Arc<Mutex<()>>,
+    last_geometry: Arc<Mutex<Option<(LogicalRect, OverlayPlacement)>>>,
     style: Mutex<(f32, f32)>,
     overlay: Option<OverlayHandle<TooltipOverlayState>>,
 }
@@ -596,6 +667,7 @@ impl TooltipManager {
             closed: AtomicBool::new(true),
             generation: Arc::new(AtomicU64::new(0)),
             dispatch_lock: Arc::new(Mutex::new(())),
+            last_geometry: Arc::new(Mutex::new(None)),
             style: Mutex::new((TOOLTIP_BORDER_WIDTH, 0.0)),
             overlay: None,
         }
@@ -638,6 +710,7 @@ impl TooltipManager {
         let stopped = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let dispatch_lock = Arc::new(Mutex::new(()));
+        let last_geometry = Arc::new(Mutex::new(None));
 
         {
             let m = Arc::clone(&machine);
@@ -645,6 +718,7 @@ impl TooltipManager {
             let stop = Arc::clone(&stopped);
             let gen_counter = Arc::clone(&generation);
             let dispatch = Arc::clone(&dispatch_lock);
+            let geom = Arc::clone(&last_geometry);
             let ov = handle.clone();
             let _ = thread::Builder::new()
                 .name("runeshell-tooltip-timer".to_owned())
@@ -679,7 +753,8 @@ impl TooltipManager {
                                     apply_tooltip_command_serialized(
                                         &dispatch,
                                         &gen_counter,
-                                        &ov,
+                                        &geom,
+                                        Some(&ov),
                                         expected_gen,
                                         &cmd,
                                     );
@@ -701,6 +776,7 @@ impl TooltipManager {
             closed: AtomicBool::new(false),
             generation,
             dispatch_lock,
+            last_geometry,
             style: Mutex::new((TOOLTIP_BORDER_WIDTH, 0.0)),
             overlay: Some(handle),
         }
@@ -791,6 +867,119 @@ impl TooltipManager {
         cmd
     }
 
+    /// Returns the monitor-local rectangle of the currently visible tooltip overlay, if any.
+    #[must_use]
+    pub fn active_rect(&self) -> Option<LogicalRect> {
+        self.last_geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(rect, _)| rect)
+    }
+
+    /// Returns the active Rune [`OverlayPlacement`] of the currently visible tooltip overlay, if
+    /// any.
+    #[must_use]
+    pub fn active_placement(&self) -> Option<OverlayPlacement> {
+        self.last_geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(_, placement)| placement)
+    }
+
+    /// Synchronizes an active **visible** or **pending** tooltip whose `owner_id` appears in
+    /// `updates` and whose trimmed text changed.
+    ///
+    /// Returns `true` when the active tooltip was updated or dismissed, or `false` when no change
+    /// occurred (performing zero overlay mutations or redraws).
+    pub fn sync_owner_texts(&self, updates: &[(String, String)]) -> bool {
+        self.sync_owner_texts_inner(None, None, updates)
+    }
+
+    /// Synchronizes an active **visible** or **pending** tooltip for a single `owner_id` if its
+    /// trimmed text changed.
+    pub fn sync_owner_text(&self, owner_id: &str, text: &str) -> bool {
+        let now = Instant::now();
+        let (changed, cmd, cmd_gen) = {
+            let mut guard = self
+                .machine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (changed, cmd) = guard.sync_active_text(
+                None,
+                None,
+                |active_owner| (active_owner == owner_id).then_some(text),
+                now,
+            );
+            let cmd_gen = if is_overlay_cmd(&cmd) {
+                Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            };
+            if changed && matches!(guard.phase(), TooltipPhase::Idle) {
+                self.wake.notify_one();
+            }
+            (changed, cmd, cmd_gen)
+        };
+        if changed {
+            self.apply_command(cmd_gen, &cmd);
+        }
+        changed
+    }
+
+    /// Synchronizes an active **visible** or **pending** tooltip belonging to the surface
+    /// identified by `(monitor_global_id, is_panel)` against freshly rendered `(owner_id, text)`
+    /// entries.
+    pub fn sync_owner_texts_for_surface(
+        &self,
+        monitor_global_id: Option<u32>,
+        is_panel: bool,
+        updates: &[(String, String)],
+    ) -> bool {
+        self.sync_owner_texts_inner(monitor_global_id, Some(is_panel), updates)
+    }
+
+    fn sync_owner_texts_inner(
+        &self,
+        monitor_global_id: Option<u32>,
+        is_panel: Option<bool>,
+        updates: &[(String, String)],
+    ) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let (changed, cmd, cmd_gen) = {
+            let mut guard = self
+                .machine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (changed, cmd) = guard.sync_active_text(
+                monitor_global_id,
+                is_panel,
+                |active_owner| {
+                    updates
+                        .iter()
+                        .find(|(id, _)| id == active_owner)
+                        .map(|(_, text)| text.as_str())
+                },
+                now,
+            );
+            let cmd_gen = if is_overlay_cmd(&cmd) {
+                Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            };
+            if changed && matches!(guard.phase(), TooltipPhase::Idle) {
+                self.wake.notify_one();
+            }
+            (changed, cmd, cmd_gen)
+        };
+        if changed {
+            self.apply_command(cmd_gen, &cmd);
+        }
+        changed
+    }
+
     /// Dismisses any visible or pending tooltip immediately.
     pub fn dismiss(&self, now: Instant, preserve_warm: bool) -> TooltipCommand {
         let (cmd, cmd_gen) = self.transition(|sm| sm.dismiss(now, preserve_warm), true);
@@ -809,6 +998,10 @@ impl TooltipManager {
             self.generation.fetch_add(1, Ordering::AcqRel);
             self.wake.notify_all();
         }
+        *self
+            .last_geometry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if !self.closed.swap(true, Ordering::AcqRel)
             && let Some(overlay) = &self.overlay
         {
@@ -842,11 +1035,12 @@ impl TooltipManager {
     }
 
     fn apply_command(&self, cmd_gen: Option<u64>, cmd: &TooltipCommand) {
-        if let (Some(overlay), Some(expected_gen)) = (&self.overlay, cmd_gen) {
+        if let Some(expected_gen) = cmd_gen {
             apply_tooltip_command_serialized(
                 &self.dispatch_lock,
                 &self.generation,
-                overlay,
+                &self.last_geometry,
+                self.overlay.as_ref(),
                 expected_gen,
                 cmd,
             );
@@ -864,10 +1058,29 @@ const fn is_overlay_cmd(cmd: &TooltipCommand) -> bool {
     matches!(cmd, TooltipCommand::Show(_) | TooltipCommand::Hide)
 }
 
+const fn tooltip_request_matches_filter(
+    request: &TooltipRequest,
+    monitor_global_id: Option<u32>,
+    is_panel: Option<bool>,
+) -> bool {
+    if let Some(expected_panel) = is_panel
+        && request.is_panel != expected_panel
+    {
+        return false;
+    }
+    if let (Some(surface_gid), Some(req_gid)) = (monitor_global_id, request.monitor_global_id)
+        && surface_gid != req_gid
+    {
+        return false;
+    }
+    true
+}
+
 fn apply_tooltip_command_serialized(
     dispatch_lock: &Mutex<()>,
     generation: &AtomicU64,
-    overlay: &OverlayHandle<TooltipOverlayState>,
+    last_geometry: &Mutex<Option<(LogicalRect, OverlayPlacement)>>,
+    overlay: Option<&OverlayHandle<TooltipOverlayState>>,
     expected_gen: u64,
     cmd: &TooltipCommand,
 ) {
@@ -877,26 +1090,32 @@ fn apply_tooltip_command_serialized(
     if expected_gen != generation.load(Ordering::Acquire) {
         return;
     }
-    apply_tooltip_command(overlay, cmd);
-}
-
-fn apply_tooltip_command(overlay: &OverlayHandle<TooltipOverlayState>, cmd: &TooltipCommand) {
     match cmd {
         TooltipCommand::Show(req) => {
             let est = estimate_tooltip_size(&req.text);
             let rect = compute_request_tooltip_rect(req, est, TOOLTIP_OFFSET_PX);
             let placement = tooltip_overlay_placement(rect, req.bar_edge, req.bar_exclusive_zone);
-            let label = req.text.clone();
-            overlay.set_display(display_target_for_output(req.monitor_global_id));
-            overlay.set_placement(Some(placement));
-            overlay.resize((rect.width, rect.height));
-            overlay.update(move |state, _| {
-                state.text = label;
-            });
-            overlay.show();
+            *last_geometry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((rect, placement));
+            if let Some(overlay) = overlay {
+                let label = req.text.clone();
+                overlay.set_display(display_target_for_output(req.monitor_global_id));
+                overlay.set_placement(Some(placement));
+                overlay.resize((rect.width, rect.height));
+                overlay.update(move |state, _| {
+                    state.text = label;
+                });
+                overlay.show();
+            }
         }
         TooltipCommand::Hide => {
-            overlay.hide();
+            *last_geometry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let Some(overlay) = overlay {
+                overlay.hide();
+            }
         }
         TooltipCommand::Noop | TooltipCommand::ScheduleTick(_) => {}
     }

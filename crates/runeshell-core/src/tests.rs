@@ -3357,3 +3357,376 @@ fn show_tooltip_pre_layout_fallback_resolves_composite_ext_node_owner_id() {
 
     hub.stop();
 }
+
+#[test]
+fn tooltip_manager_sync_owner_texts_updates_visible_pending_noop_and_empty_dismiss() {
+    let t0 = Instant::now();
+    let mgr = TooltipManager::headless();
+
+    // 1. Idle -> no-op.
+    assert!(!mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-2".to_owned(),
+        "Workspace 2 (dwindle)".to_owned(),
+    )]));
+    assert_eq!(mgr.active_rect(), None);
+
+    // 2. Pending (pre-delay) tooltip updates in place without resetting the 400ms delay so when
+    //    the reveal timer fires it displays the refreshed text immediately.
+    let pending_req = sample_tooltip("omarchy.workspaces:ws-2", "Workspace 2 (master)", 500.0);
+    assert_eq!(
+        mgr.hover_enter(pending_req, t0),
+        TooltipCommand::ScheduleTick(t0 + TOOLTIP_INITIAL_DELAY)
+    );
+    assert_eq!(mgr.active_rect(), None);
+
+    // Unrelated owner or unchanged trimmed text -> no-op.
+    assert!(!mgr.sync_owner_texts(&[("omarchy.clock:btn".to_owned(), "12:00".to_owned(),)]));
+    assert!(!mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-2".to_owned(),
+        "  Workspace 2 (master)  ".to_owned(),
+    )]));
+
+    // Updated text while still pending -> returns true, updates request text, stays pending.
+    assert!(mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-2".to_owned(),
+        "Workspace 2 (dwindle)".to_owned(),
+    )]));
+    assert_eq!(
+        mgr.pending_or_visible_request()
+            .as_ref()
+            .map(|r| r.text.as_str()),
+        Some("Workspace 2 (dwindle)")
+    );
+    assert_eq!(mgr.active_rect(), None);
+
+    // Reveal at t0 + 400ms -> shows updated `"Workspace 2 (dwindle)"`.
+    let t_show = t0 + TOOLTIP_INITIAL_DELAY;
+    let shown = mgr.tick(t_show);
+    match &shown {
+        TooltipCommand::Show(req) => assert_eq!(req.text, "Workspace 2 (dwindle)"),
+        other => panic!("expected Show with updated pending text, got {other:?}"),
+    }
+    let rect_dwindle = mgr.active_rect().expect("visible rect after reveal");
+    let expected_dwindle = compute_request_tooltip_rect(
+        &mgr.pending_or_visible_request().expect("visible request"),
+        estimate_tooltip_size("Workspace 2 (dwindle)"),
+        TOOLTIP_OFFSET_PX,
+    );
+    assert_eq!(rect_dwindle, expected_dwindle);
+
+    // 3. Visible tooltip unchanged -> returns false (zero redraws).
+    assert!(!mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-2".to_owned(),
+        "Workspace 2 (dwindle)".to_owned(),
+    )]));
+    assert!(!mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-3".to_owned(),
+        "Workspace 3".to_owned(),
+    )]));
+
+    // 4. Visible tooltip text changes to a shorter string ("Workspace 2 (master)") and then to a
+    //    longer string -> updates text in place AND resizes/recenters overlay rect & placement.
+    assert!(mgr.sync_owner_texts(&[(
+        "omarchy.workspaces:ws-2".to_owned(),
+        "Workspace 2 (master)".to_owned(),
+    )]));
+    let rect_master = mgr.active_rect().expect("visible rect after shrink");
+    assert_eq!(
+        mgr.pending_or_visible_request()
+            .as_ref()
+            .map(|r| r.text.as_str()),
+        Some("Workspace 2 (master)")
+    );
+    assert!(
+        rect_master.width < rect_dwindle.width,
+        "shorter tooltip should shrink width ({} < {})",
+        rect_master.width,
+        rect_dwindle.width
+    );
+    assert_eq!(
+        rect_master,
+        compute_request_tooltip_rect(
+            &mgr.pending_or_visible_request().expect("visible request"),
+            estimate_tooltip_size("Workspace 2 (master)"),
+            TOOLTIP_OFFSET_PX,
+        )
+    );
+
+    let long_label = "Workspace 2 (scrolling layout with extra status)";
+    assert!(mgr.sync_owner_texts(&[("omarchy.workspaces:ws-2".to_owned(), long_label.to_owned())]));
+    let rect_long = mgr.active_rect().expect("visible rect after widen");
+    assert!(
+        rect_long.width > rect_dwindle.width,
+        "longer tooltip should widen box ({} > {})",
+        rect_long.width,
+        rect_dwindle.width
+    );
+    assert!(
+        rect_long.x < rect_master.x,
+        "widened tooltip centered over anchor x=500 should shift x left ({} < {})",
+        rect_long.x,
+        rect_master.x
+    );
+    assert_eq!(
+        mgr.active_placement(),
+        Some(tooltip_overlay_placement(rect_long, BarEdge::Top, 30.0))
+    );
+
+    // Surface/monitor filtering protects against cross-monitor / panel clobbering.
+    assert!(!mgr.sync_owner_texts_for_surface(
+        Some(99),
+        false,
+        &[(
+            "omarchy.workspaces:ws-2".to_owned(),
+            "Wrong monitor".to_owned()
+        )],
+    ));
+    assert!(!mgr.sync_owner_texts_for_surface(
+        Some(7),
+        true,
+        &[(
+            "omarchy.workspaces:ws-2".to_owned(),
+            "Wrong surface kind".to_owned()
+        )],
+    ));
+    assert_eq!(
+        mgr.pending_or_visible_request()
+            .as_ref()
+            .map(|r| r.text.as_str()),
+        Some(long_label)
+    );
+
+    // 5. Empty or whitespace-only updated text dismisses cleanly.
+    assert!(mgr.sync_owner_texts(&[("omarchy.workspaces:ws-2".to_owned(), "   ".to_owned())]));
+    assert_eq!(mgr.pending_or_visible_request(), None);
+    assert_eq!(mgr.active_rect(), None);
+    assert_eq!(mgr.active_placement(), None);
+
+    // Single-owner helper dismisses pending tooltip cleanly when text becomes empty.
+    assert_eq!(
+        mgr.hover_enter(sample_tooltip("omarchy.power:btn", "92%", 1600.0), t_show),
+        TooltipCommand::ScheduleTick(t_show + TOOLTIP_INITIAL_DELAY)
+    );
+    assert!(mgr.sync_owner_text("omarchy.power:btn", ""));
+    assert_eq!(mgr.pending_or_visible_request(), None);
+}
+
+#[test]
+fn tooltip_manager_sync_end_to_end_with_omarchy_workspaces_owner_id_parity() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use runeshell_luau::{
+        ExtensionManager, HostBridge, HostResult, ManifestSource, MonitorCtx, ProcessRunOutput,
+        ProcessRunRequest, ServiceDomain, ViewNode,
+    };
+
+    struct WorkspacesMockBridge;
+    impl HostBridge for WorkspacesMockBridge {
+        fn fs_exists(&self, _ext_id: &str, _path: &str) -> HostResult<bool> {
+            Ok(false)
+        }
+
+        fn fs_write_atomic(&self, _ext_id: &str, _path: &str, _data: &[u8]) -> HostResult<()> {
+            Ok(())
+        }
+
+        fn process_run(
+            &self,
+            _ext_id: &str,
+            request: ProcessRunRequest,
+        ) -> HostResult<ProcessRunOutput> {
+            if request.program == "omarchy-hyprland-workspace-layout-current" {
+                return Ok(ProcessRunOutput {
+                    exit_code: 0,
+                    stdout: "master\n".to_owned(),
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+            Ok(ProcessRunOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+
+        fn service_call(
+            &self,
+            _ext_id: &str,
+            domain: ServiceDomain,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            if domain == ServiceDomain::Hyprland {
+                return match method {
+                    "workspaces" => Ok(serde_json::json!([
+                        { "id": 1, "name": "1", "windows": 2, "monitor": "DP-1" },
+                        { "id": 2, "name": "2", "windows": 1, "monitor": "DP-1" },
+                    ])),
+                    "monitors" => Ok(serde_json::json!([
+                        { "name": "DP-1", "active_workspace_id": 1 }
+                    ])),
+                    "eval" => Ok(serde_json::json!("ok")),
+                    _ => Ok(serde_json::Value::Null),
+                };
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    fn collect_node_tooltips(
+        node: &ViewNode,
+        ext_id: &str,
+        path: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let props = match node {
+            ViewNode::Row { props, .. }
+            | ViewNode::Col { props, .. }
+            | ViewNode::Stack { props, .. }
+            | ViewNode::Spacer { props, .. }
+            | ViewNode::Scroll { props, .. }
+            | ViewNode::Grid { props, .. }
+            | ViewNode::Box { props, .. }
+            | ViewNode::BarIconButton { props, .. }
+            | ViewNode::Text { props, .. }
+            | ViewNode::Icon { props, .. }
+            | ViewNode::Marquee { props, .. }
+            | ViewNode::Image { props, .. }
+            | ViewNode::Dot { props, .. }
+            | ViewNode::Button { props, .. }
+            | ViewNode::Toggle { props, .. }
+            | ViewNode::Slider { props, .. }
+            | ViewNode::Dropdown { props, .. }
+            | ViewNode::Segmented { props, .. }
+            | ViewNode::TextField { props, .. }
+            | ViewNode::NumberField { props, .. }
+            | ViewNode::Progress { props, .. }
+            | ViewNode::PanelHero { props, .. }
+            | ViewNode::SectionHeader { props, .. }
+            | ViewNode::Separator { props, .. }
+            | ViewNode::MenuRow { props, .. }
+            | ViewNode::Canvas { props, .. } => props,
+        };
+        if let Some(tip) = &props.events.tooltip {
+            let owner_id = match props.events.key.as_deref() {
+                Some(k) if !k.is_empty() => format!("{ext_id}:{k}"),
+                _ => format!("{ext_id}:n{path}"),
+            };
+            out.push((owner_id, tip.clone()));
+        }
+        if let ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } = node
+        {
+            for (idx, child) in children.iter().enumerate() {
+                collect_node_tooltips(child, ext_id, &format!("{path}.{idx}"), out);
+            }
+        }
+    }
+
+    let ext_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/omarchy.workspaces");
+    let mut mgr = ExtensionManager::new(Arc::new(WorkspacesMockBridge));
+    mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+        .expect("load bundled omarchy.workspaces");
+
+    let mon_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        bar_position: "top".to_owned(),
+        bar_thickness: 30.0,
+        font_scale: 1.0,
+        vertical: false,
+        panel_open: false,
+        fullscreen: false,
+        reduce_motion: false,
+    };
+
+    let initial_node = mgr
+        .render_bar("omarchy.workspaces", &mon_ctx)
+        .expect("initial workspace bar node");
+    let mut initial_tips = Vec::new();
+    collect_node_tooltips(&initial_node, "omarchy.workspaces", "0", &mut initial_tips);
+
+    let (ws1_owner, ws1_initial_text) = initial_tips
+        .iter()
+        .find(|(owner, _)| owner == "omarchy.workspaces:ws-1")
+        .expect("workspace 1 tooltip entry")
+        .clone();
+    assert_eq!(ws1_owner, "omarchy.workspaces:ws-1");
+    assert_eq!(ws1_initial_text, "Workspace 1 (master)");
+
+    let tooltips = TooltipManager::headless();
+    let t0 = Instant::now();
+    let _ = tooltips.hover_enter(sample_tooltip(&ws1_owner, &ws1_initial_text, 40.0), t0);
+    let _ = tooltips.tick(t0 + TOOLTIP_INITIAL_DELAY);
+    let rect_before = tooltips.active_rect().expect("visible tooltip rect");
+
+    // Clicking active workspace 1 cycles layout from `master` -> `dwindle` while still hovered.
+    mgr.on_action(
+        "omarchy.workspaces",
+        "toggle_layout",
+        serde_json::json!({ "id": 1, "monitor": "DP-1" }),
+    )
+    .expect("toggle_layout action");
+    let updated_node = mgr
+        .render_bar("omarchy.workspaces", &mon_ctx)
+        .expect("updated workspace bar node");
+    let mut updated_tips = Vec::new();
+    collect_node_tooltips(&updated_node, "omarchy.workspaces", "0", &mut updated_tips);
+
+    assert!(tooltips.sync_owner_texts(&updated_tips));
+    assert_eq!(
+        tooltips
+            .pending_or_visible_request()
+            .as_ref()
+            .map(|r| r.text.as_str()),
+        Some("Workspace 1 (dwindle)")
+    );
+    let rect_after = tooltips.active_rect().expect("resized tooltip rect");
+    assert!(
+        rect_after.width > rect_before.width,
+        "switching master -> dwindle should widen tooltip ({} > {})",
+        rect_after.width,
+        rect_before.width
+    );
+}
+
+#[test]
+fn appearance_settings_changed_hook_reloads_theme_and_syncs_surfaces() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+    let before = hub.snapshot();
+
+    let on_changed = ctrl.appearance_settings_changed_hook();
+    on_changed(&startmenu_style::LauncherSettings::default());
+
+    let after = hub.snapshot();
+    assert!(
+        after.slices.theme > before.slices.theme,
+        "Appearance settings change must reload ServiceHub theme slice ({} > {})",
+        after.slices.theme,
+        before.slices.theme
+    );
+    assert!(after.revision > before.revision);
+
+    hub.stop();
+}

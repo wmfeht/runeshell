@@ -24,7 +24,7 @@ use runeshell_luau::{
 };
 
 use crate::bar_chrome::BarMetrics;
-use crate::luau_bar::bar_position_to_edge;
+use crate::luau_bar::{TooltipSyncCallback, bar_position_to_edge, collect_view_node_tooltips};
 use crate::luau_renderer::{
     LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, key_event_to_json,
     render_view_node,
@@ -98,6 +98,7 @@ pub struct LuauPanelSurface {
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
     image_cache: Arc<ImageCache>,
+    tooltip_sync: Option<TooltipSyncCallback>,
 }
 
 impl LuauPanelSurface {
@@ -118,7 +119,30 @@ impl LuauPanelSurface {
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: default_image_cache(),
+            tooltip_sync: None,
         }
+    }
+
+    /// Attaches a live tooltip synchronization callback invoked after each panel render with
+    /// `(owner_id, tooltip_text)` entries for all rendered panel nodes carrying a tooltip.
+    #[must_use]
+    pub fn with_tooltip_sync(
+        mut self,
+        hook: impl Fn(&[(String, String)]) + Send + Sync + 'static,
+    ) -> Self {
+        self.tooltip_sync = Some(Arc::new(move |_, updates| hook(updates)));
+        self
+    }
+
+    /// Attaches a monitor-aware live tooltip synchronization callback receiving the active panel's
+    /// `monitor_global_id` alongside rendered `(owner_id, tooltip_text)` entries.
+    #[must_use]
+    pub fn with_monitor_tooltip_sync(
+        mut self,
+        hook: impl Fn(Option<u32>, &[(String, String)]) + Send + Sync + 'static,
+    ) -> Self {
+        self.tooltip_sync = Some(Arc::new(hook));
+        self
     }
 
     /// Replaces the persistent [`ImageCache`] used to decode local panel images and SVGs.
@@ -324,6 +348,23 @@ impl LuauPanelSurface {
             Arc::clone(&self.image_cache),
         );
         render_ctx.default_slider_width = (inner_width - 4.0).max(120.0);
+
+        if let Some(sync) = &self.tooltip_sync {
+            let mut tooltip_updates = Vec::new();
+            collect_view_node_tooltips(
+                &view_node,
+                &owner_id,
+                &render_ctx.slot_nodes,
+                &mut tooltip_updates,
+            );
+            if !tooltip_updates.is_empty() {
+                let monitor_global_id = active_popout
+                    .as_ref()
+                    .and_then(|active| active.kind.monitor_global_id())
+                    .or(ctx.monitor_global_id);
+                sync(monitor_global_id, &tooltip_updates);
+            }
+        }
 
         let body_el = render_view_node(&view_node, &owner_id, &render_ctx, look, &self.sink);
         let corner_radius = ctx.snapshot.geometry.corner_radius;
@@ -1003,6 +1044,136 @@ return M
         assert!(
             bot_rect.y + bot_max_h <= 2160.0 - 26.0 - 8.0,
             "bottom-bar panel must never extend over the bottom bar"
+        );
+    }
+
+    #[test]
+    fn luau_panel_live_syncs_panel_tooltips_and_isolates_from_bar_tooltips() {
+        use runeshell_core::{TOOLTIP_INITIAL_DELAY, TooltipManager, TooltipRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext_dir = dir.path().join("omarchy.demo");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "omarchy.demo"
+name = "Demo"
+version = "1.0.0"
+kinds = ["bar-widget", "panel"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx)
+    return { mode = "paused" }
+end
+function M.on_action(state, action_id, _payload)
+    if action_id == "toggle" then
+        state.mode = if state.mode == "paused" then "playing" else "paused"
+    end
+end
+function M.render_panel(state, _panel_ctx)
+    return ui.col({ tooltip = "Panel root (" .. state.mode .. ")" }, {
+        ui.button({
+            key = "mode_btn",
+            label = state.mode,
+            tooltip = "Playback: " .. state.mode,
+        }),
+    })
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let bridge = Arc::new(NoopHostBridge);
+        let mut mgr = ExtensionManager::with_dirs(bridge, Some(dir.path().to_path_buf()), None);
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "load errors: {errs:?}");
+        let extensions = Arc::new(Mutex::new(mgr));
+
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let tooltips = Arc::new(TooltipManager::headless());
+        let tt_for_panel = Arc::clone(&tooltips);
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&extensions),
+            Arc::new(NoopActionSink),
+            Arc::clone(&popups),
+        )
+        .with_monitor_tooltip_sync(move |mon_gid, updates| {
+            let _ = tt_for_panel.sync_owner_texts_for_surface(mon_gid, true, updates);
+        });
+
+        let ctx = sample_context((1920.0, 1080.0), Some("omarchy.demo"));
+        let t0 = Instant::now();
+
+        // 1. Hovering a panel control ("omarchy.demo:mode_btn") updates live on re-render.
+        let _ = tooltips.hover_enter(
+            TooltipRequest {
+                owner_id: "omarchy.demo:mode_btn".to_owned(),
+                text: "Playback: paused".to_owned(),
+                anchor_rect: LogicalRect {
+                    x: 900.0,
+                    y: 200.0,
+                    width: 80.0,
+                    height: 30.0,
+                },
+                bar_edge: BarEdge::Top,
+                bar_exclusive_zone: 30.0,
+                is_panel: true,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+            },
+            t0,
+        );
+        let _ = tooltips.tick(t0 + TOOLTIP_INITIAL_DELAY);
+
+        extensions
+            .lock()
+            .expect("lock")
+            .on_action("omarchy.demo", "toggle", serde_json::Value::Null)
+            .expect("toggle action");
+        let _ = surface.compose_panel_el(&ctx);
+
+        assert_eq!(
+            tooltips
+                .pending_or_visible_request()
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Playback: playing")
+        );
+
+        // 2. A bar tooltip sharing auto-generated root key `"omarchy.demo:n0"` MUST NOT be
+        //    overwritten by the panel's own `"omarchy.demo:n0"` root tooltip!
+        let _ = tooltips.hover_enter(
+            TooltipRequest {
+                owner_id: "omarchy.demo:n0".to_owned(),
+                text: "Bar widget tooltip".to_owned(),
+                anchor_rect: LogicalRect {
+                    x: 900.0,
+                    y: 0.0,
+                    width: 30.0,
+                    height: 30.0,
+                },
+                bar_edge: BarEdge::Top,
+                bar_exclusive_zone: 30.0,
+                is_panel: false,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+            },
+            t0 + TOOLTIP_INITIAL_DELAY,
+        );
+        let _ = surface.compose_panel_el(&ctx);
+        assert_eq!(
+            tooltips
+                .pending_or_visible_request()
+                .as_ref()
+                .map(|r| r.text.as_str()),
+            Some("Bar widget tooltip")
         );
     }
 }
