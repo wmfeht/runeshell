@@ -118,6 +118,32 @@ fn merges_system_and_user_themes_with_override_deletable_hardware_and_sort_rules
     let tn_thumb = paths.thumbnail_cache_dir.join(format!("{tn_hash}.jpg"));
     fs::write(&tn_thumb, b"fake-thumb").expect("write cached thumb");
 
+    // Seed Omarchy `index.tsv` entry for everforest under `~/.cache/omarchy/theme-selector/previews/everforest.png`
+    // while the discovered preview is `system-themes/everforest/backgrounds/01-forest.png`.
+    let ef_preview = stock_ef.join("backgrounds/01-forest.png");
+    let ef_meta = fs::metadata(&ef_preview).expect("ef preview meta");
+    #[cfg(unix)]
+    let ef_mtime = {
+        use std::os::unix::fs::MetadataExt;
+        ef_meta.mtime()
+    };
+    #[cfg(not(unix))]
+    let ef_mtime = 0i64;
+    let ef_indexed_path = "/home/tester/.cache/omarchy/theme-selector/previews/everforest.png";
+    let ef_hash = crate::thumbnails::md5_hex(
+        format!("{ef_indexed_path}\t{}:{ef_mtime}", ef_meta.len()).as_bytes(),
+    );
+    let ef_thumb = paths.thumbnail_cache_dir.join(format!("{ef_hash}.jpg"));
+    fs::write(&ef_thumb, b"fake-ef-thumb").expect("write cached ef thumb");
+    fs::write(
+        paths.thumbnail_cache_dir.join("index.tsv"),
+        format!(
+            "{ef_indexed_path}\t{}:{ef_mtime}\t{ef_hash}\n",
+            ef_meta.len()
+        ),
+    )
+    .expect("write index.tsv");
+
     let catalog = ThemeCatalogService::with_hardware_matcher(
         paths,
         Arc::new(|wanted| wanted.iter().any(|w| w == "acme,testbook-pro")),
@@ -144,7 +170,8 @@ fn merges_system_and_user_themes_with_override_deletable_hardware_and_sort_rules
     assert!(alpha.is_light);
     assert_eq!(alpha.preview_path, Some(user_custom.join("preview.webp")));
 
-    // Check everforest: stock only, not deletable, lexicographically first background preview.
+    // Check everforest: stock only, not deletable, lexicographically first background preview,
+    // matched via Omarchy `index.tsv` symlinked preview entry.
     let ef = &themes[1];
     assert_eq!(ef.name, "Everforest");
     assert!(!ef.is_user && ef.is_stock);
@@ -154,15 +181,19 @@ fn merges_system_and_user_themes_with_override_deletable_hardware_and_sort_rules
         ef.preview_path,
         Some(stock_ef.join("backgrounds/01-forest.png"))
     );
+    assert_eq!(ef.preview_file_size, Some(ef_meta.len()));
+    assert_eq!(ef.thumbnail_path, Some(ef_thumb));
     assert_eq!(ef.background_count, 2);
 
-    // Check linked-theme: symlinked user theme is NOT deletable.
+    // Check linked-theme: symlinked user theme is NOT deletable, has no preview.
     let linked = &themes[2];
     assert!(linked.is_user && !linked.is_stock);
     assert!(!linked.deletable);
+    assert_eq!(linked.preview_path, None);
+    assert_eq!(linked.preview_file_size, None);
 
     // Check tokyo-night: user override shadows stock -> not deletable, active, user accent wins,
-    // falls back to stock preview & attaches cached thumbnail.
+    // falls back to stock preview & attaches cached thumbnail and preview_file_size.
     let tn = &themes[4];
     assert_eq!(tn.name, "Tokyo Night");
     assert!(tn.is_user && tn.is_stock);
@@ -170,7 +201,11 @@ fn merges_system_and_user_themes_with_override_deletable_hardware_and_sort_rules
     assert!(tn.is_active);
     assert_eq!(tn.palette.accent, "#ff77aa");
     assert_eq!(tn.palette.background, "#101118");
-    assert_eq!(tn.preview_path, Some(tn_preview));
+    assert_eq!(tn.preview_path, Some(tn_preview.clone()));
+    assert_eq!(
+        tn.preview_file_size,
+        Some(fs::metadata(&tn_preview).expect("preview meta").len())
+    );
     assert_eq!(tn.thumbnail_path, Some(tn_thumb));
 }
 

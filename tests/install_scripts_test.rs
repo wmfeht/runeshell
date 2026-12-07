@@ -530,14 +530,27 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             == 1,
         "expected exactly one `Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config` in rendered unit:\n{unit_text}"
     );
+    assert!(
+        unit_text
+            .lines()
+            .filter(|line| *line == "Environment=MALLOC_ARENA_MAX=2")
+            .count()
+            == 1,
+        "expected exactly one `Environment=MALLOC_ARENA_MAX=2` in rendered unit:\n{unit_text}"
+    );
     let pos_service = unit_text.find("[Service]").expect("[Service] section");
     let pos_hokum_env = unit_text
         .find("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config")
         .expect("RUNESHELL_HOKUM_CONFIG_HOME line");
+    let pos_malloc_env = unit_text
+        .find("Environment=MALLOC_ARENA_MAX=2")
+        .expect("MALLOC_ARENA_MAX line");
     let pos_install = unit_text.find("[Install]").expect("[Install] section");
     assert!(
-        pos_service < pos_hokum_env && pos_hokum_env < pos_install,
-        "RUNESHELL_HOKUM_CONFIG_HOME must be inside [Service] section:\n{unit_text}"
+        pos_service < pos_hokum_env
+            && pos_hokum_env < pos_malloc_env
+            && pos_malloc_env < pos_install,
+        "RUNESHELL_HOKUM_CONFIG_HOME and MALLOC_ARENA_MAX must be inside [Service] section:\n{unit_text}"
     );
 
     // 4. Quickshell bar placeholder plugin installed & shell.json selects it via `.bar.id`,
@@ -740,6 +753,10 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     assert!(
         unit_text.contains("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"),
         "missing RUNESHELL_HOKUM_CONFIG_HOME in:\n{unit_text}"
+    );
+    assert!(
+        unit_text.contains("Environment=MALLOC_ARENA_MAX=2"),
+        "missing MALLOC_ARENA_MAX=2 in:\n{unit_text}"
     );
     assert!(
         !sb.config_home.join("hokum/config.kdl").exists(),
@@ -1362,8 +1379,9 @@ fn render_systemd_unit_handles_section_boundaries_and_commented_directives() {
         String::from_utf8(out.stdout).expect("utf8 stdout")
     };
 
-    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME in [Service] without RUNESHELL_EXTENSIONS_DIR
-    //    must still inject the active directive inside [Service] (before [Install]).
+    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME / MALLOC_ARENA_MAX in [Service] without
+    //    RUNESHELL_EXTENSIONS_DIR must still inject both active directives inside [Service]
+    //    (before [Install]).
     let out1 = run_render(
         "commented.service",
         "\
@@ -1374,6 +1392,7 @@ Description=Test
 ExecStart=\"@BIN@\" daemon
 # Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
 ; Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
+# Environment=MALLOC_ARENA_MAX=2
 
 [Install]
 WantedBy=graphical-session.target
@@ -1383,9 +1402,12 @@ WantedBy=graphical-session.target
     let pos_env = out1
         .find("\nEnvironment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\n")
         .expect("active env inserted");
+    let pos_malloc = out1
+        .find("\nEnvironment=MALLOC_ARENA_MAX=2\n")
+        .expect("active MALLOC_ARENA_MAX inserted");
     let pos_install = out1.find("[Install]").expect("[Install]");
     assert!(
-        pos_service < pos_env && pos_env < pos_install,
+        pos_service < pos_env && pos_env < pos_malloc && pos_malloc < pos_install,
         "must insert inside [Service] before [Install]:\n{out1}"
     );
 
@@ -1401,17 +1423,20 @@ ExecStart=\"@BIN@\" daemon
 ",
     );
     assert!(
-        out2.ends_with("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\n"),
-        "expected directive appended at EOF inside [Service]:\n{out2}"
+        out2.ends_with(
+            "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\nEnvironment=MALLOC_ARENA_MAX=2\n"
+        ),
+        "expected directives appended at EOF inside [Service]:\n{out2}"
     );
 
-    // 3. Existing active directive inside [Service] is never duplicated.
+    // 3. Existing active directives inside [Service] are never duplicated.
     let out3 = run_render(
         "already_present.service",
         "\
 [Service]
 Environment=\"RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@\"
 Environment=\"RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\"
+Environment=MALLOC_ARENA_MAX=2
 
 [Install]
 WantedBy=graphical-session.target
@@ -1421,5 +1446,10 @@ WantedBy=graphical-session.target
         out3.matches("RUNESHELL_HOKUM_CONFIG_HOME=").count(),
         1,
         "must not duplicate active RUNESHELL_HOKUM_CONFIG_HOME:\n{out3}"
+    );
+    assert_eq!(
+        out3.matches("MALLOC_ARENA_MAX=").count(),
+        1,
+        "must not duplicate active MALLOC_ARENA_MAX:\n{out3}"
     );
 }

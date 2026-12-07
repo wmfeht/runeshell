@@ -23,7 +23,7 @@ use crate::ServiceError;
 use crate::config::omarchy_config_dir;
 use crate::theme::omarchy_current_dir;
 use crate::thumbnails::{
-    ThumbnailManager, default_thumbnail_cache_dir, is_supported_media_path, is_video_path,
+    TsvIndexCache, default_thumbnail_cache_dir, is_supported_media_path, is_video_path,
     read_image_dimensions,
 };
 
@@ -137,6 +137,8 @@ pub struct ThemeEntry {
     pub is_active: bool,
     pub is_light: bool,
     pub preview_path: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_file_size: Option<u64>,
     pub thumbnail_path: Option<PathBuf>,
     pub background_count: usize,
     pub palette: ThemePalette,
@@ -170,6 +172,7 @@ pub struct CurrentThemeInfo {
 struct ThemeCatalogInner {
     paths: ThemeCatalogPaths,
     hardware_matcher: HardwareMatcher,
+    thumbnail_index: TsvIndexCache,
     revision: AtomicU64,
     listeners: Mutex<Vec<CatalogChangeListener>>,
 }
@@ -212,6 +215,7 @@ impl ThemeCatalogService {
             inner: Arc::new(ThemeCatalogInner {
                 paths,
                 hardware_matcher,
+                thumbnail_index: TsvIndexCache::new(),
                 revision: AtomicU64::new(1),
                 listeners: Mutex::new(Vec::new()),
             }),
@@ -405,8 +409,18 @@ impl ThemeCatalogService {
                     .and_then(find_preview_in_dir)
                     .or_else(|| item.stock_dir.as_deref().and_then(find_preview_in_dir));
 
+                let preview_file_size = preview_path
+                    .as_deref()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .filter(fs::Metadata::is_file)
+                    .map(|m| m.len());
+
                 let thumbnail_path = preview_path.as_deref().and_then(|p| {
-                    ThumbnailManager::cached_path_for_in_dir(&paths.thumbnail_cache_dir, p)
+                    self.inner.thumbnail_index.cached_path_for(
+                        &paths.thumbnail_cache_dir,
+                        p,
+                        Some(&slug),
+                    )
                 });
 
                 let colors_raw = item
@@ -448,6 +462,7 @@ impl ThemeCatalogService {
                     is_active,
                     is_light,
                     preview_path,
+                    preview_file_size,
                     thumbnail_path,
                     background_count,
                     palette,
@@ -724,7 +739,10 @@ impl ThemeCatalogService {
                 let filename = entry.file_name().to_string_lossy().into_owned();
                 let is_video = is_video_path(&path);
                 let is_active = active_bg.is_some_and(|active| active == canon || active == path);
-                let thumbnail_path = ThumbnailManager::cached_path_for_in_dir(cache_dir, &path);
+                let thumbnail_path = self
+                    .inner
+                    .thumbnail_index
+                    .cached_path_for(cache_dir, &path, None);
                 let (width, height) = if is_video {
                     (None, None)
                 } else {
