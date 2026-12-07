@@ -875,6 +875,13 @@ pub trait ShellComponent: Send + 'static {
         false
     }
 
+    /// Returns `true` if this component consumes 1-second [`runeshell_services::ServiceSlice::Clock`]
+    /// ticks directly (legacy Rust [`StatusBar`]). Luau bar extensions schedule their own wall-clock
+    /// timers, so `LuauStatusBar` and panels default to `false` to avoid waking every second at idle.
+    fn wants_clock_ticks(&self) -> bool {
+        false
+    }
+
     /// Optional lifecycle hook invoked when the host hides this surface so components can release
     /// transient resources (such as modal wallpaper decode pools) immediately even if Rune skips
     /// `view()` while hidden.

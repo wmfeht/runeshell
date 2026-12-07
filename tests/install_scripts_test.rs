@@ -538,6 +538,14 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             == 1,
         "expected exactly one `Environment=MALLOC_ARENA_MAX=2` in rendered unit:\n{unit_text}"
     );
+    assert!(
+        unit_text
+            .lines()
+            .filter(|line| *line == "Environment=MALLOC_MMAP_THRESHOLD_=131072")
+            .count()
+            == 1,
+        "expected exactly one `Environment=MALLOC_MMAP_THRESHOLD_=131072` in rendered unit:\n{unit_text}"
+    );
     let pos_service = unit_text.find("[Service]").expect("[Service] section");
     let pos_hokum_env = unit_text
         .find("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config")
@@ -545,12 +553,16 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     let pos_malloc_env = unit_text
         .find("Environment=MALLOC_ARENA_MAX=2")
         .expect("MALLOC_ARENA_MAX line");
+    let pos_mmap_env = unit_text
+        .find("Environment=MALLOC_MMAP_THRESHOLD_=131072")
+        .expect("MALLOC_MMAP_THRESHOLD_ line");
     let pos_install = unit_text.find("[Install]").expect("[Install] section");
     assert!(
         pos_service < pos_hokum_env
             && pos_hokum_env < pos_malloc_env
-            && pos_malloc_env < pos_install,
-        "RUNESHELL_HOKUM_CONFIG_HOME and MALLOC_ARENA_MAX must be inside [Service] section:\n{unit_text}"
+            && pos_malloc_env < pos_mmap_env
+            && pos_mmap_env < pos_install,
+        "RUNESHELL_HOKUM_CONFIG_HOME, MALLOC_ARENA_MAX, and MALLOC_MMAP_THRESHOLD_ must be inside [Service] section:\n{unit_text}"
     );
 
     // 4. Quickshell bar placeholder plugin installed & shell.json selects it via `.bar.id`,
@@ -1379,9 +1391,9 @@ fn render_systemd_unit_handles_section_boundaries_and_commented_directives() {
         String::from_utf8(out.stdout).expect("utf8 stdout")
     };
 
-    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME / MALLOC_ARENA_MAX in [Service] without
-    //    RUNESHELL_EXTENSIONS_DIR must still inject both active directives inside [Service]
-    //    (before [Install]).
+    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME / MALLOC_ARENA_MAX / MALLOC_MMAP_THRESHOLD_ in
+    //    [Service] without RUNESHELL_EXTENSIONS_DIR must still inject all active directives inside
+    //    [Service] (before [Install]).
     let out1 = run_render(
         "commented.service",
         "\
@@ -1393,6 +1405,7 @@ ExecStart=\"@BIN@\" daemon
 # Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
 ; Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
 # Environment=MALLOC_ARENA_MAX=2
+# Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 [Install]
 WantedBy=graphical-session.target
@@ -1405,9 +1418,15 @@ WantedBy=graphical-session.target
     let pos_malloc = out1
         .find("\nEnvironment=MALLOC_ARENA_MAX=2\n")
         .expect("active MALLOC_ARENA_MAX inserted");
+    let pos_mmap = out1
+        .find("\nEnvironment=MALLOC_MMAP_THRESHOLD_=131072\n")
+        .expect("active MALLOC_MMAP_THRESHOLD_ inserted");
     let pos_install = out1.find("[Install]").expect("[Install]");
     assert!(
-        pos_service < pos_env && pos_env < pos_malloc && pos_malloc < pos_install,
+        pos_service < pos_env
+            && pos_env < pos_malloc
+            && pos_malloc < pos_mmap
+            && pos_mmap < pos_install,
         "must insert inside [Service] before [Install]:\n{out1}"
     );
 
@@ -1424,7 +1443,7 @@ ExecStart=\"@BIN@\" daemon
     );
     assert!(
         out2.ends_with(
-            "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\nEnvironment=MALLOC_ARENA_MAX=2\n"
+            "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\nEnvironment=MALLOC_ARENA_MAX=2\nEnvironment=MALLOC_MMAP_THRESHOLD_=131072\n"
         ),
         "expected directives appended at EOF inside [Service]:\n{out2}"
     );
@@ -1437,6 +1456,7 @@ ExecStart=\"@BIN@\" daemon
 Environment=\"RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@\"
 Environment=\"RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\"
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 [Install]
 WantedBy=graphical-session.target
@@ -1451,5 +1471,10 @@ WantedBy=graphical-session.target
         out3.matches("MALLOC_ARENA_MAX=").count(),
         1,
         "must not duplicate active MALLOC_ARENA_MAX:\n{out3}"
+    );
+    assert_eq!(
+        out3.matches("MALLOC_MMAP_THRESHOLD_=").count(),
+        1,
+        "must not duplicate active MALLOC_MMAP_THRESHOLD_:\n{out3}"
     );
 }

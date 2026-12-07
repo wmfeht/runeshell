@@ -768,9 +768,13 @@ function M.on_event(state: State, topic: string, payload: JsonValue)
 		end
 	elseif topic == TOPIC_POLL then
 		if not state.client.connected then
+			local wasStarting = state.client.serverStarting
 			local okConn = protocol.connect(state.client, state.config.autoStartServer)
 			if okConn and state.config.themeSync then
 				scheduleThemeSync(state)
+			end
+			if not okConn and state.client.serverStarting == wasStarting then
+				return false
 			end
 		else
 			local nowSec: number? = if type(payload) == "table" and type((payload :: any).now_s) == "number"
@@ -779,6 +783,8 @@ function M.on_event(state: State, topic: string, payload: JsonValue)
 			local changed = protocol.pollDevices(state.client, nowSec)
 			if changed then
 				syncEditColor(state)
+			else
+				return false
 			end
 		end
 	end

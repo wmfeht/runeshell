@@ -180,6 +180,7 @@ pub fn merge_configure_size(
 struct MountedSurface {
     id: String,
     spec: SurfaceSpec,
+    wants_clock_ticks: bool,
     handle: OverlayHandle<SurfaceHost>,
     visible: Arc<AtomicBool>,
     monitor_global_id: Mutex<Option<u32>>,
@@ -187,6 +188,8 @@ struct MountedSurface {
     last_display: Mutex<DisplayTarget>,
     last_size: Mutex<(f32, f32)>,
     last_input: Mutex<OverlayInput>,
+    last_placement: Mutex<Option<OverlayPlacement>>,
+    last_strut: Mutex<Option<(BarEdge, u32)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -718,6 +721,7 @@ impl ShellController {
         }
 
         let spec = component.spec();
+        let wants_clock_ticks = component.wants_clock_ticks();
         let snap = self.hub.snapshot();
         let prefs = self
             .prefs
@@ -827,6 +831,7 @@ impl ShellController {
         let mounted = Arc::new(MountedSurface {
             id: id.clone(),
             spec,
+            wants_clock_ticks,
             handle,
             visible,
             monitor_global_id: Mutex::new(monitor_global_id),
@@ -834,6 +839,8 @@ impl ShellController {
             last_display: Mutex::new(display),
             last_size: Mutex::new(if adj_size.0 > 0.0 { adj_size } else { size }),
             last_input: Mutex::new(effective_input),
+            last_placement: Mutex::new(Some(adj_place)),
+            last_strut: Mutex::new(None),
         });
 
         self.surfaces
@@ -2170,13 +2177,31 @@ impl ShellController {
                 } else {
                     0
                 };
-                mgr.set_output_zone(
-                    &surface.id,
-                    surface.spec.namespace,
-                    pinned_gid,
-                    edge,
-                    effective_zone,
-                );
+                let strut_changed = {
+                    let mut last_strut = surface
+                        .last_strut
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *last_strut != Some((edge, effective_zone)) {
+                        *last_strut = Some((edge, effective_zone));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if strut_changed {
+                    mgr.set_output_zone(
+                        &surface.id,
+                        surface.spec.namespace,
+                        pinned_gid,
+                        edge,
+                        effective_zone,
+                    );
+                }
+            }
+
+            if !is_visible && !adjusted.is_bar() {
+                continue;
             }
 
             if adjusted.is_bar() {
@@ -2196,7 +2221,21 @@ impl ShellController {
                         false
                     }
                 };
-                surface.handle.set_placement(Some(placement));
+                let placement_changed = {
+                    let mut last_placement = surface
+                        .last_placement
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *last_placement != Some(placement) {
+                        *last_placement = Some(placement);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if placement_changed {
+                    surface.handle.set_placement(Some(placement));
+                }
                 if resized {
                     surface.handle.resize(size);
                 }
@@ -3555,6 +3594,7 @@ impl ShellHost {
                 configured = configured.fit_content_height();
             }
 
+            let wants_clock_ticks = component.wants_clock_ticks();
             let host_state = SurfaceHost {
                 component,
                 ctx: SurfaceContext {
@@ -3594,6 +3634,7 @@ impl ShellHost {
                     MountedSurfaceKind::Component(Arc::new(MountedSurface {
                         id: spec.id.to_owned(),
                         spec,
+                        wants_clock_ticks,
                         handle,
                         visible,
                         monitor_global_id: Mutex::new(None),
@@ -3601,6 +3642,8 @@ impl ShellHost {
                         last_display: Mutex::new(display_target_for_output(None)),
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(initial_input),
+                        last_placement: Mutex::new(Some(resolved_place)),
+                        last_strut: Mutex::new(None),
                     })),
                 );
         }
@@ -3688,17 +3731,33 @@ impl ShellHost {
         controller.sync_launcher_from_snapshot_inner(&initial_snap, true);
 
         // Wire reactive ServiceHub broadcasts to mounted bar/panel surfaces.
+        // Skip 1s `ServiceSlice::Clock` ticks unless a mounted component explicitly requests them
+        // (Luau extensions schedule their own wall-clock timers, avoiding idle 1Hz full-bar redraws).
         {
             let ctrl = Arc::clone(&controller);
+            let last_slices = Arc::new(Mutex::new(Some(initial_snap.slices)));
             self.hub.subscribe(move |snapshot| {
-                if let Some(tt) = ctrl.tooltip_manager() {
+                let changed = {
+                    let mut guard = last_slices
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let prev = guard.unwrap_or(snapshot.slices);
+                    *guard = Some(snapshot.slices);
+                    snapshot.slices.changed_slices(&prev)
+                };
+                if changed.is_empty() {
+                    return;
+                }
+                let style_changed = changed.contains(&ServiceSlice::Theme)
+                    || changed.contains(&ServiceSlice::Geometry);
+                if style_changed && let Some(tt) = ctrl.tooltip_manager() {
                     tt.set_style(
                         snapshot.theme.look.clone(),
                         TOOLTIP_BORDER_WIDTH,
                         snapshot.geometry.corner_radius.max(0.0),
                     );
                 }
-                if snapshot.hyprland.connected {
+                if changed.contains(&ServiceSlice::Hyprland) && snapshot.hyprland.connected {
                     let fs_mons: BTreeSet<String> = snapshot
                         .hyprland
                         .fullscreen_monitors
@@ -3708,7 +3767,14 @@ impl ShellHost {
                         .collect();
                     ctrl.sync_fullscreen_monitors(fs_mons);
                 }
-                ctrl.sync_all_surfaces(snapshot);
+                let any_non_clock = changed.iter().any(|s| *s != ServiceSlice::Clock);
+                let wants_clock = ctrl
+                    .component_surfaces()
+                    .iter()
+                    .any(|s| s.wants_clock_ticks);
+                if any_non_clock || wants_clock {
+                    ctrl.sync_all_surfaces(snapshot);
+                }
             });
         }
         // Wire reactive ServiceHub domain slices and `inotify` hot-reload to Luau extensions.
@@ -4036,6 +4102,7 @@ impl ShellController {
                 .options(options)
                 .setup(setup_surface)
                 .poll(poll_surface);
+            let wants_clock_ticks = component.wants_clock_ticks();
             let host_state = SurfaceHost {
                 component,
                 ctx: SurfaceContext {
@@ -4068,6 +4135,7 @@ impl ShellController {
                     MountedSurfaceKind::Component(Arc::new(MountedSurface {
                         id: spec.id.to_owned(),
                         spec,
+                        wants_clock_ticks,
                         handle,
                         visible: Arc::new(AtomicBool::new(spec.visible_on_start)),
                         monitor_global_id: Mutex::new(None),
@@ -4075,6 +4143,8 @@ impl ShellController {
                         last_display: Mutex::new(DisplayTarget::Primary),
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(initial_input),
+                        last_placement: Mutex::new(Some(resolved_place)),
+                        last_strut: Mutex::new(None),
                     })),
                 );
         }

@@ -1244,21 +1244,26 @@ impl ServiceHub {
             }
         }
 
-        // 5. Launcher readiness watcher (async, offloads socket check to blocking pool)
+        // 5. Launcher readiness watcher (async, offloads socket check to blocking pool; backs off
+        //    to 30s when no standalone external startmenu daemon socket is present).
         {
             let inner = Arc::clone(&self.inner);
             let running = Arc::clone(&self.inner.running);
             let rt_blocking = rt.clone();
             let task = rt.spawn(async move {
+                let mut offline_backoff = Duration::from_secs(3);
                 while running.load(Ordering::Acquire) {
                     let inner_check = Arc::clone(&inner);
                     let _ = rt_blocking
                         .spawn_blocking(move || inner_check.refresh_launcher())
                         .await;
                     let delay = if inner.snapshot().launcher.daemon_ready {
-                        Duration::from_secs(3)
+                        offline_backoff = Duration::from_secs(3);
+                        Duration::from_secs(5)
                     } else {
-                        Duration::from_millis(500)
+                        let d = offline_backoff;
+                        offline_backoff = (offline_backoff * 2).min(Duration::from_secs(30));
+                        d
                     };
                     tokio::time::sleep(delay).await;
                 }

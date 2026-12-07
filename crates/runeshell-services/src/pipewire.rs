@@ -318,11 +318,10 @@ impl PipeWireService {
         let service = self.clone();
         let on_change = Arc::new(on_change);
         rt.spawn(async move {
-            let mut backoff = Duration::from_secs(3);
+            let mut poll_delay = Duration::from_secs(3);
             while running.load(Ordering::Acquire) {
                 match query_pw_dump().await {
                     Ok(nodes) => {
-                        backoff = Duration::from_secs(3);
                         let current_peak = service.snapshot().mic_peak;
                         let next = build_snapshot_from_nodes(nodes, current_peak, true);
                         let changed = {
@@ -339,15 +338,20 @@ impl PipeWireService {
                             }
                         };
                         if changed {
+                            poll_delay = Duration::from_secs(3);
                             on_change(next);
+                        } else {
+                            // Back off steady-state `pw-dump` polling to 15s when idle so we avoid
+                            // forking and parsing a ~500 KB JSON dump every 3s continuously.
+                            poll_delay = (poll_delay * 2).min(Duration::from_secs(15));
                         }
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "PipeWire unavailable; backing off");
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        poll_delay = (poll_delay * 2).min(Duration::from_secs(30));
                     }
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::time::sleep(poll_delay).await;
             }
         })
     }

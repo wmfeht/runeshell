@@ -6,7 +6,7 @@
 //! lowering cached Luau [`ViewNode`] IR trees via [`render_view_node`], and composing all five
 //! zones via [`compose_five_zone_bar`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,8 +17,10 @@ use runeshell_core::{
     SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets,
     translate_bar_rect_to_monitor_with_bleed,
 };
-use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, NodeProps, ViewNode};
-use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
+use runeshell_luau::{ExtensionManager, MonitorCtx, NodeProps, ViewNode};
+use runeshell_services::{
+    BarBackground, BarPosition, BarZone, ShellConfig, SliceRevisions, WidgetEntry,
+};
 
 use crate::bar_chrome::{
     BarBackgroundMode, BarMetrics, FiveZoneBarOptions, FiveZoneSlots, compose_five_zone_bar,
@@ -58,6 +60,47 @@ pub struct RenderedBarZones {
 /// live hover tooltips refresh in place without requiring a pointer leave/re-enter.
 pub type TooltipSyncCallback = Arc<dyn Fn(Option<u32>, &[(String, String)]) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq)]
+struct BarZonesCacheKey {
+    ext_revision: u64,
+    slices: SliceRevisions,
+    config: ShellConfig,
+    font_base_size_bits: u32,
+    corner_radius_bits: u32,
+    animations_enabled: bool,
+    is_light: bool,
+    floating_bar: bool,
+    bar_hidden: bool,
+    under_fullscreen: bool,
+    monitor_size_bits: (u32, u32),
+    monitor_name: Option<String>,
+    active_popout_owner: Option<String>,
+    visible_surfaces: BTreeSet<String>,
+    active_special_workspaces: BTreeMap<String, String>,
+}
+
+impl BarZonesCacheKey {
+    fn from_ctx(ctx: &SurfaceContext, ext_revision: u64) -> Self {
+        Self {
+            ext_revision,
+            slices: ctx.snapshot.slices,
+            config: ctx.snapshot.config.clone(),
+            font_base_size_bits: ctx.snapshot.style.font.base_size.to_bits(),
+            corner_radius_bits: ctx.snapshot.geometry.corner_radius.to_bits(),
+            animations_enabled: ctx.snapshot.geometry.animations_enabled,
+            is_light: ctx.snapshot.theme.is_light,
+            floating_bar: ctx.prefs.floating_bar,
+            bar_hidden: ctx.bar_hidden,
+            under_fullscreen: ctx.under_fullscreen,
+            monitor_size_bits: (ctx.monitor_size.0.to_bits(), ctx.monitor_size.1.to_bits()),
+            monitor_name: ctx.monitor_name.clone(),
+            active_popout_owner: ctx.active_popout_owner.clone(),
+            visible_surfaces: ctx.visible_surfaces.clone(),
+            active_special_workspaces: ctx.snapshot.hyprland.active_special_workspaces.clone(),
+        }
+    }
+}
+
 /// Extension-driven 5-zone Wayland layer-shell status bar implementing [`ShellComponent`].
 pub struct LuauStatusBar {
     extensions: Arc<Mutex<ExtensionManager>>,
@@ -71,6 +114,7 @@ pub struct LuauStatusBar {
     image_cache: Arc<ImageCache>,
     tooltip_sync: Option<TooltipSyncCallback>,
     has_active_animation: AtomicBool,
+    cached_zones: Mutex<Option<(BarZonesCacheKey, Arc<RenderedBarZones>)>>,
 }
 
 impl LuauStatusBar {
@@ -90,6 +134,7 @@ impl LuauStatusBar {
             image_cache: default_image_cache(),
             tooltip_sync: None,
             has_active_animation: AtomicBool::new(false),
+            cached_zones: Mutex::new(None),
         }
     }
 
@@ -249,12 +294,7 @@ impl LuauStatusBar {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let panel_owners: BTreeSet<String> = mgr
-            .list_extensions()
-            .into_iter()
-            .filter(|summary| summary.manifest.kinds.contains(&ExtensionKind::Panel))
-            .map(|summary| summary.id)
-            .collect();
+        let panel_owners: BTreeSet<String> = mgr.panel_owner_ids();
 
         let mut render_zone = |zone: BarZone| -> Vec<(String, ViewNode)> {
             let entries: &[WidgetEntry] = config.bar.layout.zone(zone);
@@ -289,13 +329,48 @@ impl LuauStatusBar {
         }
     }
 
+    /// Returns cached [`RenderedBarZones`] when only animation time (`elapsed_secs`) advanced,
+    /// avoiding redundant Luau `render_bar` calls, `ViewNode` clones, and tooltip syncs at 60 FPS.
+    fn collect_or_reuse_zone_nodes(&self, ctx: &SurfaceContext) -> (Arc<RenderedBarZones>, bool) {
+        let ext_revision = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state_revision();
+        let key = BarZonesCacheKey::from_ctx(ctx, ext_revision);
+        {
+            let guard = self
+                .cached_zones
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_key, cached_zones)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return (Arc::clone(cached_zones), true);
+            }
+        }
+        let fresh = Arc::new(self.collect_zone_nodes(ctx));
+        let fresh_rev = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state_revision();
+        let final_key = BarZonesCacheKey::from_ctx(ctx, fresh_rev);
+        *self
+            .cached_zones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((final_key, Arc::clone(&fresh)));
+        (fresh, false)
+    }
+
     /// Lowers all 5 bar zones (and splices `bar.layout.tray` widgets into `omarchy.tray`'s drawer
     /// slot) into a composed Rune [`El`].
     #[must_use]
     pub fn compose_bar_el(&self, ctx: &SurfaceContext) -> El {
         let look = &ctx.snapshot.theme.look;
-        let rendered = self.collect_zone_nodes(ctx);
-        let tray_nodes = rendered.tray;
+        let (rendered, reused_zones) = self.collect_or_reuse_zone_nodes(ctx);
+        let tray_nodes = &rendered.tray;
 
         let mut render_ctx = RenderViewCtx::from_surface_context_with_cache(
             ctx,
@@ -331,24 +406,24 @@ impl LuauStatusBar {
         };
         let panel_owners = &rendered.panel_owners;
         let mut tooltip_updates: Option<Vec<(String, String)>> =
-            self.tooltip_sync.is_some().then(Vec::new);
+            (!reused_zones && self.tooltip_sync.is_some()).then(Vec::new);
 
-        let mut lower_zone = |zone: BarZone, items: Vec<(String, ViewNode)>| -> Vec<El> {
+        let mut lower_zone = |zone: BarZone, items: &[(String, ViewNode)]| -> Vec<El> {
             let section = bar_zone_to_section(zone);
             items
-                .into_iter()
+                .iter()
                 .enumerate()
                 .map(|(order, (ext_id, node))| {
                     let has_explicit_slot = ext_id == TRAY_EXTENSION_ID
-                        && node_contains_key(&node, TRAY_DRAWER_SLOT_KEY);
+                        && node_contains_key(node, TRAY_DRAWER_SLOT_KEY);
                     if allow_animation && !has_active_animation {
                         has_active_animation =
-                            view_node_needs_animation(&node, &render_ctx, look, true);
+                            view_node_needs_animation(node, &render_ctx, look, true);
                     }
                     if let Some(updates) = tooltip_updates.as_mut() {
-                        collect_view_node_tooltips(&node, &ext_id, &render_ctx.slot_nodes, updates);
+                        collect_view_node_tooltips(node, ext_id, &render_ctx.slot_nodes, updates);
                     }
-                    let primary = render_view_node(&node, &ext_id, &render_ctx, look, &self.sink);
+                    let primary = render_view_node(node, ext_id, &render_ctx, look, &self.sink);
 
                     let widget_el = if ext_id == TRAY_EXTENSION_ID
                         && !tray_nodes.is_empty()
@@ -413,10 +488,10 @@ impl LuauStatusBar {
 
                     wrap_bar_widget_anchor(
                         widget_el,
-                        &ext_id,
+                        ext_id,
                         section,
                         order,
-                        panel_owners.contains(&ext_id),
+                        panel_owners.contains(ext_id),
                         &capture,
                     )
                 })
@@ -424,11 +499,11 @@ impl LuauStatusBar {
         };
 
         let zones = FiveZoneSlots {
-            left: lower_zone(BarZone::Left, rendered.left),
-            center_begin: lower_zone(BarZone::CenterBegin, rendered.center_begin),
-            center: lower_zone(BarZone::Center, rendered.center),
-            center_end: lower_zone(BarZone::CenterEnd, rendered.center_end),
-            right: lower_zone(BarZone::Right, rendered.right),
+            left: lower_zone(BarZone::Left, &rendered.left),
+            center_begin: lower_zone(BarZone::CenterBegin, &rendered.center_begin),
+            center: lower_zone(BarZone::Center, &rendered.center),
+            center_end: lower_zone(BarZone::CenterEnd, &rendered.center_end),
+            right: lower_zone(BarZone::Right, &rendered.right),
         };
         self.has_active_animation
             .store(has_active_animation, Ordering::Relaxed);

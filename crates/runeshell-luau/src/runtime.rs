@@ -374,6 +374,7 @@ pub struct ExtensionManager {
     user_dir: Option<PathBuf>,
     interrupt_budget: Duration,
     extensions: BTreeMap<String, ExtensionInstance>,
+    state_revision: u64,
 }
 
 impl ExtensionManager {
@@ -386,6 +387,7 @@ impl ExtensionManager {
             user_dir: None,
             interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
             extensions: BTreeMap::new(),
+            state_revision: 1,
         }
     }
 
@@ -404,7 +406,30 @@ impl ExtensionManager {
             user_dir,
             interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
             extensions: BTreeMap::new(),
+            state_revision: 1,
         }
+    }
+
+    /// Returns a monotonic revision bumped whenever extension state, config, enablement, or
+    /// bar render caches change.
+    #[must_use]
+    pub const fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    /// Returns the IDs of all loaded extensions declaring `ExtensionKind::Panel` without cloning
+    /// full manifests or diagnostics.
+    #[must_use]
+    pub fn panel_owner_ids(&self) -> std::collections::BTreeSet<String> {
+        self.extensions
+            .values()
+            .filter(|ext| ext.manifest.kinds.contains(&ExtensionKind::Panel))
+            .map(|ext| ext.manifest.id.clone())
+            .collect()
+    }
+
+    fn bump_state_revision(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     /// Configures the per-turn Luau instruction interrupt budget (default: 50ms).
@@ -513,6 +538,7 @@ impl ExtensionManager {
         instance.diagnostics.reloads = previous_reloads;
 
         self.extensions.insert(ext_id.clone(), instance);
+        self.bump_state_revision();
 
         if let Some(err) = load_err {
             Err(err)
@@ -544,6 +570,7 @@ impl ExtensionManager {
                     existing.bar_cache.clear();
                     existing.last_panel_open.clear();
                 }
+                self.bump_state_revision();
                 return Err(err);
             }
         };
@@ -558,6 +585,7 @@ impl ExtensionManager {
         instance.diagnostics.reloads = prev_reloads + 1;
 
         self.extensions.insert(ext_id.to_owned(), instance);
+        self.bump_state_revision();
 
         if let Some(err) = reload_err {
             Err(err)
@@ -594,6 +622,7 @@ impl ExtensionManager {
             ext.bar_cache.clear();
             ext.last_panel_open.clear();
         }
+        self.bump_state_revision();
         Ok(())
     }
 
@@ -608,6 +637,7 @@ impl ExtensionManager {
             ext.dirty = true;
             ext.bar_cache.clear();
             ext.last_panel_open.clear();
+            self.bump_state_revision();
         }
     }
 
@@ -618,6 +648,7 @@ impl ExtensionManager {
             ext.bar_cache.clear();
             ext.last_panel_open.clear();
         }
+        self.bump_state_revision();
     }
 
     /// Returns a summary of all loaded extensions for Unified Settings (`WI-08`).
@@ -1096,8 +1127,7 @@ impl ExtensionManager {
 
         ext.dirty = true;
         ext.bar_cache.clear();
-
-        match call_res {
+        let res = match call_res {
             Ok(()) => Ok(()),
             Err((timed_out, message, traceback)) => {
                 record_extension_error(ext, &message, &traceback);
@@ -1114,10 +1144,16 @@ impl ExtensionManager {
                     })
                 }
             }
-        }
+        };
+        self.bump_state_revision();
+        res
     }
 
     /// Fans out a topic event only to extensions subscribed to `topic`, returning notified extension IDs.
+    ///
+    /// A module-level `on_event(state, topic, payload)` hook may explicitly return `false` when the
+    /// event produced no visual/state change (for example an idle background diff-poll), suppressing
+    /// redundant bar cache invalidation and surface redraws.
     pub fn on_event(&mut self, topic: &str, payload: serde_json::Value) -> Vec<String> {
         let budget = self.interrupt_budget;
         let mut notified = Vec::new();
@@ -1153,7 +1189,7 @@ impl ExtensionManager {
                 continue;
             };
 
-            let call_res = (|| -> Result<(), (bool, String, String)> {
+            let call_res = (|| -> Result<bool, (bool, String, String)> {
                 let state: Value = lua
                     .named_registry_value(STATE_KEY)
                     .map_err(|e| split_lua_error(&e, false))?;
@@ -1167,6 +1203,7 @@ impl ExtensionManager {
                     to_lua_value(lua, &payload).map_err(|e| split_lua_error(&e, false))?;
 
                 let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+                let mut ran_callback = false;
 
                 // Invoke any per-topic closure callbacks registered via `shell.on(topic, fn)`
                 for pattern in &subscribed_patterns {
@@ -1179,6 +1216,7 @@ impl ExtensionManager {
                                 .raw_get::<Value>(i)
                                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
                             {
+                                ran_callback = true;
                                 cb.call::<()>((lua_payload.clone(), topic, state.clone()))
                                     .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
                                 guard.check_timeout(budget)?;
@@ -1188,26 +1226,39 @@ impl ExtensionManager {
                 }
 
                 // Invoke module-level `on_event(state, topic, payload)` if defined
+                let mut module_changed = true;
                 if let Some(on_event_fn) = module
                     .get::<Option<Function>>("on_event")
                     .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
                 {
-                    on_event_fn
-                        .call::<()>((state, topic, lua_payload))
+                    let ret = on_event_fn
+                        .call::<Value>((state, topic, lua_payload))
                         .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
                     guard.check_timeout(budget)?;
+                    module_changed = !matches!(ret, Value::Boolean(false));
                 }
 
-                Ok(())
+                Ok(ran_callback || module_changed)
             })();
 
-            ext.dirty = true;
-            ext.bar_cache.clear();
-            notified.push(ext_id.clone());
-
-            if let Err((_, message, traceback)) = call_res {
-                record_extension_error(ext, &message, &traceback);
+            match call_res {
+                Ok(true) => {
+                    ext.dirty = true;
+                    ext.bar_cache.clear();
+                    notified.push(ext_id.clone());
+                }
+                Ok(false) => {}
+                Err((_, message, traceback)) => {
+                    ext.dirty = true;
+                    ext.bar_cache.clear();
+                    notified.push(ext_id.clone());
+                    record_extension_error(ext, &message, &traceback);
+                }
             }
+        }
+
+        if !notified.is_empty() {
+            self.bump_state_revision();
         }
 
         notified
@@ -1308,7 +1359,7 @@ impl ExtensionManager {
         ext.dirty = true;
         ext.bar_cache.clear();
 
-        match call_res {
+        let res = match call_res {
             Ok(val) => Ok(val),
             Err((timed_out, message, traceback)) => {
                 record_extension_error(ext, &message, &traceback);
@@ -1325,7 +1376,9 @@ impl ExtensionManager {
                     })
                 }
             }
-        }
+        };
+        self.bump_state_revision();
+        res
     }
 
     /// Notifies an extension that its inline configuration changed (`on_config_changed`).
@@ -1374,7 +1427,7 @@ impl ExtensionManager {
         ext.dirty = true;
         ext.bar_cache.clear();
 
-        match call_res {
+        let res = match call_res {
             Ok(()) => Ok(()),
             Err((timed_out, message, traceback)) => {
                 record_extension_error(ext, &message, &traceback);
@@ -1391,7 +1444,9 @@ impl ExtensionManager {
                     })
                 }
             }
-        }
+        };
+        self.bump_state_revision();
+        res
     }
 
     /// Finds the extension ID owning a filesystem path (for hot-reload mapping).

@@ -92,18 +92,20 @@ local function render_diffuse_backdrop(
 	modal_ctx: any
 ): any
 	local is_light: boolean = modal_ctx.is_light == true
-	local backdrop_w = math.floor(hero_w * 1.35)
-	local backdrop_h = math.floor(hero_h * 0.86)
-	local backdrop_r = math.floor(hero_h * 0.43)
-	local bg = if is_light then "#0000000a" else "#00000018"
+	-- Keep the shadow caster strictly inside the active hero card footprint and omit `bg` so
+	-- Rune draws only the continuous Gaussian shadow cloud (no translucent box fill and no
+	-- `see_through` cutout hole that would protrude like a ghost card on sharp-corner themes).
+	local backdrop_w = math.floor(hero_w * 0.92)
+	local backdrop_h = math.floor(hero_h * 0.82)
+	local backdrop_r = math.floor(backdrop_h * 0.5)
 	local shadows = if is_light
 		then {
-			{ x = 0, y = 10, blur = 96, spread = 24, color = "#00000038" },
-			{ x = 0, y = 14, blur = 40, spread = 4, color = "#00000024" },
+			{ x = 0, y = 10, blur = 112, spread = 16, color = "#00000034" },
+			{ x = 0, y = 14, blur = 52, spread = 2, color = "#00000020" },
 		}
 		else {
-			{ x = 0, y = 12, blur = 110, spread = 32, color = "#00000080" },
-			{ x = 0, y = 16, blur = 48, spread = 6, color = "#0000005c" },
+			{ x = 0, y = 12, blur = 128, spread = 24, color = "#00000078" },
+			{ x = 0, y = 16, blur = 64, spread = 4, color = "#00000054" },
 		}
 	return ui.box({
 		key = "theme-carousel-diffuse-backdrop",
@@ -112,7 +114,6 @@ local function render_diffuse_backdrop(
 		width = backdrop_w,
 		height = backdrop_h,
 		radius = backdrop_r,
-		bg = bg,
 		shadow = shadows,
 		z_index = 1,
 	})

@@ -170,9 +170,10 @@ set_temp_mode() {
 }
 
 # Render systemd/runeshell.service substituting @BIN@ and @EXTENSIONS_DIR@ and exporting
-# RUNESHELL_HOKUM_CONFIG_HOME=%h/.config and MALLOC_ARENA_MAX=2 so the live user service syncs
-# Hokum's runeshell.kdl without mutating host configs during isolated tests and prevents glibc
-# from multiplying 64 MB per-thread malloc arenas across background threads.
+# RUNESHELL_HOKUM_CONFIG_HOME=%h/.config, MALLOC_ARENA_MAX=2, and MALLOC_MMAP_THRESHOLD_=131072 so
+# the live user service syncs Hokum's runeshell.kdl without mutating host configs during isolated
+# tests, avoids per-thread 64 MB glibc malloc arena bloat, and returns >=128 KiB image decode
+# buffers directly via munmap() on drop instead of pinning them on the main [heap] brk.
 render_systemd_unit() {
   local template="$1"
   local systemd_bin="$2"
@@ -200,6 +201,10 @@ render_systemd_unit() {
         print "Environment=MALLOC_ARENA_MAX=2"
         inserted_malloc_arena = 1
       }
+      if (!has_malloc_mmap_env && !inserted_malloc_mmap) {
+        print "Environment=MALLOC_MMAP_THRESHOLD_=131072"
+        inserted_malloc_mmap = 1
+      }
     }
     {
       line = replace_all($0, "@BIN@", ENVIRON["RENDER_BIN"])
@@ -214,6 +219,9 @@ render_systemd_unit() {
         if (trimmed ~ /(^|[="[:space:]])MALLOC_ARENA_MAX=/) {
           has_malloc_arena_env = 1
         }
+        if (trimmed ~ /(^|[="[:space:]])MALLOC_MMAP_THRESHOLD_=/) {
+          has_malloc_mmap_env = 1
+        }
       }
       lines[++n] = line
     }
@@ -221,6 +229,7 @@ render_systemd_unit() {
       in_service = 0
       inserted_hokum = 0
       inserted_malloc_arena = 0
+      inserted_malloc_mmap = 0
       for (i = 1; i <= n; i++) {
         trimmed = ltrim(lines[i])
         if (trimmed ~ /^\[[^]]+\][[:space:]]*$/) {
@@ -335,7 +344,7 @@ fi
 
 # 5. Render systemd/runeshell.service into $XDG_CONFIG_HOME/systemd/user/runeshell.service.
 if ((dry_run)); then
-  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest, RUNESHELL_HOKUM_CONFIG_HOME=%h/.config, MALLOC_ARENA_MAX=2) -> $unit_dest"
+  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest, RUNESHELL_HOKUM_CONFIG_HOME=%h/.config, MALLOC_ARENA_MAX=2, MALLOC_MMAP_THRESHOLD_=131072) -> $unit_dest"
 else
   log "Rendering systemd user unit to $unit_dest"
   install -d "$unit_dir"

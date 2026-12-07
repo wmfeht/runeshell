@@ -122,6 +122,10 @@ impl ShellComponent for StatusBar {
         }
     }
 
+    fn wants_clock_ticks(&self) -> bool {
+        true
+    }
+
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
         let look = &ctx.snapshot.theme.look;
         let floating = ctx.prefs.floating_bar;

@@ -1836,9 +1836,17 @@ fn pickers_diffuse_backdrop_defaults_on_and_toggles_via_on_config_changed() {
         );
     }
 
-    for (ext_id, backdrop_key) in [
-        ("omarchy.theme-picker", "theme-carousel-diffuse-backdrop"),
-        ("omarchy.background-picker", "bg-carousel-diffuse-backdrop"),
+    for (ext_id, backdrop_key, hero_card_key) in [
+        (
+            "omarchy.theme-picker",
+            "theme-carousel-diffuse-backdrop",
+            "theme-card:gruvbox",
+        ),
+        (
+            "omarchy.background-picker",
+            "bg-carousel-diffuse-backdrop",
+            "bg-card:/wallpapers/02-mountain.png",
+        ),
     ] {
         mgr.on_modal_open(ext_id, json!({}), &ctx)
             .expect("open picker");
@@ -1849,23 +1857,53 @@ fn pickers_diffuse_backdrop_defaults_on_and_toggles_via_on_config_changed() {
             .unwrap_or_else(|| panic!("expected `{backdrop_key}` by default for {ext_id}"));
         let style = &node_props(backdrop).style;
         assert_eq!(style.z_index, Some(1));
-        assert_eq!(style.bg.as_deref(), Some("#00000018"));
         assert_eq!(
-            style.shadow.as_ref().map(Vec::len),
-            Some(2),
-            "diffuse backdrop must apply two-layer diffused shadow"
+            style.bg, None,
+            "{ext_id} diffuse backdrop must omit `bg` so Rune never cuts a sharp see-through shadow hole"
+        );
+        let dark_shadows = style
+            .shadow
+            .as_ref()
+            .expect("diffuse backdrop must apply two-layer diffused shadow");
+        assert_eq!(dark_shadows.len(), 2);
+        assert_eq!(dark_shadows[0].color, "#00000078");
+
+        // Backdrop caster box must stay strictly inside the active hero card footprint so no
+        // ghost rectangle edge can protrude past the first, middle, or last card.
+        let hero_card = find_by_key(&tree_default, hero_card_key)
+            .unwrap_or_else(|| panic!("expected active hero `{hero_card_key}` for {ext_id}"));
+        let hero_style = &node_props(hero_card).style;
+        let (bx, by, bw, bh) = (
+            style.x.expect("backdrop x"),
+            style.y.expect("backdrop y"),
+            style.width.expect("backdrop width"),
+            style.height.expect("backdrop height"),
+        );
+        let (hx, hy, hw, hh) = (
+            hero_style.x.expect("hero x"),
+            hero_style.y.expect("hero y"),
+            hero_style.width.expect("hero width"),
+            hero_style.height.expect("hero height"),
+        );
+        assert!(
+            bx >= hx && bx + bw <= hx + hw && by >= hy && by + bh <= hy + hh,
+            "{ext_id} diffuse backdrop ({bx},{by},{bw}x{bh}) must stay strictly inside hero card ({hx},{hy},{hw}x{hh})"
         );
 
-        // Light mode switches to subtler light fill & shadow palette
+        // Light mode switches to subtler light shadow palette while keeping `bg = None`
         let mut light_ctx = ctx.clone();
         light_ctx.is_light = true;
         let tree_light = mgr.render_modal(ext_id, &light_ctx).expect("render light");
         let light_backdrop =
             find_by_key(&tree_light, backdrop_key).expect("light diffuse backdrop");
-        assert_eq!(
-            node_props(light_backdrop).style.bg.as_deref(),
-            Some("#0000000a")
-        );
+        let light_style = &node_props(light_backdrop).style;
+        assert_eq!(light_style.bg, None);
+        let light_shadows = light_style
+            .shadow
+            .as_ref()
+            .expect("light diffuse backdrop shadows");
+        assert_eq!(light_shadows.len(), 2);
+        assert_eq!(light_shadows[0].color, "#00000034");
 
         // Disabling via on_config_changed omits the diffuse backdrop node completely
         mgr.on_config_changed(ext_id, json!({ "diffuse_backdrop": false }))
