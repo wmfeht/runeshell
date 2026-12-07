@@ -1,0 +1,115 @@
+id = "runeshell.agents"
+name = "AI Agents"
+version = "1.0.0"
+description = "AI agent usage, rate-limit meters, account management, and local models in one RuneShell panel"
+entry = "init.luau"
+kinds = ["bar-widget", "panel"]
+capabilities = ["fs", "process", "ui", "ipc", "timer"]
+
+[panel]
+kind = "popup_card"
+width = 360
+max_height = 560
+
+[defaults]
+hero_rotate_secs = 60
+refreshIntervalSec = 900
+showPercentage = true
+
+[defaults.providers.claude]
+enabled = true
+
+[defaults.providers.codex]
+enabled = true
+
+[defaults.providers.grok]
+enabled = true
+
+[defaults.providers.kimi]
+enabled = true
+
+[defaults.providers.cursor]
+enabled = true
+
+[defaults.providers.grokbot]
+enabled = true
+
+[defaults.providers.copilot]
+enabled = true
+
+[defaults.providers.muse]
+enabled = true
+
+[defaults.providers.agy]
+enabled = true
+
+[defaults.providers.kimchi]
+enabled = true
+
+[defaults.providers.hermes]
+enabled = true
+
+[defaults.providers.devin]
+enabled = true
+
+[defaults.providers.vibe]
+enabled = true
+
+[defaults.providers.qwen]
+enabled = true
+
+[defaults.providers.opencode]
+enabled = true
+
+[defaults.providers.zai]
+enabled = true
+
+[defaults.providers.ollama]
+enabled = true
+
+[defaults.providers.minimax]
+enabled = true
+
+[defaults.providers.openrouter]
+enabled = true
+
+[defaults.providers.deepseek]
+enabled = true
+
+[defaults.providers.fireworks]
+enabled = true
+
+[defaults.providers.synthetic]
+enabled = true
+
+[defaults.providers.local]
+enabled = true
+
+[[settings_schema]]
+key = "showPercentage"
+label = "Show utilization percentage"
+description = "Display the active hero provider utilization percentage next to the bar icon"
+section = "Bar"
+type = "bool"
+
+[[settings_schema]]
+key = "hero_rotate_secs"
+label = "Hero rotation interval"
+description = "Seconds between rotating the bar hero provider when multiple providers are active (0 disables rotation)"
+section = "Bar"
+type = "int"
+min = 0
+max = 600
+step = 10
+unit = "s"
+
+[[settings_schema]]
+key = "refreshIntervalSec"
+label = "Refresh interval"
+description = "Interval used by background usage collection"
+section = "Sync"
+type = "int"
+min = 30
+max = 3600
+step = 30
+unit = "s"
