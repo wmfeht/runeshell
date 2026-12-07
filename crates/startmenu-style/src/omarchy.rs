@@ -87,8 +87,8 @@ impl OmarchyTheme {
         let text = get("foreground")?;
         let accent = get("accent")?;
         let surface = get("dark_background").unwrap_or(background);
-        let danger = get("red")
-            .or_else(|| get("color1"))
+        let danger = get("color1")
+            .or_else(|| get("red"))
             .unwrap_or(DEFAULT_DANGER);
         let muted = get("lighter_background")
             .filter(|&l| l != background)
@@ -300,5 +300,24 @@ red = "#f2552c"
         assert!(border.is_gradient());
         assert_eq!(border.colors.len(), 6);
         assert!((border.angle_deg - 45.0).abs() < 0.001);
+        assert_eq!(theme.colors.danger, Rgba8::rgb(0xf2, 0x55, 0x2c));
+    }
+
+    #[test]
+    fn danger_prefers_color1_matching_strata_with_red_fallback() {
+        let with_both = r##"
+mode = "dark"
+background = "#2d353b"
+dark_background = "#21272c"
+foreground = "#d3c6aa"
+accent = "#a7c080"
+color1 = "#e67e80"
+red = "#ff0000"
+"##;
+        let theme =
+            OmarchyTheme::parse("everforest", with_both, OmarchyVariant::Lighter).expect("parse");
+        assert_eq!(theme.colors.danger, Rgba8::rgb(0xe6, 0x7e, 0x80));
+        assert_eq!(theme.colors.background, Rgba8::rgb(0x2d, 0x35, 0x3b));
+        assert_eq!(theme.colors.surface, Rgba8::rgb(0x21, 0x27, 0x2c));
     }
 }

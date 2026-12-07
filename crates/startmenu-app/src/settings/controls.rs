@@ -4,11 +4,11 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, Tx, WheelEvent,
-    col, el, row, text, text_input,
+    Align, Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, TextStyle, Tx,
+    WheelEvent, col, el, row, text, text_input,
 };
 use rune_kit::{Placement, popover};
-use startmenu_style::{IconName, Look};
+use startmenu_style::{IconName, Look, hinted};
 
 use super::SettingsState;
 
@@ -486,22 +486,66 @@ pub fn mix_srgb(base: Color, other: Color, t: f32) -> Color {
     }
 }
 
-/// Elevated card fill matching Strata's `controls::card_surface`.
+/// Hinted body text style matching Strata's Settings dialog typography.
+#[must_use]
+pub fn body_font(look: &Look) -> TextStyle {
+    hinted(look.kit.ty.ui)
+}
+
+/// Hinted row and navigation title style (`weight: 600.0`, matching Strata's `fonts::title`).
+#[must_use]
+pub fn row_title_font(look: &Look) -> TextStyle {
+    hinted(TextStyle {
+        weight: 600.0,
+        ..look.kit.ty.ui
+    })
+}
+
+/// Hinted secondary description style matching Strata's Settings descriptions.
+#[must_use]
+pub fn row_desc_font(look: &Look) -> TextStyle {
+    hinted(look.kit.ty.small)
+}
+
+/// Hinted uppercase section heading style (`weight: 700.0`, matching Strata's `fonts::heading`).
+#[must_use]
+pub fn section_heading_font(look: &Look) -> TextStyle {
+    hinted(TextStyle {
+        weight: 700.0,
+        tracking: 1.5,
+        ..look.ty.heading
+    })
+}
+
+/// Hinted page header title style (`weight: 700.0`, matching Strata's `fonts::page_title`).
+#[must_use]
+pub fn page_title_font(look: &Look) -> TextStyle {
+    hinted(TextStyle {
+        weight: 700.0,
+        ..look.ty.title
+    })
+}
+
+/// Elevated card fill matching Strata's translucent surface formula when transparency is enabled,
+/// and preserving rich dark-theme contrast (without washing cards toward lighter grey) when opaque.
 #[must_use]
 pub fn card_surface(look: &Look) -> Color {
-    let base = mix_srgb(
-        look.transparency.opaque(look.kit.c.bg_base),
-        look.fill.muted,
-        0.25,
-    );
+    let bg = look.transparency.opaque(look.kit.c.bg_base);
     if look.transparency.enabled {
-        Color {
+        let base = mix_srgb(bg, look.fill.muted, 0.25);
+        return Color {
             a: (look.transparency.raised_alpha * 0.65).clamp(0.35, 0.88),
             ..base
-        }
-    } else {
-        base
+        };
     }
+    if !look.is_light {
+        let layer = look.transparency.opaque(look.kit.c.layer_01);
+        if bg != layer {
+            return mix_srgb(bg, layer, 0.35);
+        }
+        return mix_srgb(bg, Color::BLACK, 0.14);
+    }
+    mix_srgb(bg, look.fill.muted, 0.25)
 }
 
 /// Subtle panel and divider border matching Strata's `controls::panel_border`.
@@ -522,7 +566,7 @@ pub fn control_border(look: &Look) -> Color {
 #[must_use]
 pub fn section_heading(look: &Look, title: &str, first: bool) -> El {
     text(title.to_owned())
-        .font(look.ty.heading)
+        .font(section_heading_font(look))
         .color(look.kit.c.text_muted)
         .px(4.0)
         .pt(if first { 0.0 } else { 24.0 })
@@ -607,7 +651,7 @@ pub fn option_row(look: &Look, spec: RowSpec<'_>, control: El) -> El {
     }
     title_line = title_line.child(
         text(spec.title.to_owned())
-            .font(look.kit.ty.ui_medium)
+            .font(row_title_font(look))
             .color(c.text_base),
     );
 
@@ -615,7 +659,7 @@ pub fn option_row(look: &Look, spec: RowSpec<'_>, control: El) -> El {
     if !spec.description.is_empty() {
         copy = copy.child(
             text(spec.description.to_owned())
-                .font(look.kit.ty.small)
+                .font(row_desc_font(look))
                 .color(c.text_muted)
                 .wrap(),
         );

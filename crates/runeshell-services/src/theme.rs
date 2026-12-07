@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use startmenu_style::{LauncherSettings, OmarchyVariant, SurfaceEffects, ThemeMode};
 use strata_kit::look::Look;
 use strata_kit::theme::{self, Theme, omarchy};
+use strata_kit::transparency::Transparency;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +69,7 @@ impl LiveOmarchyDisk {
     }
 }
 
-/// Resolved theme metadata + Strata [`Look`] token bundle for shell surfaces.
+/// Resolved theme metadata + Strata [`Look`] token bundle + [`SurfaceEffects`] for shell surfaces.
 #[derive(Clone, Debug)]
 pub struct ShellTheme {
     pub id: String,
@@ -75,63 +77,132 @@ pub struct ShellTheme {
     pub is_light: bool,
     pub from_omarchy: bool,
     pub look: Look,
+    pub effects: SurfaceEffects,
 }
 
 impl ShellTheme {
-    /// Resolves a [`ShellTheme`] from `source`, using `strata-kit` theme mapping.
+    /// Resolves a [`ShellTheme`] from `source`, honoring live [`LauncherSettings`] from disk.
     #[must_use]
     pub fn load(source: &ThemeSource) -> Self {
-        Self::load_from_dir(source, &omarchy_current_dir())
+        let settings = LauncherSettings::load_live();
+        Self::load_from_dir_with_settings(source, &omarchy_current_dir(), &settings)
     }
 
-    /// Resolves a [`ShellTheme`] using an explicit Omarchy directory (for tests).
+    /// Resolves a [`ShellTheme`] using an explicit Omarchy directory and default settings
+    /// (deterministic for unit tests, never reading `~/.config/omarchy-startmenu/settings.toml`).
     #[must_use]
     pub fn load_from_dir(source: &ThemeSource, omarchy_dir: &Path) -> Self {
+        Self::load_from_dir_with_settings(source, omarchy_dir, &LauncherSettings::default())
+    }
+
+    /// Resolves a [`ShellTheme`] using an explicit Omarchy directory and explicit
+    /// [`LauncherSettings`].
+    #[must_use]
+    pub fn load_from_dir_with_settings(
+        source: &ThemeSource,
+        omarchy_dir: &Path,
+        settings: &LauncherSettings,
+    ) -> Self {
+        let settings = settings.clone().normalized();
         match source {
             ThemeSource::OmarchyLive => {
+                if settings.mode == ThemeMode::Theme {
+                    return Self::from_bundled_id_with_settings(&settings.theme, &settings);
+                }
                 if let Some(disk) = LiveOmarchyDisk::read_from(omarchy_dir)
                     && let (Some(slug), Some(raw)) =
                         (disk.slug.as_deref(), disk.colors_toml.as_deref())
-                    && let Some(parsed) = omarchy::theme(slug, raw, omarchy::Variant::Darker)
+                    && let Some(parsed) =
+                        omarchy::theme(slug, raw, map_variant(settings.omarchy_variant(Some(slug))))
                 {
-                    return Self::from_strata_theme(&parsed, true);
+                    return Self::from_strata_theme_with_settings(&parsed, true, &settings);
                 }
-                Self::from_bundled_id(theme::DEFAULT_ID)
+                Self::from_bundled_id_with_settings(&settings.theme, &settings)
             }
-            ThemeSource::Bundled { id } => Self::from_bundled_id(id),
+            ThemeSource::Bundled { id } => Self::from_bundled_id_with_settings(id, &settings),
         }
     }
 
-    fn from_bundled_id(id: &str) -> Self {
+    fn from_bundled_id_with_settings(id: &str, settings: &LauncherSettings) -> Self {
         let resolved = theme::bundled_theme(id)
             .or_else(|| theme::bundled_theme(theme::UNKNOWN_ID_FALLBACK))
             .or_else(|| theme::bundled_theme(theme::DEFAULT_ID));
         if let Some(t) = resolved {
-            Self::from_strata_theme(t, false)
+            Self::from_strata_theme_with_settings(t, false, settings)
         } else {
-            let look = Look::fallback(true);
+            let mut look = Look::fallback(true);
+            let effects = apply_settings_to_look(&mut look, false, settings);
             Self {
                 id: "fallback-dark".to_owned(),
                 name: "Fallback Dark".to_owned(),
                 is_light: false,
                 from_omarchy: false,
                 look,
+                effects,
             }
         }
     }
 
-    fn from_strata_theme(theme: &Theme, from_omarchy: bool) -> Self {
+    fn from_strata_theme_with_settings(
+        theme: &Theme,
+        from_omarchy: bool,
+        settings: &LauncherSettings,
+    ) -> Self {
         let mut look = theme.look();
-        // Match Strata's crisp shell aesthetic with subtle rounded corners on chips & pills.
-        look.roundness = 0.85;
+        let is_light = theme.is_light();
+        let effects = apply_settings_to_look(&mut look, is_light, settings);
         Self {
             id: theme.id.clone(),
             name: theme.name.clone(),
-            is_light: theme.is_light(),
+            is_light,
             from_omarchy,
             look,
+            effects,
         }
     }
+}
+
+fn map_variant(variant: OmarchyVariant) -> omarchy::Variant {
+    match variant {
+        OmarchyVariant::Lighter => omarchy::Variant::Lighter,
+        OmarchyVariant::Darker => omarchy::Variant::Darker,
+        OmarchyVariant::Contrast => omarchy::Variant::Contrast,
+    }
+}
+
+fn apply_settings_to_look(
+    look: &mut Look,
+    is_light: bool,
+    settings: &LauncherSettings,
+) -> SurfaceEffects {
+    // Match Strata's crisp shell aesthetic with subtle rounded corners on chips & pills.
+    look.roundness = 0.85;
+
+    let resolved = Transparency::resolve(settings.transparency.to_params(true), !is_light);
+    look.transparency = resolved;
+    if resolved.enabled {
+        let p = &mut look.kit.c;
+        p.page.a = (p.page.a * resolved.background_alpha).clamp(0.0, 1.0);
+        p.bg_base.a = (p.bg_base.a * resolved.background_alpha).clamp(0.0, 1.0);
+        for color in [
+            &mut p.bg_deep,
+            &mut p.surface_raised,
+            &mut p.surface_raised_base,
+            &mut p.surface_weak,
+            &mut p.layer_02,
+            &mut p.layer_03,
+            &mut p.layer_04,
+        ] {
+            color.a = (color.a * resolved.raised_alpha).clamp(0.0, 1.0);
+        }
+        p.layer_01.a = (p.layer_01.a * resolved.overlay_alpha).clamp(0.0, 1.0);
+    }
+
+    let effects =
+        SurfaceEffects::from_settings(settings, look.glow.color, look.glow.opacity, is_light);
+    look.glow.on = effects.glow_on;
+    look.glow.radius = effects.glow_blur;
+    effects
 }
 
 /// Cycles `OmarchyLive` -> each bundled `strata-kit` theme -> back to `OmarchyLive`.

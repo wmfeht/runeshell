@@ -43,3 +43,150 @@ fn cycles_through_omarchy_and_bundled_themes() {
     assert_eq!(cursor, ThemeSource::OmarchyLive);
     assert!(visited >= 1);
 }
+
+#[test]
+fn load_from_dir_with_settings_honors_mode_variant_transparency_and_surface_effects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    let theme_dir = current.join("theme");
+    fs::create_dir_all(&theme_dir).expect("mkdir");
+    fs::write(current.join("theme.name"), "everforest\n").expect("write slug");
+    fs::write(
+        theme_dir.join("colors.toml"),
+        r##"
+mode = "dark"
+background = "#2d353b"
+dark_background = "#21272c"
+foreground = "#d3c6aa"
+accent = "#a7c080"
+color1 = "#e67e80"
+"##,
+    )
+    .expect("write colors");
+
+    // 1. OmarchyVariant::Lighter vs Darker: Lighter keeps distinct bg_base vs layer_01.
+    let darker = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &LauncherSettings::default(),
+    );
+    assert!(darker.from_omarchy);
+    assert_eq!(darker.look.kit.c.bg_base, darker.look.kit.c.layer_01);
+
+    let mut lighter_settings = LauncherSettings::default();
+    lighter_settings.set_omarchy_variant("everforest", OmarchyVariant::Lighter);
+    let lighter = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &lighter_settings,
+    );
+    assert!(lighter.from_omarchy);
+    assert_ne!(lighter.look.kit.c.bg_base, lighter.look.kit.c.layer_01);
+
+    // 2. Follow Omarchy turned off (ThemeMode::Theme) honors settings.theme even on OmarchyLive.
+    let manual_settings = LauncherSettings {
+        mode: ThemeMode::Theme,
+        theme: "tokyo-night".to_owned(),
+        element_glow: false,
+        glow_blur: 32.0,
+        glow_spread: 5.0,
+        glow_offset_x: -2.0,
+        glow_offset_y: 3.0,
+        element_shadow: true,
+        shadow_blur: 28.0,
+        shadow_spread: -3.0,
+        shadow_offset_x: 1.0,
+        shadow_offset_y: 9.0,
+        transparency: startmenu_style::TransparencySettings {
+            enabled: true,
+            background_transparency: 20,
+            raised_surface_transparency: 10,
+            frosted_glass: true,
+            unfocused_multiplier: 1.25,
+        },
+        ..LauncherSettings::default()
+    };
+    let manual = ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &manual_settings,
+    );
+    assert!(!manual.from_omarchy);
+    assert_eq!(manual.id, "tokyo-night");
+    assert!(manual.look.transparency.enabled);
+    assert!(manual.look.transparency.frosted_glass);
+    assert!((manual.look.kit.c.bg_base.a - 0.80).abs() < 0.01);
+    assert!(!manual.look.glow.on);
+    assert!((manual.look.glow.radius - 32.0).abs() < f32::EPSILON);
+
+    assert!(!manual.effects.glow_on);
+    assert!((manual.effects.glow_blur - 32.0).abs() < f32::EPSILON);
+    assert!((manual.effects.glow_spread - 5.0).abs() < f32::EPSILON);
+    assert!((manual.effects.glow_offset_x - (-2.0)).abs() < f32::EPSILON);
+    assert!((manual.effects.glow_offset_y - 3.0).abs() < f32::EPSILON);
+    assert!(manual.effects.shadow_on);
+    assert!((manual.effects.shadow_blur - 28.0).abs() < f32::EPSILON);
+    assert!((manual.effects.shadow_spread - (-3.0)).abs() < f32::EPSILON);
+    assert!((manual.effects.shadow_offset_x - 1.0).abs() < f32::EPSILON);
+    assert!((manual.effects.shadow_offset_y - 9.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn service_hub_watches_launcher_settings_toml_and_reloads_shell_theme_live() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::{ServiceHub, ServiceSlice};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("cfg/shell.json");
+    let shell_toml = dir.path().join("cfg/shell.toml");
+    let theme_dir = dir.path().join("current");
+    let settings_path = dir.path().join("omarchy-startmenu/settings.toml");
+    fs::create_dir_all(theme_dir.join("theme")).expect("mkdir theme");
+    fs::write(theme_dir.join("theme.name"), "mirai\n").expect("write slug");
+    fs::write(
+        theme_dir.join("theme/colors.toml"),
+        "mode = \"dark\"\nbackground = \"#071114\"\ndark_background = \"#050c0f\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\n",
+    )
+    .expect("write colors");
+
+    let hub = ServiceHub::with_explicit_paths_and_settings(
+        ThemeSource::OmarchyLive,
+        true,
+        shell_json,
+        shell_toml,
+        theme_dir,
+        Some(settings_path.clone()),
+    );
+    assert!(hub.snapshot().theme.effects.glow_on);
+    assert!(!hub.snapshot().theme.effects.shadow_on);
+
+    let (tx, rx) = mpsc::channel();
+    hub.subscribe_slices(&[ServiceSlice::Theme], move |snap| {
+        let _ = tx.send((
+            snap.theme.effects.glow_on,
+            snap.theme.effects.glow_blur,
+            snap.theme.effects.shadow_on,
+            snap.theme.effects.shadow_offset_y,
+        ));
+    });
+    hub.start();
+
+    let updated = LauncherSettings {
+        element_glow: false,
+        glow_blur: 26.0,
+        element_shadow: true,
+        shadow_offset_y: 11.0,
+        ..LauncherSettings::default()
+    };
+    updated.save_to(&settings_path).expect("save settings.toml");
+
+    let (glow_on, glow_blur, shadow_on, shadow_offset_y) = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("inotify settings.toml reload");
+    assert!(!glow_on);
+    assert!((glow_blur - 26.0).abs() < f32::EPSILON);
+    assert!(shadow_on);
+    assert!((shadow_offset_y - 11.0).abs() < f32::EPSILON);
+}

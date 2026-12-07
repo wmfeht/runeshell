@@ -376,10 +376,21 @@ impl Drop for OwnedRuntime {
 }
 
 #[derive(Clone, Debug)]
+enum LauncherSettingsSource {
+    /// Production: reads `LauncherSettings::load_live()` and watches `LauncherSettings::default_path()`.
+    Live,
+    /// Explicit path (for isolated tests): reads `LauncherSettings::load_from` and watches it.
+    Explicit(PathBuf),
+    /// Headless isolated tests without a settings file: always uses `LauncherSettings::default()`.
+    DefaultOnly,
+}
+
+#[derive(Clone, Debug)]
 struct ConfigPaths {
     shell_json: Option<PathBuf>,
     shell_toml: Option<PathBuf>,
     theme_dir: Option<PathBuf>,
+    launcher_settings: LauncherSettingsSource,
 }
 
 impl ConfigPaths {
@@ -388,6 +399,7 @@ impl ConfigPaths {
             shell_json: None,
             shell_toml: None,
             theme_dir: None,
+            launcher_settings: LauncherSettingsSource::Live,
         }
     }
 
@@ -407,6 +419,30 @@ impl ConfigPaths {
         self.theme_dir
             .clone()
             .unwrap_or_else(theme::omarchy_current_dir)
+    }
+
+    fn watched_launcher_settings_path(&self) -> Option<PathBuf> {
+        match &self.launcher_settings {
+            LauncherSettingsSource::Live => startmenu_style::LauncherSettings::default_path(),
+            LauncherSettingsSource::Explicit(path) => Some(path.clone()),
+            LauncherSettingsSource::DefaultOnly => None,
+        }
+    }
+
+    fn load_launcher_settings(&self) -> startmenu_style::LauncherSettings {
+        match &self.launcher_settings {
+            LauncherSettingsSource::Live => startmenu_style::LauncherSettings::load_live(),
+            LauncherSettingsSource::Explicit(path) => {
+                startmenu_style::LauncherSettings::load_from(path)
+            }
+            LauncherSettingsSource::DefaultOnly => startmenu_style::LauncherSettings::default(),
+        }
+    }
+
+    fn load_theme(&self, source: &ThemeSource) -> ShellTheme {
+        let theme_dir = self.resolved_theme_dir();
+        let settings = self.load_launcher_settings();
+        ShellTheme::load_from_dir_with_settings(source, &theme_dir, &settings)
     }
 
     fn watched_config_files(&self) -> Vec<PathBuf> {
@@ -575,8 +611,7 @@ impl ServiceHubInner {
 
     fn reload_theme(&self) {
         let source = self.snapshot().theme_source;
-        let theme_dir = self.config_paths.resolved_theme_dir();
-        let next = ShellTheme::load_from_dir(&source, &theme_dir);
+        let next = self.config_paths.load_theme(&source);
         let hokum = self.hokum.clone();
         let theme_for_hokum = next.clone();
         self.runtime_handle.spawn_blocking(move || {
@@ -686,6 +721,28 @@ impl ServiceHub {
         shell_toml: PathBuf,
         theme_dir: PathBuf,
     ) -> Self {
+        Self::with_explicit_paths_and_settings(
+            theme_source,
+            demo_if_disconnected,
+            shell_json,
+            shell_toml,
+            theme_dir,
+            None,
+        )
+    }
+
+    /// Creates an offline [`ServiceHub`] pinned to explicit config, theme, and optional launcher
+    /// `settings.toml` paths. When `settings_path` is `None`, default [`LauncherSettings`] are used
+    /// so tests are isolated from the host user's `~/.config/omarchy-startmenu/settings.toml`.
+    #[must_use]
+    pub fn with_explicit_paths_and_settings(
+        theme_source: ThemeSource,
+        demo_if_disconnected: bool,
+        shell_json: PathBuf,
+        shell_toml: PathBuf,
+        theme_dir: PathBuf,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
         let launcher = LauncherClient::from_paths(None, false, None);
         let hokum = HokumClient::from_paths(None, None);
@@ -708,7 +765,16 @@ impl ServiceHub {
         let geometry = HyprlandGeometry::default();
         let config = ShellConfig::load_from_path(&shell_json).unwrap_or_default();
         let style = ShellStyleConfig::load_from_path(&shell_toml).unwrap_or_default();
-        let theme = ShellTheme::load_from_dir(&theme_source, &theme_dir);
+        let config_paths = ConfigPaths {
+            shell_json: Some(shell_json),
+            shell_toml: Some(shell_toml),
+            theme_dir: Some(theme_dir),
+            launcher_settings: match settings_path {
+                Some(path) => LauncherSettingsSource::Explicit(path),
+                None => LauncherSettingsSource::DefaultOnly,
+            },
+        };
+        let theme = config_paths.load_theme(&theme_source);
 
         let initial = ShellSnapshot {
             hyprland: hypr_snap,
@@ -747,11 +813,7 @@ impl ServiceHub {
             offline_mode: true,
             running: Arc::new(AtomicBool::new(false)),
             runtime_handle: handle,
-            config_paths: ConfigPaths {
-                shell_json: Some(shell_json),
-                shell_toml: Some(shell_toml),
-                theme_dir: Some(theme_dir),
-            },
+            config_paths,
             config_write_lock: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
@@ -871,12 +933,19 @@ impl ServiceHub {
             self.record_task(task);
         }
 
-        // 3. Omarchy live theme `inotify` watcher (replaces 400ms disk polling)
+        // 3. Omarchy live theme + launcher `settings.toml` `inotify` watcher
         {
             let inner = Arc::clone(&self.inner);
             let theme_dir = self.inner.config_paths.resolved_theme_dir();
+            let settings_path = self.inner.config_paths.watched_launcher_settings_path();
             let last_disk = Arc::new(Mutex::new(LiveOmarchyDisk::read_from(&theme_dir)));
-            let targets = fs_watch::theme_watch_targets(&theme_dir);
+            let last_settings = Arc::new(Mutex::new(
+                settings_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok()),
+            ));
+            let targets =
+                fs_watch::theme_watch_targets_with_settings(&theme_dir, settings_path.as_deref());
 
             match fs_watch::spawn_debounced_watcher(
                 &rt,
@@ -884,24 +953,39 @@ impl ServiceHub {
                 fs_watch::DEFAULT_DEBOUNCE,
                 Arc::clone(&self.inner.running),
                 move || {
-                    // Ignore transient `None` mid-write (e.g. `theme.name` written before
-                    // `theme/colors.toml` is readable) to avoid flashing the fallback theme.
-                    let Some(current_disk) = LiveOmarchyDisk::read_from(&theme_dir) else {
-                        return;
-                    };
-                    let changed = {
-                        let mut guard = last_disk
+                    let settings_changed = if let Some(path) = settings_path.as_deref() {
+                        let current_settings = std::fs::read_to_string(path).ok();
+                        let mut guard = last_settings
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.as_ref() != Some(&current_disk) {
-                            *guard = Some(current_disk);
+                        if *guard != current_settings {
+                            *guard = current_settings;
                             true
                         } else {
                             false
                         }
+                    } else {
+                        false
                     };
-                    if changed && matches!(inner.snapshot().theme_source, ThemeSource::OmarchyLive)
-                    {
+
+                    // Ignore transient `None` mid-write (e.g. `theme.name` written before
+                    // `theme/colors.toml` is readable) to avoid flashing the fallback theme.
+                    let disk_changed =
+                        if let Some(current_disk) = LiveOmarchyDisk::read_from(&theme_dir) {
+                            let mut guard = last_disk
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.as_ref() != Some(&current_disk) {
+                                *guard = Some(current_disk);
+                                matches!(inner.snapshot().theme_source, ThemeSource::OmarchyLive)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                    if settings_changed || disk_changed {
                         inner.reload_theme();
                     }
                 },
@@ -1189,8 +1273,7 @@ impl ServiceHub {
 
     /// Switches to a new [`ThemeSource`] and broadcasts immediately across all surfaces.
     pub fn set_theme_source(&self, source: ThemeSource) {
-        let theme_dir = self.inner.config_paths.resolved_theme_dir();
-        let next = ShellTheme::load_from_dir(&source, &theme_dir);
+        let next = self.inner.config_paths.load_theme(&source);
         let hokum = self.inner.hokum.clone();
         let theme_for_hokum = next.clone();
         self.spawn_blocking(move || {

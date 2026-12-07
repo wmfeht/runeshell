@@ -18,10 +18,11 @@ use runeshell_services::{
 };
 use serde_json::Value;
 use startmenu_style::{
-    CornerRoundness, FAMILIES, IconName, LauncherSettings, Look, MAX_SURFACE_TRANSPARENCY,
-    MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER, MIN_SURFACE_TRANSPARENCY,
-    MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER, UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP,
-    read_live_omarchy_raw,
+    CornerRoundness, FAMILIES, IconName, LauncherSettings, Look, MAX_EFFECT_BLUR,
+    MAX_EFFECT_OFFSET, MAX_EFFECT_SPREAD, MAX_SURFACE_TRANSPARENCY,
+    MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER, MIN_EFFECT_BLUR, MIN_EFFECT_OFFSET, MIN_EFFECT_SPREAD,
+    MIN_SURFACE_TRANSPARENCY, MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER,
+    UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP, read_live_omarchy_raw,
 };
 
 use crate::APP_ID;
@@ -224,6 +225,14 @@ pub struct SettingsState {
     pub bg_transparency: SliderFieldState,
     pub raised_transparency: SliderFieldState,
     pub unfocused_multiplier: SliderFieldState,
+    pub glow_blur: SliderFieldState,
+    pub glow_spread: SliderFieldState,
+    pub glow_offset_x: SliderFieldState,
+    pub glow_offset_y: SliderFieldState,
+    pub shadow_blur: SliderFieldState,
+    pub shadow_spread: SliderFieldState,
+    pub shadow_offset_x: SliderFieldState,
+    pub shadow_offset_y: SliderFieldState,
 
     // Unified Shell Settings host bridge & cached snapshots (`WI-08`).
     pub host: Arc<dyn ShellSettingsHost>,
@@ -297,6 +306,20 @@ impl SettingsState {
             UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP,
         )
         .page(0.25);
+        let blur_range =
+            Range::new(f64::from(MIN_EFFECT_BLUR), f64::from(MAX_EFFECT_BLUR), 1.0).page(8.0);
+        let spread_range = Range::new(
+            f64::from(MIN_EFFECT_SPREAD),
+            f64::from(MAX_EFFECT_SPREAD),
+            1.0,
+        )
+        .page(4.0);
+        let offset_range = Range::new(
+            f64::from(MIN_EFFECT_OFFSET),
+            f64::from(MAX_EFFECT_OFFSET),
+            1.0,
+        )
+        .page(4.0);
 
         let shell_config = host.shell_config();
         let shell_style = host.shell_style();
@@ -325,6 +348,34 @@ impl SettingsState {
                 settings.transparency.unfocused_multiplier,
                 multiplier_range,
                 "\u{00D7}",
+            ),
+            glow_blur: SliderFieldState::new(f64::from(settings.glow_blur), blur_range, "px"),
+            glow_spread: SliderFieldState::new(f64::from(settings.glow_spread), spread_range, "px"),
+            glow_offset_x: SliderFieldState::new(
+                f64::from(settings.glow_offset_x),
+                offset_range,
+                "px",
+            ),
+            glow_offset_y: SliderFieldState::new(
+                f64::from(settings.glow_offset_y),
+                offset_range,
+                "px",
+            ),
+            shadow_blur: SliderFieldState::new(f64::from(settings.shadow_blur), blur_range, "px"),
+            shadow_spread: SliderFieldState::new(
+                f64::from(settings.shadow_spread),
+                spread_range,
+                "px",
+            ),
+            shadow_offset_x: SliderFieldState::new(
+                f64::from(settings.shadow_offset_x),
+                offset_range,
+                "px",
+            ),
+            shadow_offset_y: SliderFieldState::new(
+                f64::from(settings.shadow_offset_y),
+                offset_range,
+                "px",
             ),
             settings,
             settings_path,
@@ -758,6 +809,19 @@ impl SettingsState {
         ));
         self.unfocused_multiplier
             .sync(self.settings.transparency.unfocused_multiplier);
+        self.glow_blur.sync(f64::from(self.settings.glow_blur));
+        self.glow_spread.sync(f64::from(self.settings.glow_spread));
+        self.glow_offset_x
+            .sync(f64::from(self.settings.glow_offset_x));
+        self.glow_offset_y
+            .sync(f64::from(self.settings.glow_offset_y));
+        self.shadow_blur.sync(f64::from(self.settings.shadow_blur));
+        self.shadow_spread
+            .sync(f64::from(self.settings.shadow_spread));
+        self.shadow_offset_x
+            .sync(f64::from(self.settings.shadow_offset_x));
+        self.shadow_offset_y
+            .sync(f64::from(self.settings.shadow_offset_y));
     }
 
     fn rebuild_look(&mut self) {
@@ -831,6 +895,62 @@ impl SettingsState {
             if let Some(v) = moved {
                 self.unfocused_multiplier.set_from_field(v);
                 appearance::apply_unfocused_multiplier(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_blur.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_blur.set_from_field(v);
+                appearance::apply_glow_blur(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_spread.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_spread.set_from_field(v);
+                appearance::apply_glow_spread(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_offset_x.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_offset_x.set_from_field(v);
+                appearance::apply_glow_offset_x(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.glow_offset_y.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.glow_offset_y.set_from_field(v);
+                appearance::apply_glow_offset_y(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_blur.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_blur.set_from_field(v);
+                appearance::apply_shadow_blur(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_spread.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_spread.set_from_field(v);
+                appearance::apply_shadow_spread(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_offset_x.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_offset_x.set_from_field(v);
+                appearance::apply_shadow_offset_x(self, v, tx);
+            }
+        }
+        if let Some(moved) = self.shadow_offset_y.field.poll_blur() {
+            changed = true;
+            if let Some(v) = moved {
+                self.shadow_offset_y.set_from_field(v);
+                appearance::apply_shadow_offset_y(self, v, tx);
             }
         }
 
@@ -1073,10 +1193,11 @@ fn build_rail(state: &SettingsState, look: &Look) -> El {
         .min_h(0.0)
         .pt(look.space.xl)
         .gap(look.space.lg)
+        .fill(look.kit.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], panel_border(look))
         .child(
             text("SHELL SETTINGS")
-                .font(look.ty.heading)
+                .font(controls::section_heading_font(look))
                 .color(look.kit.c.text_muted)
                 .px(look.space.lg + 10.0)
                 .pt(2.0),
@@ -1143,14 +1264,14 @@ fn nav_button(
                 .gap(2.0)
                 .child(
                     text(entry.label.to_owned())
-                        .font(kit.ty.ui_medium)
+                        .font(controls::row_title_font(look))
                         .color(title_color)
                         .truncate()
                         .a11y_hidden(),
                 )
                 .child(
                     text(entry.subtitle.to_owned())
-                        .font(kit.ty.small)
+                        .font(controls::row_desc_font(look))
                         .color(sub_color)
                         .truncate()
                         .a11y_hidden(),
@@ -1197,7 +1318,7 @@ fn build_main_column(state: &SettingsState, look: &Look, menu_layer: &mut Vec<El
         .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
         .child(
             text(state.page.title().to_owned())
-                .font(look.ty.title)
+                .font(controls::page_title_font(look))
                 .color(c.text_base)
                 .grow(1.0),
         )
@@ -2404,5 +2525,160 @@ mod tests {
                 "\"JetBrains Mono\", \"FiraCode Nerd Font\""
             )
         );
+    }
+
+    #[test]
+    fn effects_section_renders_glow_and_drop_shadow_controls_toggles_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let state = SettingsState::new(
+            LauncherSettings::default(),
+            Some(path.clone()),
+            None,
+            true,
+            None,
+        );
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll_settings);
+
+        for query in ["drop shadow", "spread", "offset", "blur"] {
+            rt.state.search_query = TextEdit::new(query);
+            assert!(
+                rt.state
+                    .matching_pages()
+                    .contains(&SettingsPage::Appearance),
+                "expected Appearance to match `{query}`"
+            );
+        }
+
+        // Filter to effects so all glow & drop shadow controls sit in view.
+        rt.state.search_query = TextEdit::new("effects");
+        rt.frame(1.0 / 60.0);
+
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for expected in [
+            "settings-switch-glow",
+            "settings-glow-blur",
+            "settings-glow-spread",
+            "settings-glow-offset-x",
+            "settings-glow-offset-y",
+            "settings-switch-drop-shadow",
+            "settings-shadow-blur",
+            "settings-shadow-spread",
+            "settings-shadow-offset-x",
+            "settings-shadow-offset-y",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == expected),
+                "expected element `{expected}` in Effects & Motion"
+            );
+        }
+
+        // Click Drop shadow switch -> enables element_shadow and persists.
+        let switch_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-switch-drop-shadow"))
+            .map(|e| e.rect)
+            .expect("settings-switch-drop-shadow rect");
+        let cx = switch_rect[0] + switch_rect[2] * 0.5;
+        let cy = switch_rect[1] + switch_rect[3] * 0.5;
+        assert!(!rt.state.settings.element_shadow);
+        assert!(!rt.state.look.effects.shadow_on);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.element_shadow);
+        assert!(rt.state.look.effects.shadow_on);
+
+        // Update glow & shadow geometry and confirm sliders sync + persist.
+        rt.state.update_settings(|cfg| {
+            cfg.glow_blur = 26.0;
+            cfg.glow_spread = 4.0;
+            cfg.glow_offset_x = -3.0;
+            cfg.glow_offset_y = 2.0;
+            cfg.shadow_blur = 30.0;
+            cfg.shadow_spread = -4.0;
+            cfg.shadow_offset_x = 3.0;
+            cfg.shadow_offset_y = 12.0;
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!((rt.state.glow_blur.slider.value() - 26.0).abs() < 0.01);
+        assert!((rt.state.glow_spread.slider.value() - 4.0).abs() < 0.01);
+        assert!((rt.state.glow_offset_x.slider.value() - (-3.0)).abs() < 0.01);
+        assert!((rt.state.glow_offset_y.slider.value() - 2.0).abs() < 0.01);
+        assert!((rt.state.shadow_blur.slider.value() - 30.0).abs() < 0.01);
+        assert!((rt.state.shadow_spread.slider.value() - (-4.0)).abs() < 0.01);
+        assert!((rt.state.shadow_offset_x.slider.value() - 3.0).abs() < 0.01);
+        assert!((rt.state.shadow_offset_y.slider.value() - 12.0).abs() < 0.01);
+
+        let persisted = LauncherSettings::load_from(&path);
+        assert!(persisted.element_shadow);
+        assert!((persisted.glow_blur - 26.0).abs() < f32::EPSILON);
+        assert!((persisted.glow_spread - 4.0).abs() < f32::EPSILON);
+        assert!((persisted.glow_offset_x - (-3.0)).abs() < f32::EPSILON);
+        assert!((persisted.glow_offset_y - 2.0).abs() < f32::EPSILON);
+        assert!((persisted.shadow_blur - 30.0).abs() < f32::EPSILON);
+        assert!((persisted.shadow_spread - (-4.0)).abs() < f32::EPSILON);
+        assert!((persisted.shadow_offset_x - 3.0).abs() < f32::EPSILON);
+        assert!((persisted.shadow_offset_y - 12.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn strata_typography_weights_and_dark_card_contrast_match_expectations() {
+        let everforest = (
+            "everforest".to_owned(),
+            r##"
+mode = "dark"
+background = "#2d353b"
+dark_background = "#21272c"
+lighter_background = "#3d484d"
+foreground = "#d3c6aa"
+accent = "#a7c080"
+color1 = "#e67e80"
+"##
+            .to_owned(),
+        );
+
+        // Darker variant (bg_base == layer_01): opaque card should stay deeper than bg_base,
+        // not wash lighter toward muted grey.
+        let darker_look = resolve_look(&LauncherSettings::default(), Some(&everforest), true);
+        let darker_bg = darker_look.kit.c.bg_base;
+        let darker_card = controls::card_surface(&darker_look);
+        assert!(
+            darker_card.r <= darker_bg.r
+                && darker_card.g <= darker_bg.g
+                && darker_card.b <= darker_bg.b,
+            "opaque dark card must not wash lighter toward grey: bg={darker_bg:?}, card={darker_card:?}"
+        );
+        assert!((darker_card.a - 1.0).abs() < 0.001);
+
+        // Lighter variant (bg_base != layer_01): rail uses distinct layer_01 and opaque card
+        // deepens toward layer_01.
+        let mut lighter_cfg = LauncherSettings::default();
+        lighter_cfg.set_omarchy_variant("everforest", OmarchyVariant::Lighter);
+        let lighter_look = resolve_look(&lighter_cfg, Some(&everforest), true);
+        assert_ne!(lighter_look.kit.c.bg_base, lighter_look.kit.c.layer_01);
+        let lighter_card = controls::card_surface(&lighter_look);
+        assert!(lighter_card.r < lighter_look.kit.c.bg_base.r);
+        assert!(lighter_card.r > lighter_look.kit.c.layer_01.r);
+
+        // Translucent mode preserves Strata's translucent card alpha.
+        let mut trans_cfg = LauncherSettings::default();
+        trans_cfg.transparency.enabled = true;
+        let trans_look = resolve_look(&trans_cfg, Some(&everforest), true);
+        let trans_card = controls::card_surface(&trans_look);
+        assert!(trans_card.a >= 0.35 && trans_card.a <= 0.88);
+
+        // Typography weights match Strata's Settings dialog (600 row titles, 700 headings & page title).
+        assert!((controls::row_title_font(&darker_look).weight - 600.0).abs() < f32::EPSILON);
+        assert!((controls::section_heading_font(&darker_look).weight - 700.0).abs() < f32::EPSILON);
+        assert!((controls::page_title_font(&darker_look).weight - 700.0).abs() < f32::EPSILON);
     }
 }

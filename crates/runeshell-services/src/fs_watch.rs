@@ -186,12 +186,26 @@ pub fn spawn_debounced_watcher(
 /// `current/theme/colors.toml`).
 #[must_use]
 pub fn theme_watch_targets(current_dir: &Path) -> Vec<WatchTarget> {
-    vec![
+    theme_watch_targets_with_settings(current_dir, None)
+}
+
+/// Resolves the watch targets for Omarchy live theming plus an optional launcher `settings.toml`
+/// path so edits to appearance settings reload [`crate::ShellTheme`] live.
+#[must_use]
+pub fn theme_watch_targets_with_settings(
+    current_dir: &Path,
+    settings_path: Option<&Path>,
+) -> Vec<WatchTarget> {
+    let mut targets = vec![
         WatchTarget::dir(current_dir.to_path_buf()),
         WatchTarget::dir(current_dir.join("theme")),
         WatchTarget::file(current_dir.join("theme.name")),
         WatchTarget::file(current_dir.join("theme/colors.toml")),
-    ]
+    ];
+    if let Some(path) = settings_path {
+        targets.push(WatchTarget::file(path.to_path_buf()));
+    }
+    targets
 }
 
 /// Resolves the watch targets for `shell.json` and `shell.toml` config files.

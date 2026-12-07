@@ -33,6 +33,37 @@ pub const DEFAULT_UNFOCUSED_TRANSPARENCY_MULTIPLIER: f64 = 1.25;
 /// Step increment for the unfocused window transparency multiplier.
 pub const UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP: f64 = 0.05;
 
+/// Minimum blur radius (px) for element glow and drop shadow effects.
+pub const MIN_EFFECT_BLUR: f32 = 0.0;
+/// Maximum blur radius (px) for element glow and drop shadow effects.
+pub const MAX_EFFECT_BLUR: f32 = 48.0;
+/// Minimum spread radius (px) for element glow and drop shadow effects.
+pub const MIN_EFFECT_SPREAD: f32 = -12.0;
+/// Maximum spread radius (px) for element glow and drop shadow effects.
+pub const MAX_EFFECT_SPREAD: f32 = 24.0;
+/// Minimum X/Y offset (px) for element glow and drop shadow effects.
+pub const MIN_EFFECT_OFFSET: f32 = -24.0;
+/// Maximum X/Y offset (px) for element glow and drop shadow effects.
+pub const MAX_EFFECT_OFFSET: f32 = 24.0;
+
+/// Default accent glow blur radius (px).
+pub const DEFAULT_GLOW_BLUR: f32 = 18.0;
+/// Default accent glow spread radius (px).
+pub const DEFAULT_GLOW_SPREAD: f32 = 0.0;
+/// Default accent glow horizontal offset (px).
+pub const DEFAULT_GLOW_OFFSET_X: f32 = 0.0;
+/// Default accent glow vertical offset (px).
+pub const DEFAULT_GLOW_OFFSET_Y: f32 = 0.0;
+
+/// Default drop shadow blur radius (px).
+pub const DEFAULT_SHADOW_BLUR: f32 = 20.0;
+/// Default drop shadow spread radius (px).
+pub const DEFAULT_SHADOW_SPREAD: f32 = 0.0;
+/// Default drop shadow horizontal offset (px).
+pub const DEFAULT_SHADOW_OFFSET_X: f32 = 0.0;
+/// Default drop shadow vertical offset (px).
+pub const DEFAULT_SHADOW_OFFSET_Y: f32 = 6.0;
+
 const OS_RELEASE_PATH: &str = "/etc/os-release";
 const SYSTEM_OMARCHY_VERSION_PATH: &str = "/usr/share/omarchy/version";
 
@@ -194,6 +225,32 @@ pub fn normalized_unfocused_multiplier(multiplier: f64) -> f64 {
     (clamped * 100.0).round() / 100.0
 }
 
+fn normalize_effect_value(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if !value.is_finite() {
+        return default;
+    }
+    let rounded = (value.clamp(min, max) * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Clamps an effect blur radius into `0.0..=48.0`.
+#[must_use]
+pub fn normalized_effect_blur(value: f32, default: f32) -> f32 {
+    normalize_effect_value(value, MIN_EFFECT_BLUR, MAX_EFFECT_BLUR, default)
+}
+
+/// Clamps an effect spread radius into `-12.0..=24.0`.
+#[must_use]
+pub fn normalized_effect_spread(value: f32, default: f32) -> f32 {
+    normalize_effect_value(value, MIN_EFFECT_SPREAD, MAX_EFFECT_SPREAD, default)
+}
+
+/// Clamps an effect X or Y offset into `-24.0..=24.0`.
+#[must_use]
+pub fn normalized_effect_offset(value: f32, default: f32) -> f32 {
+    normalize_effect_value(value, MIN_EFFECT_OFFSET, MAX_EFFECT_OFFSET, default)
+}
+
 const fn default_background_transparency() -> u8 {
     DEFAULT_BACKGROUND_TRANSPARENCY
 }
@@ -208,6 +265,38 @@ const fn default_true() -> bool {
 
 const fn default_unfocused_multiplier() -> f64 {
     DEFAULT_UNFOCUSED_TRANSPARENCY_MULTIPLIER
+}
+
+const fn default_glow_blur() -> f32 {
+    DEFAULT_GLOW_BLUR
+}
+
+const fn default_glow_spread() -> f32 {
+    DEFAULT_GLOW_SPREAD
+}
+
+const fn default_glow_offset_x() -> f32 {
+    DEFAULT_GLOW_OFFSET_X
+}
+
+const fn default_glow_offset_y() -> f32 {
+    DEFAULT_GLOW_OFFSET_Y
+}
+
+const fn default_shadow_blur() -> f32 {
+    DEFAULT_SHADOW_BLUR
+}
+
+const fn default_shadow_spread() -> f32 {
+    DEFAULT_SHADOW_SPREAD
+}
+
+const fn default_shadow_offset_x() -> f32 {
+    DEFAULT_SHADOW_OFFSET_X
+}
+
+const fn default_shadow_offset_y() -> f32 {
+    DEFAULT_SHADOW_OFFSET_Y
 }
 
 fn default_theme_id() -> String {
@@ -314,6 +403,33 @@ pub struct LauncherSettings {
     /// Show accent glow around the launcher panel and dialogs.
     #[serde(default = "default_true")]
     pub element_glow: bool,
+    /// Accent glow blur radius in logical pixels (`0.0..=48.0`).
+    #[serde(default = "default_glow_blur")]
+    pub glow_blur: f32,
+    /// Accent glow spread radius in logical pixels (`-12.0..=24.0`).
+    #[serde(default = "default_glow_spread")]
+    pub glow_spread: f32,
+    /// Accent glow horizontal offset in logical pixels (`-24.0..=24.0`).
+    #[serde(default = "default_glow_offset_x")]
+    pub glow_offset_x: f32,
+    /// Accent glow vertical offset in logical pixels (`-24.0..=24.0`).
+    #[serde(default = "default_glow_offset_y")]
+    pub glow_offset_y: f32,
+    /// Show drop shadow behind the launcher panel and floating shell surfaces.
+    #[serde(default)]
+    pub element_shadow: bool,
+    /// Drop shadow blur radius in logical pixels (`0.0..=48.0`).
+    #[serde(default = "default_shadow_blur")]
+    pub shadow_blur: f32,
+    /// Drop shadow spread radius in logical pixels (`-12.0..=24.0`).
+    #[serde(default = "default_shadow_spread")]
+    pub shadow_spread: f32,
+    /// Drop shadow horizontal offset in logical pixels (`-24.0..=24.0`).
+    #[serde(default = "default_shadow_offset_x")]
+    pub shadow_offset_x: f32,
+    /// Drop shadow vertical offset in logical pixels (`-24.0..=24.0`).
+    #[serde(default = "default_shadow_offset_y")]
+    pub shadow_offset_y: f32,
     /// Surface transparency and frosted glass settings (flattened at top-level in TOML).
     #[serde(default, flatten)]
     pub transparency: TransparencySettings,
@@ -332,6 +448,15 @@ impl Default for LauncherSettings {
             launcher_layout: LauncherLayout::StartMenu,
             hyprland_border: true,
             element_glow: true,
+            glow_blur: DEFAULT_GLOW_BLUR,
+            glow_spread: DEFAULT_GLOW_SPREAD,
+            glow_offset_x: DEFAULT_GLOW_OFFSET_X,
+            glow_offset_y: DEFAULT_GLOW_OFFSET_Y,
+            element_shadow: false,
+            shadow_blur: DEFAULT_SHADOW_BLUR,
+            shadow_spread: DEFAULT_SHADOW_SPREAD,
+            shadow_offset_x: DEFAULT_SHADOW_OFFSET_X,
+            shadow_offset_y: DEFAULT_SHADOW_OFFSET_Y,
             transparency: TransparencySettings::default(),
         }
     }
@@ -454,6 +579,33 @@ impl LauncherSettings {
         if let Some(glow) = table.get("element_glow").and_then(toml::Value::as_bool) {
             settings.element_glow = glow;
         }
+        if let Some(val) = table.get("glow_blur").and_then(toml_as_f32) {
+            settings.glow_blur = normalized_effect_blur(val, DEFAULT_GLOW_BLUR);
+        }
+        if let Some(val) = table.get("glow_spread").and_then(toml_as_f32) {
+            settings.glow_spread = normalized_effect_spread(val, DEFAULT_GLOW_SPREAD);
+        }
+        if let Some(val) = table.get("glow_offset_x").and_then(toml_as_f32) {
+            settings.glow_offset_x = normalized_effect_offset(val, DEFAULT_GLOW_OFFSET_X);
+        }
+        if let Some(val) = table.get("glow_offset_y").and_then(toml_as_f32) {
+            settings.glow_offset_y = normalized_effect_offset(val, DEFAULT_GLOW_OFFSET_Y);
+        }
+        if let Some(shadow) = table.get("element_shadow").and_then(toml::Value::as_bool) {
+            settings.element_shadow = shadow;
+        }
+        if let Some(val) = table.get("shadow_blur").and_then(toml_as_f32) {
+            settings.shadow_blur = normalized_effect_blur(val, DEFAULT_SHADOW_BLUR);
+        }
+        if let Some(val) = table.get("shadow_spread").and_then(toml_as_f32) {
+            settings.shadow_spread = normalized_effect_spread(val, DEFAULT_SHADOW_SPREAD);
+        }
+        if let Some(val) = table.get("shadow_offset_x").and_then(toml_as_f32) {
+            settings.shadow_offset_x = normalized_effect_offset(val, DEFAULT_SHADOW_OFFSET_X);
+        }
+        if let Some(val) = table.get("shadow_offset_y").and_then(toml_as_f32) {
+            settings.shadow_offset_y = normalized_effect_offset(val, DEFAULT_SHADOW_OFFSET_Y);
+        }
         if let Some(enabled) = table
             .get("transparency_enabled")
             .and_then(toml::Value::as_bool)
@@ -493,6 +645,16 @@ impl LauncherSettings {
     pub fn normalized(mut self) -> Self {
         self.interface_font = normalized_font_family(self.interface_font.take());
         self.corner_roundness = CornerRoundness::new(self.corner_roundness.percent());
+        self.glow_blur = normalized_effect_blur(self.glow_blur, DEFAULT_GLOW_BLUR);
+        self.glow_spread = normalized_effect_spread(self.glow_spread, DEFAULT_GLOW_SPREAD);
+        self.glow_offset_x = normalized_effect_offset(self.glow_offset_x, DEFAULT_GLOW_OFFSET_X);
+        self.glow_offset_y = normalized_effect_offset(self.glow_offset_y, DEFAULT_GLOW_OFFSET_Y);
+        self.shadow_blur = normalized_effect_blur(self.shadow_blur, DEFAULT_SHADOW_BLUR);
+        self.shadow_spread = normalized_effect_spread(self.shadow_spread, DEFAULT_SHADOW_SPREAD);
+        self.shadow_offset_x =
+            normalized_effect_offset(self.shadow_offset_x, DEFAULT_SHADOW_OFFSET_X);
+        self.shadow_offset_y =
+            normalized_effect_offset(self.shadow_offset_y, DEFAULT_SHADOW_OFFSET_Y);
         self.transparency.normalize();
         if self.theme.trim().is_empty() {
             self.theme = default_theme_id();
@@ -554,6 +716,13 @@ impl LauncherSettings {
         })?;
         self.save_to(&path)
     }
+}
+
+fn toml_as_f32(value: &toml::Value) -> Option<f32> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|v| v as f64))
+        .map(|v| v as f32)
 }
 
 pub(crate) fn parse_omarchy_variant(raw: &str) -> Option<OmarchyVariant> {
@@ -653,5 +822,80 @@ unknown_strata_key = "ignored"
         assert_eq!(parsed.transparency.raised_surface_transparency, 0);
         assert!(!parsed.transparency.frosted_glass);
         assert!((parsed.transparency.unfocused_multiplier - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn glow_and_shadow_settings_roundtrip_default_and_clamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+
+        // Legacy settings.toml without new glow/shadow keys gets exact backwards-compatible defaults.
+        let legacy = LauncherSettings::parse_tolerant("element_glow = true\n");
+        assert!(legacy.element_glow);
+        assert!((legacy.glow_blur - DEFAULT_GLOW_BLUR).abs() < f32::EPSILON);
+        assert!((legacy.glow_spread - DEFAULT_GLOW_SPREAD).abs() < f32::EPSILON);
+        assert!((legacy.glow_offset_x - DEFAULT_GLOW_OFFSET_X).abs() < f32::EPSILON);
+        assert!((legacy.glow_offset_y - DEFAULT_GLOW_OFFSET_Y).abs() < f32::EPSILON);
+        assert!(!legacy.element_shadow);
+        assert!((legacy.shadow_blur - DEFAULT_SHADOW_BLUR).abs() < f32::EPSILON);
+        assert!((legacy.shadow_spread - DEFAULT_SHADOW_SPREAD).abs() < f32::EPSILON);
+        assert!((legacy.shadow_offset_x - DEFAULT_SHADOW_OFFSET_X).abs() < f32::EPSILON);
+        assert!((legacy.shadow_offset_y - DEFAULT_SHADOW_OFFSET_Y).abs() < f32::EPSILON);
+
+        // Save + load roundtrip with custom negative/positive spread and offsets.
+        let custom = LauncherSettings {
+            element_glow: true,
+            glow_blur: 28.0,
+            glow_spread: 4.0,
+            glow_offset_x: -3.0,
+            glow_offset_y: 5.0,
+            element_shadow: true,
+            shadow_blur: 32.0,
+            shadow_spread: -4.0,
+            shadow_offset_x: 2.0,
+            shadow_offset_y: 12.0,
+            ..LauncherSettings::default()
+        };
+        custom.save_to(&path).expect("save custom glow/shadow");
+        let loaded = LauncherSettings::load_from(&path);
+        assert_eq!(loaded, custom);
+
+        // Out-of-range values clamp in tolerant parser even when another key forces fallback path.
+        let clamped = LauncherSettings::parse_tolerant(
+            r#"
+raised_surface_transparency = -5
+element_glow = true
+glow_blur = 120.0
+glow_spread = -99
+glow_offset_x = 80
+glow_offset_y = -80.5
+element_shadow = true
+shadow_blur = -10.0
+shadow_spread = 99.0
+shadow_offset_x = -40
+shadow_offset_y = 40
+"#,
+        );
+        assert!((clamped.glow_blur - MAX_EFFECT_BLUR).abs() < f32::EPSILON);
+        assert!((clamped.glow_spread - MIN_EFFECT_SPREAD).abs() < f32::EPSILON);
+        assert!((clamped.glow_offset_x - MAX_EFFECT_OFFSET).abs() < f32::EPSILON);
+        assert!((clamped.glow_offset_y - MIN_EFFECT_OFFSET).abs() < f32::EPSILON);
+        assert!(clamped.element_shadow);
+        assert!((clamped.shadow_blur - MIN_EFFECT_BLUR).abs() < f32::EPSILON);
+        assert!((clamped.shadow_spread - MAX_EFFECT_SPREAD).abs() < f32::EPSILON);
+        assert!((clamped.shadow_offset_x - MIN_EFFECT_OFFSET).abs() < f32::EPSILON);
+        assert!((clamped.shadow_offset_y - MAX_EFFECT_OFFSET).abs() < f32::EPSILON);
+
+        // Non-finite values recover to defaults cleanly.
+        let non_finite = LauncherSettings {
+            glow_blur: f32::NAN,
+            glow_spread: f32::INFINITY,
+            shadow_offset_y: f32::NEG_INFINITY,
+            ..LauncherSettings::default()
+        }
+        .normalized();
+        assert!((non_finite.glow_blur - DEFAULT_GLOW_BLUR).abs() < f32::EPSILON);
+        assert!((non_finite.glow_spread - DEFAULT_GLOW_SPREAD).abs() < f32::EPSILON);
+        assert!((non_finite.shadow_offset_y - DEFAULT_SHADOW_OFFSET_Y).abs() < f32::EPSILON);
     }
 }

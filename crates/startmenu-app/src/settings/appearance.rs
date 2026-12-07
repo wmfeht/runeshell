@@ -6,23 +6,27 @@ use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 use startmenu_style::{
-    BundledTheme, CornerRoundness, FileIconColors, IconName, LauncherLayout, Look, OmarchyVariant,
-    PaletteColors, PinnedLayout, ThemeMode, bundled_themes, normalized_surface_transparency,
+    BundledTheme, CornerRoundness, DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X, DEFAULT_GLOW_OFFSET_Y,
+    DEFAULT_GLOW_SPREAD, DEFAULT_SHADOW_BLUR, DEFAULT_SHADOW_OFFSET_X, DEFAULT_SHADOW_OFFSET_Y,
+    DEFAULT_SHADOW_SPREAD, FileIconColors, IconName, LauncherLayout, Look, OmarchyVariant,
+    PaletteColors, PinnedLayout, ThemeMode, bundled_themes, normalized_effect_blur,
+    normalized_effect_offset, normalized_effect_spread, normalized_surface_transparency,
     normalized_unfocused_multiplier,
 };
 
 use super::bridge::{BASE_FONT_SIZE_STOPS, BorderSurface};
 use super::controls::{
-    ChoiceOption, ChoiceSpec, Range, RowSpec, card_surface, choice_menu, group_card,
-    keyed_number_stepper, number_field_el, option_row, panel_border, search_field, section_heading,
-    segmented_toggles, segmented_toggles_owned, slider_field_el, switch_row,
+    ChoiceOption, ChoiceSpec, Range, RowSpec, body_font, card_surface, choice_menu, group_card,
+    keyed_number_stepper, number_field_el, option_row, panel_border, row_title_font, search_field,
+    section_heading, section_heading_font, segmented_toggles, segmented_toggles_owned,
+    slider_field_el, switch_row,
 };
 use super::{SettingsState, ThemeFilter};
 
 const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects glow animations reduce motion";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding border popups tooltip launcher menu notifications transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects glow spread offset drop shadow animations reduce motion";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]
@@ -200,7 +204,7 @@ fn theme_source_section(
             .child(palette_swatch(look, &look.palette))
             .child(
                 text(look.theme_name.clone())
-                    .font(look.kit.ty.ui)
+                    .font(body_font(look))
                     .color(look.kit.c.text_base),
             );
         rows.push(Some(option_row(
@@ -240,7 +244,7 @@ fn theme_library_section(state: &SettingsState, look: &Look) -> El {
         .items_center()
         .child(
             text("THEME LIBRARY")
-                .font(look.ty.heading)
+                .font(section_heading_font(look))
                 .color(look.kit.c.text_muted)
                 .grow(1.0),
         )
@@ -391,10 +395,10 @@ fn theme_card(look: &Look, theme: &BundledTheme, selected: bool, disabled: bool)
         .focus_ring(2.0, -2.0, c.border_focus)
         .focusable(!disabled)
         .disabled(disabled)
-        .child(strata_swatch(look, theme))
+        .child(strata_swatch(look, theme, selected))
         .child(
             text(name)
-                .font(kit.ty.ui_medium)
+                .font(row_title_font(look))
                 .color(c.text_base)
                 .grow(1.0)
                 .a11y_hidden(),
@@ -419,6 +423,8 @@ fn theme_card(look: &Look, theme: &BundledTheme, selected: bool, disabled: bool)
 }
 
 fn palette_swatch(look: &Look, colors: &PaletteColors) -> El {
+    let kit = &look.kit;
+    let border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.6);
     let pill_r = look.round(999.0).min(5.0);
     let pills = [
         (colors.accent.color(), 14.0),
@@ -430,18 +436,24 @@ fn palette_swatch(look: &Look, colors: &PaletteColors) -> El {
     .map(|(color, w)| el().size(w, 10.0).radius(pill_r).fill(color));
 
     row()
-        .size(80.0, 28.0)
-        .px(8.0)
+        .size(82.0, 30.0)
+        .px(9.0)
         .gap(4.0)
         .items_center()
         .radius(look.round(6.0))
         .fill(colors.background.color())
-        .border(1.0, colors.border.color())
+        .border(1.0, border)
         .a11y_hidden()
         .children(pills)
 }
 
-fn strata_swatch(look: &Look, theme: &BundledTheme) -> El {
+fn strata_swatch(look: &Look, theme: &BundledTheme, selected: bool) -> El {
+    let kit = &look.kit;
+    let (width, border) = if selected {
+        (2.0, kit.c.border_focus)
+    } else {
+        (1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.6))
+    };
     let pill_r = look.round(999.0).min(5.0);
     let colors = &theme.colors;
     let pills = [
@@ -454,13 +466,13 @@ fn strata_swatch(look: &Look, theme: &BundledTheme) -> El {
     .map(|(color, w)| el().size(w, 10.0).radius(pill_r).fill(color));
 
     row()
-        .size(80.0, 28.0)
-        .px(8.0)
+        .size(82.0, 30.0)
+        .px(9.0)
         .gap(4.0)
         .items_center()
         .radius(look.round(6.0))
         .fill(colors.background.color())
-        .border(1.0, colors.border.color())
+        .border(width, border)
         .a11y_hidden()
         .children(pills)
 }
@@ -681,8 +693,11 @@ fn effects_section(
     look: &Look,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
+    let glow_disabled = !state.settings.element_glow;
+    let shadow_disabled = !state.settings.element_shadow;
     let mut rows = Vec::new();
-    if matches("effects element glow accent shadow aura") {
+
+    if matches("effects element glow accent aura") {
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
@@ -696,6 +711,214 @@ fn effects_section(
             },
         )));
     }
+    if matches("effects element glow blur radius softness") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-glow-blur",
+            "Glow blur",
+            |s| &s.glow_blur,
+            |s| &mut s.glow_blur,
+            &[],
+            glow_disabled,
+            apply_glow_blur,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "glow-blur",
+                "Glow blur",
+                "Blur radius of the accent glow in logical pixels (0–48 px).",
+            )
+            .indented()
+            .disabled(glow_disabled),
+            control,
+        )));
+    }
+    if matches("effects element glow spread size expand") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-glow-spread",
+            "Glow spread",
+            |s| &s.glow_spread,
+            |s| &mut s.glow_spread,
+            &[],
+            glow_disabled,
+            apply_glow_spread,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "glow-spread",
+                "Glow spread",
+                "Expand or contract the accent glow footprint (-12 to 24 px).",
+            )
+            .indented()
+            .disabled(glow_disabled),
+            control,
+        )));
+    }
+    if matches("effects element glow offset horizontal x") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-glow-offset-x",
+            "Glow offset X",
+            |s| &s.glow_offset_x,
+            |s| &mut s.glow_offset_x,
+            &[],
+            glow_disabled,
+            apply_glow_offset_x,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "glow-offset-x",
+                "Glow offset X",
+                "Horizontal offset of the accent glow (-24 to 24 px).",
+            )
+            .indented()
+            .disabled(glow_disabled),
+            control,
+        )));
+    }
+    if matches("effects element glow offset vertical y") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-glow-offset-y",
+            "Glow offset Y",
+            |s| &s.glow_offset_y,
+            |s| &mut s.glow_offset_y,
+            &[],
+            glow_disabled,
+            apply_glow_offset_y,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "glow-offset-y",
+                "Glow offset Y",
+                "Vertical offset of the accent glow (-24 to 24 px).",
+            )
+            .indented()
+            .disabled(glow_disabled),
+            control,
+        )));
+    }
+
+    if matches("effects drop shadow elevation depth") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "drop-shadow",
+                "Drop shadow",
+                "Cast a soft drop shadow behind the launcher panel and floating shell surfaces.",
+            ),
+            state.settings.element_shadow,
+            |s, on, _| {
+                s.update_settings(|cfg| cfg.element_shadow = on);
+            },
+        )));
+    }
+    if matches("effects drop shadow blur radius softness") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-shadow-blur",
+            "Shadow blur",
+            |s| &s.shadow_blur,
+            |s| &mut s.shadow_blur,
+            &[],
+            shadow_disabled,
+            apply_shadow_blur,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "shadow-blur",
+                "Shadow blur",
+                "Blur radius of the drop shadow in logical pixels (0–48 px).",
+            )
+            .indented()
+            .disabled(shadow_disabled),
+            control,
+        )));
+    }
+    if matches("effects drop shadow spread size expand") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-shadow-spread",
+            "Shadow spread",
+            |s| &s.shadow_spread,
+            |s| &mut s.shadow_spread,
+            &[],
+            shadow_disabled,
+            apply_shadow_spread,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "shadow-spread",
+                "Shadow spread",
+                "Expand or contract the drop shadow footprint (-12 to 24 px).",
+            )
+            .indented()
+            .disabled(shadow_disabled),
+            control,
+        )));
+    }
+    if matches("effects drop shadow offset horizontal x") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-shadow-offset-x",
+            "Shadow offset X",
+            |s| &s.shadow_offset_x,
+            |s| &mut s.shadow_offset_x,
+            &[],
+            shadow_disabled,
+            apply_shadow_offset_x,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "shadow-offset-x",
+                "Shadow offset X",
+                "Horizontal offset of the drop shadow (-24 to 24 px).",
+            )
+            .indented()
+            .disabled(shadow_disabled),
+            control,
+        )));
+    }
+    if matches("effects drop shadow offset vertical y") {
+        let control = slider_field_el(
+            state,
+            look,
+            "settings-shadow-offset-y",
+            "Shadow offset Y",
+            |s| &s.shadow_offset_y,
+            |s| &mut s.shadow_offset_y,
+            &[],
+            shadow_disabled,
+            apply_shadow_offset_y,
+        );
+        rows.push(Some(option_row(
+            look,
+            RowSpec::new(
+                "shadow-offset-y",
+                "Shadow offset Y",
+                "Vertical offset of the drop shadow (-24 to 24 px).",
+            )
+            .indented()
+            .disabled(shadow_disabled),
+            control,
+        )));
+    }
+
     if matches("effects animations motion hyprland mirror reduce motion") {
         let hypr_state = if state.diagnostics.hyprland_animations_enabled {
             "enabled"
@@ -915,4 +1138,68 @@ pub(super) fn apply_unfocused_multiplier(state: &mut SettingsState, value: f64, 
         return;
     }
     state.update_settings(|cfg| cfg.transparency.unfocused_multiplier = mult);
+}
+
+pub(super) fn apply_glow_blur(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_blur(value as f32, DEFAULT_GLOW_BLUR);
+    if (state.settings.glow_blur - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.glow_blur = next);
+}
+
+pub(super) fn apply_glow_spread(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_spread(value as f32, DEFAULT_GLOW_SPREAD);
+    if (state.settings.glow_spread - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.glow_spread = next);
+}
+
+pub(super) fn apply_glow_offset_x(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_offset(value as f32, DEFAULT_GLOW_OFFSET_X);
+    if (state.settings.glow_offset_x - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.glow_offset_x = next);
+}
+
+pub(super) fn apply_glow_offset_y(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_offset(value as f32, DEFAULT_GLOW_OFFSET_Y);
+    if (state.settings.glow_offset_y - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.glow_offset_y = next);
+}
+
+pub(super) fn apply_shadow_blur(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_blur(value as f32, DEFAULT_SHADOW_BLUR);
+    if (state.settings.shadow_blur - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.shadow_blur = next);
+}
+
+pub(super) fn apply_shadow_spread(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_spread(value as f32, DEFAULT_SHADOW_SPREAD);
+    if (state.settings.shadow_spread - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.shadow_spread = next);
+}
+
+pub(super) fn apply_shadow_offset_x(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_offset(value as f32, DEFAULT_SHADOW_OFFSET_X);
+    if (state.settings.shadow_offset_x - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.shadow_offset_x = next);
+}
+
+pub(super) fn apply_shadow_offset_y(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
+    let next = normalized_effect_offset(value as f32, DEFAULT_SHADOW_OFFSET_Y);
+    if (state.settings.shadow_offset_y - next).abs() < f32::EPSILON {
+        return;
+    }
+    state.update_settings(|cfg| cfg.shadow_offset_y = next);
 }

@@ -16,6 +16,7 @@ futures-util.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+startmenu-style.workspace = true
 strata-kit.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

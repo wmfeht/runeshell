@@ -557,6 +557,7 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
             }
             Some("appearance") => {
                 self.update_shell_style(ShellStyleConfig::default())?;
+                self.hub.reload_theme();
             }
             Some("system") => {
                 let mut cfg = self.hub.snapshot().config;
@@ -566,6 +567,7 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
             _ => {
                 self.update_shell_config(ShellConfig::default())?;
                 self.update_shell_style(ShellStyleConfig::default())?;
+                self.hub.reload_theme();
                 *self
                     .runtime_settings
                     .lock()

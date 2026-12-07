@@ -82,13 +82,7 @@ pub fn view(state: &MenuState, _cx: &mut Cx<MenuState>) -> El {
         panel = panel.backdrop_blur(look.transparency.backdrop_blur);
     }
 
-    if look.glow.on {
-        panel = panel.shadow(
-            0.0,
-            look.glow.radius,
-            look.glow.color.alpha(look.glow.opacity),
-        );
-    }
+    panel = look.effects.apply_to(panel);
 
     let mut scrim = col()
         .key("startmenu-scrim")

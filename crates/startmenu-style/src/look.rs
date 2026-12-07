@@ -15,7 +15,12 @@ use crate::icons::{self, IconName, IconSet};
 use crate::omarchy::{
     OmarchyTheme, OmarchyVariant, PaletteColors, omarchy_current_dir, read_omarchy_raw_from,
 };
-use crate::settings::{LauncherLayout, LauncherSettings, PinnedLayout, ThemeMode};
+use crate::settings::{
+    DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X, DEFAULT_GLOW_OFFSET_Y, DEFAULT_GLOW_SPREAD,
+    DEFAULT_SHADOW_BLUR, DEFAULT_SHADOW_OFFSET_X, DEFAULT_SHADOW_OFFSET_Y, DEFAULT_SHADOW_SPREAD,
+    LauncherLayout, LauncherSettings, PinnedLayout, ThemeMode, normalized_effect_blur,
+    normalized_effect_offset, normalized_effect_spread,
+};
 
 /// Strata's base corner radii at 100% roundness.
 pub const BASE_RADIUS: Radius = Radius {
@@ -151,6 +156,91 @@ pub struct Glow {
     pub color: Color,
     pub radius: f32,
     pub opacity: f32,
+    pub spread: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+/// Resolved accent glow and drop-shadow effects applied to floating launcher and shell surfaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceEffects {
+    pub glow_on: bool,
+    pub glow_color: Color,
+    pub glow_opacity: f32,
+    pub glow_blur: f32,
+    pub glow_spread: f32,
+    pub glow_offset_x: f32,
+    pub glow_offset_y: f32,
+    pub shadow_on: bool,
+    pub shadow_color: Color,
+    pub shadow_opacity: f32,
+    pub shadow_blur: f32,
+    pub shadow_spread: f32,
+    pub shadow_offset_x: f32,
+    pub shadow_offset_y: f32,
+}
+
+impl SurfaceEffects {
+    /// Default accent glow opacity used on launcher surfaces.
+    pub const DEFAULT_GLOW_OPACITY: f32 = 0.20;
+
+    /// Builds resolved [`SurfaceEffects`] from persisted [`LauncherSettings`] and theme palette info.
+    #[must_use]
+    pub fn from_settings(
+        settings: &LauncherSettings,
+        glow_color: Color,
+        glow_opacity: f32,
+        is_light: bool,
+    ) -> Self {
+        Self {
+            glow_on: settings.element_glow,
+            glow_color,
+            glow_opacity: glow_opacity.clamp(0.0, 1.0),
+            glow_blur: normalized_effect_blur(settings.glow_blur, DEFAULT_GLOW_BLUR),
+            glow_spread: normalized_effect_spread(settings.glow_spread, DEFAULT_GLOW_SPREAD),
+            glow_offset_x: normalized_effect_offset(settings.glow_offset_x, DEFAULT_GLOW_OFFSET_X),
+            glow_offset_y: normalized_effect_offset(settings.glow_offset_y, DEFAULT_GLOW_OFFSET_Y),
+            shadow_on: settings.element_shadow,
+            shadow_color: Color::BLACK,
+            shadow_opacity: if is_light { 0.24 } else { 0.45 },
+            shadow_blur: normalized_effect_blur(settings.shadow_blur, DEFAULT_SHADOW_BLUR),
+            shadow_spread: normalized_effect_spread(settings.shadow_spread, DEFAULT_SHADOW_SPREAD),
+            shadow_offset_x: normalized_effect_offset(
+                settings.shadow_offset_x,
+                DEFAULT_SHADOW_OFFSET_X,
+            ),
+            shadow_offset_y: normalized_effect_offset(
+                settings.shadow_offset_y,
+                DEFAULT_SHADOW_OFFSET_Y,
+            ),
+        }
+    }
+
+    /// Applies configured drop shadow and accent glow box-shadows to `el`.
+    #[must_use]
+    pub fn apply_to(&self, mut el: El) -> El {
+        if self.shadow_on {
+            el = el.box_shadow(rune::Shadow {
+                x: self.shadow_offset_x,
+                y: self.shadow_offset_y,
+                blur: self.shadow_blur,
+                spread: self.shadow_spread,
+                color: self.shadow_color.alpha(self.shadow_opacity),
+                inset: false,
+            });
+        }
+        if self.glow_on {
+            el = el.box_shadow(rune::Shadow {
+                x: self.glow_offset_x,
+                y: self.glow_offset_y,
+                blur: self.glow_blur,
+                spread: self.glow_spread,
+                color: self.glow_color.alpha(self.glow_opacity),
+                inset: false,
+            });
+        }
+        el
+    }
 }
 
 /// Extra surface fills used by selected rows, tiles, and badges.
@@ -183,6 +273,7 @@ pub struct Look {
     pub detail_row_height: f32,
     pub roundness: f32,
     pub glow: Glow,
+    pub effects: SurfaceEffects,
     pub transparency: Transparency,
     pub fill: Fills,
 }
@@ -406,6 +497,13 @@ impl Look {
             None
         };
 
+        let effects = SurfaceEffects::from_settings(
+            settings,
+            colors.accent.color(),
+            SurfaceEffects::DEFAULT_GLOW_OPACITY,
+            colors.is_light,
+        );
+
         Self {
             theme_id: theme.slug.clone(),
             theme_name: theme.name.clone(),
@@ -431,11 +529,15 @@ impl Look {
             detail_row_height: 48.0,
             roundness,
             glow: Glow {
-                on: settings.element_glow,
-                color: colors.accent.color(),
-                radius: 18.0,
-                opacity: 0.20,
+                on: effects.glow_on,
+                color: effects.glow_color,
+                radius: effects.glow_blur,
+                opacity: effects.glow_opacity,
+                spread: effects.glow_spread,
+                offset_x: effects.glow_offset_x,
+                offset_y: effects.glow_offset_y,
             },
+            effects,
             transparency,
             fill: Fills {
                 muted: colors.muted.color(),
@@ -786,5 +888,42 @@ mod tests {
         let fallback_look = Look::resolve(&invalid, None, true);
         assert!(fallback_look.font.is_none());
         assert_eq!(fallback_look.font_families(), crate::FAMILIES);
+    }
+
+    #[test]
+    fn resolves_surface_effects_for_glow_and_drop_shadow() {
+        let settings = LauncherSettings {
+            element_glow: true,
+            glow_blur: 24.0,
+            glow_spread: 3.0,
+            glow_offset_x: -2.0,
+            glow_offset_y: 4.0,
+            element_shadow: true,
+            shadow_blur: 30.0,
+            shadow_spread: -3.0,
+            shadow_offset_x: 1.0,
+            shadow_offset_y: 10.0,
+            ..LauncherSettings::default()
+        };
+        let look = Look::resolve(&settings, None, true);
+        assert!(look.glow.on);
+        assert!((look.glow.radius - 24.0).abs() < f32::EPSILON);
+        assert!((look.glow.spread - 3.0).abs() < f32::EPSILON);
+        assert!((look.glow.offset_x - (-2.0)).abs() < f32::EPSILON);
+        assert!((look.glow.offset_y - 4.0).abs() < f32::EPSILON);
+
+        assert!(look.effects.glow_on);
+        assert!((look.effects.glow_blur - 24.0).abs() < f32::EPSILON);
+        assert!((look.effects.glow_spread - 3.0).abs() < f32::EPSILON);
+        assert!((look.effects.glow_offset_x - (-2.0)).abs() < f32::EPSILON);
+        assert!((look.effects.glow_offset_y - 4.0).abs() < f32::EPSILON);
+        assert!(look.effects.shadow_on);
+        assert!((look.effects.shadow_blur - 30.0).abs() < f32::EPSILON);
+        assert!((look.effects.shadow_spread - (-3.0)).abs() < f32::EPSILON);
+        assert!((look.effects.shadow_offset_x - 1.0).abs() < f32::EPSILON);
+        assert!((look.effects.shadow_offset_y - 10.0).abs() < f32::EPSILON);
+
+        // Smoke-test applying both shadow and glow onto an element.
+        let _panel = look.effects.apply_to(rune::el().size(200.0, 100.0));
     }
 }
