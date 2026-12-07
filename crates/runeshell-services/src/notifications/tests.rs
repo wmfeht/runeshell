@@ -489,12 +489,20 @@ fn dnd_fullscreen_quiet_critical_bypass_mute_and_ordered_rules() {
     let fb_out = svc.ingest_at(omarchy_fb, t0);
     assert!(fb_out.shown_toast);
 
-    // 6. Per-app mute suppresses even critical notifications, unmuting restores them.
+    // 6. Per-app mute drops even critical notifications (no toast, no history, no unread badge);
+    // unmuting restores them.
     svc.set_fullscreen_active(false);
     assert!(svc.set_app_muted("Discord", true));
+    let history_before_mute = svc.snapshot().history.len();
+    let unread_before_mute = svc.snapshot().unread_count;
     let mut disc = simple_incoming("Discord", "New ping", "Hey");
     disc.urgency = NotificationUrgency::Critical;
-    assert!(!svc.ingest_at(disc, t0).shown_toast);
+    let disc_out = svc.ingest_at(disc, t0);
+    assert!(disc_out.ignored);
+    assert!(!disc_out.shown_toast);
+    assert_eq!(svc.snapshot().history.len(), history_before_mute);
+    assert_eq!(svc.snapshot().unread_count, unread_before_mute);
+    assert!(!svc.snapshot().history.iter().any(|h| h.id == disc_out.id));
 
     assert!(svc.set_app_muted("Discord", false));
     assert!(
@@ -502,12 +510,17 @@ fn dnd_fullscreen_quiet_critical_bypass_mute_and_ordered_rules() {
             .shown_toast
     );
 
-    // 7. Rule-muted `desktop_entry` suppresses toast while keeping history.
+    // 7. Rule-muted `desktop_entry` also drops completely (no toast, no history, no unread badge).
+    let history_before_rule_mute = svc.snapshot().history.len();
+    let unread_before_rule_mute = svc.snapshot().unread_count;
     let mut noisy = simple_incoming("Noisy", "Update available", "v2");
     noisy.desktop_entry = Some("noisy-app.desktop".to_owned());
     let noisy_out = svc.ingest_at(noisy, t0);
+    assert!(noisy_out.ignored);
     assert!(!noisy_out.shown_toast);
-    assert!(svc.snapshot().history.iter().any(|h| h.id == noisy_out.id));
+    assert_eq!(svc.snapshot().history.len(), history_before_rule_mute);
+    assert_eq!(svc.snapshot().unread_count, unread_before_rule_mute);
+    assert!(!svc.snapshot().history.iter().any(|h| h.id == noisy_out.id));
 }
 
 #[test]

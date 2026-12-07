@@ -1,11 +1,15 @@
 //! MPRIS2 media player service (`org.mpris.MediaPlayer2.*`) over `zbus`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
 use zbus::fdo::{DBusProxy, PropertiesProxy};
 use zbus::zvariant::OwnedValue;
@@ -17,6 +21,13 @@ pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 pub const MPRIS_ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+
+const REMOTE_ART_MAX_BYTES: usize = 4 * 1024 * 1024;
+const REMOTE_ART_MAX_SIDE: u32 = 4096;
+const REMOTE_ART_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_ART_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_CACHED_ART_FILES: usize = 32;
+const MAX_ART_CACHE_ENTRIES: usize = 128;
 
 /// Canonical MPRIS2 `PlaybackStatus`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,27 +202,245 @@ pub fn choose_active_player(
     ranked.first().cloned()
 }
 
+#[derive(Clone, Debug)]
+enum ArtCacheEntry {
+    Pending,
+    Ready(PathBuf),
+    Failed(Instant),
+}
+
+/// Returns `true` if `url` is a remote HTTP/HTTPS artwork URL that needs local caching before
+/// native Rune image rendering.
+#[must_use]
+pub fn is_remote_art_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+fn default_art_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("runeshell").join("mpris-art");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("runeshell")
+            .join("mpris-art");
+    }
+    std::env::temp_dir().join("runeshell-mpris-art")
+}
+
+/// Deterministic, path-traversal-safe cache path for a remote album art URL.
+#[must_use]
+pub fn remote_art_cache_path(cache_dir: &Path, url: &str) -> PathBuf {
+    const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut h1 = FNV_OFFSET_A;
+    let mut h2 = FNV_OFFSET_B;
+    for &b in url.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(FNV_PRIME);
+        h2 = h2.wrapping_mul(FNV_PRIME);
+        h2 ^= u64::from(b).wrapping_add(0x9e);
+    }
+    cache_dir.join(format!("art-{h1:016x}{h2:016x}.img"))
+}
+
+fn validate_remote_art_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("empty response body".to_owned());
+    }
+    if bytes.len() > REMOTE_ART_MAX_BYTES {
+        return Err(format!("artwork exceeds {REMOTE_ART_MAX_BYTES} byte limit"));
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("failed to probe image format: {e}"))?;
+    if reader.format().is_none() {
+        return Err("unrecognized image format".to_owned());
+    }
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("failed to read image dimensions: {e}"))?;
+    if w == 0 || h == 0 || w > REMOTE_ART_MAX_SIDE || h > REMOTE_ART_MAX_SIDE {
+        return Err(format!(
+            "artwork dimensions {w}x{h} outside 1..={REMOTE_ART_MAX_SIDE}"
+        ));
+    }
+    Ok(())
+}
+
+fn prune_art_cache_dir(cache_dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("img") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = files.len().saturating_sub(max_files);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn fetch_and_cache_remote_art(url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
+    if !is_remote_art_url(url) {
+        return Err("unsupported artwork URL scheme".to_owned());
+    }
+    let target = remote_art_cache_path(cache_dir, url);
+    if target.is_file() {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("failed to create mpris art cache dir: {e}"))?;
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(REMOTE_ART_TIMEOUT))
+        .max_redirects(3)
+        .http_status_as_error(true)
+        .build()
+        .new_agent();
+
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("HTTP fetch failed: {e}"))?;
+
+    let mut body = response
+        .into_body()
+        .into_reader()
+        .take((REMOTE_ART_MAX_BYTES + 1) as u64);
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    body.read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read artwork body: {e}"))?;
+
+    validate_remote_art_bytes(&bytes)?;
+
+    let mut tmp = NamedTempFile::new_in(cache_dir)
+        .map_err(|e| format!("failed to create temp art file: {e}"))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("failed to write temp art file: {e}"))?;
+    tmp.persist(&target)
+        .map_err(|e| format!("failed to persist art cache file: {}", e.error))?;
+
+    prune_art_cache_dir(cache_dir, MAX_CACHED_ART_FILES);
+    Ok(target)
+}
+
 struct MediaState {
     available: bool,
     raw_players: BTreeMap<String, MprisPlayer>,
     selected_key: Option<String>,
     active_audio_apps: Vec<String>,
+    art_cache_dir: PathBuf,
+    art_cache: HashMap<String, ArtCacheEntry>,
     snapshot: MediaSnapshot,
 }
 
 impl MediaState {
-    fn new() -> Self {
+    fn new(art_cache_dir: PathBuf) -> Self {
         Self {
             available: false,
             raw_players: BTreeMap::new(),
             selected_key: None,
             active_audio_apps: Vec::new(),
+            art_cache_dir,
+            art_cache: HashMap::new(),
             snapshot: MediaSnapshot::default(),
         }
     }
 
-    fn rebuild_snapshot(&mut self) -> bool {
-        let list: Vec<MprisPlayer> = self.raw_players.values().cloned().collect();
+    /// Resolves `raw_url` for native rendering: local paths / `file://` URLs pass through, cached
+    /// remote HTTP(S) URLs resolve to `file://<cached>`, and uncached remote URLs return `None`
+    /// while queuing a background download (deduplicated via `art_cache`).
+    fn resolve_art_url(
+        &mut self,
+        raw_url: Option<&str>,
+        to_fetch: &mut Vec<String>,
+    ) -> Option<String> {
+        let trimmed = raw_url?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !is_remote_art_url(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+
+        if let Some(entry) = self.art_cache.get(trimmed) {
+            match entry {
+                ArtCacheEntry::Ready(path) if path.is_file() => {
+                    return Some(format!("file://{}", path.display()));
+                }
+                ArtCacheEntry::Ready(_) => {
+                    // File was evicted externally; fall through to re-fetch.
+                }
+                ArtCacheEntry::Pending => return None,
+                ArtCacheEntry::Failed(at) if at.elapsed() < REMOTE_ART_RETRY_COOLDOWN => {
+                    return None;
+                }
+                ArtCacheEntry::Failed(_) => {}
+            }
+        }
+
+        let disk_path = remote_art_cache_path(&self.art_cache_dir, trimmed);
+        if disk_path.is_file() {
+            self.art_cache
+                .insert(trimmed.to_owned(), ArtCacheEntry::Ready(disk_path.clone()));
+            return Some(format!("file://{}", disk_path.display()));
+        }
+
+        if self.art_cache.len() >= MAX_ART_CACHE_ENTRIES {
+            self.art_cache.retain(|_, entry| match entry {
+                ArtCacheEntry::Pending => true,
+                ArtCacheEntry::Ready(p) => p.is_file(),
+                ArtCacheEntry::Failed(at) => at.elapsed() < REMOTE_ART_RETRY_COOLDOWN,
+            });
+            if self.art_cache.len() >= MAX_ART_CACHE_ENTRIES {
+                self.art_cache
+                    .retain(|_, entry| matches!(entry, ArtCacheEntry::Pending));
+            }
+        }
+        self.art_cache
+            .insert(trimmed.to_owned(), ArtCacheEntry::Pending);
+        to_fetch.push(trimmed.to_owned());
+        None
+    }
+
+    fn rebuild_snapshot_with_pending(&mut self) -> (bool, Vec<String>) {
+        let mut pending_art = Vec::new();
+        let list: Vec<MprisPlayer> = self
+            .raw_players
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|mut p| {
+                p.art_url = self.resolve_art_url(p.art_url.as_deref(), &mut pending_art);
+                p
+            })
+            .collect();
         let ranked = rank_players(&list, &self.active_audio_apps);
         // Clear manual selection if the player vanished.
         if let Some(sel) = self.selected_key.as_deref()
@@ -227,12 +456,17 @@ impl MediaState {
             active,
             players: ranked,
         };
-        if self.snapshot != next {
+        let changed = if self.snapshot != next {
             self.snapshot = next;
             true
         } else {
             false
-        }
+        };
+        (changed, pending_art)
+    }
+
+    fn rebuild_snapshot(&mut self) -> bool {
+        self.rebuild_snapshot_with_pending().0
     }
 }
 
@@ -251,11 +485,84 @@ impl MediaService {
     /// Creates an offline [`MediaService`] without connecting to D-Bus.
     #[must_use]
     pub fn offline() -> Self {
+        Self::offline_with_cache_dir(default_art_cache_dir())
+    }
+
+    /// Creates an offline [`MediaService`] backed by an explicit album art cache directory.
+    #[must_use]
+    pub fn offline_with_cache_dir(art_cache_dir: PathBuf) -> Self {
         Self {
             inner: Arc::new(MediaServiceInner {
-                state: RwLock::new(MediaState::new()),
+                state: RwLock::new(MediaState::new(art_cache_dir)),
                 connection: AsyncMutex::new(None),
             }),
+        }
+    }
+
+    fn spawn_art_downloads(
+        &self,
+        rt: &tokio::runtime::Handle,
+        running: &Arc<AtomicBool>,
+        on_change: &Arc<dyn Fn(MediaSnapshot) + Send + Sync>,
+        urls: Vec<String>,
+    ) {
+        for url in urls {
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
+            let service = self.clone();
+            let running = Arc::clone(running);
+            let on_change = Arc::clone(on_change);
+            let cache_dir = {
+                service
+                    .inner
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .art_cache_dir
+                    .clone()
+            };
+            rt.spawn(async move {
+                let url_for_fetch = url.clone();
+                let fetch_res = tokio::task::spawn_blocking(move || {
+                    fetch_and_cache_remote_art(&url_for_fetch, &cache_dir)
+                })
+                .await;
+
+                if !running.load(Ordering::Acquire) {
+                    return;
+                }
+
+                let updated = {
+                    let mut guard = service
+                        .inner
+                        .state
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match fetch_res {
+                        Ok(Ok(path)) => {
+                            tracing::debug!(url = %url, path = %path.display(), "cached remote MPRIS album art");
+                            guard.art_cache.insert(url, ArtCacheEntry::Ready(path));
+                        }
+                        Ok(Err(err)) => {
+                            tracing::debug!(url = %url, error = %err, "failed to fetch remote MPRIS album art");
+                            guard
+                                .art_cache
+                                .insert(url, ArtCacheEntry::Failed(Instant::now()));
+                        }
+                        Err(err) => {
+                            tracing::debug!(url = %url, error = %err, "MPRIS art fetch task panicked/cancelled");
+                            guard
+                                .art_cache
+                                .insert(url, ArtCacheEntry::Failed(Instant::now()));
+                        }
+                    }
+                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                };
+                if let Some(snap) = updated {
+                    on_change(snap);
+                }
+            });
         }
     }
 
@@ -372,7 +679,8 @@ impl MediaService {
         on_change: impl Fn(MediaSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
-        let on_change = Arc::new(on_change);
+        let rt_handle = rt.clone();
+        let on_change: Arc<dyn Fn(MediaSnapshot) + Send + Sync> = Arc::new(on_change);
         rt.spawn(async move {
             let conn = match Connection::session().await {
                 Ok(c) => c,
@@ -402,7 +710,7 @@ impl MediaService {
                         fetched.push(player);
                     }
                 }
-                let updated = {
+                let (updated, pending_art) = {
                     let mut guard = service
                         .inner
                         .state
@@ -413,10 +721,14 @@ impl MediaService {
                     for p in fetched {
                         guard.raw_players.insert(p.bus_name.clone(), p);
                     }
-                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                    let (changed, pending) = guard.rebuild_snapshot_with_pending();
+                    (changed.then(|| guard.snapshot.clone()), pending)
                 };
                 if let Some(snap) = updated {
                     on_change(snap);
+                }
+                if !pending_art.is_empty() {
+                    service.spawn_art_downloads(&rt_handle, &running, &on_change, pending_art);
                 }
             }
 
@@ -469,17 +781,21 @@ impl MediaService {
                                             on_change(snap);
                                         }
                                     } else if let Some(player) = fetch_mpris_player(&conn, name).await {
-                                        let updated = {
+                                        let (updated, pending_art) = {
                                             let mut guard = service
                                                 .inner
                                                 .state
                                                 .write()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                                             guard.raw_players.insert(player.bus_name.clone(), player);
-                                            guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                            let (changed, pending) = guard.rebuild_snapshot_with_pending();
+                                            (changed.then(|| guard.snapshot.clone()), pending)
                                         };
                                         if let Some(snap) = updated {
                                             on_change(snap);
+                                        }
+                                        if !pending_art.is_empty() {
+                                            service.spawn_art_downloads(&rt_handle, &running, &on_change, pending_art);
                                         }
                                     }
                                 }
@@ -514,7 +830,7 @@ impl MediaService {
                                         refreshed.push(p);
                                     }
                                 }
-                                let updated = {
+                                let (updated, pending_art) = {
                                     let mut guard = service
                                         .inner
                                         .state
@@ -524,10 +840,14 @@ impl MediaService {
                                     for p in refreshed {
                                         guard.raw_players.insert(p.bus_name.clone(), p);
                                     }
-                                    guard.rebuild_snapshot().then(|| guard.snapshot.clone())
+                                    let (changed, pending) = guard.rebuild_snapshot_with_pending();
+                                    (changed.then(|| guard.snapshot.clone()), pending)
                                 };
                                 if let Some(snap) = updated {
                                     on_change(snap);
+                                }
+                                if !pending_art.is_empty() {
+                                    service.spawn_art_downloads(&rt_handle, &running, &on_change, pending_art);
                                 }
                             }
                             Some(Err(err)) => {
@@ -783,5 +1103,86 @@ mod tests {
         let manual = svc.select_player("mpv").expect("select mpv");
         assert_eq!(manual.active_key.as_deref(), Some("mpv"));
         assert!(svc.select_player("nonexistent").is_err());
+    }
+
+    #[test]
+    fn remote_art_url_masks_while_pending_and_resolves_from_disk_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = "https://is1-ssl.mzstatic.com/image/thumb/cover.jpg";
+        let cached_path = remote_art_cache_path(dir.path(), url);
+        assert_eq!(cached_path, remote_art_cache_path(dir.path(), url));
+        assert!(is_remote_art_url(url));
+        assert!(!is_remote_art_url("file:///tmp/local.jpg"));
+
+        // Local file:// art URL passes through unchanged.
+        let svc = MediaService::offline_with_cache_dir(dir.path().to_path_buf());
+        let mut local_player = mk_player(
+            "org.mpris.MediaPlayer2.brave",
+            "Brave",
+            PlaybackStatus::Paused,
+            "Local Track",
+        );
+        local_player.art_url = Some("file:///tmp/local.jpg".to_owned());
+
+        let mut remote_player = mk_player(
+            "org.mpris.MediaPlayer2.cider",
+            "Cider",
+            PlaybackStatus::Playing,
+            "Remote Track",
+        );
+        remote_player.art_url = Some(url.to_owned());
+
+        let snap = svc.set_players(vec![local_player.clone(), remote_player.clone()], true);
+        let active = snap.active.expect("active cider");
+        assert_eq!(active.key, "cider");
+        assert_eq!(
+            active.art_url, None,
+            "uncached remote URL should be masked to None while pending"
+        );
+        let brave = snap
+            .players
+            .iter()
+            .find(|p| p.key == "brave")
+            .expect("brave");
+        assert_eq!(brave.art_url.as_deref(), Some("file:///tmp/local.jpg"));
+
+        // Once the file is written to disk cache, a fresh service immediately resolves file://.
+        std::fs::write(&cached_path, b"stub-art").expect("write cached art");
+        let svc2 = MediaService::offline_with_cache_dir(dir.path().to_path_buf());
+        let snap2 = svc2.set_players(vec![remote_player], true);
+        let expected_uri = format!("file://{}", cached_path.display());
+        assert_eq!(
+            snap2.active.expect("active").art_url.as_deref(),
+            Some(expected_uri.as_str())
+        );
+    }
+
+    #[test]
+    fn remote_art_validation_and_lru_pruning() {
+        assert!(validate_remote_art_bytes(b"").is_err());
+        assert!(validate_remote_art_bytes(b"<html>not an image</html>").is_err());
+
+        // Minimal valid 1x1 PNG passes validation.
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 128, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        assert!(validate_remote_art_bytes(&png_bytes).is_ok());
+
+        // Prune enforces MAX_CACHED_ART_FILES cap on `.img` files without touching other files.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("keep.txt"), b"keep").expect("write keep");
+        for i in 0..6 {
+            std::fs::write(dir.path().join(format!("art-{i:04}.img")), b"x").expect("write img");
+        }
+        prune_art_cache_dir(dir.path(), 3);
+        let remaining_imgs = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("img"))
+            .count();
+        assert_eq!(remaining_imgs, 3);
+        assert!(dir.path().join("keep.txt").is_file());
     }
 }

@@ -51,7 +51,8 @@ local function render_album_art(art_url: string?): ViewNode
 			width = 64,
 			height = 64,
 			fit = "cover",
-			radius = 4,
+			radius = 6,
+			placeholder_bg = "surface.raised",
 		})
 	end
 
@@ -62,7 +63,7 @@ local function render_album_art(art_url: string?): ViewNode
 		align = "center",
 		justify = "center",
 		bg = "surface.raised",
-		radius = 4,
+		radius = 6,
 	}, {
 		ui.icon({
 			glyph = "󰝚",
@@ -73,8 +74,9 @@ local function render_album_art(art_url: string?): ViewNode
 	})
 end
 
---- Renders the `320px` Media PopupCard (`64×64` album art, metadata, LTR transport, source switcher).
-function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
+--- Renders the Media PopupCard body (`64×64` album art, metadata, LTR transport, source switcher).
+--- Outer card chrome (background, border, shadow, and `14px` padding) is provided by `LuauPanelSurface`.
+function Panel.render(active: MprisPlayer?, players: { MprisPlayer }, panel_ctx: PanelCtx?): ViewNode?
 	if active == nil then
 		return nil
 	end
@@ -85,6 +87,10 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 	if title == "" and artist == "" then
 		return nil
 	end
+
+	local inner_w = if panel_ctx ~= nil and type(panel_ctx.width) == "number" and panel_ctx.width > 0
+		then math.floor(panel_ctx.width)
+		else 290
 
 	local is_playing = is_playing_status(active.playback_status)
 	local can_control = active.can_control ~= false
@@ -129,27 +135,31 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 	local children: { ViewNode } = {
 		ui.row({
 			key = "media-panel-hero",
+			width = inner_w,
 			align = "center",
 			gap = 12,
 		}, {
 			render_album_art(active.art_url),
 			ui.col({
 				flex = 1,
+				min_width = 0,
 				gap = 3,
 				justify = "center",
 			}, meta_children),
 		}),
 		ui.row({
 			key = "media-transport",
+			width = inner_w,
 			align = "center",
 			justify = "center",
-			gap = 10,
+			gap = 12,
 		}, {
 			ui.button({
 				key = "media-btn-previous",
 				label = "",
 				icon = "󰒮",
 				width = 36,
+				height = 36,
 				variant = "ghost",
 				disabled = not can_prev,
 				opacity = if can_prev then 1.0 else 0.4,
@@ -161,6 +171,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 				label = "",
 				icon = if is_playing then "󰏤" else "󰐊",
 				width = 40,
+				height = 36,
 				variant = "primary",
 				active = is_playing,
 				disabled = not can_toggle,
@@ -173,6 +184,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 				label = "",
 				icon = "󰒭",
 				width = 36,
+				height = 36,
 				variant = "ghost",
 				disabled = not can_next,
 				opacity = if can_next then 1.0 else 0.4,
@@ -206,6 +218,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 					label = label,
 					subtitle = if p_title ~= "" then p_title else nil,
 					trailing_text = status_label(player.playback_status),
+					icon = if is_active then nil else "󰝚",
 					checked = is_active,
 					on_press = ui.action("select_source", { key = player.key }),
 				})
@@ -216,6 +229,7 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 			children,
 			ui.col({
 				key = "media-sources",
+				width = inner_w,
 				gap = 2,
 			}, source_rows)
 		)
@@ -223,12 +237,8 @@ function Panel.render(active: MprisPlayer?, players: { MprisPlayer }): ViewNode?
 
 	return ui.col({
 		key = "media-popup",
-		width = 320,
-		padding = 12,
-		gap = 10,
-		bg = "popup.bg",
-		border_color = "popup.border",
-		border_width = 1,
+		width = inner_w,
+		gap = 12,
 	}, children)
 end
 

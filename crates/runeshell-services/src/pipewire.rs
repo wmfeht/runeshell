@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -866,6 +866,9 @@ pub fn build_snapshot_from_pw_dump(
     }
 }
 
+const VOLUME_SETTLE_DELAY: Duration = Duration::from_millis(150);
+const VOLUME_OPTIMISTIC_HOLD: Duration = Duration::from_millis(400);
+
 type ChangeCallback = Arc<dyn Fn(PipeWireSnapshot) + Send + Sync>;
 
 struct PipeWireServiceInner {
@@ -874,6 +877,10 @@ struct PipeWireServiceInner {
     refresh_wake: Notify,
     pw_dump_program: String,
     wpctl_program: String,
+    live: AtomicBool,
+    pending_volumes: Mutex<HashMap<u32, f64>>,
+    volume_holds: Mutex<HashMap<u32, (f64, Instant)>>,
+    volume_writer_active: AtomicBool,
 }
 
 /// Reactive PipeWire node, mic peak, and audio control service.
@@ -903,8 +910,177 @@ impl PipeWireService {
                 refresh_wake: Notify::new(),
                 pw_dump_program: pw_dump_program.into(),
                 wpctl_program: wpctl_program.into(),
+                live: AtomicBool::new(false),
+                pending_volumes: Mutex::new(HashMap::new()),
+                volume_holds: Mutex::new(HashMap::new()),
+                volume_writer_active: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Returns `true` when the background PipeWire watcher has been started via [`Self::start`].
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.inner.live.load(Ordering::Acquire)
+    }
+
+    fn apply_optimistic_volume_to_snapshot(snap: &mut PipeWireSnapshot, node_id: u32, vol: f64) {
+        let pct = (vol * 100.0).round().clamp(0.0, 150.0) as u16;
+        for sink in &mut snap.sinks {
+            if sink.id == node_id {
+                sink.volume = vol;
+                sink.volume_pct = pct;
+            }
+        }
+        for source in &mut snap.sources {
+            if source.id == node_id {
+                source.volume = vol;
+                source.volume_pct = pct;
+            }
+        }
+        for stream in &mut snap.streams {
+            if stream.id == node_id {
+                stream.volume = vol;
+                stream.volume_pct = pct;
+            }
+        }
+    }
+
+    fn preserve_active_volume_holds(&self, snap: &mut PipeWireSnapshot) {
+        let now = Instant::now();
+        let active_holds: Vec<(u32, f64)> = {
+            let mut holds = self
+                .inner
+                .volume_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            holds.retain(|_, (_, at)| now.saturating_duration_since(*at) < VOLUME_OPTIMISTIC_HOLD);
+            holds.iter().map(|(&id, &(vol, _))| (id, vol)).collect()
+        };
+        for (id, vol) in active_holds {
+            Self::apply_optimistic_volume_to_snapshot(snap, id, vol);
+        }
+        let pending: Vec<(u32, f64)> = {
+            let pending = self
+                .inner
+                .pending_volumes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.iter().map(|(&id, &vol)| (id, vol)).collect()
+        };
+        for (id, vol) in pending {
+            Self::apply_optimistic_volume_to_snapshot(snap, id, vol);
+        }
+    }
+
+    /// Immediately updates `node_id`'s volume in the cached snapshot (non-blocking) and coalesces
+    /// `wpctl set-volume` execution onto a single background Tokio task, followed by a single
+    /// `pw-dump` settle refresh once rapid slider drags finish.
+    pub fn set_volume_optimistic(
+        &self,
+        rt: &tokio::runtime::Handle,
+        node_id: u32,
+        volume: f64,
+    ) -> PipeWireSnapshot {
+        let clamped = clamp_volume(volume);
+        let now = Instant::now();
+        {
+            self.inner
+                .volume_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(node_id, (clamped, now));
+        }
+        {
+            self.inner
+                .pending_volumes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(node_id, clamped);
+        }
+        let updated_snap = {
+            let mut guard = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::apply_optimistic_volume_to_snapshot(&mut guard, node_id, clamped);
+            guard.clone()
+        };
+
+        if !self.inner.volume_writer_active.swap(true, Ordering::AcqRel) {
+            let service = self.clone();
+            rt.spawn(async move {
+                loop {
+                    let batch: Vec<(u32, f64)> = {
+                        let mut pending = service
+                            .inner
+                            .pending_volumes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        pending.drain().collect()
+                    };
+
+                    if batch.is_empty() {
+                        tokio::time::sleep(VOLUME_SETTLE_DELAY).await;
+                        let has_more = {
+                            let pending = service
+                                .inner
+                                .pending_volumes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            !pending.is_empty()
+                        };
+                        if has_more {
+                            continue;
+                        }
+                        service
+                            .inner
+                            .volume_writer_active
+                            .store(false, Ordering::Release);
+                        let raced = {
+                            let pending = service
+                                .inner
+                                .pending_volumes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            !pending.is_empty()
+                        };
+                        if raced
+                            && !service
+                                .inner
+                                .volume_writer_active
+                                .swap(true, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        service
+                            .inner
+                            .volume_holds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                        let _ = service.refresh_after_mutation().await;
+                        break;
+                    }
+
+                    for (id, vol) in batch {
+                        let id_str = id.to_string();
+                        let vol_str = format!("{vol:.4}");
+                        if let Err(err) = run_wpctl(
+                            &service.inner.wpctl_program,
+                            &["set-volume", "-l", "1.5", &id_str, &vol_str],
+                        )
+                        .await
+                        {
+                            tracing::debug!(node_id = id, error = %err, "coalesced wpctl set-volume failed");
+                        }
+                    }
+                }
+            });
+        }
+
+        updated_snap
     }
 
     /// Returns a cloned copy of the latest [`PipeWireSnapshot`].
@@ -957,7 +1133,8 @@ impl PipeWireService {
     pub async fn refresh_now(&self) -> Result<PipeWireSnapshot, ServiceError> {
         let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
         let current_peak = self.snapshot().mic_peak;
-        let next = build_snapshot_from_pw_dump(parsed, current_peak, true);
+        let mut next = build_snapshot_from_pw_dump(parsed, current_peak, true);
+        self.preserve_active_volume_holds(&mut next);
         let changed = {
             let mut guard = self
                 .inner
@@ -1096,6 +1273,7 @@ impl PipeWireService {
         running: Arc<AtomicBool>,
         on_change: impl Fn(PipeWireSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        self.inner.live.store(true, Ordering::Release);
         let service = self.clone();
         let on_change: ChangeCallback = Arc::new(on_change);
         *self
@@ -1110,7 +1288,8 @@ impl PipeWireService {
                 match query_pw_dump_audio(&service.inner.pw_dump_program).await {
                     Ok(parsed) => {
                         let current_peak = service.snapshot().mic_peak;
-                        let next = build_snapshot_from_pw_dump(parsed, current_peak, true);
+                        let mut next = build_snapshot_from_pw_dump(parsed, current_peak, true);
+                        service.preserve_active_volume_holds(&mut next);
                         let changed = {
                             let mut guard = service
                                 .inner
@@ -1553,6 +1732,87 @@ EOF
                 "set-volume -l 1.5 70 0.4200",
                 "set-mute 70 0",
             ]
+        );
+    }
+
+    #[test]
+    fn set_volume_optimistic_updates_immediately_and_coalesces_wpctl_writes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wpctl_log = dir.path().join("wpctl.log");
+        let mock_wpctl = dir.path().join("mock-wpctl");
+        let mock_pw_dump = dir.path().join("mock-pw-dump");
+
+        fs::write(
+            &mock_wpctl,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", wpctl_log.display()),
+        )
+        .expect("write mock-wpctl");
+        fs::set_permissions(&mock_wpctl, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        fs::write(&mock_pw_dump, "#!/bin/sh\necho '[]'\n").expect("write mock-pw-dump");
+        fs::set_permissions(&mock_pw_dump, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let svc = PipeWireService::offline_with_programs(
+            mock_pw_dump.to_string_lossy(),
+            mock_wpctl.to_string_lossy(),
+        );
+        svc.set_snapshot(PipeWireSnapshot {
+            available: true,
+            default_sink_id: Some(51),
+            sinks: vec![AudioDevice {
+                id: 51,
+                name: "sink".to_owned(),
+                description: "Speakers".to_owned(),
+                volume: 0.20,
+                volume_pct: 20,
+                muted: false,
+                is_default: true,
+                active_port: None,
+                profile: None,
+                state: "running".to_owned(),
+            }],
+            ..PipeWireSnapshot::default()
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Rapid burst of 20 slider drag updates returns immediately with latest optimistic value
+        // and coalesces down to a tiny number of wpctl invocations ending on the final value.
+        let mut last_snap = svc.snapshot();
+        for step in 1..=20 {
+            last_snap = svc.set_volume_optimistic(rt.handle(), 51, f64::from(step) * 0.05);
+        }
+        assert!((last_snap.sinks[0].volume - 1.0).abs() < 1e-6);
+
+        // Wait for background writer + settle refresh to finish.
+        rt.block_on(async {
+            for _ in 0..40 {
+                if !svc.inner.volume_writer_active.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let logged = fs::read_to_string(&wpctl_log).expect("read wpctl log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert!(!lines.is_empty(), "expected at least one wpctl call");
+        assert!(
+            lines.len() < 20,
+            "expected rapid volume burst to coalesce, got {} calls",
+            lines.len()
+        );
+        assert_eq!(
+            lines.last().copied(),
+            Some("set-volume -l 1.5 51 1.0000"),
+            "final volume must always be written"
         );
     }
 }

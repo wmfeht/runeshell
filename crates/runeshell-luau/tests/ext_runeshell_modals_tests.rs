@@ -433,8 +433,19 @@ fn emojis_manifest_and_search_navigate_copy_recents_escape() {
     assert_eq!(recent_state["filtered"], 1);
     assert_eq!(recent_state["selected_glyph"], "🍕");
 
-    // Selecting with auto_paste=true dispatches hyprctl explicitly
+    // Selecting with auto_paste=true schedules the 150ms post-close timer, which then dispatches hyprctl
     assert!(mgr.on_modal_key("runeshell.emojis", key_ev("Enter")));
+    let timers = host.scheduled_timers();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(
+        timers[0].2,
+        TimerSpec::AfterMs {
+            delay_ms: 150,
+            topic: "emojis.auto_paste".to_owned(),
+        }
+    );
+    assert!(host.spawned().is_empty());
+    mgr.on_event("emojis.auto_paste", json!({ "timer_id": timers[0].1 }));
     let spawned = host.spawned();
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].1.program, "hyprctl");

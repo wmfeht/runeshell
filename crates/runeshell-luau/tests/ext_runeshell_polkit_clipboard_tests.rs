@@ -175,9 +175,11 @@ struct MockHostState {
     fail_clipboard_copy: bool,
     ui_commands: Vec<(String, UiCommand)>,
     spawned: Vec<(String, ProcessSpawnRequest)>,
+    scheduled_timers: Vec<(String, String, runeshell_luau::TimerSpec)>,
     ordered_events: Vec<String>,
     registered_ipc: Vec<(String, String)>,
     next_pid: u32,
+    next_timer: u32,
 }
 
 struct PolkitClipboardMockHost {
@@ -249,12 +251,17 @@ impl PolkitClipboardMockHost {
         self.lock().ordered_events.clone()
     }
 
+    fn scheduled_timers(&self) -> Vec<(String, String, runeshell_luau::TimerSpec)> {
+        self.lock().scheduled_timers.clone()
+    }
+
     fn clear_records(&self) {
         let mut s = self.lock();
         s.polkit_calls.clear();
         s.clipboard_calls.clear();
         s.ui_commands.clear();
         s.spawned.clear();
+        s.scheduled_timers.clear();
         s.ordered_events.clear();
     }
 }
@@ -284,6 +291,25 @@ impl HostBridge for PolkitClipboardMockHost {
             .push(format!("process:{}", request.program));
         s.spawned.push((ext_id.to_owned(), request));
         Ok(pid)
+    }
+
+    fn timer_schedule(&self, ext_id: &str, spec: runeshell_luau::TimerSpec) -> HostResult<String> {
+        let mut s = self.lock();
+        s.next_timer += 1;
+        let tid = format!("t-{}", s.next_timer);
+        let topic = match &spec {
+            runeshell_luau::TimerSpec::AfterMs { topic, .. }
+            | runeshell_luau::TimerSpec::EveryMs { topic, .. }
+            | runeshell_luau::TimerSpec::WallClock { topic, .. } => topic.clone(),
+        };
+        s.ordered_events.push(format!("timer:{topic}"));
+        s.scheduled_timers
+            .push((ext_id.to_owned(), tid.clone(), spec));
+        Ok(tid)
+    }
+
+    fn timer_cancel(&self, _ext_id: &str, _timer_id: &str) -> HostResult<bool> {
+        Ok(true)
     }
 
     fn polkit_call(&self, _ext_id: &str, method: &str, params: Value) -> HostResult<Value> {
@@ -1009,9 +1035,31 @@ fn clipboard_manifest_renders_mixed_text_and_bounded_image_entries() {
             "/mock/state/omarchy/clipboard-images/shot01.png"
         );
         assert_eq!(img.fit, ImageFit::Cover);
-        assert_eq!(img.decode_width, Some(320.0));
-        assert_eq!(img.decode_height, Some(320.0));
+        assert!(
+            matches!(img.decode_width, Some(64.0) | Some(320.0)),
+            "expected 64px list thumb or 320px preview decode, got {:?}",
+            img.decode_width
+        );
+        assert_eq!(img.decode_width, img.decode_height);
     }
+    assert!(
+        images.iter().any(|img| img.decode_width == Some(64.0)),
+        "expected 64px list thumbnail decode"
+    );
+
+    // Selecting the image row (`Down`) renders the 320px preview pane image.
+    assert!(mgr.on_modal_key("runeshell.clipboard", key_ev("Down")));
+    let preview_tree = mgr
+        .render_modal("runeshell.clipboard", &ctx)
+        .expect("clipboard image preview");
+    let mut preview_images = Vec::new();
+    collect_images(&preview_tree, &mut preview_images);
+    assert!(
+        preview_images
+            .iter()
+            .any(|img| img.decode_width == Some(320.0) && img.decode_height == Some(320.0)),
+        "expected 320px preview decode when image entry is selected"
+    );
 }
 
 #[test]
@@ -1098,7 +1146,7 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
     assert_eq!(row_styles[0].bg.as_deref(), Some("accent.bg"));
     assert_eq!(row_styles[0].hover_bg.as_deref(), Some("accent.bg"));
 
-    // Enter selects entry-3 -> copy_entry("entry-3") -> close_modal -> hyprctl o.universal_paste
+    // Enter selects entry-3 -> copy_entry("entry-3") -> close_modal -> 150ms auto-paste timer -> hyprctl o.universal_paste
     host.clear_records();
     assert!(mgr.on_modal_key("runeshell.clipboard", key_ev("Enter")));
 
@@ -1109,9 +1157,30 @@ fn clipboard_fuzzy_filter_utf8_backspace_navigation_and_select_autopaste() {
     );
     assert_eq!(
         host.ordered_events(),
-        vec!["clipboard:copy", "ui:close_modal", "process:hyprctl"],
-        "modal must close BEFORE dispatching o.universal_paste so focus returns to target app"
+        vec![
+            "clipboard:copy",
+            "ui:close_modal",
+            "timer:clipboard.auto_paste"
+        ],
+        "modal must close and wait 150ms before dispatching o.universal_paste so focus returns to target app"
     );
+    let timers = host.scheduled_timers();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(
+        timers[0].2,
+        runeshell_luau::TimerSpec::AfterMs {
+            delay_ms: 150,
+            topic: "clipboard.auto_paste".to_owned(),
+        }
+    );
+    assert!(
+        host.spawned().is_empty(),
+        "must not paste before 150ms delay"
+    );
+
+    // Fire the 150ms post-close timer -> dispatches `hyprctl dispatch o.universal_paste`.
+    let tid = timers[0].1.clone();
+    mgr.on_event("clipboard.auto_paste", json!({ "timer_id": tid }));
     let spawned = host.spawned();
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].1.program, "hyprctl");

@@ -4,6 +4,8 @@
 -- persistence, clipboard copy, and optional Hyprland auto-paste.
 
 local MODAL_ID = "runeshell.emojis"
+local TOPIC_AUTO_PASTE = "emojis.auto_paste"
+local AUTO_PASTE_DELAY_MS = 150
 local DEFAULT_EMOJIS_PATH = "/usr/share/omarchy/shell/plugins/emojis/emojis.json"
 local MAX_VISIBLE_ROWS = 7
 
@@ -37,6 +39,7 @@ export type EmojiState = {
 	active_recents_path: string,
 	active_auto_paste: boolean,
 	opened: boolean,
+	paste_timer_id: string?,
 }
 
 local M = {}
@@ -683,6 +686,13 @@ local function load_catalog(state: EmojiState, path: string, inline_emojis: any)
 	end
 end
 
+local function cancel_pending_paste(state: EmojiState)
+	if state.paste_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.paste_timer_id)
+		state.paste_timer_id = nil
+	end
+end
+
 local function select_and_copy(state: EmojiState, index: number)
 	if index < 1 or index > #state.filtered then
 		return
@@ -692,16 +702,23 @@ local function select_and_copy(state: EmojiState, index: number)
 		return
 	end
 
+	cancel_pending_paste(state)
+
 	pcall(shell.clipboard.copy, item.glyph)
 	record_recent(state, item.glyph)
 	rebuild_categories(state)
 
-	if state.active_auto_paste then
-		pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
-	end
-
 	state.opened = false
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
+
+	if state.active_auto_paste then
+		local ok_timer, tid = pcall(shell.timer.after_ms, AUTO_PASTE_DELAY_MS, TOPIC_AUTO_PASTE)
+		if ok_timer and type(tid) == "string" and tid ~= "" then
+			state.paste_timer_id = tid
+		else
+			pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+		end
+	end
 end
 
 local function cycle_category(state: EmojiState, delta: number)
@@ -727,6 +744,7 @@ end
 --------------------------------------------------------------------------------
 
 function M.init(ctx: any): EmojiState
+	pcall(shell.on, TOPIC_AUTO_PASTE)
 	pcall(shell.ipc.register, "emojis")
 	local cfg = normalize_config(if type(ctx) == "table" then ctx.config else nil, nil)
 	return {
@@ -743,7 +761,31 @@ function M.init(ctx: any): EmojiState
 		active_recents_path = cfg.recents_path,
 		active_auto_paste = cfg.auto_paste,
 		opened = false,
+		paste_timer_id = nil,
 	}
+end
+
+function M.destroy(state: EmojiState)
+	cancel_pending_paste(state)
+end
+
+function M.on_event(state: EmojiState, topic: string, payload: any): boolean
+	if topic == TOPIC_AUTO_PASTE then
+		if
+			type(payload) == "table"
+			and type(payload.timer_id) == "string"
+			and state.paste_timer_id ~= nil
+			and payload.timer_id ~= state.paste_timer_id
+		then
+			return false
+		end
+		state.paste_timer_id = nil
+		if not state.opened then
+			pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+		end
+		return false
+	end
+	return false
 end
 
 function M.on_config_changed(state: EmojiState, new_config: any)
@@ -756,6 +798,7 @@ function M.on_config_changed(state: EmojiState, new_config: any)
 end
 
 function M.on_open(state: EmojiState, args: any, _modal_ctx: any): any
+	cancel_pending_paste(state)
 	local tbl = if type(args) == "table" then args else {}
 	local emojis_path = if type(tbl.emojis_path) == "string" and tbl.emojis_path ~= ""
 		then tbl.emojis_path

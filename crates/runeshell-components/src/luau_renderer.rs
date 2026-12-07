@@ -631,8 +631,16 @@ pub fn resolve_local_image_path(source: &str) -> Option<PathBuf> {
 
 /// Action dispatch & layout/tooltip callback sink for lowered Luau [`ViewNode`] trees.
 pub trait LuauActionSink: Send + Sync + 'static {
-    /// Dispatches a UI interaction callback to the extension's `on_action(state, handler, payload)`.
+    /// Dispatches a UI interaction callback to the extension's `on_action(state, handler, payload)`
+    /// and triggers cross-surface redraw syncing.
     fn dispatch_action(&self, ext_id: &str, handler: &str, payload: serde_json::Value);
+
+    /// Dispatches a high-frequency local gesture move (such as slider drag `Phase::Move`) where
+    /// Rune already commits the active surface on the current frame, avoiding cross-surface redraw
+    /// storms across unaffected bar/HUD/background surfaces.
+    fn dispatch_action_local(&self, ext_id: &str, handler: &str, payload: serde_json::Value) {
+        self.dispatch_action(ext_id, handler, payload);
+    }
 
     /// Reports a node's layout rectangle captured via `El::on_layout`.
     fn on_layout(&self, _ext_id: &str, _node_key: &str, _rect: LogicalRect) {}
@@ -687,6 +695,13 @@ impl ExtensionActionSink {
 
 impl LuauActionSink for ExtensionActionSink {
     fn dispatch_action(&self, ext_id: &str, handler: &str, payload: serde_json::Value) {
+        self.dispatch_action_local(ext_id, handler, payload);
+        if let Some(hook) = &self.on_after_action {
+            hook(ext_id, handler);
+        }
+    }
+
+    fn dispatch_action_local(&self, ext_id: &str, handler: &str, payload: serde_json::Value) {
         let result = {
             let mut mgr = self
                 .extensions
@@ -701,9 +716,6 @@ impl LuauActionSink for ExtensionActionSink {
                 error = %err,
                 "Luau extension on_action failed"
             );
-        }
-        if let Some(hook) = &self.on_after_action {
-            hook(ext_id, handler);
         }
     }
 }
@@ -3174,6 +3186,7 @@ fn render_image_node(
         img_el
     };
 
+    #[cfg(target_arch = "wasm32")]
     if source.starts_with("http://") || source.starts_with("https://") {
         let mut img_el = el().size(w, h).web_image_fit(source, surface_fit);
         if let Some(bg) = placeholder_color {
@@ -3664,26 +3677,51 @@ fn render_slider_node(
         track = track.disabled(true).opacity(0.45);
     } else {
         track = track.cursor(Cursor::Pointer).drag_threshold(0.0).on_drag(
-            move |_host: &mut SurfaceHost, drag: &mut Drag, _tx: &mut Tx| {
+            move |_host: &mut SurfaceHost, drag: &mut Drag, tx: &mut Tx| {
+                if drag.phase == Phase::Up && drag.cancelled() {
+                    tx.live_only();
+                    return;
+                }
                 let norm = normalize_slider_position(drag.x, drag.w.max(track_w));
                 let snapped = snap_slider_value(norm, min, max, step);
+                let snapped_f32 = snapped as f32;
                 let event_payload = json!({
                     "value": snapped,
                     "fraction": norm,
                     "phase": drag_phase_str(drag.phase),
                 });
                 match drag.phase {
-                    Phase::Down | Phase::Move => {
+                    Phase::Down => {
+                        drag.data = snapped_f32;
                         if let Some(act) = &change_act {
                             let merged = merge_event_payload(act.payload.as_ref(), event_payload);
                             sink.dispatch_action(&ext, &act.handler, merged);
                         }
                     }
-                    Phase::Up => {
+                    Phase::Move => {
+                        if (snapped_f32 - drag.data).abs() < 1e-6 {
+                            tx.live_only();
+                            return;
+                        }
+                        drag.data = snapped_f32;
                         if let Some(act) = &change_act {
+                            let merged = merge_event_payload(act.payload.as_ref(), event_payload);
+                            sink.dispatch_action_local(&ext, &act.handler, merged);
+                        }
+                    }
+                    Phase::Up => {
+                        let changed = (snapped_f32 - drag.data).abs() >= 1e-6;
+                        drag.data = snapped_f32;
+                        if let Some(act) = &change_act
+                            && (changed || commit_act.is_none())
+                        {
                             let merged =
                                 merge_event_payload(act.payload.as_ref(), event_payload.clone());
-                            sink.dispatch_action(&ext, &act.handler, merged);
+                            if commit_act.is_some() {
+                                sink.dispatch_action_local(&ext, &act.handler, merged);
+                            } else {
+                                sink.dispatch_action(&ext, &act.handler, merged);
+                            }
                         }
                         if let Some(act) = &commit_act {
                             let merged = merge_event_payload(act.payload.as_ref(), event_payload);
@@ -4531,7 +4569,7 @@ fn render_menu_row_node(
             Color::TRANSPARENT
         };
 
-        let mut text_col = col().gap(1.0).child(
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
             text(label)
                 .font(ctx.scale_text_style(kit.ty.ui_compact))
                 .color(fg)
@@ -4564,7 +4602,7 @@ fn render_menu_row_node(
         if let Some(g) = glyph.or_else(|| checked.then_some(BarGlyph::Lucide(IconName::Check))) {
             r = r.child(optical_glyph(g, &BarMetrics::default(), fg));
         }
-        r = r.child(text_col).child(spacer());
+        r = r.child(text_col);
         if let Some(right_txt) = composed_trailing.as_deref() {
             r = r.child(
                 text(right_txt)

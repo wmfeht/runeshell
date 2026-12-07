@@ -28,8 +28,9 @@ use crate::panel_ui::panel_card_frame_with_effects;
 
 /// Stable surface & IPC ID for the standalone fullscreen Luau modal overlay surface.
 pub const LUAU_MODAL_ID: &str = LUAU_MODAL_SURFACE_ID;
-/// Dedicated LRU handle cap for modal raster decodes (`active ± 4` = 9 visible cards + 2 cushion).
-pub const MODAL_SCALED_IMAGE_LRU_CAP: usize = 11;
+/// Dedicated LRU handle cap for modal raster decodes (covers 50+ clipboard thumbnails + preview
+/// without LRU eviction thrashing; cleared automatically when the modal closes or drops).
+pub const MODAL_SCALED_IMAGE_LRU_CAP: usize = 64;
 
 const MODAL_DOCK_MARGIN: f32 = 24.0;
 

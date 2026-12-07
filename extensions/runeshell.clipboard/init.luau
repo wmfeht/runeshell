@@ -4,6 +4,10 @@
 -- previews, per-entry deletion, 2-click Clear All confirmation, and auto-paste.
 
 local MODAL_ID = "runeshell.clipboard"
+local TOPIC_AUTO_PASTE = "clipboard.auto_paste"
+local AUTO_PASTE_DELAY_MS = 150
+local THUMB_DECODE_PX = 64
+local MAX_THUMB_WINDOW_RADIUS = 28
 local PAGE_STEP = 6
 local MAX_PREVIEW_CHARS = 110
 local MAX_PREVIEW_SCAN_BYTES = 1024
@@ -42,6 +46,7 @@ export type ClipboardState = {
 	clear_confirm: boolean,
 	active_auto_paste: boolean,
 	opened: boolean,
+	paste_timer_id: string?,
 }
 
 local M = {}
@@ -476,6 +481,13 @@ local function refresh_entries(state: ClipboardState)
 	rebuild_filtered(state)
 end
 
+local function cancel_pending_paste(state: ClipboardState)
+	if state.paste_timer_id ~= nil then
+		pcall(shell.timer.cancel, state.paste_timer_id)
+		state.paste_timer_id = nil
+	end
+end
+
 local function activate_entry(state: ClipboardState, index: number, allow_auto_paste: boolean)
 	if index < 1 or index > #state.filtered then
 		return
@@ -485,6 +497,8 @@ local function activate_entry(state: ClipboardState, index: number, allow_auto_p
 		return
 	end
 
+	cancel_pending_paste(state)
+
 	local ok_copy, copy_res = pcall(shell.clipboard.copy_entry, entry.id)
 	local copy_succeeded = ok_copy and copy_res ~= false
 
@@ -493,7 +507,14 @@ local function activate_entry(state: ClipboardState, index: number, allow_auto_p
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
 
 	if copy_succeeded and allow_auto_paste and state.active_auto_paste then
-		pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+		-- Wait 150ms (matching Omarchy's clipboard paste helper) so the exclusive-keyboard
+		-- modal finishes unmapping and Hyprland restores keyboard focus to the target window.
+		local ok_timer, tid = pcall(shell.timer.after_ms, AUTO_PASTE_DELAY_MS, TOPIC_AUTO_PASTE)
+		if ok_timer and type(tid) == "string" and tid ~= "" then
+			state.paste_timer_id = tid
+		else
+			pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+		end
 	end
 end
 
@@ -540,6 +561,7 @@ end
 
 function M.init(ctx: any): ClipboardState
 	pcall(shell.clipboard.on_change)
+	pcall(shell.on, TOPIC_AUTO_PASTE)
 	pcall(shell.ipc.register, "clipboard")
 	local cfg = normalize_config(if type(ctx) == "table" then ctx.config else nil, nil)
 	return {
@@ -551,7 +573,12 @@ function M.init(ctx: any): ClipboardState
 		clear_confirm = false,
 		active_auto_paste = cfg.auto_paste,
 		opened = false,
+		paste_timer_id = nil,
 	}
+end
+
+function M.destroy(state: ClipboardState)
+	cancel_pending_paste(state)
 end
 
 function M.on_config_changed(state: ClipboardState, new_config: any)
@@ -560,6 +587,7 @@ function M.on_config_changed(state: ClipboardState, new_config: any)
 end
 
 function M.on_open(state: ClipboardState, args: any, _modal_ctx: any): any
+	cancel_pending_paste(state)
 	local tbl = if type(args) == "table" then args else {}
 	state.active_auto_paste = if type(tbl.auto_paste) == "boolean"
 		then tbl.auto_paste
@@ -579,6 +607,21 @@ function M.on_close(state: ClipboardState, _reason: string)
 end
 
 function M.on_event(state: ClipboardState, topic: string, payload: any): boolean
+	if topic == TOPIC_AUTO_PASTE then
+		if
+			type(payload) == "table"
+			and type(payload.timer_id) == "string"
+			and state.paste_timer_id ~= nil
+			and payload.timer_id ~= state.paste_timer_id
+		then
+			return false
+		end
+		state.paste_timer_id = nil
+		if not state.opened then
+			pcall(shell.process.spawn_detached, "hyprctl", { "dispatch", "o.universal_paste" })
+		end
+		return false
+	end
 	if topic ~= "clipboard.changed" then
 		return false
 	end
@@ -905,20 +948,41 @@ function M.render_modal(state: ClipboardState, modal_ctx: any): any
 			local row_children: { any } = {}
 
 			if entry.entry_type == "image" then
-				table.insert(
-					row_children,
-					ui.image({
-						key = "clipboard-thumb:" .. entry.id,
-						source = entry.path,
-						width = 48,
-						height = 48,
-						fit = "cover",
-						decode_width = decode_px,
-						decode_height = decode_px,
-						placeholder_bg = "surface.opaque",
-						radius = math.min(item_radius, 6),
-					})
-				)
+				if math.abs(idx - sel) <= MAX_THUMB_WINDOW_RADIUS then
+					table.insert(
+						row_children,
+						ui.image({
+							key = "clipboard-thumb:" .. entry.id,
+							source = entry.path,
+							width = 48,
+							height = 48,
+							fit = "cover",
+							decode_width = THUMB_DECODE_PX,
+							decode_height = THUMB_DECODE_PX,
+							placeholder_bg = "surface.opaque",
+							radius = math.min(item_radius, 6),
+						})
+					)
+				else
+					table.insert(
+						row_children,
+						ui.box({
+							key = "clipboard-thumb-placeholder:" .. entry.id,
+							width = 48,
+							height = 48,
+							align = "center",
+							justify = "center",
+							bg = "surface.opaque",
+							radius = math.min(item_radius, 6),
+						}, {
+							ui.icon({
+								glyph = "image",
+								size = 18,
+								color = "text.muted",
+							}),
+						})
+					)
+				end
 			end
 
 			table.insert(

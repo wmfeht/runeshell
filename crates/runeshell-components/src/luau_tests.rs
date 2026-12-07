@@ -6812,7 +6812,7 @@ return M
 
     let modal_pool = modal.scaled_image_pool();
     assert_eq!(modal_pool.capacity(), MODAL_SCALED_IMAGE_LRU_CAP);
-    assert_eq!(MODAL_SCALED_IMAGE_LRU_CAP, 11);
+    assert_eq!(MODAL_SCALED_IMAGE_LRU_CAP, 64);
     assert!(
         !Arc::ptr_eq(&modal_pool, &shared_pool),
         "LuauModalSurface::with_image_cache must keep its dedicated ScaledImagePool separate from the shared cache pool"

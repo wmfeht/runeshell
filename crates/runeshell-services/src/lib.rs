@@ -2743,6 +2743,19 @@ impl ServiceHub {
                 let volume = arg_f64(args, 1, "volume").ok_or_else(|| {
                     ServiceError::InvalidArgs("pipewire.set_volume requires volume".to_owned())
                 })?;
+                if self.inner.pipewire.is_live() {
+                    let next = self.inner.pipewire.set_volume_optimistic(
+                        &self.inner.runtime_handle,
+                        id,
+                        volume,
+                    );
+                    self.inner
+                        .state
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pipewire = next.clone();
+                    return Ok(serde_json::to_value(next)?);
+                }
                 let next = self.run_async(self.inner.pipewire.set_volume(id, volume))?;
                 self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
                     s.pipewire = next.clone();
@@ -2796,6 +2809,19 @@ impl ServiceHub {
                         "pipewire.set_stream_volume requires volume".to_owned(),
                     )
                 })?;
+                if self.inner.pipewire.is_live() {
+                    let next = self.inner.pipewire.set_volume_optimistic(
+                        &self.inner.runtime_handle,
+                        id,
+                        volume,
+                    );
+                    self.inner
+                        .state
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pipewire = next.clone();
+                    return Ok(serde_json::to_value(next)?);
+                }
                 let next = self.run_async(self.inner.pipewire.set_stream_volume(id, volume))?;
                 self.inner.mutate_slice(ServiceSlice::PipeWire, |s| {
                     s.pipewire = next.clone();

@@ -288,9 +288,9 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	})
 end
 
-function M.render_panel(state: MediaState, _panel_ctx: PanelCtx): ViewNode?
+function M.render_panel(state: MediaState, panel_ctx: PanelCtx): ViewNode?
 	local player = resolve_active(state)
-	return Panel.render(player, state.players)
+	return Panel.render(player, state.players, panel_ctx)
 end
 
 function M.on_action(state: MediaState, action_id: string, payload: JsonValue)

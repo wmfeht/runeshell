@@ -183,7 +183,7 @@ pub fn evaluate_rules(
     let app_muted = is_app_muted(config, runtime_muted, ctx.app_name, ctx.desktop_entry);
     if rule_mute || app_muted {
         return RuleDecision {
-            ignore: false,
+            ignore: true,
             show_toast: false,
             silenced: true,
             effective_urgency,

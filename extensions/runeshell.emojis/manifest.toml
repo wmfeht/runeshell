@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Keyboard-first emoji picker with live search, category tabs, and recent tracking"
 entry = "init.luau"
 kinds = ["modal"]
-capabilities = ["fs", "process", "ui", "ipc", "clipboard"]
+capabilities = ["fs", "process", "timer", "ui", "ipc", "clipboard"]
 
 [modal]
 placement = "center"

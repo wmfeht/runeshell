@@ -1287,12 +1287,31 @@ fn media_panel_transport_source_switcher_and_ipc_commands() {
             .any(|(ext, target)| ext == "omarchy.media" && target == "media")
     );
 
-    // Panel renders 320px PopupCard with 64x64 album art, metadata, LTR transport respecting capabilities, and source switcher.
+    // Panel fills `panel_ctx.width` cleanly with no duplicate outer card chrome, 64x64 album art,
+    // metadata, LTR transport respecting capabilities, and aligned source switcher.
+    let media_panel_ctx = PanelCtx {
+        width: 290.0,
+        ..PanelCtx::default()
+    };
     let panel = mgr
-        .render_panel("omarchy.media", &PanelCtx::default())
+        .render_panel("omarchy.media", &media_panel_ctx)
         .expect("media popup panel");
     match &panel {
-        ViewNode::Col { props, .. } => assert_eq!(props.style.width, Some(320.0)),
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.style.width, Some(290.0));
+            assert_eq!(
+                props.style.bg, None,
+                "outer LuauPanelSurface provides card bg"
+            );
+            assert_eq!(
+                props.style.border_width, None,
+                "outer LuauPanelSurface provides card border"
+            );
+            assert_eq!(
+                props.style.padding, None,
+                "outer LuauPanelSurface provides card padding"
+            );
+        }
         other => panic!("expected media Col, got {other:?}"),
     }
     match find_by_key(&panel, "media-album-art").expect("album art") {
