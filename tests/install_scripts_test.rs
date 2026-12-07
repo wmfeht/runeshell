@@ -502,6 +502,23 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         "Environment=\"RUNESHELL_EXTENSIONS_DIR={}\"",
         ext_dest.display()
     )));
+    assert!(
+        unit_text
+            .lines()
+            .filter(|line| *line == "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config")
+            .count()
+            == 1,
+        "expected exactly one `Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config` in rendered unit:\n{unit_text}"
+    );
+    let pos_service = unit_text.find("[Service]").expect("[Service] section");
+    let pos_hokum_env = unit_text
+        .find("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config")
+        .expect("RUNESHELL_HOKUM_CONFIG_HOME line");
+    let pos_install = unit_text.find("[Install]").expect("[Install] section");
+    assert!(
+        pos_service < pos_hokum_env && pos_hokum_env < pos_install,
+        "RUNESHELL_HOKUM_CONFIG_HOME must be inside [Service] section:\n{unit_text}"
+    );
 
     // 4. Quickshell bar placeholder plugin installed & shell.json selects it via `.bar.id`,
     //    stripping stale `omarchy.bar` from `disabledPlugins` while preserving existing entries,
@@ -670,6 +687,10 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
             "Environment=\"RUNESHELL_EXTENSIONS_DIR={expected_systemd_ext}\""
         )),
         "missing escaped Environment in:\n{unit_text}"
+    );
+    assert!(
+        unit_text.contains("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"),
+        "missing RUNESHELL_HOKUM_CONFIG_HOME in:\n{unit_text}"
     );
 
     // bindings.lua POSIX single-quotes `$bin_path` (`'` -> `'\''`) and Lua-escapes `\` -> `\\`.

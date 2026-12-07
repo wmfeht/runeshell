@@ -458,6 +458,7 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .hokum_theme_sync = enabled;
+        self.hub.set_hokum_theme_sync(enabled);
         Ok(())
     }
 
@@ -567,12 +568,13 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
             _ => {
                 self.update_shell_config(ShellConfig::default())?;
                 self.update_shell_style(ShellStyleConfig::default())?;
-                self.hub.reload_theme();
                 *self
                     .runtime_settings
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     RuntimeShellSettings::default();
+                self.hub.set_hokum_theme_sync(true);
+                self.hub.reload_theme();
             }
         }
         Ok(())
@@ -818,6 +820,55 @@ mod tests {
                 .any(|id| id == "felixzsh.key-visualizer")
         );
         assert!(reenabled_cfg.is_plugin_disabled("omarchy.notifications"));
+
+        hub.stop();
+    }
+
+    #[test]
+    fn set_hokum_theme_sync_propagates_to_service_hub_and_diagnostics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_json = dir.path().join("shell.json");
+        let shell_toml = dir.path().join("shell.toml");
+        let theme_dir = dir.path().join("theme");
+
+        let hub = ServiceHub::with_explicit_paths(
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            false,
+            shell_json.clone(),
+            shell_toml.clone(),
+            theme_dir,
+        );
+        let host = ShellControllerSettingsHost::new(
+            Weak::new(),
+            hub.clone(),
+            None,
+            Arc::new(Mutex::new(RuntimeShellSettings::default())),
+            "test.sock".to_owned(),
+        )
+        .with_config_paths(shell_json, shell_toml);
+
+        assert!(hub.hokum_theme_sync());
+        assert!(host.diagnostics().hokum_theme_sync);
+
+        host.set_hokum_theme_sync(false)
+            .expect("disable hokum theme sync");
+        assert!(!hub.hokum_theme_sync());
+        assert!(!host.diagnostics().hokum_theme_sync);
+
+        host.set_hokum_theme_sync(true)
+            .expect("re-enable hokum theme sync");
+        assert!(hub.hokum_theme_sync());
+        assert!(host.diagnostics().hokum_theme_sync);
+
+        // Resetting all defaults restores ServiceHub's hokum_theme_sync to true.
+        host.set_hokum_theme_sync(false)
+            .expect("disable before reset");
+        assert!(!hub.hokum_theme_sync());
+        host.reset_defaults(None).expect("reset defaults");
+        assert!(hub.hokum_theme_sync());
+        assert!(host.diagnostics().hokum_theme_sync);
 
         hub.stop();
     }

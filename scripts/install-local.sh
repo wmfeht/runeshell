@@ -168,6 +168,47 @@ set_temp_mode() {
   fi
 }
 
+# Render systemd/runeshell.service substituting @BIN@ and @EXTENSIONS_DIR@ and exporting
+# RUNESHELL_HOKUM_CONFIG_HOME=%h/.config so the live user service syncs Hokum's runeshell.kdl
+# without mutating host configs during isolated tests.
+render_systemd_unit() {
+  local template="$1"
+  local systemd_bin="$2"
+  local systemd_ext_dir="$3"
+  RENDER_BIN="$systemd_bin" RENDER_EXT_DIR="$systemd_ext_dir" awk '
+    function replace_all(str, needle, repl,    idx, out, nlen) {
+      out = ""
+      nlen = length(needle)
+      while ((idx = index(str, needle)) > 0) {
+        out = out substr(str, 1, idx - 1) repl
+        str = substr(str, idx + nlen)
+      }
+      return out str
+    }
+    {
+      line = replace_all($0, "@BIN@", ENVIRON["RENDER_BIN"])
+      line = replace_all(line, "@EXTENSIONS_DIR@", ENVIRON["RENDER_EXT_DIR"])
+      if (index(line, "RUNESHELL_HOKUM_CONFIG_HOME=") > 0) {
+        has_hokum_env = 1
+      }
+      lines[++n] = line
+    }
+    END {
+      inserted = 0
+      for (i = 1; i <= n; i++) {
+        print lines[i]
+        if (!has_hokum_env && !inserted && index(lines[i], "Environment=\"RUNESHELL_EXTENSIONS_DIR=") == 1) {
+          print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
+          inserted = 1
+        }
+      }
+      if (!has_hokum_env && !inserted) {
+        print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
+      }
+    }
+  ' "$template"
+}
+
 # 1. Build release binary unless --skip-build or --binary was passed.
 if [[ -z "$binary_override" && "$skip_build" -eq 0 ]]; then
   if ((dry_run)); then
@@ -260,7 +301,7 @@ fi
 
 # 5. Render systemd/runeshell.service into $XDG_CONFIG_HOME/systemd/user/runeshell.service.
 if ((dry_run)); then
-  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest) -> $unit_dest"
+  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest, RUNESHELL_HOKUM_CONFIG_HOME=%h/.config) -> $unit_dest"
 else
   log "Rendering systemd user unit to $unit_dest"
   install -d "$unit_dir"
@@ -268,22 +309,7 @@ else
   CLEANUP_PATHS+=("$tmp_unit")
   systemd_bin="$(escape_systemd_quoted "$bin_path")"
   systemd_ext_dir="$(escape_systemd_quoted "$extensions_dest")"
-  RENDER_BIN="$systemd_bin" RENDER_EXT_DIR="$systemd_ext_dir" awk '
-    function replace_all(str, needle, repl,    idx, out, nlen) {
-      out = ""
-      nlen = length(needle)
-      while ((idx = index(str, needle)) > 0) {
-        out = out substr(str, 1, idx - 1) repl
-        str = substr(str, idx + nlen)
-      }
-      return out str
-    }
-    {
-      line = replace_all($0, "@BIN@", ENVIRON["RENDER_BIN"])
-      line = replace_all(line, "@EXTENSIONS_DIR@", ENVIRON["RENDER_EXT_DIR"])
-      print line
-    }
-  ' "$service_template" > "$tmp_unit"
+  render_systemd_unit "$service_template" "$systemd_bin" "$systemd_ext_dir" > "$tmp_unit"
   set_temp_mode "$unit_dest" "$tmp_unit"
   if [[ ! -f "$unit_dest" ]] || ! cmp -s "$unit_dest" "$tmp_unit"; then
     mv "$tmp_unit" "$unit_dest"

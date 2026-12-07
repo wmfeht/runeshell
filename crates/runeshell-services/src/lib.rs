@@ -476,6 +476,7 @@ struct ServiceHubInner {
     hyprland: Option<HyprlandClient>,
     launcher: LauncherClient,
     hokum: HokumClient,
+    hokum_theme_sync: AtomicBool,
     tray: TrayService,
     media: MediaService,
     network: NetworkService,
@@ -616,16 +617,23 @@ impl ServiceHubInner {
         });
     }
 
+    fn sync_hokum_theme_if_enabled(&self, theme: &ShellTheme, reason: &'static str) {
+        if !self.hokum_theme_sync.load(Ordering::Acquire) {
+            return;
+        }
+        let hokum = self.hokum.clone();
+        let theme_for_hokum = theme.clone();
+        self.runtime_handle.spawn_blocking(move || {
+            if let Err(err) = hokum.sync_theme(&theme_for_hokum) {
+                tracing::warn!(error = %err, reason, "failed to sync Hokum theme");
+            }
+        });
+    }
+
     fn reload_theme(&self) {
         let source = self.snapshot().theme_source;
         let next = self.config_paths.load_theme(&source);
-        let hokum = self.hokum.clone();
-        let theme_for_hokum = next.clone();
-        self.runtime_handle.spawn_blocking(move || {
-            if let Err(err) = hokum.sync_theme(&theme_for_hokum) {
-                tracing::warn!(error = %err, "failed to sync Hokum theme on reload");
-            }
-        });
+        self.sync_hokum_theme_if_enabled(&next, "reload");
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next;
             true
@@ -695,6 +703,7 @@ impl ServiceHub {
             hyprland,
             launcher,
             hokum,
+            hokum_theme_sync: AtomicBool::new(true),
             tray,
             media,
             network,
@@ -750,9 +759,50 @@ impl ServiceHub {
         theme_dir: PathBuf,
         settings_path: Option<PathBuf>,
     ) -> Self {
+        Self::with_explicit_paths_inner(
+            theme_source,
+            demo_if_disconnected,
+            shell_json,
+            shell_toml,
+            theme_dir,
+            settings_path,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_explicit_paths_and_hokum_config_home(
+        theme_source: ThemeSource,
+        demo_if_disconnected: bool,
+        shell_json: PathBuf,
+        shell_toml: PathBuf,
+        theme_dir: PathBuf,
+        settings_path: Option<PathBuf>,
+        hokum_config_home: Option<PathBuf>,
+    ) -> Self {
+        Self::with_explicit_paths_inner(
+            theme_source,
+            demo_if_disconnected,
+            shell_json,
+            shell_toml,
+            theme_dir,
+            settings_path,
+            hokum_config_home,
+        )
+    }
+
+    fn with_explicit_paths_inner(
+        theme_source: ThemeSource,
+        demo_if_disconnected: bool,
+        shell_json: PathBuf,
+        shell_toml: PathBuf,
+        theme_dir: PathBuf,
+        settings_path: Option<PathBuf>,
+        hokum_config_home: Option<PathBuf>,
+    ) -> Self {
         let (owned_rt, handle) = OwnedRuntime::new();
         let launcher = LauncherClient::from_paths(None, false, None);
-        let hokum = HokumClient::from_paths(None, None);
+        let hokum = HokumClient::from_paths(None, hokum_config_home);
         let state_root = shell_json
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -810,6 +860,7 @@ impl ServiceHub {
             hyprland: None,
             launcher,
             hokum,
+            hokum_theme_sync: AtomicBool::new(true),
             tray,
             media,
             network,
@@ -1062,13 +1113,8 @@ impl ServiceHub {
         // 6. Hokum initial theme sync (non-blocking) & DND watcher
         if !self.inner.offline_mode {
             {
-                let hokum = self.inner.hokum.clone();
                 let theme = self.snapshot().theme;
-                self.spawn_blocking(move || {
-                    if let Err(err) = hokum.sync_theme(&theme) {
-                        tracing::warn!(error = %err, "failed to sync initial Hokum theme");
-                    }
-                });
+                self.inner.sync_hokum_theme_if_enabled(&theme, "initial");
             }
             {
                 let inner = Arc::clone(&self.inner);
@@ -1289,16 +1335,28 @@ impl ServiceHub {
         self.inner.reload_theme();
     }
 
+    /// Enables or disables live synchronization of RuneShell's theme into Hokum's
+    /// `themes/runeshell.kdl`. Enabling immediately writes the active theme.
+    pub fn set_hokum_theme_sync(&self, enabled: bool) {
+        self.inner
+            .hokum_theme_sync
+            .store(enabled, Ordering::Release);
+        if enabled {
+            let theme = self.snapshot().theme;
+            self.inner.sync_hokum_theme_if_enabled(&theme, "enable");
+        }
+    }
+
+    /// Returns whether live Hokum theme synchronization is currently enabled.
+    #[must_use]
+    pub fn hokum_theme_sync(&self) -> bool {
+        self.inner.hokum_theme_sync.load(Ordering::Acquire)
+    }
+
     /// Switches to a new [`ThemeSource`] and broadcasts immediately across all surfaces.
     pub fn set_theme_source(&self, source: ThemeSource) {
         let next = self.inner.config_paths.load_theme(&source);
-        let hokum = self.inner.hokum.clone();
-        let theme_for_hokum = next.clone();
-        self.spawn_blocking(move || {
-            if let Err(err) = hokum.sync_theme(&theme_for_hokum) {
-                tracing::warn!(error = %err, "failed to sync Hokum theme on switch");
-            }
-        });
+        self.inner.sync_hokum_theme_if_enabled(&next, "switch");
         self.inner.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme_source = source;
             snap.theme = next;
