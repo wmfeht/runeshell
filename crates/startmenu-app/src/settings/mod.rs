@@ -817,9 +817,10 @@ impl SettingsState {
     pub fn remove_muted_notification_app(&mut self, app_name: &str) {
         let mut next_notif = self.shell_config.effective_notifications();
         let needle = app_name.trim();
-        next_notif
-            .muted_apps
-            .retain(|a| !a.trim().eq_ignore_ascii_case(needle));
+        next_notif.muted_apps.retain(|a| {
+            let trimmed = a.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(needle)
+        });
         self.set_notifications_config(next_notif);
     }
 
@@ -3376,7 +3377,13 @@ color1 = "#e67e80"
 
         let cfg = ShellConfig {
             notifications: Some(NotificationsConfig {
-                muted_apps: vec!["Slack".to_owned(), "Discord".to_owned()],
+                muted_apps: vec![
+                    "Slack".to_owned(),
+                    "slack".to_owned(),
+                    "SLACK".to_owned(),
+                    "  ".to_owned(),
+                    "Discord".to_owned(),
+                ],
                 ..NotificationsConfig::default()
             }),
             ..ShellConfig::default()
@@ -3417,8 +3424,19 @@ color1 = "#e67e80"
             keys.iter()
                 .any(|k| k == "settings-choice-notifications-anchor-toggle")
         );
-        assert!(keys.iter().any(|k| k == "notifications-unmute-slack"));
-        assert!(keys.iter().any(|k| k == "notifications-unmute-discord"));
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.as_str() == "notifications-unmute-slack")
+                .count(),
+            1,
+            "case-variant mutedApps must deduplicate to a single unique pill key"
+        );
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.as_str() == "notifications-unmute-discord")
+                .count(),
+            1
+        );
 
         // Mutate anchor, stack layout, width, max_visible, timeouts, sound, and unmute app.
         let mut next = rt.state.shell_config.effective_notifications();

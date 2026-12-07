@@ -794,7 +794,9 @@ impl ServiceHubInner {
         };
 
         let mut updated_idle_cfg: Option<IdleConfig> = None;
-        let mut updated_notif_cfg: Option<NotificationsConfig> = None;
+        let reloaded_notif_cfg = next_config
+            .as_ref()
+            .map(ShellConfig::effective_notifications);
         self.mutate_slice(ServiceSlice::Config, |snap| {
             let mut changed = false;
             if let Some(cfg) = next_config
@@ -802,9 +804,6 @@ impl ServiceHubInner {
             {
                 if snap.config.idle != cfg.idle {
                     updated_idle_cfg = Some(cfg.idle.clone());
-                }
-                if snap.config.notifications != cfg.notifications {
-                    updated_notif_cfg = Some(cfg.effective_notifications());
                 }
                 snap.config = cfg;
                 changed = true;
@@ -817,7 +816,7 @@ impl ServiceHubInner {
             }
             changed
         });
-        if let Some(notif_cfg) = updated_notif_cfg {
+        if let Some(notif_cfg) = reloaded_notif_cfg {
             self.notifications.update_config(notif_cfg);
         }
         if let Some(idle_cfg) = updated_idle_cfg {
@@ -1989,6 +1988,34 @@ impl ServiceHub {
             let _ = self.inner.notifications.dismiss_newest();
         }
         Ok(())
+    }
+
+    /// Mutes or unmutes `app_name` in the live [`NotificationService`] and persists the updated
+    /// `notifications.mutedApps` list atomically to `shell.json` (when configured or live).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if saving `shell.json` atomically fails.
+    pub fn set_notification_app_muted(
+        &self,
+        app_name: &str,
+        muted: bool,
+    ) -> Result<bool, ServiceError> {
+        let changed_live = self.inner.notifications.set_app_muted(app_name, muted);
+        let desired_muted = self.inner.notifications.snapshot().muted_apps;
+        let mut persisted_change = false;
+        if self.inner.config_paths.shell_json.is_some() || !self.inner.offline_mode {
+            let _ = self.update_shell_config(|next| {
+                let mut notif = next.effective_notifications();
+                if notif.muted_apps == desired_muted {
+                    return false;
+                }
+                notif.muted_apps = desired_muted.clone();
+                next.notifications = Some(notif);
+                persisted_change = true;
+                true
+            })?;
+        }
+        Ok(changed_live || persisted_change)
     }
 
     /// Attempts to focus the Hyprland window belonging to a notification sender matching

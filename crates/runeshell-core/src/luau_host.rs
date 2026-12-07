@@ -1548,6 +1548,11 @@ impl HostBridge for RealHostBridge {
         let Some(target) = self.hub.notifications().invoke(id, None) else {
             return Ok(false);
         };
+        if let Some(ctrl) = self.controller()
+            && ctrl.is_notification_keyboard_mode()
+        {
+            let _ = ctrl.set_notification_keyboard_mode(false);
+        }
         self.hub.execute_invoke_target(&target);
         Ok(true)
     }
@@ -1556,6 +1561,11 @@ impl HostBridge for RealHostBridge {
         let Some(target) = self.hub.notifications().invoke_action(id, key, None) else {
             return Ok(false);
         };
+        if let Some(ctrl) = self.controller()
+            && ctrl.is_notification_keyboard_mode()
+        {
+            let _ = ctrl.set_notification_keyboard_mode(false);
+        }
         self.hub.execute_invoke_target(&target);
         Ok(true)
     }
@@ -1580,22 +1590,30 @@ impl HostBridge for RealHostBridge {
         app_name: &str,
         muted: bool,
     ) -> HostResult<()> {
-        let changed = self.hub.notifications().set_app_muted(app_name, muted);
-        if changed && (self.shell_json_path.is_some() || !self.hub.is_offline()) {
-            let mut next = self.hub.snapshot().config;
-            let mut notif = next.effective_notifications();
-            notif.muted_apps = self.hub.notifications().snapshot().muted_apps;
-            next.notifications = Some(notif);
-            let target = self.resolved_shell_json_path();
-            if let Err(err) = next.save_atomic(&target) {
-                tracing::warn!(
-                    path = %target.display(),
-                    error = %err,
-                    "failed to persist muted notification apps to shell.json"
-                );
-            } else {
-                self.hub.reload_config();
+        if self.shell_json_path.is_some() {
+            let changed = self.hub.notifications().set_app_muted(app_name, muted);
+            if changed {
+                let mut next = self.hub.snapshot().config;
+                let mut notif = next.effective_notifications();
+                notif.muted_apps = self.hub.notifications().snapshot().muted_apps;
+                next.notifications = Some(notif);
+                let target = self.resolved_shell_json_path();
+                if let Err(err) = next.save_atomic(&target) {
+                    tracing::warn!(
+                        path = %target.display(),
+                        error = %err,
+                        "failed to persist muted notification apps to shell.json"
+                    );
+                } else {
+                    self.hub.reload_config();
+                }
             }
+        } else if let Err(err) = self.hub.set_notification_app_muted(app_name, muted) {
+            tracing::warn!(
+                app = %app_name,
+                error = %err,
+                "failed to persist muted notification apps to shell.json"
+            );
         }
         Ok(())
     }

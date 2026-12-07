@@ -673,6 +673,10 @@ pub enum ShellAction {
     InvokeNotification,
     TogglePanel(String),
     SetNotificationKeyboardMode(bool),
+    SetNotificationAppMuted {
+        app_name: String,
+        muted: bool,
+    },
     FocusNotificationWindow {
         sender_pid: Option<u32>,
         desktop_entry: Option<String>,

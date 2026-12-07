@@ -331,6 +331,8 @@ impl NotificationToastCallbacks for ServiceNotificationCallbacks {
 
     fn on_invoke(&self, id: u32) {
         if let Some(target) = self.service.invoke(Some(id), None) {
+            self.dispatcher
+                .dispatch(ShellAction::SetNotificationKeyboardMode(false));
             if let Some(argv) = target.omarchy_argv.as_deref() {
                 if let Err(err) = spawn_validated_argv(argv) {
                     tracing::warn!(id, error = %err, "failed to spawn omarchy notification exec argv");
@@ -348,6 +350,8 @@ impl NotificationToastCallbacks for ServiceNotificationCallbacks {
 
     fn on_invoke_action(&self, id: u32, key: &str) {
         if let Some(target) = self.service.invoke_action(id, key, None) {
+            self.dispatcher
+                .dispatch(ShellAction::SetNotificationKeyboardMode(false));
             if let Some(argv) = target.omarchy_argv.as_deref() {
                 if let Err(err) = spawn_validated_argv(argv) {
                     tracing::warn!(
@@ -390,6 +394,11 @@ impl NotificationToastCallbacks for ServiceNotificationCallbacks {
 
     fn on_mute_app(&self, app_name: &str) {
         let _ = self.service.set_app_muted(app_name, true);
+        self.dispatcher
+            .dispatch(ShellAction::SetNotificationAppMuted {
+                app_name: app_name.to_owned(),
+                muted: true,
+            });
     }
 }
 
@@ -1526,6 +1535,7 @@ impl NotificationToastSurface {
                 true
             }
             Key::Enter => {
+                self.set_keyboard_mode(false);
                 self.callbacks.on_invoke(selected_id);
                 true
             }
@@ -1588,6 +1598,7 @@ impl NotificationToastSurface {
                     let digit = usize::from(s.as_bytes()[0] - b'1');
                     let actions = visible_actions_for_toast(selected_entry.toast);
                     if let Some(action) = actions.get(digit) {
+                        self.set_keyboard_mode(false);
                         self.callbacks.on_invoke_action(selected_id, &action.key);
                     }
                     true
@@ -3767,8 +3778,15 @@ mod tests {
         assert!(surface.is_keyboard_mode());
         assert_eq!(surface.selected_toast_id(&ctx), Some(101));
 
-        // Pressing '2' invokes 2nd visible action ("mark-read") on card 101.
+        // Pressing '2' invokes 2nd visible action ("mark-read") on card 101 and exits keyboard mode.
         assert!(surface.handle_key(&ctx, &key_event(Key::Text("2".to_owned()))));
+        assert!(!surface.is_keyboard_mode());
+
+        // Re-enable keyboard mode to test deck expansion, navigation, invoke, dismiss, and Escape.
+        surface.set_keyboard_mode(true);
+        // Out-of-range digit ('9') is handled without exiting keyboard mode.
+        assert!(surface.handle_key(&ctx, &key_event(Key::Text("9".to_owned()))));
+        assert!(surface.is_keyboard_mode());
         // Pressing 'e' expands the Discord deck (revealing 102 inline).
         assert!(surface.handle_key(&ctx, &key_event(Key::Text("e".to_owned()))));
         assert!(surface.is_deck_expanded("discord"));
@@ -3781,8 +3799,14 @@ mod tests {
         assert!(surface.handle_key(&ctx, &key_event(Key::Text("k".to_owned()))));
         assert_eq!(surface.selected_toast_id(&ctx), Some(102));
 
-        // Enter invokes selected (102); Delete dismisses selected (102); Backspace dismisses next (103).
+        // Enter invokes selected (102) and auto-releases keyboard mode.
         assert!(surface.handle_key(&ctx, &key_event(Key::Enter)));
+        assert!(!surface.is_keyboard_mode());
+
+        // Re-enable keyboard mode to verify Delete, Backspace, and Escape.
+        surface.set_keyboard_mode(true);
+        assert!(surface.handle_key(&ctx, &key_event(Key::Down)));
+        assert_eq!(surface.selected_toast_id(&ctx), Some(102));
         assert!(surface.handle_key(&ctx, &key_event(Key::Delete)));
         assert!(surface.handle_key(&ctx, &key_event(Key::Backspace)));
 
@@ -3794,8 +3818,12 @@ mod tests {
             *events.lock().expect("lock"),
             vec![
                 "pause:true",
+                "pause:false",
                 "action:101:mark-read",
+                "pause:true",
+                "pause:false",
                 "invoke:102",
+                "pause:true",
                 "dismiss:102",
                 "dismiss:103",
                 "pause:false",
@@ -4581,5 +4609,109 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
         );
+    }
+
+    #[test]
+    fn keyboard_invoke_pointer_invoke_and_mute_dispatch_expected_actions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = runeshell_services::NotificationService::offline(
+            NotificationsConfig::default(),
+            dir.path(),
+        );
+        let dispatched = Arc::new(Mutex::new(Vec::<ShellAction>::new()));
+        let dispatched_sink = Arc::clone(&dispatched);
+        let dispatcher = ShellDispatcher::new(move |action| {
+            dispatched_sink.lock().expect("lock actions").push(action);
+        });
+
+        let look = ShellTheme::load_from_dir(
+            &ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            Path::new("/nonexistent-omarchy-theme-dir"),
+        )
+        .look;
+
+        // 1. Key::Enter auto-releases keyboard mode and dispatches SetNotificationKeyboardMode(false).
+        let n1 = svc.ingest(runeshell_services::IncomingNotification {
+            app_name: "Slack".to_owned(),
+            summary: "Direct message".to_owned(),
+            body: "Ping".to_owned(),
+            actions: vec!["reply".to_owned(), "Reply".to_owned()],
+            resident: true,
+            ..runeshell_services::IncomingNotification::default()
+        });
+        let surface = NotificationToastSurface::with_service(svc.clone(), dispatcher.clone());
+        let snap = svc.snapshot();
+        let ctx = make_ctx(snap.active_toasts, snap.config, look.clone(), false, 10.0);
+
+        surface.set_keyboard_mode(true);
+        assert!(surface.is_keyboard_mode());
+        dispatched.lock().expect("lock").clear();
+        assert!(surface.handle_key_with_dispatcher(&ctx, &key_event(Key::Enter), &dispatcher));
+        assert!(!surface.is_keyboard_mode());
+        assert!(
+            dispatched
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
+        );
+
+        // 2. Invalid digit '9' keeps keyboard mode active; valid digit '1' invokes action and exits.
+        surface.set_keyboard_mode(true);
+        dispatched.lock().expect("lock").clear();
+        assert!(surface.handle_key_with_dispatcher(
+            &ctx,
+            &key_event(Key::Text("9".to_owned())),
+            &dispatcher
+        ));
+        assert!(surface.is_keyboard_mode());
+        assert!(dispatched.lock().expect("lock").is_empty());
+
+        assert!(surface.handle_key_with_dispatcher(
+            &ctx,
+            &key_event(Key::Text("1".to_owned())),
+            &dispatcher
+        ));
+        assert!(!surface.is_keyboard_mode());
+        assert!(
+            dispatched
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
+        );
+
+        // 3. Direct pointer invoke / action invoke via ServiceNotificationCallbacks also dispatches
+        //    SetNotificationKeyboardMode(false).
+        dispatched.lock().expect("lock").clear();
+        surface.callbacks.on_invoke(n1.id);
+        assert!(
+            dispatched
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
+        );
+        dispatched.lock().expect("lock").clear();
+        surface.callbacks.on_invoke_action(n1.id, "reply");
+        assert!(
+            dispatched
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
+        );
+
+        // 4. Toast-card mute mutates NotificationService and dispatches SetNotificationAppMuted
+        //    for shell.json persistence.
+        dispatched.lock().expect("lock").clear();
+        surface.callbacks.on_mute_app("Slack");
+        assert_eq!(svc.snapshot().muted_apps, vec!["slack".to_owned()]);
+        assert!(dispatched.lock().expect("lock").iter().any(|a| matches!(
+            a,
+            ShellAction::SetNotificationAppMuted { app_name, muted: true } if app_name == "Slack"
+        )));
     }
 }

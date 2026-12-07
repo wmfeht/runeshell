@@ -146,6 +146,9 @@ pub fn run_preview(
                 let _ = hub_c.invoke_notification();
             }
             ShellAction::TogglePanel(_) | ShellAction::SetNotificationKeyboardMode(_) => {}
+            ShellAction::SetNotificationAppMuted { app_name, muted } => {
+                let _ = hub_c.set_notification_app_muted(&app_name, muted);
+            }
             ShellAction::FocusNotificationWindow {
                 sender_pid,
                 desktop_entry,

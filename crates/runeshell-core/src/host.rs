@@ -635,6 +635,9 @@ impl ShellController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .dismiss();
+        if self.is_notification_keyboard_mode() {
+            let _ = self.set_notification_keyboard_mode(false);
+        }
         let non_bar_components: Vec<Arc<MountedSurface>> = self
             .surfaces
             .lock()
@@ -644,7 +647,8 @@ impl ShellController {
                 MountedSurfaceKind::Component(s)
                     if !s.spec.placement.is_bar()
                         && s.id != LUAU_HUD_SURFACE_ID
-                        && s.id != LUAU_MODAL_SURFACE_ID =>
+                        && s.id != LUAU_MODAL_SURFACE_ID
+                        && s.id != NOTIFICATION_TOAST_SURFACE_ID =>
                 {
                     Some(Arc::clone(s))
                 }
@@ -1154,9 +1158,74 @@ impl ShellController {
                 if modal_on_removed_output {
                     self.close_active_modal(None, "replaced");
                 }
+                let toast_pinned_removed = {
+                    let mut pinned = self
+                        .notification_toast_monitor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let matches_removed = pinned.as_ref().is_some_and(|m| {
+                        m.global_id == Some(global_name)
+                            || m.name.as_deref() == Some(connector_name.as_str())
+                    });
+                    if matches_removed {
+                        *pinned = None;
+                    }
+                    matches_removed
+                };
+                let toast_surface_affected =
+                    if let Some(toast) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) {
+                        let mut gid_guard = toast
+                            .monitor_global_id
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let cleared_gid = *gid_guard == Some(global_name);
+                        if cleared_gid {
+                            *gid_guard = None;
+                        }
+                        drop(gid_guard);
+                        let mut name_guard = toast
+                            .monitor_name
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let cleared_name = name_guard.as_deref() == Some(connector_name.as_str());
+                        if cleared_gid || cleared_name {
+                            *name_guard = None;
+                        }
+                        cleared_gid || cleared_name
+                    } else {
+                        false
+                    };
                 let bar_id = format!("bar:{global_name}");
                 let _ = self.unmount_surface(&bar_id);
                 let snap = self.hub.snapshot();
+                if (toast_pinned_removed || toast_surface_affected)
+                    && !snap.notifications.active_toasts.is_empty()
+                {
+                    let mut resolved = self.resolve_target_monitor(&snap, None, None, None);
+                    if resolved.global_id == Some(global_name)
+                        || resolved.name.as_deref() == Some(connector_name.as_str())
+                    {
+                        let fallback_name = self
+                            .outputs()
+                            .values()
+                            .next()
+                            .map(|o| o.connector_name.clone());
+                        if let Some(name) = fallback_name {
+                            resolved = self.resolve_target_monitor(&snap, Some(&name), None, None);
+                        } else {
+                            resolved.global_id = None;
+                            resolved.name = None;
+                        }
+                    }
+                    if resolved.global_id.is_some() || resolved.name.is_some() {
+                        *self
+                            .notification_toast_monitor
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(resolved.clone());
+                        self.update_notification_toast_target(&resolved);
+                    }
+                }
                 self.sync_all_surfaces(&snap);
             }
             OutputChangeEvent::ConfigureSize {
@@ -1654,6 +1723,9 @@ impl ShellController {
                 surface.handle.release_keys();
             }
             surface.visible.store(false, Ordering::Release);
+            surface.handle.update(|host, _| {
+                host.component.on_hide();
+            });
             surface.handle.hide();
             self.sync_all_surfaces(snap);
         } else if !should_show {
@@ -1763,6 +1835,9 @@ impl ShellController {
         let Some(target) = self.hub.notifications().invoke(id, None) else {
             return false;
         };
+        if self.is_notification_keyboard_mode() {
+            let _ = self.set_notification_keyboard_mode(false);
+        }
         self.hub.execute_invoke_target(&target);
         true
     }
@@ -1777,6 +1852,9 @@ impl ShellController {
         else {
             return false;
         };
+        if self.is_notification_keyboard_mode() {
+            let _ = self.set_notification_keyboard_mode(false);
+        }
         self.hub.execute_invoke_target(&target);
         true
     }
@@ -2117,6 +2195,9 @@ impl ShellController {
     ) {
         self.hide_embedded_launcher_only();
         self.close_active_modal(None, "replaced");
+        if self.is_notification_keyboard_mode() {
+            let _ = self.set_notification_keyboard_mode(false);
+        }
         let now = Instant::now();
         if let Some(tt) = self.tooltip_manager() {
             let _ = tt.dismiss(now, false);
@@ -2393,7 +2474,9 @@ impl ShellController {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let requested_name = if pinned_gid.is_some()
-                || ((surface.id == LUAU_PANEL_SURFACE_ID || surface.id == LUAU_MODAL_SURFACE_ID)
+                || ((surface.id == LUAU_PANEL_SURFACE_ID
+                    || surface.id == LUAU_MODAL_SURFACE_ID
+                    || surface.id == NOTIFICATION_TOAST_SURFACE_ID)
                     && is_visible)
             {
                 stored_name.as_deref()
@@ -2753,6 +2836,15 @@ impl ShellController {
             ShellAction::SetNotificationKeyboardMode(enabled) => {
                 let _ = self.set_notification_keyboard_mode(enabled);
             }
+            ShellAction::SetNotificationAppMuted { app_name, muted } => {
+                if let Err(err) = self.hub.set_notification_app_muted(&app_name, muted) {
+                    tracing::warn!(
+                        app = %app_name,
+                        error = %err,
+                        "failed to persist muted notification app to shell.json"
+                    );
+                }
+            }
             ShellAction::FocusNotificationWindow {
                 sender_pid,
                 desktop_entry,
@@ -2778,6 +2870,9 @@ impl ShellController {
                 // any active standalone modal first.
                 self.hide_embedded_launcher_only();
                 self.close_active_modal(None, "replaced");
+                if self.is_notification_keyboard_mode() {
+                    let _ = self.set_notification_keyboard_mode(false);
+                }
                 let now = Instant::now();
                 if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.dismiss(now, false);
@@ -5961,6 +6056,48 @@ impl ShellController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(input)
+    }
+
+    /// Returns `(monitor_global_id, monitor_name)` for a mounted component surface in tests.
+    pub(crate) fn surface_monitor_target_for_test(
+        &self,
+        id: &str,
+    ) -> Option<(Option<u32>, Option<String>)> {
+        let surface = self.component_surface(id)?;
+        let gid = *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Some((gid, name))
+    }
+
+    /// Overrides `(monitor_global_id, monitor_name)` for a mounted component surface in tests.
+    pub(crate) fn set_surface_monitor_target_for_test(
+        &self,
+        id: &str,
+        gid: Option<u32>,
+        name: Option<String>,
+    ) {
+        if let Some(surface) = self.component_surface(id) {
+            *surface
+                .monitor_global_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = gid;
+            *surface
+                .monitor_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+        }
+    }
+
+    /// Exposes `sync_all_surfaces` for headless unit tests.
+    pub(crate) fn sync_all_surfaces_for_test(&self, snap: &ShellSnapshot) {
+        self.sync_all_surfaces(snap);
     }
 }
 

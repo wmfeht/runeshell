@@ -517,8 +517,16 @@ fn muted_apps_section(
 ) -> Option<El> {
     let cfg = state.shell_config.effective_notifications();
     let static_match = matches("muted apps silence block per-app rules unmute");
-    let matching_apps: Vec<&String> = cfg
+    let mut seen_lower = std::collections::HashSet::new();
+    let deduped_apps: Vec<String> = cfg
         .muted_apps
+        .iter()
+        .map(|app| app.trim())
+        .filter(|app| !app.is_empty())
+        .filter(|app| seen_lower.insert(app.to_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect();
+    let matching_apps: Vec<&String> = deduped_apps
         .iter()
         .filter(|app| static_match || app.to_ascii_lowercase().contains(needle))
         .collect();
@@ -530,7 +538,7 @@ fn muted_apps_section(
     let kit = &look.kit;
     let c = &kit.c;
 
-    if cfg.muted_apps.is_empty() {
+    if deduped_apps.is_empty() {
         return group_card(
             look,
             vec![Some(

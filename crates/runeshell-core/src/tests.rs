@@ -6860,3 +6860,369 @@ fn real_host_bridge_implements_all_15_notifications_methods_open_settings_and_ev
     bridge.shutdown();
     hub.stop();
 }
+
+#[test]
+fn notification_toast_mutual_exclusion_isolation_with_launcher_and_modals() {
+    use rune::{KeyPolicy, OverlayInput, OverlayLevel};
+    use runeshell_services::{ServiceHub, ThemeSource};
+
+    use crate::{
+        LAUNCHER_SURFACE_ID, NOTIFICATION_TOAST_SURFACE_ID, ShellComponent, ShellController,
+        SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
+    };
+
+    struct StubToastSurface;
+    impl ShellComponent for StubToastSurface {
+        fn spec(&self) -> SurfaceSpec {
+            SurfaceSpec {
+                id: NOTIFICATION_TOAST_SURFACE_ID,
+                namespace: "runeshell-notifications",
+                placement: SurfacePlacement::FullScreen,
+                level: OverlayLevel::AboveStatus,
+                keys: KeyPolicy::None,
+                input: OverlayInput::Regions,
+                visible_on_start: false,
+                fit_height: false,
+            }
+        }
+
+        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            rune::el()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let (_app, ctrl) =
+        ShellController::headless_for_test(hub.clone(), vec![Box::new(StubToastSurface)], true);
+
+    // 1. Show an active toast and activate keyboard navigation mode on the toast stack.
+    let _ = hub.notifications().send_test();
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+    assert!(ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID));
+    assert!(ctrl.set_notification_keyboard_mode(true));
+    assert!(ctrl.is_notification_keyboard_mode());
+
+    // 2. Opening the embedded Start Menu launcher MUST NOT hide active toasts, while releasing
+    //    toast keyboard mode so Start Menu takes exclusive keyboard focus cleanly.
+    assert!(ctrl.show_launcher_route("apps"));
+    assert!(ctrl.visible_set().contains(LAUNCHER_SURFACE_ID));
+    assert!(
+        ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID),
+        "opening Start Menu must keep active notification toasts visible"
+    );
+    assert!(
+        !ctrl.is_notification_keyboard_mode(),
+        "opening Start Menu must release notification keyboard mode"
+    );
+
+    // 3. Bidirectional isolation: a new notification arriving while Start Menu is open must NOT
+    //    close Start Menu!
+    let _ = hub.notifications().send_test();
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+    assert!(
+        ctrl.visible_set().contains(LAUNCHER_SURFACE_ID),
+        "arriving notifications must never dismiss the open Start Menu"
+    );
+    assert!(ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID));
+
+    hub.stop();
+}
+
+#[test]
+fn notification_invoke_and_action_release_keyboard_mode_even_for_resident_toasts() {
+    use runeshell_ipc::{OmarchyCompatReply, OmarchyCompatRequest};
+    use runeshell_services::{IncomingNotification, NotificationUrgency, ServiceHub, ThemeSource};
+
+    use crate::{ShellController, dispatch_omarchy_compat};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let (_app, ctrl) = ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+
+    // Resident notification remains in active_toasts after invoke/action, so keyboard mode must
+    // still explicitly release instead of relying on >0 -> 0 dismissal.
+    let n = hub.notifications().ingest(IncomingNotification {
+        app_name: "Music".to_owned(),
+        summary: "Now Playing".to_owned(),
+        body: "Track 1".to_owned(),
+        actions: vec!["next".to_owned(), "Next".to_owned()],
+        urgency: NotificationUrgency::Normal,
+        resident: true,
+        ..IncomingNotification::default()
+    });
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+
+    assert!(ctrl.set_notification_keyboard_mode(true));
+    assert!(ctrl.is_notification_keyboard_mode());
+    let act_reply = dispatch_omarchy_compat(
+        &ctrl,
+        &OmarchyCompatRequest {
+            target: "notifications".to_owned(),
+            method: "act".to_owned(),
+            args: Vec::new(),
+        },
+    );
+    assert_eq!(act_reply, OmarchyCompatReply::ok("ok"));
+    assert_eq!(hub.notifications().snapshot().active_toasts.len(), 1);
+    assert!(
+        !ctrl.is_notification_keyboard_mode(),
+        "invoking a resident notification must release keyboard mode"
+    );
+
+    assert!(ctrl.set_notification_keyboard_mode(true));
+    assert!(ctrl.is_notification_keyboard_mode());
+    let action_reply = dispatch_omarchy_compat(
+        &ctrl,
+        &OmarchyCompatRequest {
+            target: "notifications".to_owned(),
+            method: "invokeAction".to_owned(),
+            args: vec!["0".to_owned()],
+        },
+    );
+    assert_eq!(action_reply, OmarchyCompatReply::ok("ok"));
+    assert_eq!(hub.notifications().snapshot().active_toasts.len(), 1);
+    assert!(
+        !ctrl.is_notification_keyboard_mode(),
+        "invoking a resident notification action must release keyboard mode"
+    );
+    assert!(n.id >= 1);
+
+    hub.stop();
+}
+
+#[test]
+fn notification_toast_mute_action_persists_and_settings_unmute_reconciles_runtime_mutes() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use runeshell_services::{ServiceHub, ShellConfig, ThemeSource};
+    use startmenu_app::settings::ShellSettingsHost;
+
+    use crate::{RuntimeShellSettings, ShellAction, ShellController, ShellControllerSettingsHost};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        shell_json.clone(),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let (_app, ctrl) = ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+
+    // 1. Toast-card mute dispatches ShellAction::SetNotificationAppMuted -> persists to shell.json!
+    ctrl.execute_action_for_test(ShellAction::SetNotificationAppMuted {
+        app_name: "Slack".to_owned(),
+        muted: true,
+    });
+    assert_eq!(
+        hub.notifications().snapshot().muted_apps,
+        vec!["slack".to_owned()]
+    );
+    let disk_after_mute = ShellConfig::load_from_path(&shell_json).expect("reload after mute");
+    assert_eq!(
+        disk_after_mute.effective_notifications().muted_apps,
+        vec!["slack".to_owned()]
+    );
+
+    // 2. Also add a runtime-only mute ("Discord"), then unmute both via SettingsHost -> both
+    //    config and runtime_muted_apps are reconciled and cleared!
+    assert!(hub.notifications().set_app_muted("Discord", true));
+    let settings_host = ShellControllerSettingsHost::new(
+        Weak::new(),
+        hub.clone(),
+        None,
+        Arc::new(Mutex::new(RuntimeShellSettings::default())),
+        "/tmp/test.sock".to_owned(),
+    )
+    .with_config_paths(shell_json.clone(), dir.path().join("shell.toml"));
+    let mut cfg = settings_host.shell_config();
+    assert_eq!(
+        cfg.effective_notifications().muted_apps.len(),
+        2,
+        "settings host must surface persisted + runtime muted apps"
+    );
+    let mut notif = cfg.effective_notifications();
+    notif.muted_apps.clear();
+    cfg.notifications = Some(notif);
+    settings_host
+        .update_shell_config(cfg)
+        .expect("persist unmute");
+
+    assert!(
+        hub.notifications().snapshot().muted_apps.is_empty(),
+        "unmuting in Settings must reconcile both persisted and runtime muted apps"
+    );
+    let disk_after_unmute = ShellConfig::load_from_path(&shell_json).expect("reload after unmute");
+    assert!(
+        disk_after_unmute
+            .effective_notifications()
+            .muted_apps
+            .is_empty()
+    );
+
+    hub.stop();
+}
+
+#[test]
+fn notification_toast_monitor_pinning_survives_sync_all_surfaces_and_recovers_on_output_removed() {
+    use rune::{KeyPolicy, OverlayInput, OverlayLevel};
+    use runeshell_services::{HyprlandMonitor, ServiceHub, ThemeSource};
+
+    use crate::{
+        NOTIFICATION_TOAST_SURFACE_ID, OutputChangeEvent, OutputInfo, ShellComponent,
+        ShellController, SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
+    };
+
+    struct StubToastSurface;
+    impl ShellComponent for StubToastSurface {
+        fn spec(&self) -> SurfaceSpec {
+            SurfaceSpec {
+                id: NOTIFICATION_TOAST_SURFACE_ID,
+                namespace: "runeshell-notifications",
+                placement: SurfacePlacement::FullScreen,
+                level: OverlayLevel::AboveStatus,
+                keys: KeyPolicy::None,
+                input: OverlayInput::Regions,
+                visible_on_start: false,
+                fit_height: false,
+            }
+        }
+
+        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            rune::el()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let (_app, ctrl) =
+        ShellController::headless_for_test(hub.clone(), vec![Box::new(StubToastSurface)], false);
+
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 10,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 2560.0,
+        logical_height: 1440.0,
+        scale: 1.0,
+    }));
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 20,
+        connector_name: "eDP-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+
+    // 1. Focus DP-1 and show a toast -> pinned to DP-1 (global 10).
+    let _ = hub.notifications().send_test();
+    let mut snap = hub.snapshot();
+    snap.hyprland.monitors = vec![
+        HyprlandMonitor {
+            id: 0,
+            name: "DP-1".to_owned(),
+            width: 2560,
+            height: 1440,
+            scale: 1.0,
+            focused: true,
+            active_workspace_id: 1,
+        },
+        HyprlandMonitor {
+            id: 1,
+            name: "eDP-1".to_owned(),
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            focused: false,
+            active_workspace_id: 2,
+        },
+    ];
+    ctrl.sync_notification_toast_surface(&snap);
+    assert_eq!(ctrl.pinned_notification_monitor().as_deref(), Some("DP-1"));
+    assert_eq!(
+        ctrl.surface_monitor_target_for_test(NOTIFICATION_TOAST_SURFACE_ID),
+        Some((Some(10), Some("DP-1".to_owned())))
+    );
+
+    // 2. Even when pinned_gid is None (name-only pin) and Hyprland focus moves to eDP-1,
+    //    sync_all_surfaces must preserve "DP-1" instead of teleporting the visible toast stack!
+    ctrl.set_surface_monitor_target_for_test(
+        NOTIFICATION_TOAST_SURFACE_ID,
+        None,
+        Some("DP-1".to_owned()),
+    );
+    snap.hyprland.monitors[0].focused = false;
+    snap.hyprland.monitors[1].focused = true;
+    ctrl.sync_all_surfaces_for_test(&snap);
+    assert_eq!(
+        ctrl.surface_monitor_target_for_test(NOTIFICATION_TOAST_SURFACE_ID)
+            .and_then(|(_, name)| name),
+        Some("DP-1".to_owned()),
+        "sync_all_surfaces must preserve visible notifications-toast monitor name"
+    );
+
+    // Restore global_id = 10 on DP-1, then disconnect DP-1 while toast is still active!
+    ctrl.set_surface_monitor_target_for_test(
+        NOTIFICATION_TOAST_SURFACE_ID,
+        Some(10),
+        Some("DP-1".to_owned()),
+    );
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 10,
+        connector_name: "DP-1".to_owned(),
+    });
+    assert_eq!(
+        ctrl.pinned_notification_monitor().as_deref(),
+        Some("eDP-1"),
+        "removing pinned DP-1 while toasts are live must re-resolve onto surviving eDP-1"
+    );
+    assert_eq!(
+        ctrl.surface_monitor_target_for_test(NOTIFICATION_TOAST_SURFACE_ID),
+        Some((Some(20), Some("eDP-1".to_owned())))
+    );
+
+    // 3. Dismiss all toasts and remove eDP-1 -> pin & monitor_global_id clear cleanly to None.
+    let _ = hub.notifications().dismiss_all();
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+    ctrl.handle_output_event(OutputChangeEvent::Removed {
+        global_name: 20,
+        connector_name: "eDP-1".to_owned(),
+    });
+    assert!(ctrl.pinned_notification_monitor().is_none());
+    assert_eq!(
+        ctrl.surface_monitor_target_for_test(NOTIFICATION_TOAST_SURFACE_ID)
+            .and_then(|(gid, _)| gid),
+        None
+    );
+
+    hub.stop();
+}
