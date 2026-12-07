@@ -3364,7 +3364,7 @@ pub(crate) fn poll_surface(host: &mut SurfaceHost, clock: f64, tx: &mut Tx) -> b
     }
 }
 
-fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+pub(crate) fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
     let el = host.component.view(&host.ctx, cx);
     let needs = host.component.needs_animation(&host.ctx);
     let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);

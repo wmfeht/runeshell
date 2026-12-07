@@ -210,6 +210,9 @@ function M.on_event(state: MediaState, topic: string, payload: JsonValue)
 		end
 	elseif topic == "bar.visibility" and type(payload) == "table" then
 		state.bar_hidden = (payload :: any).hidden == true
+		if state.bar_hidden then
+			state.hovered = false
+		end
 	end
 end
 
@@ -237,6 +240,9 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	local under_fullscreen = monitor_ctx.fullscreen == true
 	local bar_hidden = state.bar_hidden or ((monitor_ctx :: any).bar_hidden == true)
 	local reduce_motion = monitor_ctx.reduce_motion == true
+	if bar_hidden or under_fullscreen then
+		state.hovered = false
+	end
 
 	local running = state.marquee_enabled
 		and playing

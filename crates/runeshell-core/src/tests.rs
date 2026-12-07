@@ -4253,13 +4253,16 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use crate::host::poll_surface;
+    use crate::host::{poll_surface, render_surface};
     use crate::surface::{
         ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfaceSpec,
     };
 
+    // Mirrors `LuauStatusBar`: `view()` updates `rendered_animating` from the latest state,
+    // which means `needs_animation` flips `false -> true` during `render_surface` (after `poll`).
     struct AnimatedBar {
-        animating: Arc<AtomicBool>,
+        desired_animating: Arc<AtomicBool>,
+        rendered_animating: AtomicBool,
     }
 
     impl ShellComponent for AnimatedBar {
@@ -4282,11 +4285,13 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
         }
 
         fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            let next = self.desired_animating.load(Ordering::Relaxed);
+            self.rendered_animating.store(next, Ordering::Relaxed);
             rune::el().size(1440.0, 30.0)
         }
 
         fn needs_animation(&self, ctx: &SurfaceContext) -> bool {
-            self.animating.load(Ordering::Relaxed)
+            self.rendered_animating.load(Ordering::Relaxed)
                 && ctx.snapshot.geometry.animations_enabled
                 && !ctx.bar_hidden
                 && !ctx.under_fullscreen
@@ -4306,12 +4311,13 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
     let snap = hub.snapshot();
     hub.stop();
 
-    let animating = Arc::new(AtomicBool::new(false));
+    let desired_animating = Arc::new(AtomicBool::new(false));
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
     let host = SurfaceHost {
         component: Box::new(AnimatedBar {
-            animating: Arc::clone(&animating),
+            desired_animating: Arc::clone(&desired_animating),
+            rendered_animating: AtomicBool::new(false),
         }),
         ctx: SurfaceContext {
             surface_id: "status-bar",
@@ -4336,20 +4342,12 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
         animation_armed: AtomicBool::new(false),
     };
 
-    fn test_view(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
-        let el = host.component.view(&host.ctx, cx);
-        let needs = host.component.needs_animation(&host.ctx);
-        let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);
-        if needs
-            && !was_armed
-            && let Some(wake) = &host.animation_waker
-        {
-            wake();
-        }
-        el
-    }
-
-    let mut rt = rune::Runtime::new(host, test_view, (1440.0, 30.0), rune::Env::new(true, 1.0));
+    let mut rt = rune::Runtime::new(
+        host,
+        render_surface,
+        (1440.0, 30.0),
+        rune::Env::new(true, 1.0),
+    );
     rt.poll = Some(poll_surface);
 
     // 1. Idle (needs_animation == false): poll returns false, elapsed_secs stays 0.0, zero wakes.
@@ -4358,9 +4356,21 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(wake_count.load(Ordering::Relaxed), 0);
 
-    // 2. Animation turns on: poll updates elapsed_secs and schedules a ~16ms follow-up wake.
-    animating.store(true, Ordering::Relaxed);
-    rt.frame(0.75);
+    // 2. View itself flips needs_animation from false -> true (matching playback start in view):
+    //    `poll_surface` runs before `view()` (still false), then `render_surface` observes
+    //    `needs && !was_armed` and fires `animation_waker` exactly once.
+    desired_animating.store(true, Ordering::Relaxed);
+    rt.update(|_, _| {});
+    rt.frame(0.5);
+    assert_eq!(
+        wake_count.load(Ordering::Relaxed),
+        1,
+        "render_surface must fire animation_waker once on false -> true transition"
+    );
+
+    // 3. Steady-state animating frames: `poll_surface` updates elapsed_secs and schedules 16ms
+    //    wakes while keeping `animation_armed = true` so `animation_waker` never busy-loops.
+    rt.frame(0.25);
     assert!(
         (rt.state.ctx.elapsed_secs - 2.25).abs() < 1e-4,
         "expected elapsed_secs=2.25, got {}",
@@ -4373,8 +4383,13 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
         (next_wake - (2.25 + 0.016)).abs() < 1e-3,
         "expected wake at ~2.266s, got {next_wake}"
     );
+    assert_eq!(
+        wake_count.load(Ordering::Relaxed),
+        1,
+        "steady-state animating frame must not re-fire animation_waker"
+    );
 
-    // Advance by one 16ms frame -> elapsed_secs keeps moving smoothly.
+    // Advance two more 16ms frames -> elapsed_secs keeps moving smoothly, wake_count stays 1.
     rt.frame(0.016);
     assert!(
         (rt.state.ctx.elapsed_secs - 2.266).abs() < 1e-3,
@@ -4382,11 +4397,45 @@ fn poll_surface_ticks_elapsed_secs_only_when_needs_animation_is_true() {
         rt.state.ctx.elapsed_secs
     );
     assert!(rt.wake_deadline().is_some());
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
 
-    // 3. Animation turns off (e.g. paused/hidden): stops ticking immediately with zero idle wakes.
+    rt.frame(0.016);
+    assert!(
+        (rt.state.ctx.elapsed_secs - 2.282).abs() < 1e-3,
+        "expected elapsed_secs=2.282, got {}",
+        rt.state.ctx.elapsed_secs
+    );
+    assert!(rt.wake_deadline().is_some());
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
+
+    // 4. Animation turns off inside view -> clears `animation_armed` and settles completely idle.
+    desired_animating.store(false, Ordering::Relaxed);
+    rt.update(|_, _| {});
+    rt.frame(0.016);
     let frozen_at = rt.state.ctx.elapsed_secs;
-    animating.store(false, Ordering::Relaxed);
     rt.frame(1.0);
     assert_eq!(rt.state.ctx.elapsed_secs, frozen_at);
     assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
+
+    // 5. After going idle, a subsequent false -> true transition inside view wakes once again.
+    desired_animating.store(true, Ordering::Relaxed);
+    rt.update(|_, _| {});
+    rt.frame(0.25);
+    assert_eq!(
+        wake_count.load(Ordering::Relaxed),
+        2,
+        "subsequent false -> true transition after idle must fire animation_waker once"
+    );
+    rt.frame(0.016);
+    assert!(
+        rt.state.ctx.elapsed_secs > frozen_at,
+        "polling must resume advancing elapsed_secs after re-arming"
+    );
+    assert!(rt.wake_deadline().is_some());
+    assert_eq!(
+        wake_count.load(Ordering::Relaxed),
+        2,
+        "steady-state frames after re-arm must not re-fire animation_waker"
+    );
 }

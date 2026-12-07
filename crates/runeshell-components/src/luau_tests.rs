@@ -4501,12 +4501,42 @@ fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtim
         "unhovered playing media marquee must resume animation"
     );
 
-    // 3. Bar hidden, fullscreen, and reduced motion all suppress animation.
+    // 3. Bar hidden, fullscreen, and reduced motion all suppress animation AND clear stale hover
+    //    state so hiding or covering the bar without a pointer-leave never traps the marquee paused.
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
+        .expect("hover enter before bar.visibility hide");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("bar.visibility", json!({ "hidden": true }));
     ctx.bar_hidden = true;
     let _ = bar.compose_bar_el(&ctx);
     assert!(!bar.needs_animation(&ctx), "hidden bar must not animate");
+    // Re-show bar without emitting a synthetic hover-leave -> marquee must resume immediately!
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("bar.visibility", json!({ "hidden": false }));
     ctx.bar_hidden = false;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "marquee must resume after bar.visibility restores without pointer-leave"
+    );
 
+    // Same invariant across fullscreen coverage without pointer-leave.
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
+        .expect("hover enter before fullscreen");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
     ctx.under_fullscreen = true;
     let _ = bar.compose_bar_el(&ctx);
     assert!(
@@ -4514,6 +4544,11 @@ fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtim
         "fullscreen-covered bar must not animate"
     );
     ctx.under_fullscreen = false;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "marquee must resume after fullscreen clears without pointer-leave"
+    );
 
     ctx.snapshot.geometry.animations_enabled = false;
     let _ = bar.compose_bar_el(&ctx);
