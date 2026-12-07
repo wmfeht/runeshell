@@ -18,12 +18,13 @@ use runeshell_services::{
 };
 use serde_json::Value;
 use startmenu_style::{
-    CornerRoundness, FAMILIES, IconName, LauncherSettings, Look, MAX_EFFECT_BLUR,
-    MAX_EFFECT_OFFSET, MAX_EFFECT_SPREAD, MAX_MENU_BACKDROP_DIM, MAX_SCROLLBAR_HOVER_WIDTH,
-    MAX_SURFACE_TRANSPARENCY, MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER, MIN_EFFECT_BLUR,
-    MIN_EFFECT_OFFSET, MIN_EFFECT_SPREAD, MIN_MENU_BACKDROP_DIM, MIN_SCROLLBAR_HOVER_WIDTH,
-    MIN_SURFACE_TRANSPARENCY, MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER, ScrollBar,
-    UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP, bounded_scroll_with_bar, read_live_omarchy_raw,
+    AtmosphereOverrides, CornerRoundness, FAMILIES, IconName, LauncherSettings, Look,
+    MAX_EFFECT_BLUR, MAX_EFFECT_OFFSET, MAX_EFFECT_SPREAD, MAX_MENU_BACKDROP_DIM,
+    MAX_SCROLLBAR_HOVER_WIDTH, MAX_SURFACE_TRANSPARENCY, MAX_UNFOCUSED_TRANSPARENCY_MULTIPLIER,
+    MIN_EFFECT_BLUR, MIN_EFFECT_OFFSET, MIN_EFFECT_SPREAD, MIN_MENU_BACKDROP_DIM,
+    MIN_SCROLLBAR_HOVER_WIDTH, MIN_SURFACE_TRANSPARENCY, MIN_UNFOCUSED_TRANSPARENCY_MULTIPLIER,
+    ScrollBar, ThemeAtmospherePreset, UNFOCUSED_TRANSPARENCY_MULTIPLIER_STEP,
+    bounded_scroll_with_bar, read_live_omarchy_raw,
 };
 
 use crate::APP_ID;
@@ -367,7 +368,7 @@ impl SettingsState {
                 "\u{00D7}",
             ),
             menu_backdrop_dim: SliderFieldState::new(
-                f64::from(settings.menu_backdrop_dim),
+                f64::from(look.menu_backdrop_dim),
                 backdrop_dim_range,
                 "%",
             ),
@@ -376,31 +377,39 @@ impl SettingsState {
                 scrollbar_width_range,
                 "px",
             ),
-            glow_blur: SliderFieldState::new(f64::from(settings.glow_blur), blur_range, "px"),
-            glow_spread: SliderFieldState::new(f64::from(settings.glow_spread), spread_range, "px"),
+            glow_blur: SliderFieldState::new(f64::from(look.effects.glow_blur), blur_range, "px"),
+            glow_spread: SliderFieldState::new(
+                f64::from(look.effects.glow_spread),
+                spread_range,
+                "px",
+            ),
             glow_offset_x: SliderFieldState::new(
-                f64::from(settings.glow_offset_x),
+                f64::from(look.effects.glow_offset_x),
                 offset_range,
                 "px",
             ),
             glow_offset_y: SliderFieldState::new(
-                f64::from(settings.glow_offset_y),
+                f64::from(look.effects.glow_offset_y),
                 offset_range,
                 "px",
             ),
-            shadow_blur: SliderFieldState::new(f64::from(settings.shadow_blur), blur_range, "px"),
+            shadow_blur: SliderFieldState::new(
+                f64::from(look.effects.shadow_blur),
+                blur_range,
+                "px",
+            ),
             shadow_spread: SliderFieldState::new(
-                f64::from(settings.shadow_spread),
+                f64::from(look.effects.shadow_spread),
                 spread_range,
                 "px",
             ),
             shadow_offset_x: SliderFieldState::new(
-                f64::from(settings.shadow_offset_x),
+                f64::from(look.effects.shadow_offset_x),
                 offset_range,
                 "px",
             ),
             shadow_offset_y: SliderFieldState::new(
-                f64::from(settings.shadow_offset_y),
+                f64::from(look.effects.shadow_offset_y),
                 offset_range,
                 "px",
             ),
@@ -545,12 +554,72 @@ impl SettingsState {
     pub fn update_settings(&mut self, mutate: impl FnOnce(&mut LauncherSettings)) {
         mutate(&mut self.settings);
         self.settings = self.settings.clone().normalized();
-        self.sync_controls();
         self.rebuild_look();
+        self.sync_controls();
         self.persist();
         if let Some(hook) = &self.on_changed {
             hook(&self.settings);
         }
+    }
+
+    /// Toggles `"Follow theme atmosphere"`. Turning it OFF snapshots the currently resolved
+    /// effective atmosphere into the flat [`LauncherSettings`] fields so there is zero visual jump.
+    pub fn set_follow_theme_atmosphere(&mut self, enabled: bool) {
+        if self.settings.theme_effect_presets == enabled {
+            return;
+        }
+        if enabled {
+            self.update_settings(|cfg| cfg.theme_effect_presets = true);
+        } else {
+            let fx = self.look.effects;
+            let panel_border = self.look.panel_border;
+            let hyprland_border = self.look.hyprland_border_enabled;
+            let menu_backdrop_dim = self.look.menu_backdrop_dim;
+            self.update_settings(|cfg| {
+                cfg.element_glow = fx.glow_on;
+                cfg.glow_blur = fx.glow_blur;
+                cfg.glow_spread = fx.glow_spread;
+                cfg.glow_offset_x = fx.glow_offset_x;
+                cfg.glow_offset_y = fx.glow_offset_y;
+                cfg.bar_glow = fx.bar_glow;
+                cfg.element_shadow = fx.shadow_on;
+                cfg.shadow_blur = fx.shadow_blur;
+                cfg.shadow_spread = fx.shadow_spread;
+                cfg.shadow_offset_x = fx.shadow_offset_x;
+                cfg.shadow_offset_y = fx.shadow_offset_y;
+                cfg.bar_shadow = fx.bar_shadow;
+                cfg.panel_border = panel_border;
+                cfg.hyprland_border = hyprland_border;
+                cfg.bar_border = fx.bar_border;
+                cfg.menu_backdrop_dim = menu_backdrop_dim;
+                cfg.theme_effect_presets = false;
+            });
+        }
+    }
+
+    /// Clears all sparse atmosphere overrides so every surface follows the active theme's preset.
+    pub fn reset_atmosphere_overrides(&mut self) {
+        if self.settings.atmosphere_overrides.is_empty() {
+            return;
+        }
+        self.update_settings(|cfg| cfg.atmosphere_overrides.clear());
+    }
+
+    /// Mutates one atmosphere setting: writes a sparse override when `theme_effect_presets` is
+    /// active, or edits the flat [`LauncherSettings`] field in manual mode.
+    pub fn update_atmosphere_setting(
+        &mut self,
+        apply_override: impl FnOnce(&mut AtmosphereOverrides, &ThemeAtmospherePreset),
+        apply_flat: impl FnOnce(&mut LauncherSettings),
+    ) {
+        let preset = self.look.active_preset;
+        self.update_settings(|cfg| {
+            if cfg.theme_effect_presets {
+                apply_override(&mut cfg.atmosphere_overrides, &preset);
+            } else {
+                apply_flat(cfg);
+            }
+        });
     }
 
     /// Mutates launcher settings and applies live Rune transaction updates such as font families.
@@ -772,7 +841,7 @@ impl SettingsState {
     /// Resets defaults globally or for a named page via `self.host`.
     pub fn reset_defaults(&mut self, page: Option<&str>) {
         if page.is_none() || page == Some("appearance") {
-            self.update_settings(|cfg| *cfg = LauncherSettings::default());
+            self.update_settings(|cfg| *cfg = LauncherSettings::fresh_user_defaults());
         }
         self.record_host_result(
             self.host.reset_defaults(page),
@@ -841,22 +910,24 @@ impl SettingsState {
         self.unfocused_multiplier
             .sync(self.settings.transparency.unfocused_multiplier);
         self.menu_backdrop_dim
-            .sync(f64::from(self.settings.menu_backdrop_dim));
+            .sync(f64::from(self.look.menu_backdrop_dim));
         self.scrollbar_hover_width
             .sync(f64::from(self.settings.scrollbar_hover_width.get()));
-        self.glow_blur.sync(f64::from(self.settings.glow_blur));
-        self.glow_spread.sync(f64::from(self.settings.glow_spread));
+        self.glow_blur.sync(f64::from(self.look.effects.glow_blur));
+        self.glow_spread
+            .sync(f64::from(self.look.effects.glow_spread));
         self.glow_offset_x
-            .sync(f64::from(self.settings.glow_offset_x));
+            .sync(f64::from(self.look.effects.glow_offset_x));
         self.glow_offset_y
-            .sync(f64::from(self.settings.glow_offset_y));
-        self.shadow_blur.sync(f64::from(self.settings.shadow_blur));
+            .sync(f64::from(self.look.effects.glow_offset_y));
+        self.shadow_blur
+            .sync(f64::from(self.look.effects.shadow_blur));
         self.shadow_spread
-            .sync(f64::from(self.settings.shadow_spread));
+            .sync(f64::from(self.look.effects.shadow_spread));
         self.shadow_offset_x
-            .sync(f64::from(self.settings.shadow_offset_x));
+            .sync(f64::from(self.look.effects.shadow_offset_x));
         self.shadow_offset_y
-            .sync(f64::from(self.settings.shadow_offset_y));
+            .sync(f64::from(self.look.effects.shadow_offset_y));
     }
 
     fn rebuild_look(&mut self) {
@@ -3045,5 +3116,154 @@ color1 = "#e67e80"
         assert_eq!(persisted.menu_backdrop_dim, 0);
         assert!(!persisted.scrollbar_expand_on_hover);
         assert!(persisted.scrollbar_hover_width.get() >= 20);
+    }
+
+    #[test]
+    fn follow_theme_atmosphere_toggle_sparse_overrides_reset_and_snapshot_detach() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let mirai_raw = Some((
+            "mirai".to_owned(),
+            "mode = \"dark\"\nbackground = \"#071114\"\ndark_background = \"#050c0f\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\n".to_owned(),
+        ));
+
+        let state = SettingsState::new(
+            LauncherSettings::fresh_user_defaults(),
+            Some(path.clone()),
+            mirai_raw,
+            true,
+            None,
+        );
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll_settings);
+
+        // Search finds Appearance for preset/atmosphere keywords.
+        for query in ["preset", "atmosphere", "reset"] {
+            rt.state.search_query = TextEdit::new(query);
+            assert!(
+                rt.state
+                    .matching_pages()
+                    .contains(&SettingsPage::Appearance),
+                "expected Appearance to match `{query}`"
+            );
+        }
+
+        // Initial Mirai preset values reflected on sliders & look.
+        assert!(rt.state.settings.theme_effect_presets);
+        assert!(rt.state.settings.atmosphere_overrides.is_empty());
+        assert_eq!(rt.state.look.menu_backdrop_dim, 42);
+        assert!((rt.state.glow_blur.slider.value() - 22.0).abs() < 0.01);
+        assert!((rt.state.menu_backdrop_dim.slider.value() - 42.0).abs() < 0.01);
+        assert!(rt.state.look.effects.glow_on);
+        assert!(rt.state.look.effects.bar_glow);
+        assert!(rt.state.look.effects.shadow_on);
+
+        let click_key = |rt: &mut rune::Runtime<SettingsState>, key: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected element `{key}`"));
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(1.0 / 60.0);
+        };
+
+        // Status row is visible when Follow theme atmosphere is ON.
+        rt.update(|s, _| s.search_query = TextEdit::new("atmosphere"));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("settings-row-atmosphere-preset-status"))
+        );
+
+        // Tweaking Glow blur slider while presets are active writes a sparse override (NOT detaching).
+        rt.update(|s, _| s.search_query = TextEdit::new("glow blur"));
+        rt.frame(1.0 / 60.0);
+        let blur_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-glow-blur"))
+            .map(|e| e.rect)
+            .expect("settings-glow-blur slider");
+        let bx = blur_rect[0] + blur_rect[2] - 4.0;
+        let by = blur_rect[1] + blur_rect[3] * 0.5;
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.settings.theme_effect_presets);
+        assert_eq!(rt.state.settings.atmosphere_overrides.override_count(), 1);
+        let overridden_blur = rt
+            .state
+            .settings
+            .atmosphere_overrides
+            .glow_blur
+            .expect("glow_blur override set");
+        assert!(overridden_blur >= 40.0);
+        assert!((rt.state.look.effects.glow_blur - overridden_blur).abs() < f32::EPSILON);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("settings-override-dot-glow-blur")),
+            "overridden row must render subtle accent dot"
+        );
+
+        // Clicking "Reset to preset" clears overrides and restores Mirai's 22px glow blur.
+        rt.update(|s, _| s.search_query = TextEdit::new("atmosphere"));
+        rt.frame(1.0 / 60.0);
+        let reset_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-reset-atmosphere-preset"))
+            .map(|e| e.rect)
+            .expect("settings-reset-atmosphere-preset");
+        assert!(
+            reset_rect[0] + reset_rect[2] <= SETTINGS_WIDTH,
+            "Reset to preset button must stay within window bounds, got {reset_rect:?}"
+        );
+        click_key(&mut rt, "settings-reset-atmosphere-preset");
+        assert!(rt.state.settings.theme_effect_presets);
+        assert!(rt.state.settings.atmosphere_overrides.is_empty());
+        assert!((rt.state.look.effects.glow_blur - 22.0).abs() < f32::EPSILON);
+        assert!((rt.state.glow_blur.slider.value() - 22.0).abs() < 0.01);
+
+        // Turning OFF "Follow theme atmosphere" snapshots Mirai's effective values into flat fields
+        // with zero visual jump!
+        let before_effects = rt.state.look.effects;
+        let before_dim = rt.state.look.menu_backdrop_dim;
+        click_key(&mut rt, "settings-switch-theme-effect-presets");
+        assert!(!rt.state.settings.theme_effect_presets);
+        assert!(rt.state.settings.element_glow);
+        assert!(rt.state.settings.bar_glow);
+        assert!((rt.state.settings.glow_blur - 22.0).abs() < f32::EPSILON);
+        assert!(rt.state.settings.element_shadow);
+        assert!((rt.state.settings.shadow_blur - 24.0).abs() < f32::EPSILON);
+        assert!((rt.state.settings.shadow_offset_y - 8.0).abs() < f32::EPSILON);
+        assert!(rt.state.settings.bar_border);
+        assert_eq!(rt.state.settings.menu_backdrop_dim, before_dim);
+        assert_eq!(rt.state.look.effects.glow_on, before_effects.glow_on);
+        assert_eq!(rt.state.look.effects.glow_blur, before_effects.glow_blur);
+        assert_eq!(rt.state.look.effects.shadow_on, before_effects.shadow_on);
+        assert_eq!(
+            rt.state.look.effects.shadow_blur,
+            before_effects.shadow_blur
+        );
+        assert_eq!(rt.state.look.menu_backdrop_dim, before_dim);
+
+        // Persisted settings.toml reflects detached manual mode with snapshotted values.
+        let persisted = LauncherSettings::load_from(&path);
+        assert!(!persisted.theme_effect_presets);
+        assert_eq!(persisted.menu_backdrop_dim, 42);
+        assert!((persisted.glow_blur - 22.0).abs() < f32::EPSILON);
     }
 }

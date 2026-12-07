@@ -635,6 +635,7 @@ pub struct RowSpec<'a> {
     pub description: &'a str,
     pub indented: bool,
     pub disabled: bool,
+    pub overridden: bool,
 }
 
 impl<'a> RowSpec<'a> {
@@ -646,6 +647,7 @@ impl<'a> RowSpec<'a> {
             description,
             indented: false,
             disabled: false,
+            overridden: false,
         }
     }
 
@@ -658,6 +660,12 @@ impl<'a> RowSpec<'a> {
     #[must_use]
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn overridden(mut self, overridden: bool) -> Self {
+        self.overridden = overridden;
         self
     }
 }
@@ -679,8 +687,22 @@ pub fn option_row(look: &Look, spec: RowSpec<'_>, control: El) -> El {
             .font(row_title_font(look))
             .color(c.text_base),
     );
+    if spec.overridden {
+        title_line = title_line.child(
+            el().key(format!("settings-override-dot-{}", spec.key))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(c.bg_accent)
+                .a11y_hidden(),
+        );
+    }
 
-    let mut copy = col().grow(1.0).min_w(0.0).gap(3.0).child(title_line);
+    let mut copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(title_line);
     if !spec.description.is_empty() {
         copy = copy.child(
             text(spec.description.to_owned())

@@ -7,6 +7,7 @@ pub mod hyprland;
 pub mod icons;
 pub mod look;
 pub mod omarchy;
+pub mod presets;
 pub mod scrollbar;
 pub mod settings;
 
@@ -18,6 +19,11 @@ pub use hyprland::{
 pub use icons::{AppIconSpec, IconName, IconSet, IconStrokeContext};
 pub use look::{FileIconColors, Glow, LiveThemeSnapshot, Look, SurfaceEffects};
 pub use omarchy::{OmarchyTheme, OmarchyVariant, PaletteColors, read_live_omarchy_raw};
+pub use presets::{
+    AtmosphereArchetype, AtmosphereOverrides, GlowColorSpec, OMARCHY_PRESETS, PresetNamespace,
+    ResolvedAtmosphere, STRATA_PRESETS, ThemeAtmospherePreset, adaptive_fallback,
+    resolve_effective_atmosphere, resolve_theme_preset,
+};
 pub use scrollbar::{ScrollBar, ScrollBarLook, ScrollBarMode, bounded_scroll_with_bar};
 pub use settings::{
     CornerRoundness, DEFAULT_BACKGROUND_TRANSPARENCY, DEFAULT_GLOW_BLUR, DEFAULT_GLOW_OFFSET_X,

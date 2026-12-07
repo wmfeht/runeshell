@@ -16,10 +16,10 @@ use startmenu_style::{
 
 use super::bridge::{BASE_FONT_SIZE_STOPS, BorderSurface};
 use super::controls::{
-    ChoiceOption, ChoiceSpec, Range, RowSpec, body_font, card_surface, choice_menu, group_card,
-    keyed_number_stepper, number_field_el, option_row, panel_border, row_title_font, search_field,
-    section_heading, section_heading_font, segmented_toggles, segmented_toggles_owned,
-    settings_bar_look, slider_field_el, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, Range, RowSpec, action_button, badge_pill, body_font,
+    card_surface, choice_menu, group_card, keyed_number_stepper, number_field_el, option_row,
+    panel_border, row_title_font, search_field, section_heading, section_heading_font,
+    segmented_toggles, segmented_toggles_owned, settings_bar_look, slider_field_el, switch_row,
 };
 use super::{SettingsState, ThemeFilter};
 
@@ -27,7 +27,7 @@ const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding panel border menu border popups tooltip launcher menu notifications scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow backdrop dim darken scrim animations reduce motion";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding panel border menu border popups tooltip launcher menu notifications scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow backdrop dim darken scrim animations reduce motion preset presets atmosphere reset theme defaults";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]
@@ -657,24 +657,31 @@ fn shape_section(
         )));
     }
 
-    let border_disabled = !state.settings.panel_border;
-    if matches("shape panel border menu border popout frame outline") {
+    let presets_active = state.settings.theme_effect_presets;
+    let ov = &state.settings.atmosphere_overrides;
+    let border_disabled = !look.panel_border;
+    if matches("shape panel border menu border popout frame outline preset atmosphere") {
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
                 "panel-border",
                 "Panel & menu border",
                 "Show a border around the Start Menu and bar popout panels.",
-            ),
-            state.settings.panel_border,
+            )
+            .overridden(presets_active && ov.panel_border.is_some()),
+            look.panel_border,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.panel_border = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_panel_border(on, preset),
+                    |cfg| cfg.panel_border = on,
+                );
             },
         )));
     }
 
-    if matches("shape panel border menu border hyprland border active gradient frame outline width")
-    {
+    if matches(
+        "shape panel border menu border hyprland border active gradient frame outline width preset atmosphere",
+    ) {
         rows.push(Some(switch_row(
             look,
             RowSpec::new(
@@ -683,10 +690,14 @@ fn shape_section(
                 "Match Hyprland's active border color and width on the Start Menu and bar popout panels.",
             )
             .indented()
-            .disabled(border_disabled),
-            state.settings.hyprland_border,
+            .disabled(border_disabled)
+            .overridden(presets_active && ov.hyprland_border.is_some()),
+            look.hyprland_border_enabled,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.hyprland_border = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_hyprland_border(on, preset),
+                    |cfg| cfg.hyprland_border = on,
+                );
             },
         )));
     }
@@ -780,9 +791,84 @@ fn effects_section(
     look: &Look,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
-    let glow_disabled = !state.settings.element_glow;
-    let shadow_disabled = !state.settings.element_shadow;
+    let presets_active = state.settings.theme_effect_presets;
+    let ov = &state.settings.atmosphere_overrides;
+    let glow_disabled = !look.effects.glow_on;
+    let shadow_disabled = !look.effects.shadow_on;
     let mut rows = Vec::new();
+
+    if matches("effects preset presets atmosphere follow theme defaults reset") {
+        rows.push(Some(switch_row(
+            look,
+            RowSpec::new(
+                "theme-effect-presets",
+                "Follow theme atmosphere",
+                "Apply curated glow, shadow, border, and backdrop presets for each theme.",
+            ),
+            presets_active,
+            |s, on, _| {
+                s.set_follow_theme_atmosphere(on);
+            },
+        )));
+
+        if presets_active {
+            let status_title = format!(
+                "{} \u{00B7} {}",
+                look.theme_name,
+                look.active_preset.archetype.label()
+            );
+            let status_desc = if look.preset_is_curated {
+                "Curated atmosphere preset active for this theme."
+            } else {
+                "Adaptive atmosphere fallback active for this theme."
+            };
+            let override_count = ov.override_count();
+            let mut right = row()
+                .key(format!(
+                    "settings-atmosphere-status-controls-{override_count}"
+                ))
+                .gap(look.space.sm)
+                .items_center();
+            if override_count > 0 {
+                right = right
+                    .child(badge_pill(
+                        look,
+                        format!("{override_count} customized"),
+                        BadgeTone::Accent,
+                    ))
+                    .child(action_button(
+                        look,
+                        "settings-reset-atmosphere-preset".to_owned(),
+                        "Reset to preset",
+                        Some(IconName::Refresh),
+                        false,
+                        false,
+                        |s, _| {
+                            s.reset_atmosphere_overrides();
+                        },
+                    ));
+            } else {
+                right = right.child(badge_pill(
+                    look,
+                    if look.preset_is_curated {
+                        "Preset"
+                    } else {
+                        "Auto Fallback"
+                    },
+                    if look.preset_is_curated {
+                        BadgeTone::Accent
+                    } else {
+                        BadgeTone::Muted
+                    },
+                ));
+            }
+            rows.push(Some(option_row(
+                look,
+                RowSpec::new("atmosphere-preset-status", &status_title, status_desc).indented(),
+                right,
+            )));
+        }
+    }
 
     if matches("effects element glow accent aura") {
         rows.push(Some(switch_row(
@@ -791,10 +877,14 @@ fn effects_section(
                 "glow",
                 "Element glow",
                 "Show accent glow around the launcher panel and dialogs.",
-            ),
-            state.settings.element_glow,
+            )
+            .overridden(presets_active && ov.element_glow.is_some()),
+            look.effects.glow_on,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.element_glow = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_element_glow(on, preset),
+                    |cfg| cfg.element_glow = on,
+                );
             },
         )));
     }
@@ -807,10 +897,14 @@ fn effects_section(
                 "Cast the configured accent glow from the status bar.",
             )
             .indented()
-            .disabled(glow_disabled),
-            state.settings.bar_glow,
+            .disabled(glow_disabled)
+            .overridden(presets_active && ov.bar_glow.is_some()),
+            look.effects.bar_glow,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.bar_glow = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_bar_glow(on, preset),
+                    |cfg| cfg.bar_glow = on,
+                );
             },
         )));
     }
@@ -834,7 +928,8 @@ fn effects_section(
                 "Blur radius of the accent glow in logical pixels (0–48 px).",
             )
             .indented()
-            .disabled(glow_disabled),
+            .disabled(glow_disabled)
+            .overridden(presets_active && ov.glow_blur.is_some()),
             control,
         )));
     }
@@ -858,7 +953,8 @@ fn effects_section(
                 "Expand or contract the accent glow footprint (-12 to 24 px).",
             )
             .indented()
-            .disabled(glow_disabled),
+            .disabled(glow_disabled)
+            .overridden(presets_active && ov.glow_spread.is_some()),
             control,
         )));
     }
@@ -882,7 +978,8 @@ fn effects_section(
                 "Horizontal offset of the accent glow (-24 to 24 px).",
             )
             .indented()
-            .disabled(glow_disabled),
+            .disabled(glow_disabled)
+            .overridden(presets_active && ov.glow_offset_x.is_some()),
             control,
         )));
     }
@@ -906,7 +1003,8 @@ fn effects_section(
                 "Vertical offset of the accent glow (-24 to 24 px).",
             )
             .indented()
-            .disabled(glow_disabled),
+            .disabled(glow_disabled)
+            .overridden(presets_active && ov.glow_offset_y.is_some()),
             control,
         )));
     }
@@ -918,10 +1016,14 @@ fn effects_section(
                 "drop-shadow",
                 "Drop shadow",
                 "Cast a soft drop shadow behind the launcher panel and floating shell surfaces.",
-            ),
-            state.settings.element_shadow,
+            )
+            .overridden(presets_active && ov.element_shadow.is_some()),
+            look.effects.shadow_on,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.element_shadow = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_element_shadow(on, preset),
+                    |cfg| cfg.element_shadow = on,
+                );
             },
         )));
     }
@@ -934,10 +1036,14 @@ fn effects_section(
                 "Cast the configured drop shadow from the status bar.",
             )
             .indented()
-            .disabled(shadow_disabled),
-            state.settings.bar_shadow,
+            .disabled(shadow_disabled)
+            .overridden(presets_active && ov.bar_shadow.is_some()),
+            look.effects.bar_shadow,
             |s, on, _| {
-                s.update_settings(|cfg| cfg.bar_shadow = on);
+                s.update_atmosphere_setting(
+                    |ov, preset| ov.set_bar_shadow(on, preset),
+                    |cfg| cfg.bar_shadow = on,
+                );
             },
         )));
     }
@@ -961,7 +1067,8 @@ fn effects_section(
                 "Blur radius of the drop shadow in logical pixels (0–48 px).",
             )
             .indented()
-            .disabled(shadow_disabled),
+            .disabled(shadow_disabled)
+            .overridden(presets_active && ov.shadow_blur.is_some()),
             control,
         )));
     }
@@ -985,7 +1092,8 @@ fn effects_section(
                 "Expand or contract the drop shadow footprint (-12 to 24 px).",
             )
             .indented()
-            .disabled(shadow_disabled),
+            .disabled(shadow_disabled)
+            .overridden(presets_active && ov.shadow_spread.is_some()),
             control,
         )));
     }
@@ -1009,7 +1117,8 @@ fn effects_section(
                 "Horizontal offset of the drop shadow (-24 to 24 px).",
             )
             .indented()
-            .disabled(shadow_disabled),
+            .disabled(shadow_disabled)
+            .overridden(presets_active && ov.shadow_offset_x.is_some()),
             control,
         )));
     }
@@ -1033,7 +1142,8 @@ fn effects_section(
                 "Vertical offset of the drop shadow (-24 to 24 px).",
             )
             .indented()
-            .disabled(shadow_disabled),
+            .disabled(shadow_disabled)
+            .overridden(presets_active && ov.shadow_offset_y.is_some()),
             control,
         )));
     }
@@ -1056,7 +1166,8 @@ fn effects_section(
                 "menu-backdrop-dim",
                 "Menu backdrop dimming",
                 "How much to darken the desktop behind the Start Menu (0% disables dimming).",
-            ),
+            )
+            .overridden(presets_active && ov.menu_backdrop_dim.is_some()),
             control,
         )));
     }
@@ -1284,10 +1395,13 @@ pub(super) fn apply_unfocused_multiplier(state: &mut SettingsState, value: f64, 
 
 pub(super) fn apply_menu_backdrop_dim(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let pct = normalized_menu_backdrop_dim(value.round().clamp(0.0, 100.0) as u8);
-    if state.settings.menu_backdrop_dim == pct {
+    if state.look.menu_backdrop_dim == pct {
         return;
     }
-    state.update_settings(|cfg| cfg.menu_backdrop_dim = pct);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_menu_backdrop_dim(pct, preset),
+        |cfg| cfg.menu_backdrop_dim = pct,
+    );
 }
 
 pub(super) fn apply_scrollbar_hover_width(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
@@ -1300,64 +1414,88 @@ pub(super) fn apply_scrollbar_hover_width(state: &mut SettingsState, value: f64,
 
 pub(super) fn apply_glow_blur(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_blur(value as f32, DEFAULT_GLOW_BLUR);
-    if (state.settings.glow_blur - next).abs() < f32::EPSILON {
+    if (state.look.effects.glow_blur - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.glow_blur = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_glow_blur(next, preset),
+        |cfg| cfg.glow_blur = next,
+    );
 }
 
 pub(super) fn apply_glow_spread(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_spread(value as f32, DEFAULT_GLOW_SPREAD);
-    if (state.settings.glow_spread - next).abs() < f32::EPSILON {
+    if (state.look.effects.glow_spread - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.glow_spread = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_glow_spread(next, preset),
+        |cfg| cfg.glow_spread = next,
+    );
 }
 
 pub(super) fn apply_glow_offset_x(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_offset(value as f32, DEFAULT_GLOW_OFFSET_X);
-    if (state.settings.glow_offset_x - next).abs() < f32::EPSILON {
+    if (state.look.effects.glow_offset_x - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.glow_offset_x = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_glow_offset_x(next, preset),
+        |cfg| cfg.glow_offset_x = next,
+    );
 }
 
 pub(super) fn apply_glow_offset_y(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_offset(value as f32, DEFAULT_GLOW_OFFSET_Y);
-    if (state.settings.glow_offset_y - next).abs() < f32::EPSILON {
+    if (state.look.effects.glow_offset_y - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.glow_offset_y = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_glow_offset_y(next, preset),
+        |cfg| cfg.glow_offset_y = next,
+    );
 }
 
 pub(super) fn apply_shadow_blur(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_blur(value as f32, DEFAULT_SHADOW_BLUR);
-    if (state.settings.shadow_blur - next).abs() < f32::EPSILON {
+    if (state.look.effects.shadow_blur - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.shadow_blur = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_shadow_blur(next, preset),
+        |cfg| cfg.shadow_blur = next,
+    );
 }
 
 pub(super) fn apply_shadow_spread(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_spread(value as f32, DEFAULT_SHADOW_SPREAD);
-    if (state.settings.shadow_spread - next).abs() < f32::EPSILON {
+    if (state.look.effects.shadow_spread - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.shadow_spread = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_shadow_spread(next, preset),
+        |cfg| cfg.shadow_spread = next,
+    );
 }
 
 pub(super) fn apply_shadow_offset_x(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_offset(value as f32, DEFAULT_SHADOW_OFFSET_X);
-    if (state.settings.shadow_offset_x - next).abs() < f32::EPSILON {
+    if (state.look.effects.shadow_offset_x - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.shadow_offset_x = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_shadow_offset_x(next, preset),
+        |cfg| cfg.shadow_offset_x = next,
+    );
 }
 
 pub(super) fn apply_shadow_offset_y(state: &mut SettingsState, value: f64, _tx: &mut Tx) {
     let next = normalized_effect_offset(value as f32, DEFAULT_SHADOW_OFFSET_Y);
-    if (state.settings.shadow_offset_y - next).abs() < f32::EPSILON {
+    if (state.look.effects.shadow_offset_y - next).abs() < f32::EPSILON {
         return;
     }
-    state.update_settings(|cfg| cfg.shadow_offset_y = next);
+    state.update_atmosphere_setting(
+        |ov, preset| ov.set_shadow_offset_y(next, preset),
+        |cfg| cfg.shadow_offset_y = next,
+    );
 }

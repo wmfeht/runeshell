@@ -558,3 +558,80 @@ color1 = "#e67e80"
         }
     }
 }
+
+#[test]
+fn atmosphere_presets_sync_all_four_hokum_shadow_tokens_and_border_overrides() {
+    use startmenu_style::AtmosphereOverrides;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    let theme_dir = current.join("theme");
+    std::fs::create_dir_all(&theme_dir).expect("mkdir");
+
+    let presets_on = LauncherSettings::fresh_user_defaults();
+
+    let cases = [
+        (
+            "mirai",
+            "mode = \"dark\"\nbackground = \"#071114\"\ndark_background = \"#050c0f\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\n",
+            "glow",
+        ),
+        (
+            "everforest",
+            "mode = \"dark\"\nbackground = \"#2d353b\"\ndark_background = \"#21272c\"\nforeground = \"#d3c6aa\"\naccent = \"#7fbbb3\"\n",
+            "deep",
+        ),
+        (
+            "catppuccin-latte",
+            "mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\naccent = \"#1e66f5\"\n",
+            "soft",
+        ),
+        (
+            "vantablack",
+            "mode = \"dark\"\nbackground = \"#000000\"\nforeground = \"#ffffff\"\naccent = \"#8d8d8d\"\n",
+            "flat",
+        ),
+    ];
+
+    for (slug, colors_toml, expected_token) in cases {
+        std::fs::write(current.join("theme.name"), format!("{slug}\n")).expect("write slug");
+        std::fs::write(theme_dir.join("colors.toml"), colors_toml).expect("write colors");
+        let theme = crate::theme::ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::OmarchyLive,
+            &current,
+            &presets_on,
+        );
+        let kdl = render_theme_kdl(&theme);
+        assert!(
+            kdl.contains(&format!("shadow \"{expected_token}\"")),
+            "expected Hokum shadow `{expected_token}` for preset `{slug}`, got:\n{kdl}"
+        );
+    }
+
+    // Overriding `panel_border = Some(false)` on Mirai emits `border 0 "#00000000"` while keeping `shadow "glow"`.
+    std::fs::write(current.join("theme.name"), "mirai\n").expect("write mirai slug");
+    std::fs::write(theme_dir.join("colors.toml"), cases[0].1).expect("write mirai colors");
+    let no_border_override = LauncherSettings {
+        theme_effect_presets: true,
+        atmosphere_overrides: AtmosphereOverrides {
+            panel_border: Some(false),
+            ..AtmosphereOverrides::default()
+        },
+        ..LauncherSettings::default()
+    };
+    let mirai_override = crate::theme::ShellTheme::load_from_dir_with_settings(
+        &ThemeSource::OmarchyLive,
+        &current,
+        &no_border_override,
+    );
+    let override_kdl = render_theme_kdl(&mirai_override);
+    assert!(
+        override_kdl.contains("shadow \"glow\""),
+        "expected Mirai glow preserved with border override:\n{override_kdl}"
+    );
+    assert_eq!(
+        override_kdl.matches("border 0 \"#00000000\"").count(),
+        2,
+        "panel_border=false override must emit border 0 in Hokum KDL:\n{override_kdl}"
+    );
+}
