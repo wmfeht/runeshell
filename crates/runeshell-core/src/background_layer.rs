@@ -566,6 +566,7 @@ impl ShmBufferSlot {
     fn create(
         shm: &WlShm,
         qh: &QueueHandle<BackgroundWaylandState>,
+        output_global_name: u32,
         width: u32,
         height: u32,
     ) -> Option<Self> {
@@ -588,7 +589,7 @@ impl ShmBufferSlot {
             stride_i32,
             wl_shm::Format::Xrgb8888,
             qh,
-            Arc::clone(&busy),
+            (output_global_name, Arc::clone(&busy)),
         );
 
         Some(Self {
@@ -821,7 +822,7 @@ impl BackgroundWaylandState {
                     return;
                 }
                 self.suspended = suspended;
-                if suspended {
+                if suspended || self.current_path.as_deref().is_some_and(is_video_path) {
                     self.detach_all_surfaces(qh);
                 } else {
                     self.content_gen = self.content_gen.saturating_add(1);
@@ -972,6 +973,15 @@ impl BackgroundWaylandState {
             let Some((phys_w, phys_h)) =
                 self.surfaces.get(&gid).and_then(|s| s.physical_size(scale))
             else {
+                if let Some(surf) = self.surfaces.get_mut(&gid) {
+                    surf.transition = None;
+                }
+                continue;
+            };
+            let Some(expected_len) = checked_pixel_byte_len(phys_w, phys_h) else {
+                if let Some(surf) = self.surfaces.get_mut(&gid) {
+                    surf.transition = None;
+                }
                 continue;
             };
             let final_pixels = self
@@ -980,7 +990,9 @@ impl BackgroundWaylandState {
                 .and_then(|s| s.transition.take())
                 .map(|tr| tr.to);
             if let Some(pixels) = final_pixels {
-                let _ = self.commit_pixels_to_surface(gid, &pixels, phys_w, phys_h, scale, qh);
+                if pixels.len() == expected_len {
+                    let _ = self.commit_pixels_to_surface(gid, &pixels, phys_w, phys_h, scale, qh);
+                }
                 if let Some(surf) = self.surfaces.get_mut(&gid) {
                     surf.prune_inactive_slot();
                 }
@@ -1004,6 +1016,12 @@ impl BackgroundWaylandState {
             }
             return;
         };
+        let Some(expected_len) = checked_pixel_byte_len(phys_w, phys_h) else {
+            if let Some(surf) = self.surfaces.get_mut(&global_name) {
+                surf.transition = None;
+            }
+            return;
+        };
 
         let finished = {
             let Some(surf) = self.surfaces.get_mut(&global_name) else {
@@ -1012,6 +1030,13 @@ impl BackgroundWaylandState {
             let Some(tr) = surf.transition.as_mut() else {
                 return;
             };
+            if tr.to.len() != expected_len
+                || tr.from.len() != expected_len
+                || tr.scratch.len() != expected_len
+            {
+                surf.transition = None;
+                return;
+            }
             let elapsed = now.saturating_duration_since(tr.started_at);
             let done = elapsed >= tr.duration;
             if !force && !done && now.saturating_duration_since(tr.last_step) < CROSSFADE_TICK {
@@ -1029,16 +1054,9 @@ impl BackgroundWaylandState {
             done
         };
 
-        let committed = {
-            // Take the scratch slice temporarily via swap or copy? We can commit by passing the
-            // active surface's transition buffer directly without cloning!
-            self.commit_transition_frame(global_name, phys_w, phys_h, scale, finished, qh)
-        };
+        let _ = self.commit_transition_frame(global_name, phys_w, phys_h, scale, finished, qh);
 
-        if finished
-            && committed
-            && let Some(surf) = self.surfaces.get_mut(&global_name)
-        {
+        if finished && let Some(surf) = self.surfaces.get_mut(&global_name) {
             surf.transition = None;
             surf.prune_inactive_slot();
         }
@@ -1076,6 +1094,7 @@ impl BackgroundWaylandState {
             surf,
             pixels,
             FrameDims {
+                output_global_name: global_name,
                 logical_w,
                 logical_h,
                 phys_w,
@@ -1084,7 +1103,7 @@ impl BackgroundWaylandState {
             },
             qh,
         );
-        if !use_final_target || !committed {
+        if !use_final_target {
             surf.transition = Some(tr);
         }
         committed
@@ -1114,6 +1133,7 @@ impl BackgroundWaylandState {
             surf,
             pixels,
             FrameDims {
+                output_global_name: global_name,
                 logical_w,
                 logical_h,
                 phys_w,
@@ -1161,6 +1181,7 @@ impl BackgroundWaylandState {
 
 #[derive(Clone, Copy)]
 struct FrameDims {
+    output_global_name: u32,
     logical_w: u32,
     logical_h: u32,
     phys_w: u32,
@@ -1177,12 +1198,22 @@ fn commit_pixels_inner(
     qh: &QueueHandle<BackgroundWaylandState>,
 ) -> bool {
     let FrameDims {
+        output_global_name,
         logical_w,
         logical_h,
         phys_w,
         phys_h,
         scale,
     } = dims;
+    if checked_pixel_byte_len(phys_w, phys_h) != Some(pixels.len()) {
+        tracing::warn!(
+            phys_w,
+            phys_h,
+            pixel_bytes = pixels.len(),
+            "skipping Layer 0 commit: pixel buffer length does not match target dimensions"
+        );
+        return false;
+    }
     // Select a non-busy slot, preferring the inactive slot for tear-free double-buffering.
     let preferred = surf.active_slot.map_or(0, |idx| 1 - idx);
     let slot_idx = if surf.slots[preferred].as_ref().is_none_or(|s| !s.is_busy()) {
@@ -1202,7 +1233,8 @@ fn commit_pixels_inner(
         .is_none_or(|s| s.width != phys_w || s.height != phys_h || s.is_busy());
 
     if needs_alloc {
-        let Some(next_slot) = ShmBufferSlot::create(shm, qh, phys_w, phys_h) else {
+        let Some(next_slot) = ShmBufferSlot::create(shm, qh, output_global_name, phys_w, phys_h)
+        else {
             tracing::warn!(
                 phys_w,
                 phys_h,
@@ -1218,6 +1250,14 @@ fn commit_pixels_inner(
     let Some(slot) = surf.slots[slot_idx].as_ref() else {
         return false;
     };
+    if slot.byte_len() != Some(pixels.len()) {
+        tracing::warn!(
+            slot_bytes = ?slot.byte_len(),
+            pixel_bytes = pixels.len(),
+            "skipping Layer 0 commit: shm slot byte length mismatch"
+        );
+        return false;
+    }
     if let Err(err) = slot.write_pixels(pixels) {
         tracing::warn!(error = %err, "failed to write Layer 0 wallpaper pixels to memfd");
         return false;
@@ -1440,11 +1480,12 @@ impl Dispatch<WlOutput, u32> for BackgroundWaylandState {
             }
             wl_output::Event::Done => {
                 let new_scale = output.scale.max(1);
-                let needs_rescale = state.surfaces.get(global_name).is_some_and(|surf| {
-                    surf.logical_size.is_some()
-                        && surf.committed_scale != new_scale
-                        && !state.suspended
-                });
+                let is_video = state.current_path.as_deref().is_some_and(is_video_path);
+                let needs_rescale = !state.suspended
+                    && !is_video
+                    && state.surfaces.get(global_name).is_some_and(|surf| {
+                        surf.logical_size.is_some() && surf.committed_scale != new_scale
+                    });
                 if needs_rescale {
                     let decoded = state.decode_current_still();
                     state.render_single_surface(*global_name, decoded.as_ref(), true, qh);
@@ -1514,17 +1555,22 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for BackgroundWaylandState {
     }
 }
 
-impl Dispatch<WlBuffer, Arc<AtomicBool>> for BackgroundWaylandState {
+impl Dispatch<WlBuffer, (u32, Arc<AtomicBool>)> for BackgroundWaylandState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlBuffer,
         event: wl_buffer::Event,
-        busy: &Arc<AtomicBool>,
+        (global_name, busy): &(u32, Arc<AtomicBool>),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_buffer::Event::Release) {
             busy.store(false, Ordering::Release);
+            if let Some(surf) = state.surfaces.get_mut(global_name)
+                && surf.transition.is_none()
+            {
+                surf.prune_inactive_slot();
+            }
         }
     }
 }
@@ -1726,25 +1772,44 @@ mod tests {
         assert_eq!(pixel_at(&from_disk, 8, 4, 4), [0xEF, 0xCD, 0xAB, 0xFF]);
     }
 
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
     #[test]
     fn decode_image_bytes_bounded_rejects_oversized_png_header() {
-        // Minimal PNG signature + IHDR chunk declaring 50_000 x 50_000 RGBA image (exceeds
-        // MAX_DECODE_DIMENSION = 16_384). Must be rejected before allocating pixel memory.
+        // Minimal valid PNG signature + IHDR (with valid IEEE CRC-32) + IEND declaring a
+        // 50_000 x 50_000 RGBA image (exceeds MAX_DECODE_DIMENSION = 16_384). Must be rejected
+        // specifically by `image::ImageError::Limits` before allocating pixel memory.
         let mut fake_png = Vec::new();
         fake_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        // IHDR length = 13
-        fake_png.extend_from_slice(&13u32.to_be_bytes());
-        let mut ihdr = Vec::new();
+        let mut ihdr = Vec::with_capacity(17);
         ihdr.extend_from_slice(b"IHDR");
         ihdr.extend_from_slice(&50_000u32.to_be_bytes());
         ihdr.extend_from_slice(&50_000u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
         fake_png.extend_from_slice(&ihdr);
-        // Dummy CRC + IEND
-        fake_png.extend_from_slice(&[0, 0, 0, 0]);
+        fake_png.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+
+        fake_png.extend_from_slice(&0u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IEND");
+        fake_png.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
 
         let err = decode_image_bytes_bounded(&fake_png).expect_err("oversized header must fail");
-        assert!(!err.to_string().is_empty());
+        let img_err = err.downcast_ref::<image::ImageError>();
+        assert!(
+            matches!(img_err, Some(image::ImageError::Limits(_))),
+            "expected ImageError::Limits, got: {err:?}"
+        );
     }
 
     #[test]
