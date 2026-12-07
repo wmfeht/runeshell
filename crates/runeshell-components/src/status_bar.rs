@@ -152,6 +152,7 @@ impl ShellComponent for StatusBar {
                 quake_console_active: false,
                 notch_floor: self.notch_floor,
                 item_gap: 4.0 * self.metrics.font_scale,
+                effects: Some(ctx.snapshot.theme.effects),
             },
             zones,
             look,

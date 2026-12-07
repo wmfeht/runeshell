@@ -34,8 +34,8 @@ pub use luau_renderer::{
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelSliderSpec, SegmentOption, menu_row, normalize_slider_position,
-    panel_action_button, panel_card_frame, panel_hero, panel_section_header, panel_separator,
-    panel_slider, segmented_control, toggle_switch,
+    panel_action_button, panel_card_frame, panel_card_frame_with_effects, panel_hero,
+    panel_section_header, panel_separator, panel_slider, segmented_control, toggle_switch,
 };
 pub use quick_panel::{QUICK_PANEL_ID, QuickPanel};
 pub use status_bar::{BAR_HEIGHT, STATUS_BAR_ID, StatusBar};

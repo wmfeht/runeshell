@@ -32,16 +32,22 @@ use crate::{
 };
 
 fn test_look() -> strata_kit::look::Look {
-    ShellTheme::load(&ThemeSource::Bundled {
-        id: "catppuccin-mocha".to_owned(),
-    })
+    ShellTheme::load_from_dir(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        std::path::Path::new("/nonexistent-omarchy-theme-dir"),
+    )
     .look
 }
 
 fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceContext {
-    let theme = ShellTheme::load(&ThemeSource::Bundled {
-        id: "catppuccin-mocha".to_owned(),
-    });
+    let theme = ShellTheme::load_from_dir(
+        &ThemeSource::Bundled {
+            id: "catppuccin-mocha".to_owned(),
+        },
+        std::path::Path::new("/nonexistent-omarchy-theme-dir"),
+    );
     let mut hypr = HyprlandSnapshot::disconnected();
     hypr.monitors.push(HyprlandMonitor {
         id: 0,
@@ -4246,4 +4252,118 @@ fn active_pill_segmented_and_primary_buttons_maintain_readable_contrast_across_r
             "[{theme_name}] disabled + active Default button must preserve accent border"
         );
     }
+}
+
+#[test]
+fn luau_panel_card_respects_element_glow_spread_offset_and_drop_shadow() {
+    use runeshell_services::LauncherSettings;
+
+    let ext_root = TempDir::new().expect("tempdir");
+    write_ext(
+        ext_root.path(),
+        "glowpanel",
+        r#"
+id = "test.glowpanel"
+name = "Glow Panel"
+version = "0.1.0"
+kinds = ["panel"]
+"#,
+        r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_panel(_state, _ctx)
+    return ui.text("hello", { key = "lbl" })
+end
+return M
+"#,
+    );
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+    let panel_surface = LuauPanelSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        Arc::new(NoopActionSink),
+        Arc::new(Mutex::new(PopupCoordinator::new())),
+    );
+    let empty_dir = ext_root.path().join("no-omarchy");
+
+    let render_card_shadows = |settings: &LauncherSettings| -> Vec<rune::Shadow> {
+        let mut ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+        ctx.active_popout_owner = Some("test.glowpanel".to_owned());
+        ctx.snapshot.theme = ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::Bundled {
+                id: "catppuccin-mocha".to_owned(),
+            },
+            &empty_dir,
+            settings,
+        );
+        let el = panel_surface.compose_panel_el(&ctx);
+        let mut rt = rune::Runtime::new(
+            el,
+            |root: &rune::El, _cx: &mut rune::Cx<rune::El>| root.clone(),
+            (1920.0, 1080.0),
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        rt.presented_pose("luau-panel-card-test.glowpanel")
+            .expect("panel card pose")
+            .shadows()
+            .to_vec()
+    };
+
+    // 1. Both glow and shadow disabled -> zero shadows on plugin panel card.
+    let off = LauncherSettings {
+        element_glow: false,
+        element_shadow: false,
+        ..LauncherSettings::default()
+    };
+    assert!(
+        render_card_shadows(&off).is_empty(),
+        "plugin panel must render zero shadows when both element_glow and element_shadow are off"
+    );
+
+    // 2. Glow enabled with custom blur/spread/offset, shadow disabled -> 1 accent glow shadow.
+    let glow_only = LauncherSettings {
+        element_glow: true,
+        glow_blur: 26.0,
+        glow_spread: 5.0,
+        glow_offset_x: -3.0,
+        glow_offset_y: 4.0,
+        element_shadow: false,
+        ..LauncherSettings::default()
+    };
+    let shadows = render_card_shadows(&glow_only);
+    assert_eq!(shadows.len(), 1);
+    assert!((shadows[0].blur - 26.0).abs() < 0.01);
+    assert!((shadows[0].spread - 5.0).abs() < 0.01);
+    assert!((shadows[0].x - -3.0).abs() < 0.01);
+    assert!((shadows[0].y - 4.0).abs() < 0.01);
+    assert!(!shadows[0].inset);
+
+    // 3. Both drop shadow and glow enabled -> 2 shadows (drop shadow + accent glow).
+    let both = LauncherSettings {
+        element_glow: true,
+        glow_blur: 22.0,
+        glow_spread: 2.0,
+        glow_offset_x: 0.0,
+        glow_offset_y: 0.0,
+        element_shadow: true,
+        shadow_blur: 28.0,
+        shadow_spread: -2.0,
+        shadow_offset_x: 1.0,
+        shadow_offset_y: 10.0,
+        ..LauncherSettings::default()
+    };
+    let shadows_both = render_card_shadows(&both);
+    assert_eq!(shadows_both.len(), 2);
+    assert!((shadows_both[0].blur - 28.0).abs() < 0.01);
+    assert!((shadows_both[0].spread - -2.0).abs() < 0.01);
+    assert!((shadows_both[0].x - 1.0).abs() < 0.01);
+    assert!((shadows_both[0].y - 10.0).abs() < 0.01);
+    assert!((shadows_both[1].blur - 22.0).abs() < 0.01);
+    assert!((shadows_both[1].spread - 2.0).abs() < 0.01);
 }

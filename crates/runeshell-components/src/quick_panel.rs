@@ -105,7 +105,7 @@ impl ShellComponent for QuickPanel {
         };
         let terminal_cmd = self.terminal_cmd.clone();
 
-        let mut card = col()
+        let card = col()
             .key("quick-panel-root")
             .role("dialog")
             .label("RuneShell Quick Panel")
@@ -265,15 +265,7 @@ impl ShellComponent for QuickPanel {
                     .color(kit.c.text_muted),
             );
 
-        if look.glow.on {
-            card = card.shadow(
-                4.0,
-                look.glow.radius,
-                look.glow.color.alpha(look.glow.opacity),
-            );
-        }
-
-        card
+        ctx.snapshot.theme.effects.apply_to(card)
     }
 
     fn on_key(

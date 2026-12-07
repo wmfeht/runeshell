@@ -3,6 +3,7 @@
 
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, spacer, text};
 use runeshell_core::BarEdge;
+use runeshell_services::SurfaceEffects;
 use strata_kit::icons::{IconName, lucide};
 use strata_kit::look::Look;
 
@@ -337,6 +338,8 @@ pub struct FiveZoneBarOptions<'a> {
     pub notch_floor: Option<f32>,
     /// Gap between adjacent items within each zone.
     pub item_gap: f32,
+    /// Optional live glow/shadow effects applied when the bar is floating.
+    pub effects: Option<SurfaceEffects>,
 }
 
 impl Default for FiveZoneBarOptions<'_> {
@@ -351,6 +354,7 @@ impl Default for FiveZoneBarOptions<'_> {
             quake_console_active: false,
             notch_floor: None,
             item_gap: 2.0,
+            effects: None,
         }
     }
 }
@@ -546,12 +550,16 @@ pub fn compose_five_zone_bar(
         };
     }
 
-    if options.floating && look.glow.on {
-        bar = bar.shadow(
-            2.0,
-            look.glow.radius * 0.75,
-            look.glow.color.alpha(look.glow.opacity * 0.7),
-        );
+    if options.floating {
+        if let Some(fx) = options.effects {
+            bar = fx.apply_to(bar);
+        } else if look.glow.on {
+            bar = bar.shadow(
+                2.0,
+                look.glow.radius * 0.75,
+                look.glow.color.alpha(look.glow.opacity * 0.7),
+            );
+        }
     }
 
     bar

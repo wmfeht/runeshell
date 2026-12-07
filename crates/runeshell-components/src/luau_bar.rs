@@ -426,6 +426,7 @@ impl LuauStatusBar {
                 quake_console_active: rendered.quake_console_active,
                 notch_floor: rendered.notch_floor,
                 item_gap: 2.0 * rendered.metrics.font_scale,
+                effects: Some(ctx.snapshot.theme.effects),
             },
             zones,
             look,

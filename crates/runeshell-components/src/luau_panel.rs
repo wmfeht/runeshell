@@ -29,7 +29,7 @@ use crate::luau_renderer::{
     LuauActionSink, RenderViewCtx, WheelAccumulator, default_image_cache, key_event_to_json,
     render_view_node,
 };
-use crate::panel_ui::panel_card_frame;
+use crate::panel_ui::panel_card_frame_with_effects;
 
 /// Stable surface & IPC ID for the active Luau `PopupCard` / `KeyboardPanel` overlay surface.
 pub const LUAU_PANEL_ID: &str = "luau-panel";
@@ -369,13 +369,14 @@ impl LuauPanelSurface {
         let body_el = render_view_node(&view_node, &owner_id, &render_ctx, look, &self.sink);
         let corner_radius = ctx.snapshot.geometry.corner_radius;
 
-        let card = panel_card_frame(
+        let card = panel_card_frame_with_effects(
             &format!("luau-panel-card-{owner_id}"),
             &owner_id,
             card_rect.width,
             corner_radius,
             border_width,
             look,
+            Some(&ctx.snapshot.theme.effects),
             [body_el],
         )
         .max_h(max_height);

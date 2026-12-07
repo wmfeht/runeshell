@@ -5,6 +5,7 @@
 //! `ui.segmented`, `ui.slider`, `ui.button`, `ui.menu_row`).
 
 use rune::{Color, Cursor, Drag, El, TextStyle, Tx, col, el, row, spacer, text};
+use runeshell_services::SurfaceEffects;
 use strata_kit::look::Look;
 
 use crate::bar_chrome::{BarGlyph, BarMetrics, optical_glyph};
@@ -287,7 +288,7 @@ pub fn resolve_pill_radius(pill_radius: f32, corner_radius: f32) -> f32 {
 }
 
 /// Wraps panel body children in a standard Omarchy / Strata panel card frame (`1px` border,
-/// elevated surface fill, configurable corner radius, optional glow shadow).
+/// elevated surface fill, configurable corner radius, optional glow/shadow effects).
 #[must_use]
 pub fn panel_card_frame(
     key: &str,
@@ -296,6 +297,35 @@ pub fn panel_card_frame(
     corner_radius: f32,
     border_width: f32,
     look: &Look,
+    children: impl IntoIterator<Item = El>,
+) -> El {
+    panel_card_frame_with_effects(
+        key,
+        a11y_label,
+        width,
+        corner_radius,
+        border_width,
+        look,
+        None,
+        children,
+    )
+}
+
+/// Wraps panel body children in a standard Omarchy / Strata panel card frame with explicit
+/// [`SurfaceEffects`] (glow blur/spread/offset and optional drop shadow).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors panel_card_frame signature with optional live SurfaceEffects"
+)]
+pub fn panel_card_frame_with_effects(
+    key: &str,
+    a11y_label: &str,
+    width: f32,
+    corner_radius: f32,
+    border_width: f32,
+    look: &Look,
+    effects: Option<&SurfaceEffects>,
     children: impl IntoIterator<Item = El>,
 ) -> El {
     let kit = &look.kit;
@@ -323,7 +353,9 @@ pub fn panel_card_frame(
         .border(border_width, card_border)
         .children(children);
 
-    if look.glow.on {
+    if let Some(fx) = effects {
+        card = fx.apply_to(card);
+    } else if look.glow.on {
         card = card.shadow(
             4.0,
             look.glow.radius,
