@@ -1203,3 +1203,187 @@ fn background_picker_empty_state_renders_cleanly_and_closes() {
     assert!(find_by_key(&tree_populated, "bg-empty-state").is_none());
     assert!(find_by_key(&tree_populated, "bg-carousel-stage").is_some());
 }
+
+#[test]
+fn theme_picker_non_ascii_previewless_monogram_renders_valid_utf8_without_error() {
+    let themes = vec![
+        make_theme("ete", "Été", true, true, None, None),
+        make_theme("sakura-theme", "桜 Theme", false, true, None, None),
+        make_theme("ocean-wave", "🌊 Ocean", false, true, None, None),
+    ];
+    let host = PickerMockHost::new(themes, Vec::new());
+    let mut mgr = load_both_pickers(host);
+    let ctx = default_modal_ctx();
+
+    mgr.on_modal_open("omarchy.theme-picker", json!({}), &ctx)
+        .expect("open theme picker with non-ASCII preview-less themes");
+
+    let tree = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render non-ASCII posters cleanly without lowering error");
+    assert_eq!(
+        mgr.extension_status("omarchy.theme-picker"),
+        Some(&ExtensionStatus::Active)
+    );
+    assert!(
+        !matches!(tree, ViewNode::BarIconButton { .. }),
+        "must not fall back to an error badge"
+    );
+
+    for (slug, expected_monogram) in [("ete", "É"), ("sakura-theme", "桜T"), ("ocean-wave", "🌊O")]
+    {
+        let mono_box = find_by_key(&tree, &format!("theme-poster-monogram:{slug}"))
+            .unwrap_or_else(|| panic!("missing poster monogram box for `{slug}`"));
+        let mono_texts = all_texts(mono_box);
+        assert_eq!(
+            mono_texts,
+            vec![expected_monogram.to_owned()],
+            "unexpected UTF-8 monogram for `{slug}`"
+        );
+    }
+}
+
+#[test]
+fn both_pickers_drag_cumulative_moves_and_cancelled_up_revert() {
+    let host = PickerMockHost::new(default_themes(), default_backgrounds());
+    let mut mgr = load_both_pickers(host.clone());
+    let ctx = default_modal_ctx();
+
+    // --- Theme Picker (hero_w=580 on 1920px => threshold = floor(580 * 0.22) = 127) ---
+    // Starts on gruvbox (idx 3). Cumulative moves:
+    //   dx = -50  -> offset = 0  -> idx 3 (gruvbox)
+    //   dx = -110 -> offset = -1 -> idx 4 (nord)
+    //   dx = -180 -> offset = -1 -> idx 4 (nord, NOT skipping to 5 or 6!)
+    mgr.on_modal_open("omarchy.theme-picker", json!({}), &ctx);
+    let _ = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("initial theme render");
+
+    mgr.on_action(
+        "omarchy.theme-picker",
+        "carousel_drag",
+        json!({ "phase": "down", "dx": 0, "cancelled": false }),
+    )
+    .expect("theme drag down");
+    for (dx, expected_slug) in [
+        (-50, "gruvbox"),
+        (-110, "nord"),
+        (-180, "nord"),
+        (-260, "tokyo-night"),
+    ] {
+        mgr.on_action(
+            "omarchy.theme-picker",
+            "carousel_drag",
+            json!({ "phase": "move", "dx": dx, "cancelled": false }),
+        )
+        .expect("theme drag move");
+        let tree = mgr
+            .render_modal("omarchy.theme-picker", &ctx)
+            .expect("render during theme drag");
+        assert_eq!(
+            node_props(
+                find_by_key(&tree, &format!("theme-card:{expected_slug}"))
+                    .unwrap_or_else(|| panic!("missing `{expected_slug}` at dx={dx}"))
+            )
+            .style
+            .scale,
+            Some(1.0),
+            "expected `{expected_slug}` active at cumulative dx={dx}"
+        );
+    }
+
+    // Cancelled drag up reverts back to pre-drag index 3 ("gruvbox") and updates prefetch
+    host.clear_records();
+    mgr.on_action(
+        "omarchy.theme-picker",
+        "carousel_drag",
+        json!({ "phase": "up", "dx": -260, "cancelled": true }),
+    )
+    .expect("theme drag cancelled up");
+    let tree_reverted = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render after theme drag cancel");
+    assert_eq!(
+        node_props(find_by_key(&tree_reverted, "theme-card:gruvbox").expect("gruvbox"))
+            .style
+            .scale,
+        Some(1.0),
+        "cancelled drag up must revert theme selection to gruvbox"
+    );
+    assert!(
+        host.service_calls()
+            .iter()
+            .any(|(_, d, m, _)| { *d == ServiceDomain::Theme && m == "prefetch_thumbnails" }),
+        "reverted drag must refresh prioritized prefetch window"
+    );
+
+    // --- Background Picker (hero_w=660 on 1920px => threshold = floor(660 * 0.22) = 145) ---
+    // Starts on 02-mountain.png (idx 2). Cumulative moves:
+    //   dx = -50  -> offset = 0  -> idx 2 (02-mountain.png)
+    //   dx = -110 -> offset = -1 -> idx 3 (03-aurora.mp4)
+    //   dx = -180 -> offset = -1 -> idx 3 (03-aurora.mp4, no overshoot!)
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx);
+    let _ = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("initial bg render");
+
+    mgr.on_action(
+        "omarchy.background-picker",
+        "carousel_drag",
+        json!({ "phase": "down", "dx": 0, "cancelled": false }),
+    )
+    .expect("bg drag down");
+    for (dx, expected_path) in [
+        (-50, "/wallpapers/02-mountain.png"),
+        (-110, "/wallpapers/03-aurora.mp4"),
+        (-180, "/wallpapers/03-aurora.mp4"),
+        (-300, "/wallpapers/04-desert.webp"),
+    ] {
+        mgr.on_action(
+            "omarchy.background-picker",
+            "carousel_drag",
+            json!({ "phase": "move", "dx": dx, "cancelled": false }),
+        )
+        .expect("bg drag move");
+        let tree = mgr
+            .render_modal("omarchy.background-picker", &ctx)
+            .expect("render during bg drag");
+        assert_eq!(
+            node_props(
+                find_by_key(&tree, &format!("bg-card:{expected_path}"))
+                    .unwrap_or_else(|| panic!("missing `{expected_path}` at dx={dx}"))
+            )
+            .style
+            .scale,
+            Some(1.0),
+            "expected `{expected_path}` active at cumulative dx={dx}"
+        );
+    }
+
+    // Cancelled drag up reverts back to pre-drag index 2 ("02-mountain.png") and updates prefetch
+    host.clear_records();
+    mgr.on_action(
+        "omarchy.background-picker",
+        "carousel_drag",
+        json!({ "phase": "up", "dx": -300, "cancelled": true }),
+    )
+    .expect("bg drag cancelled up");
+    let bg_reverted = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render after bg drag cancel");
+    assert_eq!(
+        node_props(
+            find_by_key(&bg_reverted, "bg-card:/wallpapers/02-mountain.png").expect("mountain")
+        )
+        .style
+        .scale,
+        Some(1.0),
+        "cancelled drag up must revert background selection to 02-mountain.png"
+    );
+    assert!(
+        host.service_calls()
+            .iter()
+            .any(|(_, d, m, _)| { *d == ServiceDomain::Theme && m == "prefetch_thumbnails" }),
+        "reverted bg drag must refresh prioritized prefetch window"
+    );
+}

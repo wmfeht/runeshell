@@ -279,6 +279,14 @@ function M.on_action(state: BackgroundPickerState, action_id: string, payload: a
 				end
 			end
 		elseif phase == "up" then
+			local start_idx = state.drag_start_index
+			if payload.cancelled == true and start_idx ~= nil and #state.backgrounds > 0 then
+				local reverted = math.clamp(start_idx, 1, #state.backgrounds)
+				if reverted ~= state.selected then
+					state.selected = reverted
+					prefetch_window(state)
+				end
+			end
 			state.drag_start_index = nil
 		end
 	end

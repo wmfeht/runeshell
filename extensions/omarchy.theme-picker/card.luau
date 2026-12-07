@@ -96,12 +96,36 @@ local function palette_color(palette: ThemePalette?, key: string, fallback: stri
 	return fallback
 end
 
+local function first_utf8_char(s: string): string
+	local len = #s
+	if len == 0 then
+		return ""
+	end
+	local lead = string.byte(s, 1)
+	if lead == nil then
+		return ""
+	end
+	if lead < 0x80 then
+		return string.upper(string.sub(s, 1, 1))
+	end
+	local char_end = 1
+	while char_end < len do
+		local next_byte = string.byte(s, char_end + 1)
+		if next_byte ~= nil and next_byte >= 0x80 and next_byte <= 0xBF then
+			char_end += 1
+		else
+			break
+		end
+	end
+	return string.sub(s, 1, char_end)
+end
+
 local function theme_monogram(name: string): string
 	local letters: { string } = {}
 	for word in string.gmatch(name, "%S+") do
-		local first = string.sub(word, 1, 1)
+		local first = first_utf8_char(word)
 		if first ~= "" then
-			table.insert(letters, string.upper(first))
+			table.insert(letters, first)
 			if #letters >= 2 then
 				break
 			end
