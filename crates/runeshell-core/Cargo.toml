@@ -20,6 +20,7 @@ rune-kit.workspace = true
 runeshell-ipc.workspace = true
 runeshell-luau.workspace = true
 runeshell-services.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 startmenu-app.workspace = true

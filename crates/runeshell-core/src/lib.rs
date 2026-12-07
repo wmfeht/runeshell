@@ -53,7 +53,8 @@ pub use overlay_host::{
 pub use session_lock::{
     LockAuthOutcome, LockFontEngine, LockOutputRecord, LockPhase, LockRenderParams,
     LockRequestReply, LockRuntimeConfig, LockScreenRenderer, LockStateMachine, LockStatusSnapshot,
-    LockThemePalette, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS, NativeSessionLocker,
+    LockThemePalette, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS, MAX_TARGET_RENDER_DIM,
+    MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES, NativeSessionLocker,
     WallpaperBackdrop, render_lock_frame_xrgb8888, resolve_default_wallpaper_path,
     rgba_to_xrgb8888,
 };

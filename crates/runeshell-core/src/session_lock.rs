@@ -9,26 +9,28 @@
 //! - Runs PAM authentication on a dedicated worker thread with automatic secret zeroization via
 //!   [`SecretBuffer`] so the Wayland event loop stays 100% responsive.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use calloop::EventLoop;
 use calloop::channel::{self, Sender};
 use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use chrono::Local;
-use image::GenericImageView;
+use image::{GenericImageView, ImageReader, Limits as ImageLimits};
 use runeshell_services::{
     PamAuthResult, PamAuthenticator, SecretBuffer, ShellTheme, SystemPamAuthenticator,
-    current_username,
+    current_username, zeroize_bytes,
 };
+use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
@@ -122,6 +124,8 @@ pub enum LockRequestReply {
     AlreadyLocked,
     /// PAM password configuration is unavailable (`"missing-pam"`).
     MissingPam,
+    /// Lock startup failed before acquiring the Wayland session lock (`"failed"`).
+    Failed,
 }
 
 impl LockRequestReply {
@@ -131,6 +135,7 @@ impl LockRequestReply {
         match self {
             Self::Started | Self::AlreadyLocked => "ok",
             Self::MissingPam => "missing-pam",
+            Self::Failed => "failed",
         }
     }
 }
@@ -354,10 +359,14 @@ impl LockStateMachine {
 
     /// Records `ext_session_lock_v1::Event::Finished` from the Wayland compositor.
     ///
+    /// - No-op if the session is already unlocked or in an error state.
     /// - If received before `Event::Locked`, transitions cleanly to [`LockPhase::Error`] so
     ///   `omarchy-system-sleep-lock` immediately sees `secure == false` and `requested == false`.
     /// - If received after `Event::Locked`, cleans up and transitions to [`LockPhase::Unlocked`].
     pub fn on_compositor_finished(&mut self) {
+        if !self.is_locked() {
+            return;
+        }
         let was_locked = self.compositor_locked;
         self.password.clear();
         self.compositor_locked = false;
@@ -425,6 +434,14 @@ impl LockStateMachine {
         if self.focused_output_id == Some(output_id) {
             self.focused_output_id = self.outputs.keys().next().copied();
         }
+        self.reconcile_secure_phase();
+    }
+
+    /// Clears all tracked `wl_output` records (called at Wayland lock session start and teardown
+    /// so stale global IDs from a previous connection never block `"secure": true`).
+    pub fn clear_outputs(&mut self) {
+        self.outputs.clear();
+        self.focused_output_id = None;
         self.reconcile_secure_phase();
     }
 
@@ -596,13 +613,13 @@ impl LockStateMachine {
     }
 
     fn accepts_input(&self) -> bool {
-        matches!(
-            self.phase,
-            LockPhase::Requesting
-                | LockPhase::LockedPendingSurfaces
-                | LockPhase::LockedSecure
-                | LockPhase::Failed { .. }
-        )
+        self.compositor_locked
+            && matches!(
+                self.phase,
+                LockPhase::LockedPendingSurfaces
+                    | LockPhase::LockedSecure
+                    | LockPhase::Failed { .. }
+            )
     }
 
     fn all_outputs_committed(&self) -> bool {
@@ -1014,12 +1031,28 @@ fn is_video_extension(path: &Path) -> bool {
         })
 }
 
+/// Maximum wallpaper file size accepted on disk (64 MiB) to guard against image bombs.
+pub const MAX_WALLPAPER_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum wallpaper image width or height accepted during decode (16384 px).
+pub const MAX_WALLPAPER_DIM: u32 = 16_384;
+
+/// Maximum allocation budget for decoding a wallpaper image (256 MiB).
+pub const MAX_WALLPAPER_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Maximum target output render dimension accepted for blurred wallpaper preparation.
+pub const MAX_TARGET_RENDER_DIM: u32 = 16_384;
+
+/// Maximum cached scaled/blurred wallpaper resolutions kept in memory per renderer.
+const MAX_WALLPAPER_CACHE_ENTRIES: usize = 8;
+
 /// Pre-blurred, cropped wallpaper pixmap cache keyed by `(width, height)`.
 #[derive(Default)]
 pub struct WallpaperBackdrop {
     source_path: Option<PathBuf>,
     decoded: Option<image::DynamicImage>,
     scaled_cache: HashMap<(u32, u32), Pixmap>,
+    cache_order: VecDeque<(u32, u32)>,
 }
 
 impl WallpaperBackdrop {
@@ -1029,21 +1062,42 @@ impl WallpaperBackdrop {
         Self::default()
     }
 
-    /// Loads and caches a still wallpaper image from `path` (gracefully degrades on error).
+    /// Loads and caches a still wallpaper image from `path` with strict file-size, dimension, and
+    /// decode allocation limits (gracefully degrades to theme gradient on any error or limit).
     #[must_use]
     pub fn from_path(path: Option<PathBuf>) -> Self {
         let Some(p) = path else {
             return Self::empty();
         };
-        if !p.is_file() || is_video_extension(&p) {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            return Self::empty();
+        };
+        if !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_WALLPAPER_FILE_BYTES
+            || is_video_extension(&p)
+        {
             return Self::empty();
         }
-        let decoded = image::open(&p).ok();
+        let decoded = decode_bounded_wallpaper(&p);
         Self {
             source_path: Some(p),
             decoded,
             scaled_cache: HashMap::new(),
+            cache_order: VecDeque::new(),
         }
+    }
+
+    /// Returns `true` if a wallpaper image was successfully decoded within safety limits.
+    #[must_use]
+    pub const fn is_loaded(&self) -> bool {
+        self.decoded.is_some()
+    }
+
+    /// Returns the number of cached scaled wallpaper resolutions currently retained.
+    #[must_use]
+    pub fn cached_resolution_count(&self) -> usize {
+        self.scaled_cache.len()
     }
 
     /// Returns the loaded source path, if any.
@@ -1054,14 +1108,44 @@ impl WallpaperBackdrop {
 
     /// Returns a blurred, cover-cropped [`Pixmap`] sized to `(width, height)` if a wallpaper was loaded.
     pub fn get_or_prepare(&mut self, width: u32, height: u32) -> Option<&Pixmap> {
-        let key = (width.max(1), height.max(1));
+        if width == 0
+            || height == 0
+            || width > MAX_TARGET_RENDER_DIM
+            || height > MAX_TARGET_RENDER_DIM
+        {
+            return None;
+        }
+        let key = (width, height);
         if !self.scaled_cache.contains_key(&key) {
             let img = self.decoded.as_ref()?;
             let pixmap = build_blurred_wallpaper_pixmap(img, key.0, key.1)?;
+            while self.scaled_cache.len() >= MAX_WALLPAPER_CACHE_ENTRIES {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    self.scaled_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
             self.scaled_cache.insert(key, pixmap);
+            self.cache_order.push_back(key);
         }
         self.scaled_cache.get(&key)
     }
+}
+
+fn decode_bounded_wallpaper(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = ImageLimits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_DIM);
+    limits.max_image_height = Some(MAX_WALLPAPER_DIM);
+    limits.max_alloc = Some(MAX_WALLPAPER_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM || h > MAX_WALLPAPER_DIM {
+        return None;
+    }
+    Some(img)
 }
 
 fn build_blurred_wallpaper_pixmap(
@@ -1738,20 +1822,53 @@ enum LockerCommand {
 }
 
 struct ActiveWorker {
+    id: u64,
     tx: Sender<LockerCommand>,
     join_handle: Option<thread::JoinHandle<()>>,
+}
+
+/// RAII cleanup guard for the session lock worker thread: ensures stale outputs are cleared,
+/// panics record a runtime error, and `worker_slot` is only cleared if it still holds `my_id`.
+struct WorkerCleanupGuard {
+    worker_slot: Arc<Mutex<Option<ActiveWorker>>>,
+    state: Arc<Mutex<LockStateMachine>>,
+    my_id: u64,
+    completed: bool,
+}
+
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        {
+            let mut sm = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sm.clear_outputs();
+            if !self.completed {
+                sm.on_runtime_error("native session lock worker panicked unexpectedly");
+            }
+        }
+        let mut guard = self
+            .worker_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|active| active.id == self.my_id) {
+            let _ = guard.take();
+        }
+    }
 }
 
 /// Thread-safe handle managing RuneShell's native Wayland `ext-session-lock-v1` locker.
 ///
 /// Connects to Wayland on demand when [`Self::lock`] is called and tears down the worker thread
-/// cleanly after unlock + `wl_display.roundtrip()`, keeping idle memory and CPU overhead at zero.
+/// cleanly after unlock + `wl_display.sync` roundtrip, keeping idle memory and CPU overhead at zero.
 #[derive(Clone)]
 pub struct NativeSessionLocker {
     state: Arc<Mutex<LockStateMachine>>,
     authenticator: Arc<dyn PamAuthenticator>,
     config: Arc<Mutex<LockRuntimeConfig>>,
     worker: Arc<Mutex<Option<ActiveWorker>>>,
+    next_worker_id: Arc<AtomicU64>,
 }
 
 impl NativeSessionLocker {
@@ -1774,6 +1891,7 @@ impl NativeSessionLocker {
             authenticator,
             config: Arc::new(Mutex::new(config)),
             worker: Arc::new(Mutex::new(None)),
+            next_worker_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1871,7 +1989,7 @@ impl NativeSessionLocker {
         };
 
         match reply {
-            LockRequestReply::MissingPam => return reply,
+            LockRequestReply::MissingPam | LockRequestReply::Failed => return reply,
             LockRequestReply::AlreadyLocked => {
                 if let Some(worker) = self
                     .worker
@@ -1886,14 +2004,15 @@ impl NativeSessionLocker {
             LockRequestReply::Started => {}
         }
 
-        // Reap any previous finished worker handle before spawning a new one.
-        let mut worker_guard = self
+        // Join any previous worker (bounded by its unlock roundtrip) BEFORE connecting a new
+        // Wayland lock client so two connections never race on `ext_session_lock_v1`.
+        let previous = self
             .worker
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(mut old) = worker_guard.take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut old) = previous
             && let Some(jh) = old.join_handle.take()
-            && jh.is_finished()
         {
             let _ = jh.join();
         }
@@ -1908,10 +2027,25 @@ impl NativeSessionLocker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let worker_slot = Arc::clone(&self.worker);
+        let my_id = self
+            .next_worker_id
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+
+        let mut worker_guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         match thread::Builder::new()
             .name("runeshell-lock".to_owned())
             .spawn(move || {
+                let mut cleanup = WorkerCleanupGuard {
+                    worker_slot,
+                    state: Arc::clone(&state),
+                    my_id,
+                    completed: false,
+                };
                 if let Err(err) = run_wayland_session_lock(state.clone(), auth, cfg, rx, worker_tx)
                 {
                     tracing::error!(error = %err, "native Wayland session lock runtime failed");
@@ -1920,13 +2054,11 @@ impl NativeSessionLocker {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .on_runtime_error(err.to_string());
                 }
-                let _ = worker_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
+                cleanup.completed = true;
             }) {
             Ok(join_handle) => {
                 *worker_guard = Some(ActiveWorker {
+                    id: my_id,
                     tx,
                     join_handle: Some(join_handle),
                 });
@@ -1937,7 +2069,7 @@ impl NativeSessionLocker {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_runtime_error(format!("failed to spawn lock thread: {err}"));
-                LockRequestReply::Started
+                LockRequestReply::Failed
             }
         }
     }
@@ -1964,38 +2096,36 @@ impl Default for NativeSessionLocker {
     }
 }
 
-/// Safe `wl_shm` backing buffer using an unlinked `tempfile` (`Xrgb8888`, zero `unsafe` code).
+/// Safe `wl_shm` backing buffer backed by `memfd_create` (with `tempfile` fallback), tracking
+/// compositor ownership via `busy: Arc<AtomicBool>` cleared on `wl_buffer::Event::Release`.
 struct ShmFrameBuffer {
-    _file: File,
+    file: File,
     pool: WlShmPool,
     buffer: WlBuffer,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    busy: Arc<AtomicBool>,
 }
 
 impl ShmFrameBuffer {
-    fn from_xrgb8888(
+    fn create(
         shm: &WlShm,
         qh: &QueueHandle<WaylandLockState>,
         width: u32,
         height: u32,
-        pixels: &[u8],
     ) -> Option<Self> {
         let w = width.max(1);
         let h = height.max(1);
         let stride = w.checked_mul(4)?;
-        let expected_len = stride.checked_mul(h)? as usize;
-        if pixels.len() != expected_len {
-            return None;
-        }
-        let size_i32 = i32::try_from(expected_len).ok()?;
+        let byte_len = stride.checked_mul(h)? as usize;
+        let size_i32 = i32::try_from(byte_len).ok()?;
         let w_i32 = i32::try_from(w).ok()?;
         let h_i32 = i32::try_from(h).ok()?;
         let stride_i32 = i32::try_from(stride).ok()?;
 
-        let mut file = tempfile::tempfile().ok()?;
-        file.write_all(pixels).ok()?;
-        file.flush().ok()?;
-        file.seek(SeekFrom::Start(0)).ok()?;
-
+        let file = create_shm_backing_file(byte_len)?;
+        let busy = Arc::new(AtomicBool::new(false));
         let pool = shm.create_pool(file.as_fd(), size_i32, qh, ());
         let buffer = pool.create_buffer(
             0,
@@ -2004,19 +2134,49 @@ impl ShmFrameBuffer {
             stride_i32,
             wl_shm::Format::Xrgb8888,
             qh,
-            (),
+            Arc::clone(&busy),
         );
         Some(Self {
-            _file: file,
+            file,
             pool,
             buffer,
+            width: w,
+            height: h,
+            byte_len,
+            busy,
         })
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn mark_busy(&self) {
+        self.busy.store(true, Ordering::Release);
+    }
+
+    fn write_pixels(&mut self, pixels: &[u8]) -> bool {
+        if pixels.len() != self.byte_len || self.is_busy() {
+            return false;
+        }
+        self.file.seek(SeekFrom::Start(0)).is_ok()
+            && self.file.write_all(pixels).is_ok()
+            && self.file.flush().is_ok()
     }
 
     fn destroy(self) {
         self.buffer.destroy();
         self.pool.destroy();
     }
+}
+
+fn create_shm_backing_file(byte_len: usize) -> Option<File> {
+    let file = memfd_create("runeshell-lock-shm", MemfdFlags::CLOEXEC)
+        .map(File::from)
+        .or_else(|_| tempfile::tempfile())
+        .ok()?;
+    file.set_len(byte_len as u64).ok()?;
+    Some(file)
 }
 
 struct OutputSlot {
@@ -2032,24 +2192,78 @@ struct LockSurfaceSlot {
     surface: WlSurface,
     lock_surface: ExtSessionLockSurfaceV1,
     configured_size: Option<(u32, u32)>,
-    current_buffer: Option<ShmFrameBuffer>,
-    previous_buffer: Option<ShmFrameBuffer>,
+    /// Reusable double-buffered pool matching `configured_size`.
+    buffers: Vec<ShmFrameBuffer>,
+    /// Buffers from a previous size still held by the compositor; destroyed on `Release`.
+    retired_buffers: Vec<ShmFrameBuffer>,
 }
 
 impl LockSurfaceSlot {
+    fn reap_retired(&mut self) {
+        let mut still_busy = Vec::new();
+        for buf in self.retired_buffers.drain(..) {
+            if buf.is_busy() {
+                still_busy.push(buf);
+            } else {
+                buf.destroy();
+            }
+        }
+        self.retired_buffers = still_busy;
+    }
+
+    fn retire_mismatched_buffers(&mut self, width: u32, height: u32) {
+        let mut matching = Vec::new();
+        for buf in self.buffers.drain(..) {
+            if buf.width == width && buf.height == height {
+                matching.push(buf);
+            } else if buf.is_busy() {
+                self.retired_buffers.push(buf);
+            } else {
+                buf.destroy();
+            }
+        }
+        self.buffers = matching;
+        self.reap_retired();
+    }
+
+    fn acquire_free_buffer_index(
+        &mut self,
+        shm: &WlShm,
+        qh: &QueueHandle<WaylandLockState>,
+        width: u32,
+        height: u32,
+    ) -> Option<usize> {
+        self.retire_mismatched_buffers(width, height);
+        if let Some(idx) = self.buffers.iter().position(|b| !b.is_busy()) {
+            return Some(idx);
+        }
+        // Cap pool size (2 steady-state buffers, up to 3 transiently if compositor delays Release).
+        if self.buffers.len() >= 3 {
+            return None;
+        }
+        let fresh = ShmFrameBuffer::create(shm, qh, width, height)?;
+        self.buffers.push(fresh);
+        Some(self.buffers.len() - 1)
+    }
+
     fn destroy(mut self) {
         self.lock_surface.destroy();
         self.surface.destroy();
-        if let Some(buf) = self.current_buffer.take() {
+        for buf in self.buffers.drain(..) {
             buf.destroy();
         }
-        if let Some(buf) = self.previous_buffer.take() {
+        for buf in self.retired_buffers.drain(..) {
             buf.destroy();
         }
     }
 }
 
+const DEFAULT_KEY_REPEAT_RATE: i32 = 25;
+const DEFAULT_KEY_REPEAT_DELAY_MS: i32 = 400;
+
 struct WaylandLockState {
+    conn: Connection,
+    loop_handle: LoopHandle<'static, WaylandLockState>,
     shared: Arc<Mutex<LockStateMachine>>,
     authenticator: Arc<dyn PamAuthenticator>,
     cmd_tx: Sender<LockerCommand>,
@@ -2072,10 +2286,176 @@ struct WaylandLockState {
     outputs: BTreeMap<u32, OutputSlot>,
     surfaces: HashMap<u32, LockSurfaceSlot>,
     xkb_context: xkb::Context,
+    xkb_keymap: Option<xkb::Keymap>,
     xkb_state: Option<xkb::State>,
+    repeat_rate: i32,
+    repeat_delay_ms: i32,
+    repeat_key: Option<u32>,
+    repeat_timer_token: Option<RegistrationToken>,
+    compositor_sends_repeat: bool,
 }
 
 impl WaylandLockState {
+    fn ensure_default_keymap(&mut self) {
+        if self.xkb_state.is_some() {
+            return;
+        }
+        if let Some(keymap) = xkb::Keymap::new_from_names(
+            &self.xkb_context,
+            "",
+            "",
+            "",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        ) {
+            let xkb_state = xkb::State::new(&keymap);
+            self.xkb_keymap = Some(keymap);
+            self.xkb_state = Some(xkb_state);
+        }
+    }
+
+    fn cancel_key_repeat(&mut self) {
+        self.repeat_key = None;
+        if let Some(token) = self.repeat_timer_token.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn arm_key_repeat(&mut self, key: u32, qh: &QueueHandle<Self>) {
+        self.cancel_key_repeat();
+        if self.compositor_sends_repeat || self.repeat_rate <= 0 {
+            return;
+        }
+        let keycode = xkb::Keycode::new(key.saturating_add(8));
+        let Some(keymap) = &self.xkb_keymap else {
+            return;
+        };
+        if !keymap.key_repeats(keycode) {
+            return;
+        }
+        if let Some(xkb_state) = &self.xkb_state {
+            let sym = xkb_state.key_get_one_sym(keycode);
+            if matches!(
+                sym,
+                xkb::Keysym::Return | xkb::Keysym::KP_Enter | xkb::Keysym::Escape
+            ) {
+                return;
+            }
+        }
+
+        let delay = Duration::from_millis(self.repeat_delay_ms.max(0) as u64);
+        let period_ns = (1_000_000_000u64 / (self.repeat_rate as u64)).max(1_000_000);
+        let period = Duration::from_nanos(period_ns);
+        let qh_rep = qh.clone();
+
+        if let Ok(token) =
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), move |_, _, st| {
+                    if st.repeat_key != Some(key) || st.should_exit {
+                        st.repeat_timer_token = None;
+                        return TimeoutAction::Drop;
+                    }
+                    st.handle_key_press(key, true, &qh_rep);
+                    if st.repeat_key == Some(key) && !st.should_exit {
+                        TimeoutAction::ToDuration(period)
+                    } else {
+                        st.repeat_timer_token = None;
+                        TimeoutAction::Drop
+                    }
+                })
+        {
+            self.repeat_key = Some(key);
+            self.repeat_timer_token = Some(token);
+        }
+    }
+
+    fn handle_key_press(&mut self, key: u32, is_repeat: bool, qh: &QueueHandle<Self>) {
+        self.ensure_default_keymap();
+        let Some(xkb_state) = &self.xkb_state else {
+            return;
+        };
+        // Wayland delivers Linux evdev keycodes; XKB keycodes are `evdev + 8`.
+        let keycode = xkb::Keycode::new(key.saturating_add(8));
+        let keysym = xkb_state.key_get_one_sym(keycode);
+        let ctrl = xkb_state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+        let alt = xkb_state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE);
+        let logo = xkb_state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
+
+        match keysym {
+            xkb::Keysym::Return | xkb::Keysym::KP_Enter if !is_repeat => {
+                self.cancel_key_repeat();
+                let submitted = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_submit();
+                if let Some(secret) = submitted {
+                    self.repaint_primary_surface(qh);
+                    self.spawn_pam_auth(secret);
+                }
+            }
+            xkb::Keysym::BackSpace => {
+                let changed = if ctrl {
+                    self.shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_clear()
+                } else {
+                    self.shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_backspace()
+                };
+                if changed {
+                    self.repaint_primary_surface(qh);
+                }
+            }
+            xkb::Keysym::Escape if !is_repeat => {
+                self.cancel_key_repeat();
+                let changed = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_clear();
+                if changed {
+                    self.repaint_primary_surface(qh);
+                }
+            }
+            xkb::Keysym::u | xkb::Keysym::U | xkb::Keysym::w | xkb::Keysym::W if ctrl => {
+                let changed = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .on_clear();
+                if changed {
+                    self.repaint_primary_surface(qh);
+                }
+            }
+            _ if !ctrl && !alt && !logo => {
+                let text = xkb_state.key_get_utf8(keycode);
+                let mut changed = false;
+                {
+                    let mut sm = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for ch in text.chars() {
+                        if sm.on_char(ch) {
+                            changed = true;
+                        }
+                    }
+                }
+                let mut text_bytes = text.into_bytes();
+                zeroize_bytes(&mut text_bytes);
+                if changed {
+                    self.repaint_primary_surface(qh);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn create_surface_for_output(&mut self, output_id: u32, qh: &QueueHandle<Self>) {
         if self.surfaces.contains_key(&output_id) {
             return;
@@ -2098,10 +2478,16 @@ impl WaylandLockState {
                 surface,
                 lock_surface,
                 configured_size: None,
-                current_buffer: None,
-                previous_buffer: None,
+                buffers: Vec::new(),
+                retired_buffers: Vec::new(),
             },
         );
+    }
+
+    fn reap_retired_buffers(&mut self) {
+        for slot in self.surfaces.values_mut() {
+            slot.reap_retired();
+        }
     }
 
     fn render_and_commit_surface(&mut self, output_id: u32, qh: &QueueHandle<Self>) {
@@ -2148,26 +2534,33 @@ impl WaylandLockState {
         let Some(pixels) = self.renderer.render_xrgb8888(&params) else {
             return;
         };
-        let Some(frame) = ShmFrameBuffer::from_xrgb8888(&shm, qh, width, height, &pixels) else {
-            return;
-        };
 
         let Some(slot) = self.surfaces.get_mut(&output_id) else {
-            frame.destroy();
             return;
         };
-
-        if let Some(old_prev) = slot.previous_buffer.take() {
-            old_prev.destroy();
+        let Some(buf_idx) = slot.acquire_free_buffer_index(&shm, qh, width, height) else {
+            tracing::warn!(
+                output_id,
+                width,
+                height,
+                "skipping lock surface repaint: no free wl_shm buffer available"
+            );
+            return;
+        };
+        let buf = &mut slot.buffers[buf_idx];
+        if !buf.write_pixels(&pixels) {
+            return;
         }
-        slot.previous_buffer = slot.current_buffer.replace(frame);
+        buf.mark_busy();
+        slot.surface.attach(Some(&buf.buffer), 0, 0);
+        slot.surface
+            .damage_buffer(0, 0, width as i32, height as i32);
+        slot.surface.commit();
 
-        if let Some(buf) = &slot.current_buffer {
-            slot.surface.attach(Some(&buf.buffer), 0, 0);
-            slot.surface
-                .damage_buffer(0, 0, width as i32, height as i32);
-            slot.surface.commit();
-        }
+        // Flush the commit to the compositor BEFORE marking the output committed so
+        // `omarchy-system-sleep-lock` never observes `"secure": true` while the buffer is still
+        // buffered in userspace.
+        let _ = self.conn.flush();
 
         self.shared
             .lock()
@@ -2213,17 +2606,30 @@ impl WaylandLockState {
         }
     }
 
-    fn destroy_surfaces_and_lock(&mut self, unlock: bool) {
-        if let Some(lock) = self.session_lock.take() {
-            if unlock && self.received_locked_event {
-                lock.unlock_and_destroy();
-            } else if self.received_locked_event {
-                // Per ext-session-lock-v1 spec: once `locked` was sent, calling `destroy` is a
-                // protocol error; only `unlock_and_destroy` is valid.
-                lock.unlock_and_destroy();
-            } else {
-                lock.destroy();
-            }
+    /// Explicit unlock path invoked ONLY after PAM authentication succeeds.
+    fn destroy_surfaces_and_unlock(&mut self) {
+        self.cancel_key_repeat();
+        if let Some(lock) = self.session_lock.take()
+            && self.received_locked_event
+        {
+            lock.unlock_and_destroy();
+        }
+        let drained: Vec<LockSurfaceSlot> = self.surfaces.drain().map(|(_, s)| s).collect();
+        for slot in drained {
+            slot.destroy();
+        }
+    }
+
+    /// Cleanup path invoked after `ext_session_lock_v1::Event::Finished` or pre-lock shutdown.
+    ///
+    /// NEVER sends `unlock_and_destroy()`; only calls `lock.destroy()` if `Event::Locked` was
+    /// never received (calling `destroy()` after `Locked` is a protocol error).
+    fn destroy_surfaces_after_finished(&mut self) {
+        self.cancel_key_repeat();
+        if let Some(lock) = self.session_lock.take()
+            && !self.received_locked_event
+        {
+            lock.destroy();
         }
         let drained: Vec<LockSurfaceSlot> = self.surfaces.drain().map(|(_, s)| s).collect();
         for slot in drained {
@@ -2232,13 +2638,20 @@ impl WaylandLockState {
     }
 
     fn cleanup_globals(&mut self) {
-        if let Some(kb) = self.keyboard.take() {
+        self.cancel_key_repeat();
+        if let Some(kb) = self.keyboard.take()
+            && kb.version() >= 3
+        {
             kb.release();
         }
-        if let Some(ptr) = self.pointer.take() {
+        if let Some(ptr) = self.pointer.take()
+            && ptr.version() >= 3
+        {
             ptr.release();
         }
-        if let Some(seat) = self.seat.take() {
+        if let Some(seat) = self.seat.take()
+            && seat.version() >= 5
+        {
             seat.release();
         }
         for (_, out) in std::mem::take(&mut self.outputs) {
@@ -2266,6 +2679,12 @@ fn run_wayland_session_lock(
     rx: channel::Channel<LockerCommand>,
     cmd_tx: Sender<LockerCommand>,
 ) -> anyhow::Result<()> {
+    // Clear any stale `wl_output` global IDs from a previous Wayland connection before discovery.
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear_outputs();
+
     let conn = Connection::connect_to_env()
         .map_err(|err| anyhow::anyhow!("failed to connect to Wayland display: {err}"))?;
     let mut event_queue = conn.new_event_queue::<WaylandLockState>();
@@ -2274,7 +2693,12 @@ fn run_wayland_session_lock(
     let display = conn.display();
     let _registry = display.get_registry(&qh, ());
 
+    let mut event_loop: EventLoop<'static, WaylandLockState> = EventLoop::try_new()?;
+    let loop_handle = event_loop.handle();
+
     let mut state = WaylandLockState {
+        conn: conn.clone(),
+        loop_handle: loop_handle.clone(),
         shared,
         authenticator,
         cmd_tx,
@@ -2295,8 +2719,15 @@ fn run_wayland_session_lock(
         outputs: BTreeMap::new(),
         surfaces: HashMap::new(),
         xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        xkb_keymap: None,
         xkb_state: None,
+        repeat_rate: DEFAULT_KEY_REPEAT_RATE,
+        repeat_delay_ms: DEFAULT_KEY_REPEAT_DELAY_MS,
+        repeat_key: None,
+        repeat_timer_token: None,
+        compositor_sends_repeat: false,
     };
+    state.ensure_default_keymap();
 
     // Roundtrip 1 binds globals (`ext_session_lock_manager_v1`, `wl_compositor`, `wl_shm`,
     // `wl_seat`, `wl_output`s); Roundtrip 2 receives output metadata and seat capabilities.
@@ -2321,8 +2752,6 @@ fn run_wayland_session_lock(
     }
     let _ = conn.flush();
 
-    let mut event_loop: EventLoop<WaylandLockState> = EventLoop::try_new()?;
-    let loop_handle = event_loop.handle();
     let qh_cmd = qh.clone();
     let display_for_cmd = display.clone();
 
@@ -2347,7 +2776,7 @@ fn run_wayland_session_lock(
                     .on_pam_result(result);
                 match outcome {
                     LockAuthOutcome::Unlock => {
-                        st.destroy_surfaces_and_lock(true);
+                        st.destroy_surfaces_and_unlock();
                         // Per `ext-session-lock-v1`: perform a `wl_display.sync` roundtrip after
                         // `unlock_and_destroy` so the compositor is guaranteed to process the
                         // unlock before this Wayland connection closes.
@@ -2363,8 +2792,9 @@ fn run_wayland_session_lock(
                 }
             }
             channel::Event::Msg(LockerCommand::Shutdown) | channel::Event::Closed => {
+                st.cancel_key_repeat();
                 if !st.received_locked_event && st.session_lock.is_some() {
-                    st.destroy_surfaces_and_lock(false);
+                    st.destroy_surfaces_after_finished();
                 }
                 st.should_exit = true;
             }
@@ -2428,7 +2858,7 @@ impl Dispatch<WlRegistry, ()> for WaylandLockState {
                     state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
+                    state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(10), qh, ()));
                 }
                 "ext_session_lock_manager_v1" if state.lock_manager.is_none() => {
                     state.lock_manager = Some(registry.bind::<ExtSessionLockManagerV1, _, _>(
@@ -2536,13 +2966,17 @@ impl Dispatch<WlSeat, ()> for WaylandLockState {
             } else if !caps.contains(Capability::Keyboard)
                 && let Some(kb) = state.keyboard.take()
             {
-                kb.release();
+                state.cancel_key_repeat();
+                if kb.version() >= 3 {
+                    kb.release();
+                }
             }
 
             if caps.contains(Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
             } else if !caps.contains(Capability::Pointer)
                 && let Some(ptr) = state.pointer.take()
+                && ptr.version() >= 3
             {
                 ptr.release();
             }
@@ -2595,24 +3029,45 @@ impl Dispatch<WlKeyboard, ()> for WaylandLockState {
                 size,
             } => {
                 let byte_len = size as usize;
-                if byte_len == 0 || byte_len > 8 * 1024 * 1024 {
-                    return;
+                let parsed = if byte_len > 0 && byte_len <= 8 * 1024 * 1024 {
+                    let file = File::from(fd);
+                    let mut raw = vec![0u8; byte_len];
+                    if file.read_exact_at(&mut raw, 0).is_ok() {
+                        while raw.last() == Some(&0) {
+                            raw.pop();
+                        }
+                        let keymap_str = String::from_utf8_lossy(&raw).into_owned();
+                        xkb::Keymap::new_from_string(
+                            &state.xkb_context,
+                            keymap_str,
+                            xkb::KEYMAP_FORMAT_TEXT_V1,
+                            xkb::KEYMAP_COMPILE_NO_FLAGS,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(keymap) = parsed {
+                    let xkb_state = xkb::State::new(&keymap);
+                    state.xkb_keymap = Some(keymap);
+                    state.xkb_state = Some(xkb_state);
+                } else {
+                    tracing::warn!(
+                        "failed to parse Wayland XKB keymap; falling back to default XKB layout"
+                    );
+                    state.xkb_keymap = None;
+                    state.xkb_state = None;
+                    state.ensure_default_keymap();
                 }
-                let file = File::from(fd);
-                let mut raw = vec![0u8; byte_len];
-                if file.read_at(&mut raw, 0).is_ok() {
-                    while raw.last() == Some(&0) {
-                        raw.pop();
-                    }
-                    let keymap_str = String::from_utf8_lossy(&raw).into_owned();
-                    if let Some(keymap) = xkb::Keymap::new_from_string(
-                        &state.xkb_context,
-                        keymap_str,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    ) {
-                        state.xkb_state = Some(xkb::State::new(&keymap));
-                    }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate = rate;
+                state.repeat_delay_ms = delay.max(0);
+                if rate <= 0 {
+                    state.cancel_key_repeat();
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -2622,6 +3077,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandLockState {
                 group,
                 ..
             } => {
+                state.ensure_default_keymap();
                 if let Some(xkb_state) = &mut state.xkb_state {
                     xkb_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                     let caps =
@@ -2653,92 +3109,32 @@ impl Dispatch<WlKeyboard, ()> for WaylandLockState {
                     }
                 }
             }
+            wl_keyboard::Event::Leave { .. } => {
+                state.cancel_key_repeat();
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(KeyState::Pressed),
                 ..
             } => {
-                let Some(xkb_state) = &state.xkb_state else {
-                    return;
-                };
-                // Wayland delivers Linux evdev keycodes; XKB keycodes are `evdev + 8`.
-                let keycode = xkb::Keycode::new(key.saturating_add(8));
-                let keysym = xkb_state.key_get_one_sym(keycode);
-                let ctrl =
-                    xkb_state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
-                let alt =
-                    xkb_state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE);
-
-                match keysym {
-                    xkb::Keysym::Return | xkb::Keysym::KP_Enter => {
-                        let submitted = state
-                            .shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .on_submit();
-                        if let Some(secret) = submitted {
-                            state.repaint_primary_surface(qh);
-                            state.spawn_pam_auth(secret);
-                        }
-                    }
-                    xkb::Keysym::BackSpace => {
-                        let changed = if ctrl {
-                            state
-                                .shared
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .on_clear()
-                        } else {
-                            state
-                                .shared
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .on_backspace()
-                        };
-                        if changed {
-                            state.repaint_primary_surface(qh);
-                        }
-                    }
-                    xkb::Keysym::Escape => {
-                        let changed = state
-                            .shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .on_clear();
-                        if changed {
-                            state.repaint_primary_surface(qh);
-                        }
-                    }
-                    xkb::Keysym::u | xkb::Keysym::U | xkb::Keysym::w | xkb::Keysym::W if ctrl => {
-                        let changed = state
-                            .shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .on_clear();
-                        if changed {
-                            state.repaint_primary_surface(qh);
-                        }
-                    }
-                    _ if !ctrl && !alt => {
-                        let text = xkb_state.key_get_utf8(keycode);
-                        let mut changed = false;
-                        {
-                            let mut sm = state
-                                .shared
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            for ch in text.chars() {
-                                if sm.on_char(ch) {
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
-                            state.repaint_primary_surface(qh);
-                        }
-                    }
-                    _ => {}
-                }
+                state.handle_key_press(key, false, qh);
+                state.arm_key_repeat(key, qh);
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(KeyState::Repeated),
+                ..
+            } => {
+                state.compositor_sends_repeat = true;
+                state.cancel_key_repeat();
+                state.handle_key_press(key, true, qh);
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(KeyState::Released),
+                ..
+            } if state.repeat_key == Some(key) => {
+                state.cancel_key_repeat();
             }
             _ => {}
         }
@@ -2769,7 +3165,7 @@ impl Dispatch<ExtSessionLockV1, ()> for WaylandLockState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_compositor_finished();
-                state.destroy_surfaces_and_lock(false);
+                state.destroy_surfaces_after_finished();
                 state.should_exit = true;
             }
             _ => {}
@@ -2801,16 +3197,19 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandLockState {
     }
 }
 
-impl Dispatch<WlBuffer, ()> for WaylandLockState {
+impl Dispatch<WlBuffer, Arc<AtomicBool>> for WaylandLockState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlBuffer,
         event: wl_buffer::Event,
-        _: &(),
+        busy: &Arc<AtomicBool>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let _ = event;
+        if let wl_buffer::Event::Release = event {
+            busy.store(false, Ordering::Release);
+            state.reap_retired_buffers();
+        }
     }
 }
 
@@ -2978,7 +3377,8 @@ mod tests {
         let mut sm = LockStateMachine::new(true);
         sm.on_output_added(1, "eDP-1".to_owned(), 1920, 1080);
         assert_eq!(sm.request_lock(), LockRequestReply::Started);
-        assert!(sm.on_char('s'));
+        // Input is rejected while Requesting (before compositor `Event::Locked`).
+        assert!(!sm.on_char('s'));
 
         // Compositor rejects lock before `Event::Locked`.
         sm.on_compositor_finished();
@@ -3199,5 +3599,173 @@ mod tests {
                 "rendered frame ({w}x{h}, primary={is_primary}) should not be a flat single color"
             );
         }
+    }
+
+    #[test]
+    fn zero_connected_outputs_keeps_secure_false_until_output_added_and_committed() {
+        let mut sm = LockStateMachine::new(true);
+        assert_eq!(sm.request_lock(), LockRequestReply::Started);
+        sm.on_compositor_locked();
+
+        // With 0 outputs connected, `secure` MUST remain false even after `Event::Locked`.
+        assert_eq!(*sm.phase(), LockPhase::LockedPendingSurfaces);
+        assert!(sm.is_locked());
+        assert!(!sm.is_secure());
+        assert_eq!(sleep_lock_eval(&sm.status_json()), "locking");
+
+        // Adding an output keeps `secure == false` until it commits a buffer.
+        sm.on_output_added(42, "eDP-1".to_owned(), 1920, 1080);
+        assert!(!sm.is_secure());
+
+        sm.on_surface_committed(42);
+        assert_eq!(*sm.phase(), LockPhase::LockedSecure);
+        assert!(sm.is_secure());
+        assert_eq!(sleep_lock_eval(&sm.status_json()), "secure");
+    }
+
+    #[test]
+    fn clear_outputs_prevents_stale_outputs_across_lock_unlock_cycles() {
+        let mut sm = LockStateMachine::new(true);
+        sm.on_output_added(1, "eDP-1".to_owned(), 1920, 1080);
+        assert_eq!(sm.request_lock(), LockRequestReply::Started);
+        sm.on_compositor_locked();
+        sm.on_surface_committed(1);
+        assert!(sm.is_secure());
+
+        // Unlock cleanly.
+        assert!(sm.on_char('p'));
+        let _secret = sm.on_submit().expect("submit");
+        assert_eq!(
+            sm.on_pam_result(PamAuthResult::Authenticated),
+            LockAuthOutcome::Unlock
+        );
+
+        // Simulate next Wayland connection where `wl_output` receives a new global ID (`99`),
+        // calling `clear_outputs()` before rediscovery so stale ID `1` cannot block `secure`.
+        sm.clear_outputs();
+        assert_eq!(sm.request_lock(), LockRequestReply::Started);
+        sm.on_output_added(99, "eDP-1".to_owned(), 1920, 1080);
+        sm.on_compositor_locked();
+        assert!(!sm.is_secure());
+        sm.on_surface_committed(99);
+        assert_eq!(*sm.phase(), LockPhase::LockedSecure);
+        assert!(sm.is_secure());
+    }
+
+    #[test]
+    fn compositor_finished_is_noop_when_already_unlocked() {
+        let mut sm = LockStateMachine::new(true);
+        assert_eq!(*sm.phase(), LockPhase::Unlocked);
+        sm.on_compositor_finished();
+        assert_eq!(*sm.phase(), LockPhase::Unlocked);
+        assert!(!sm.is_locked());
+        assert!(!sm.is_secure());
+        assert!(sm.error_message().is_none());
+    }
+
+    #[test]
+    fn input_and_submit_rejected_while_requesting_before_compositor_locked() {
+        let mut sm = LockStateMachine::new(true);
+        sm.on_output_added(1, "eDP-1".to_owned(), 1920, 1080);
+        assert_eq!(sm.request_lock(), LockRequestReply::Started);
+        assert_eq!(*sm.phase(), LockPhase::Requesting);
+
+        // Before `Event::Locked`, input and submission must be rejected so PAM cannot race with
+        // an in-flight lock request.
+        assert!(!sm.on_char('a'));
+        assert!(!sm.on_backspace());
+        assert!(!sm.on_clear());
+        assert!(sm.on_submit().is_none());
+        assert_eq!(sm.password_char_count(), 0);
+        assert_eq!(*sm.phase(), LockPhase::Requesting);
+
+        // Verify `LockRequestReply::Failed` wire mapping as well.
+        assert_eq!(LockRequestReply::Failed.as_ipc_str(), "failed");
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        let mut crc_input = Vec::with_capacity(4 + payload.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(payload);
+        out.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    }
+
+    #[test]
+    fn wallpaper_backdrop_rejects_oversized_png_image_bomb_and_caps_cache() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+
+        // Construct a structurally valid PNG with valid CRCs advertising 20000x20000 dimensions
+        // (exceeding `MAX_WALLPAPER_DIM = 16384`).
+        let bomb_path = temp_dir.path().join("bomb.png");
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes()); // height
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // color type RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_png_chunk(&mut png_bytes, b"IHDR", &ihdr);
+        push_png_chunk(
+            &mut png_bytes,
+            b"IDAT",
+            &[
+                0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+            ],
+        );
+        push_png_chunk(&mut png_bytes, b"IEND", &[]);
+        std::fs::write(&bomb_path, &png_bytes).expect("write bomb png");
+
+        let bomb_backdrop = WallpaperBackdrop::from_path(Some(bomb_path));
+        assert!(
+            !bomb_backdrop.is_loaded(),
+            "oversized PNG image bomb must be rejected by WallpaperBackdrop limits"
+        );
+
+        // Verify valid wallpaper respects target dimension guard and MAX_WALLPAPER_CACHE_ENTRIES.
+        let valid_path = temp_dir.path().join("valid.png");
+        let mut img = image::RgbaImage::new(32, 32);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([40, 80, 120, 255]);
+        }
+        img.save(&valid_path).expect("save valid png");
+
+        let mut backdrop = WallpaperBackdrop::from_path(Some(valid_path));
+        assert!(backdrop.is_loaded());
+        assert!(backdrop.get_or_prepare(0, 100).is_none());
+        assert!(
+            backdrop
+                .get_or_prepare(MAX_TARGET_RENDER_DIM + 1, 100)
+                .is_none()
+        );
+
+        for idx in 0..(MAX_WALLPAPER_CACHE_ENTRIES + 4) {
+            let dim = 64 + (idx as u32) * 8;
+            assert!(backdrop.get_or_prepare(dim, dim).is_some());
+        }
+        assert_eq!(
+            backdrop.cached_resolution_count(),
+            MAX_WALLPAPER_CACHE_ENTRIES
+        );
     }
 }

@@ -35,41 +35,68 @@ pub fn zeroize_bytes(bytes: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Initial heap capacity pre-allocated for [`SecretBuffer`] so typical passwords avoid
+/// reallocation altogether.
+const INITIAL_SECRET_CAPACITY: usize = 64;
+
 /// Password/secret byte buffer that automatically zeroizes its contents on `clear`, `pop_char`,
-/// and `Drop`, and never prints its contents in `Debug` output.
-#[derive(Default)]
+/// reallocation, and `Drop`, and never prints its contents in `Debug` output.
 pub struct SecretBuffer {
     bytes: Vec<u8>,
 }
 
+impl Default for SecretBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SecretBuffer {
-    /// Creates an empty [`SecretBuffer`].
+    /// Creates an empty [`SecretBuffer`] with pre-allocated capacity to avoid early reallocations.
     #[must_use]
-    pub const fn new() -> Self {
-        Self { bytes: Vec::new() }
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(INITIAL_SECRET_CAPACITY),
+        }
     }
 
     /// Creates a [`SecretBuffer`] initialized from a UTF-8 string slice.
     #[must_use]
     pub fn from_str_secret(secret: &str) -> Self {
-        Self {
-            bytes: secret.as_bytes().to_vec(),
-        }
+        Self::from_bytes(secret.as_bytes())
     }
 
     /// Creates a [`SecretBuffer`] initialized from raw bytes.
     #[must_use]
     pub fn from_bytes(secret: &[u8]) -> Self {
-        Self {
-            bytes: secret.to_vec(),
-        }
+        let mut bytes = Vec::with_capacity(secret.len().max(INITIAL_SECRET_CAPACITY));
+        bytes.extend_from_slice(secret);
+        Self { bytes }
     }
 
     /// Appends a single UTF-8 character to the secret buffer.
+    ///
+    /// When growth is required, allocates a fresh backing buffer, copies the bytes, and zeroizes
+    /// the old allocation before freeing it so plaintext never lingers in freed heap memory.
     pub fn push_char(&mut self, ch: char) {
         let mut encoded = [0u8; 4];
         let slice = ch.encode_utf8(&mut encoded);
-        self.bytes.extend_from_slice(slice.as_bytes());
+        let needed = slice.len();
+        if self.bytes.len().saturating_add(needed) > self.bytes.capacity() {
+            let new_cap = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(self.bytes.len().saturating_add(needed))
+                .max(INITIAL_SECRET_CAPACITY);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.bytes);
+            next.extend_from_slice(slice.as_bytes());
+            zeroize_bytes(&mut self.bytes);
+            self.bytes = next;
+        } else {
+            self.bytes.extend_from_slice(slice.as_bytes());
+        }
         zeroize_bytes(&mut encoded);
     }
 
@@ -911,7 +938,7 @@ mod linux_pam {
             )
         };
 
-        if start_rc != PAM_SUCCESS || raw_handle.is_null() {
+        if start_rc != PAM_SUCCESS {
             conv_data.password.clear();
             let err_str = pam_error_string(raw_handle, start_rc);
             if !raw_handle.is_null() {
@@ -924,6 +951,11 @@ mod linux_pam {
                 &conv_data.info_messages,
                 &err_str,
             );
+        }
+
+        if raw_handle.is_null() {
+            conv_data.password.clear();
+            return PamAuthResult::Error("pam_start returned a null handle".to_owned());
         }
 
         let mut guard = PamHandleGuard {
@@ -1128,5 +1160,23 @@ mod tests {
             fresh.authenticate("alice", b"secret"),
             PamAuthResult::Authenticated
         );
+    }
+
+    #[test]
+    fn secret_buffer_manual_reallocation_grows_beyond_initial_capacity() {
+        let mut secret = SecretBuffer::new();
+        let expected: String = (0..180)
+            .map(|i| if i % 5 == 0 { 'é' } else { 'a' })
+            .collect();
+        for ch in expected.chars() {
+            secret.push_char(ch);
+        }
+        assert_eq!(secret.char_count(), 180);
+        assert_eq!(secret.as_bytes(), expected.as_bytes());
+        assert!(secret.len_bytes() > INITIAL_SECRET_CAPACITY);
+
+        secret.clear();
+        assert!(secret.is_empty());
+        assert_eq!(secret.len_bytes(), 0);
     }
 }
