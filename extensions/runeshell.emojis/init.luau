@@ -949,6 +949,25 @@ function M.on_action(state: EmojiState, action_id: string, payload: any)
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
 	elseif action_id == "toggle_modal" then
 		pcall(shell.ui.toggle_modal, MODAL_ID)
+	elseif action_id == "grid_wheel" then
+		local count = #state.filtered
+		if count > 0 and type(payload) == "table" then
+			local delta = 0
+			if type(payload.step_y) == "number" and payload.step_y ~= 0 then
+				delta = payload.step_y
+			elseif type(payload.steps) == "number" and payload.steps ~= 0 then
+				delta = payload.steps
+			elseif payload.direction == "down" then
+				delta = 1
+			elseif payload.direction == "up" then
+				delta = -1
+			end
+			if delta > 0 then
+				state.selected = math.min(count, state.selected + state.config.columns)
+			elseif delta < 0 then
+				state.selected = math.max(1, state.selected - state.config.columns)
+			end
+		end
 	end
 end
 
@@ -1001,13 +1020,19 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local cell_radius = math.min(radius, 8)
 	local cols = state.config.columns
+	-- Outer LuauModalSurface card (width = 480, padding = 14 each side, ~1px border) yields ~450px inner width.
+	local inner_w = 450
+	local grid_gap = 6
+	local cell_size = math.clamp(math.floor((inner_w - (cols - 1) * grid_gap) / cols), 30, 54)
+	local grid_w = cols * cell_size + (cols - 1) * grid_gap
 
 	-- Search header
 	local has_query = state.query ~= ""
 	local search_bar = ui.row({
 		key = "emoji-search-bar",
+		width = inner_w,
 		bg = "surface.raised",
-		border_color = "border",
+		border_color = if has_query then "accent" else "border",
 		border_width = 1,
 		radius = cell_radius,
 		padding = { v = 8, h = 12 },
@@ -1033,7 +1058,7 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 		}),
 	})
 
-	-- Category tabs
+	-- Category tabs (bottom gutter keeps horizontal scrollbar clear of pill borders)
 	local tab_nodes: { any } = {}
 	for i, cat in ipairs(state.categories) do
 		local is_active = cat == state.active_category
@@ -1052,7 +1077,10 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 	end
 	local tab_bar = ui.scroll({
 		key = "emoji-category-tabs",
+		width = inner_w,
 		axis = "horizontal",
+		clip = true,
+		padding = { bottom = 12 },
 		gap = 4,
 	}, {
 		ui.row({
@@ -1068,6 +1096,7 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 	if total == 0 then
 		grid_content = ui.col({
 			key = "emoji-empty",
+			width = inner_w,
 			height = 220,
 			align = "center",
 			justify = "center",
@@ -1103,15 +1132,15 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 				cells,
 				ui.box({
 					key = "emoji-cell:" .. tostring(idx),
-					width = 48,
-					height = 48,
+					width = cell_size,
+					height = cell_size,
 					radius = cell_radius,
 					align = "center",
 					justify = "center",
 					bg = if is_sel then "accent" else "surface.raised",
 					border_color = if is_sel then "accent" else "border",
 					border_width = if is_sel then 2 else 0,
-					hover_bg = "surface.raised",
+					hover_bg = if is_sel then "accent" else "hover",
 					tooltip = item.name,
 					on_press = ui.action("select_emoji", { index = idx }),
 				}, {
@@ -1124,16 +1153,19 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 			)
 		end
 
-		grid_content = ui.scroll({
+		grid_content = ui.box({
 			key = "emoji-grid-scroll",
-			axis = "vertical",
-			max_height = 364,
+			width = inner_w,
+			align = "center",
+			justify = "center",
+			on_wheel = ui.action("grid_wheel"),
 		}, {
 			ui.grid({
 				key = "emoji-grid",
+				width = grid_w,
 				columns = cols,
-				row_gap = 6,
-				col_gap = 6,
+				row_gap = grid_gap,
+				col_gap = grid_gap,
 			}, cells),
 		})
 	end
@@ -1142,9 +1174,10 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 	local cur = if state.selected >= 1 and state.selected <= total then state.filtered[state.selected] else nil
 	local footer = ui.row({
 		key = "emoji-footer",
+		width = inner_w,
 		align = "center",
 		justify = "space-between",
-		padding = { top = 6 },
+		padding = { top = 4 },
 		gap = 8,
 	}, {
 		ui.row({
@@ -1152,6 +1185,7 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 			align = "center",
 			gap = 8,
 			flex = 1,
+			min_width = 0,
 		}, {
 			ui.text(if cur ~= nil then cur.glyph else "", {
 				key = "emoji-footer-glyph",
@@ -1162,6 +1196,8 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 				color = "text.strong",
 				font_size = 12,
 				font_weight = "medium",
+				flex = 1,
+				min_width = 0,
 				ellipsize = true,
 			}),
 		}),
@@ -1174,14 +1210,13 @@ function M.render_modal(state: EmojiState, modal_ctx: any): any
 
 	return ui.col({
 		key = "runeshell-emojis-modal",
-		width = 452,
-		padding = 14,
+		width = inner_w,
 		gap = 10,
 	}, {
 		search_bar,
 		tab_bar,
 		grid_content,
-		ui.separator({ key = "emoji-footer-sep" }),
+		ui.separator({ key = "emoji-footer-sep", width = inner_w }),
 		footer,
 	})
 end

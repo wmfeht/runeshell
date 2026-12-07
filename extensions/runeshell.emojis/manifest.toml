@@ -8,7 +8,7 @@ capabilities = ["fs", "process", "timer", "ui", "ipc", "clipboard"]
 
 [modal]
 placement = "center"
-width = 460.0
+width = 480.0
 max_width_fraction = 0.90
 max_height_fraction = 0.85
 keys = "exclusive"
