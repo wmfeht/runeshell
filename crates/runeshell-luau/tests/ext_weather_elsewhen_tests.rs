@@ -2546,6 +2546,72 @@ fn regression_elsewhen_globe_drag_cumulative_multiframe_direction_and_cancel() {
         second_x > lazy_x + 12.0,
         "second drag must continue from first resting point: first={lazy_x}, second={second_x}"
     );
+
+    // 7. Legacy payload without `phase`: `{dx, dy, ended: false}` followed by `{dx: 0, dy: 0, ended: true}`
+    // must preserve the rotated orientation and restore city labels (never snap back to start).
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("fly_home before legacy drag");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"dx": 25.0, "dy": -12.0, "ended": false}),
+    )
+    .expect("legacy globe_drag active");
+    let ((legacy_mid_x, legacy_mid_y), legacy_mid_labels) =
+        selected_globe_marker_and_label_count(&mut mgr);
+    assert_eq!(
+        legacy_mid_labels, 0,
+        "legacy drag with ended=false must keep dragging_globe=true"
+    );
+    assert!(
+        legacy_mid_x > cx0 + 10.0 && legacy_mid_y < cy0 - 5.0,
+        "legacy drag must rotate globe from center ({cx0},{cy0}), got ({legacy_mid_x},{legacy_mid_y})"
+    );
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"dx": 0.0, "dy": 0.0, "ended": true}),
+    )
+    .expect("legacy globe_drag ended");
+    let ((legacy_end_x, legacy_end_y), legacy_end_labels) =
+        selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        legacy_end_labels >= 3,
+        "legacy ended=true must restore city labels"
+    );
+    assert!(
+        (legacy_end_x - legacy_mid_x).abs() < 0.01 && (legacy_end_y - legacy_mid_y).abs() < 0.01,
+        "legacy ended=true with dx=0,dy=0 must preserve rotation: mid=({legacy_mid_x},{legacy_mid_y}) end=({legacy_end_x},{legacy_end_y})"
+    );
+
+    // 8. Wheel rotation clears any active drag snapshot so a subsequent cancelled up cannot snap back
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("fly_home before wheel");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "down", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("drag down before wheel");
+    mgr.on_action("omarchy.elsewhen", "globe_wheel", json!({"dy": 1.0}))
+        .expect("globe_wheel");
+    let ((after_wheel_x, after_wheel_y), after_wheel_labels) =
+        selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        after_wheel_labels >= 3,
+        "globe_wheel must clear dragging_globe"
+    );
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": true}),
+    )
+    .expect("stale cancelled up after wheel");
+    let ((post_stale_x, post_stale_y), _) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        (post_stale_x - after_wheel_x).abs() < 0.01 && (post_stale_y - after_wheel_y).abs() < 0.01,
+        "stale cancelled drag after wheel must not snap back"
+    );
 }
 
 #[test]
@@ -2709,5 +2775,122 @@ fn regression_elsewhen_scrub_drag_and_drag_reorder_cumulative_multiframe_and_can
     assert_eq!(
         city_order(&mut mgr),
         vec!["Chicago", "Sao Paulo", "Dubai", "London", "Tokyo"]
+    );
+
+    // 3. scrub_drag with w = 0 and negative width falls back cleanly to 280px (dx = 70 -> +6h)
+    mgr.on_action("omarchy.elsewhen", "reset_scrub", Value::Null)
+        .expect("reset_scrub before fallback width test");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "down", "index": 1, "w": 0.0, "width": -50.0, "dx": 0.0, "cancelled": false}),
+    )
+    .expect("scrub fallback down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "up", "index": 1, "w": 0.0, "width": -50.0, "dx": 70.0, "cancelled": false}),
+    )
+    .expect("scrub fallback up");
+    let panel_fb = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("panel after fallback width scrub");
+    let mut texts_fb = Vec::new();
+    collect_texts(&panel_fb, &mut texts_fb);
+    assert!(
+        texts_fb.iter().any(|t| t == "Scrubbing +6h"),
+        "w=0 / negative width must fall back to 280 so dx=70 scrubs +6h, got {texts_fb:?}"
+    );
+
+    // 4. Stale reorder_drag snapshot invalidation when move_city / remove_city / on_config_changed mutate mid-drag
+    // (a) move_city mid-drag invalidates snapshot so a trailing cancelled up does NOT revert the list
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "down", "index": 1, "h": 80.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("stale reorder down (move_city)");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "move", "index": 1, "h": 80.0, "dy": 80.0, "cancelled": false}),
+    )
+    .expect("stale reorder move (move_city)");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "move_city",
+        json!({"index": 5, "delta": -1}),
+    )
+    .expect("move_city mid-drag");
+    let after_move_mid = city_order(&mut mgr);
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "up", "index": 1, "h": 80.0, "dy": 80.0, "cancelled": true}),
+    )
+    .expect("trailing cancelled up after move_city");
+    assert_eq!(
+        city_order(&mut mgr),
+        after_move_mid,
+        "move_city must invalidate active reorder_drag snapshot"
+    );
+
+    // (b) remove_city mid-drag invalidates snapshot so a trailing up does NOT move a different city
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "down", "index": 1, "h": 80.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("stale reorder down (remove_city)");
+    mgr.on_action("omarchy.elsewhen", "remove_city", json!(5))
+        .expect("remove_city mid-drag");
+    let after_remove_mid = city_order(&mut mgr);
+    assert_eq!(after_remove_mid.len(), 4);
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "up", "index": 1, "h": 80.0, "dy": 160.0, "cancelled": false}),
+    )
+    .expect("trailing up after remove_city");
+    assert_eq!(
+        city_order(&mut mgr),
+        after_remove_mid,
+        "remove_city must invalidate active reorder_drag snapshot"
+    );
+
+    // (c) on_config_changed mid-drag invalidates snapshot so a trailing cancelled up does NOT corrupt new cities
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "down", "index": 1, "h": 80.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("stale reorder down (on_config_changed)");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "move", "index": 1, "h": 80.0, "dy": 80.0, "cancelled": false}),
+    )
+    .expect("stale reorder move (on_config_changed)");
+    mgr.on_config_changed(
+        "omarchy.elsewhen",
+        json!({
+            "cities": [
+                {"name": "Paris", "zone": "Europe/Paris", "lat": 48.85, "lon": 2.35, "people": []},
+                {"name": "Berlin", "zone": "Europe/Berlin", "lat": 52.52, "lon": 13.41, "people": []}
+            ]
+        }),
+    )
+    .expect("on_config_changed mid-drag");
+    assert_eq!(city_order(&mut mgr), vec!["Paris", "Berlin"]);
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "up", "index": 1, "h": 80.0, "dy": 80.0, "cancelled": true}),
+    )
+    .expect("trailing cancelled up after on_config_changed");
+    assert_eq!(
+        city_order(&mut mgr),
+        vec!["Paris", "Berlin"],
+        "on_config_changed must invalidate active reorder_drag snapshot"
     );
 }

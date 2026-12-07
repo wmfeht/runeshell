@@ -721,17 +721,58 @@ local function restart_scrub_snapback(state: ElsewhenState)
 	end
 end
 
+local function is_finite(n: number?): boolean
+	return n ~= nil and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+local function finite_number(v: any): number?
+	local n = tonumber(v)
+	if is_finite(n) then
+		return n
+	end
+	return nil
+end
+
+local function positive_finite(v: any): number?
+	local n = finite_number(v)
+	if n ~= nil and n > 0 then
+		return n
+	end
+	return nil
+end
+
+local function valid_city_index(state: ElsewhenState, idx: number?): number?
+	if idx ~= nil and is_finite(idx) and idx == math.floor(idx) and idx >= 1 and idx <= #state.cities then
+		return idx
+	end
+	return nil
+end
+
 local function clear_globe_drag(state: ElsewhenState)
 	state.dragging_globe = false
 	state.globe_drag_start_spin = nil
 	state.globe_drag_start_lat = nil
 end
 
-local function apply_globe_drag(state: ElsewhenState, dx: number, dy: number, width: number?, height: number?)
-	local start_spin = if state.globe_drag_start_spin ~= nil then state.globe_drag_start_spin else state.globe_spin
-	local start_lat = if state.globe_drag_start_lat ~= nil then state.globe_drag_start_lat else state.globe_view_lat
-	local w = if width ~= nil and width > 0 then width else 312
-	local h = if height ~= nil and height > 0 then height else 262
+local function apply_globe_drag(
+	state: ElsewhenState,
+	dx: number,
+	dy: number,
+	width: number?,
+	height: number?,
+	use_snapshot: boolean?
+)
+	local safe_dx = if is_finite(dx) then dx else 0
+	local safe_dy = if is_finite(dy) then dy else 0
+	local use_snap = use_snapshot ~= false
+	local start_spin = if use_snap and state.globe_drag_start_spin ~= nil
+		then state.globe_drag_start_spin
+		else state.globe_spin
+	local start_lat = if use_snap and state.globe_drag_start_lat ~= nil
+		then state.globe_drag_start_lat
+		else state.globe_view_lat
+	local w = positive_finite(width) or 312
+	local h = positive_finite(height) or 262
 	local r = math.max(40, math.min(w, h) * 0.42)
 	-- Orthographic center sensitivity 180 / (pi * r) deg/px (~0.52 deg/px for r ≈ 110px)
 	-- so dragging moves the grabbed point 1:1 with the cursor along both axes.
@@ -741,8 +782,8 @@ local function apply_globe_drag(state: ElsewhenState, dx: number, dy: number, wi
 	end
 	local cos_lat = math.max(0.35, math.cos(start_lat * (math.pi / 180)))
 	local lon_scale = lat_scale / cos_lat
-	state.globe_spin = ((start_spin - dx * lon_scale + 180) % 360) - 180
-	state.globe_view_lat = math.clamp(start_lat + dy * lat_scale, -75, 75)
+	state.globe_spin = ((start_spin - safe_dx * lon_scale + 180) % 360) - 180
+	state.globe_view_lat = math.clamp(start_lat + safe_dy * lat_scale, -75, 75)
 end
 
 local function fly_globe_to(state: ElsewhenState, lat: number?, lon: number?)
@@ -788,8 +829,9 @@ local function add_city_entry(state: ElsewhenState, zone: string, name: string?,
 end
 
 local function remove_city_at(state: ElsewhenState, idx: number)
-	if idx >= 1 and idx <= #state.cities then
-		table.remove(state.cities, idx)
+	local valid_idx = valid_city_index(state, idx)
+	if valid_idx ~= nil then
+		table.remove(state.cities, valid_idx)
 		if state.focused_index > #state.cities then
 			state.focused_index = #state.cities
 		end
@@ -801,13 +843,15 @@ local function remove_city_at(state: ElsewhenState, idx: number)
 end
 
 local function move_city_index(state: ElsewhenState, from_idx: number, to_idx: number, persist: boolean): boolean
-	if from_idx < 1 or from_idx > #state.cities or to_idx < 1 or to_idx > #state.cities or from_idx == to_idx then
+	local from_valid = valid_city_index(state, from_idx)
+	local to_valid = valid_city_index(state, to_idx)
+	if from_valid == nil or to_valid == nil or from_valid == to_valid then
 		return false
 	end
-	local item = table.remove(state.cities, from_idx)
+	local item = table.remove(state.cities, from_valid)
 	if item then
-		table.insert(state.cities, to_idx, item)
-		state.focused_index = to_idx
+		table.insert(state.cities, to_valid, item)
+		state.focused_index = to_valid
 		if persist then
 			persist_cities(state)
 		end
@@ -818,6 +862,11 @@ local function move_city_index(state: ElsewhenState, from_idx: number, to_idx: n
 end
 
 local function move_city_by(state: ElsewhenState, idx: number, delta: number)
+	state.reorder_drag_start_index = nil
+	state.reorder_drag_current_index = nil
+	if not is_finite(idx) or not is_finite(delta) then
+		return
+	end
 	move_city_index(state, idx, idx + delta, true)
 end
 
@@ -1046,54 +1095,58 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		if type(payload) == "table" then
 			local phase = if type(payload.phase) == "string" then payload.phase else nil
 			local cancelled = payload.cancelled == true or phase == "cancel"
-			local raw_idx = tonumber(payload.index)
-				or tonumber(payload.context)
-				or tonumber(payload.payload)
-				or state.focused_index
-			local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
-			local ph = tonumber(payload.h)
-			local step = if ph ~= nil and ph > 0 then math.max(24, ph) else 48
+			local raw_idx = valid_city_index(
+				state,
+				finite_number(payload.index)
+					or finite_number(payload.context)
+					or finite_number(payload.payload)
+					or state.focused_index
+			)
+			local dy = finite_number(payload.dy) or finite_number(payload.delta_y) or 0
+			local ph = positive_finite(payload.h)
+			local step = if ph ~= nil then math.max(24, ph) else 48
 			local slot_delta = if dy >= 0 then math.floor(dy / step + 0.5) else -math.floor((-dy) / step + 0.5)
 
-			if phase == "down" or phase == "start" then
-				if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities then
+			if cancelled then
+				local start_idx = valid_city_index(state, state.reorder_drag_start_index)
+				local cur_idx = valid_city_index(state, state.reorder_drag_current_index)
+				if start_idx ~= nil and cur_idx ~= nil and cur_idx ~= start_idx then
+					move_city_index(state, cur_idx, start_idx, false)
+				end
+				state.reorder_drag_start_index = nil
+				state.reorder_drag_current_index = nil
+			elseif phase == "down" or phase == "start" then
+				if raw_idx ~= nil then
 					state.reorder_drag_start_index = raw_idx
 					state.reorder_drag_current_index = raw_idx
 				else
 					state.reorder_drag_start_index = nil
 					state.reorder_drag_current_index = nil
 				end
-			elseif phase == "up" or phase == "end" or cancelled then
-				local start_idx = state.reorder_drag_start_index
-				local cur_idx = state.reorder_drag_current_index
-				if start_idx ~= nil and cur_idx ~= nil then
-					if cancelled then
-						if cur_idx ~= start_idx then
-							move_city_index(state, cur_idx, start_idx, false)
-						end
-					else
-						local target = math.clamp(start_idx + slot_delta, 1, #state.cities)
-						if target ~= cur_idx then
-							move_city_index(state, cur_idx, target, false)
+			elseif phase == "up" or phase == "end" then
+				local start_idx = valid_city_index(state, state.reorder_drag_start_index)
+				local cur_idx = valid_city_index(state, state.reorder_drag_current_index)
+				if start_idx ~= nil and cur_idx ~= nil and #state.cities > 0 then
+					local target = math.clamp(start_idx + slot_delta, 1, #state.cities)
+					if target ~= cur_idx then
+						if move_city_index(state, cur_idx, target, false) then
 							cur_idx = target
 						end
-						if cur_idx ~= start_idx then
-							persist_cities(state)
-						end
+					end
+					if cur_idx ~= start_idx then
+						persist_cities(state)
 					end
 				end
 				state.reorder_drag_start_index = nil
 				state.reorder_drag_current_index = nil
 			elseif phase == "move" then
-				if state.reorder_drag_start_index == nil then
-					if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities then
-						state.reorder_drag_start_index = raw_idx
-						state.reorder_drag_current_index = raw_idx
-					end
+				if state.reorder_drag_start_index == nil and raw_idx ~= nil then
+					state.reorder_drag_start_index = raw_idx
+					state.reorder_drag_current_index = raw_idx
 				end
-				local start_idx = state.reorder_drag_start_index
-				local cur_idx = state.reorder_drag_current_index
-				if start_idx ~= nil and cur_idx ~= nil then
+				local start_idx = valid_city_index(state, state.reorder_drag_start_index)
+				local cur_idx = valid_city_index(state, state.reorder_drag_current_index)
+				if start_idx ~= nil and cur_idx ~= nil and #state.cities > 0 then
 					local target = math.clamp(start_idx + slot_delta, 1, #state.cities)
 					if target ~= cur_idx then
 						if move_city_index(state, cur_idx, target, false) then
@@ -1103,7 +1156,9 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				end
 			else
 				-- Legacy single-shot payload without `phase`
-				if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities and slot_delta ~= 0 then
+				state.reorder_drag_start_index = nil
+				state.reorder_drag_current_index = nil
+				if raw_idx ~= nil and #state.cities > 0 and slot_delta ~= 0 then
 					local target = math.clamp(raw_idx + slot_delta, 1, #state.cities)
 					move_city_index(state, raw_idx, target, true)
 				end
@@ -1142,9 +1197,7 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 			local phase = if action_id == "scrub_drag" and type(payload.phase) == "string" then payload.phase else nil
 			local cancelled = payload.cancelled == true or phase == "cancel"
 
-			if phase == "down" or phase == "start" then
-				state.scrub_drag_start_offset = state.scrub_offset_mins
-			elseif cancelled then
+			if cancelled then
 				if state.scrub_drag_start_offset ~= nil then
 					state.scrub_offset_mins = state.scrub_drag_start_offset
 				end
@@ -1152,27 +1205,26 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				restart_scrub_snapback(state)
 				recompute_clocks(state)
 				return
+			elseif phase == "down" or phase == "start" then
+				state.scrub_drag_start_offset = state.scrub_offset_mins
 			elseif action_id == "scrub_drag" and state.scrub_drag_start_offset == nil then
 				state.scrub_drag_start_offset = state.scrub_offset_mins
 			end
 
-			local idx = tonumber(payload.index) or state.focused_index
-			local row = state.computed_rows[idx]
-			local frac = tonumber(payload.fraction)
+			local idx = valid_city_index(state, finite_number(payload.index) or state.focused_index)
+			local row = if idx ~= nil then state.computed_rows[idx] else nil
+			local frac = finite_number(payload.fraction)
 			if frac == nil then
-				local x = tonumber(payload.x)
-				local pw = tonumber(payload.w)
-				local w = if pw ~= nil and pw > 0 then pw else (tonumber(payload.width) or 280)
-				if x ~= nil and w > 0 then
+				local x = finite_number(payload.x)
+				local w = positive_finite(payload.w) or positive_finite(payload.width) or 280
+				if x ~= nil then
 					frac = math.clamp(x / w, 0, 1)
 				else
-					local dx = tonumber(payload.dx) or 0
-					if w > 0 then
-						local base_offset = if state.scrub_drag_start_offset ~= nil
-							then state.scrub_drag_start_offset
-							else state.scrub_offset_mins
-						state.scrub_offset_mins = math.clamp(math.floor(base_offset + (dx / w) * 1440 + 0.5), -1440, 1440)
-					end
+					local dx = finite_number(payload.dx) or 0
+					local base_offset = if state.scrub_drag_start_offset ~= nil
+						then state.scrub_drag_start_offset
+						else state.scrub_offset_mins
+					state.scrub_offset_mins = math.clamp(math.floor(base_offset + (dx / w) * 1440 + 0.5), -1440, 1440)
 				end
 			end
 			if frac ~= nil and row then
@@ -1246,46 +1298,48 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		if type(payload) == "table" then
 			local phase = if type(payload.phase) == "string" then payload.phase else nil
 			local cancelled = payload.cancelled == true or phase == "cancel"
-			local dx = tonumber(payload.dx) or tonumber(payload.delta_x) or 0
-			local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
-			local w = tonumber(payload.w) or tonumber(payload.width)
-			local h = tonumber(payload.h) or tonumber(payload.height)
+			local dx = finite_number(payload.dx) or finite_number(payload.delta_x) or 0
+			local dy = finite_number(payload.dy) or finite_number(payload.delta_y) or 0
+			local w = positive_finite(payload.w) or positive_finite(payload.width)
+			local h = positive_finite(payload.h) or positive_finite(payload.height)
 
-			if phase == "down" or phase == "start" then
+			if cancelled then
+				if state.globe_drag_start_spin ~= nil then
+					state.globe_spin = state.globe_drag_start_spin
+				end
+				if state.globe_drag_start_lat ~= nil then
+					state.globe_view_lat = state.globe_drag_start_lat
+				end
+				clear_globe_drag(state)
+			elseif phase == "down" or phase == "start" then
 				state.globe_drag_start_spin = state.globe_spin
 				state.globe_drag_start_lat = state.globe_view_lat
 				state.dragging_globe = true
 				if dx ~= 0 or dy ~= 0 then
-					apply_globe_drag(state, dx, dy, w, h)
+					apply_globe_drag(state, dx, dy, w, h, true)
 				end
-			elseif phase == "up" or phase == "end" or cancelled then
-				if cancelled then
-					if state.globe_drag_start_spin ~= nil then
-						state.globe_spin = state.globe_drag_start_spin
-					end
-					if state.globe_drag_start_lat ~= nil then
-						state.globe_view_lat = state.globe_drag_start_lat
-					end
-				elseif state.globe_drag_start_spin ~= nil or state.globe_drag_start_lat ~= nil then
-					apply_globe_drag(state, dx, dy, w, h)
+			elseif phase == "up" or phase == "end" then
+				if state.globe_drag_start_spin ~= nil or state.globe_drag_start_lat ~= nil then
+					apply_globe_drag(state, dx, dy, w, h, true)
 				elseif dx ~= 0 or dy ~= 0 then
-					state.globe_drag_start_spin = state.globe_spin
-					state.globe_drag_start_lat = state.globe_view_lat
-					apply_globe_drag(state, dx, dy, w, h)
+					apply_globe_drag(state, dx, dy, w, h, false)
 				end
 				clear_globe_drag(state)
-			else
-				-- "move" or legacy payload without `phase`
+			elseif phase == "move" then
 				if state.globe_drag_start_spin == nil or state.globe_drag_start_lat == nil then
 					state.globe_drag_start_spin = state.globe_spin
 					state.globe_drag_start_lat = state.globe_view_lat
 				end
-				apply_globe_drag(state, dx, dy, w, h)
-				if payload.ended == true then
-					clear_globe_drag(state)
-				else
-					state.dragging_globe = true
+				apply_globe_drag(state, dx, dy, w, h, true)
+				state.dragging_globe = true
+			else
+				-- Legacy incremental / single-shot payload without `phase`
+				state.globe_drag_start_spin = nil
+				state.globe_drag_start_lat = nil
+				if dx ~= 0 or dy ~= 0 then
+					apply_globe_drag(state, dx, dy, w, h, false)
 				end
+				state.dragging_globe = payload.ended ~= true
 			end
 		end
 	elseif action_id == "globe_click" then
@@ -1383,8 +1437,9 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 			end
 		end
 	elseif action_id == "globe_wheel" then
-		local dy = if type(payload) == "table" then (tonumber(payload.dy) or tonumber(payload.delta) or 0) else 0
+		local dy = if type(payload) == "table" then (finite_number(payload.dy) or finite_number(payload.delta) or 0) else 0
 		if dy ~= 0 then
+			clear_globe_drag(state)
 			state.globe_spin = ((state.globe_spin + (if dy > 0 then 12 else -12) + 180) % 360) - 180
 		end
 	elseif action_id == "open_jump_search" then
@@ -1491,10 +1546,12 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				end
 			end
 		elseif key == "h" or key == "Left" then
+			state.scrub_drag_start_offset = nil
 			state.scrub_offset_mins -= 60
 			restart_scrub_snapback(state)
 			recompute_clocks(state)
 		elseif key == "l" or key == "Right" then
+			state.scrub_drag_start_offset = nil
 			state.scrub_offset_mins += 60
 			restart_scrub_snapback(state)
 			recompute_clocks(state)
