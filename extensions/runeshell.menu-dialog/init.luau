@@ -1,0 +1,1370 @@
+--!strict
+-- runeshell.menu-dialog/init.luau
+-- Multi-mode utility modal supporting:
+--   1. mode = "select"      (single & multi-select, <glyph>\t<label>\t<subtext>, fuzzy filter, onChange, selectionFile/doneFile)
+--   2. mode = "input"       (prompted single-line input with initial/placeholder/password masking, selectionFile/doneFile)
+--   3. mode = "keybindings" (searchable keybindings cheatsheet table)
+--
+-- Guarantees that doneFile is ALWAYS written on submit, Escape, outside-click,
+-- on_close, re-open, or destroy so calling scripts never hang.
+
+local MODAL_ID = "runeshell.menu-dialog"
+local MAX_VISIBLE_ROWS = 12
+
+export type SelectOption = {
+	index: number,
+	icon: string,
+	label: string,
+	subtext: string,
+	value: string,
+	search_text: string,
+}
+
+export type KeybindingRow = {
+	index: number,
+	keys: string,
+	description: string,
+	category: string,
+	dispatcher: string,
+	arg: string,
+	search_text: string,
+}
+
+export type DialogState = {
+	opened: boolean,
+	mode: string, -- "select" | "input" | "keybindings"
+	prompt: string,
+	placeholder: string,
+	password: boolean,
+	width: number,
+	max_height: number,
+
+	-- Select mode state
+	options: { SelectOption },
+	filtered_options: { SelectOption },
+	selected_index: number,
+	multiple: boolean,
+	checked: { [string]: boolean },
+	on_change_cmd: { string },
+	last_notified_value: string?,
+
+	-- Input & search text
+	query: string,
+	input_text: string,
+
+	-- Keybindings mode state
+	keybindings: { KeybindingRow },
+	filtered_keybindings: { KeybindingRow },
+
+	-- Calling script handoff files
+	selection_file: string,
+	done_file: string,
+	request_settled: boolean,
+}
+
+local M = {}
+
+--------------------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------------------
+
+local function trim(s: string): string
+	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local function pop_utf8_char(s: string): string
+	local len = #s
+	if len == 0 then
+		return ""
+	end
+	local i = len
+	while i > 1 do
+		local b = string.byte(s, i)
+		if b ~= nil and b >= 0x80 and b <= 0xBF then
+			i -= 1
+		else
+			break
+		end
+	end
+	return string.sub(s, 1, i - 1)
+end
+
+local function utf8_char_count(s: string): number
+	local count = 0
+	for i = 1, #s do
+		local b = string.byte(s, i)
+		if b ~= nil and (b < 0x80 or b >= 0xC0) then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function is_printable_text(text: string): boolean
+	if #text == 0 then
+		return false
+	end
+	local b = string.byte(text, 1)
+	if b == nil or b < 0x20 or b == 0x7F then
+		return false
+	end
+	return true
+end
+
+local function split_tabs(s: string): { string }
+	local parts: { string } = {}
+	local start = 1
+	local len = #s
+	while true do
+		local tab_pos = string.find(s, "\t", start, true)
+		if tab_pos == nil then
+			table.insert(parts, string.sub(s, start, len))
+			break
+		end
+		table.insert(parts, string.sub(s, start, tab_pos - 1))
+		start = tab_pos + 1
+	end
+	return parts
+end
+
+-- Returns a match rank (lower is better), or nil if no match.
+-- 0 = prefix match, 1 = contiguous substring match, 2 = fuzzy subsequence match.
+local function fuzzy_score(haystack_lower: string, needle_lower: string): number?
+	if needle_lower == "" then
+		return 0
+	end
+	local pos = string.find(haystack_lower, needle_lower, 1, true)
+	if pos ~= nil then
+		if pos == 1 then
+			return 0
+		end
+		return 1
+	end
+	-- Fuzzy subsequence match
+	local h_len = #haystack_lower
+	local n_len = #needle_lower
+	local hi = 1
+	for ni = 1, n_len do
+		local nb = string.byte(needle_lower, ni)
+		local found = false
+		while hi <= h_len do
+			if string.byte(haystack_lower, hi) == nb then
+				found = true
+				hi += 1
+				break
+			end
+			hi += 1
+		end
+		if not found then
+			return nil
+		end
+	end
+	return 2
+end
+
+--------------------------------------------------------------------------------
+-- Request Settlement (NEVER hang waiting scripts)
+--------------------------------------------------------------------------------
+
+local function settle_request(state: DialogState, selection_text: string?)
+	if state.request_settled then
+		return
+	end
+	state.request_settled = true
+
+	local sel_path = state.selection_file
+	local done_path = state.done_file
+	state.selection_file = ""
+	state.done_file = ""
+
+	if sel_path ~= "" then
+		if selection_text ~= nil and selection_text ~= "" then
+			local data = if string.sub(selection_text, -1) == "\n" then selection_text else selection_text .. "\n"
+			pcall(shell.fs.write_atomic, sel_path, data)
+		else
+			pcall(shell.fs.write_atomic, sel_path, "")
+		end
+	end
+
+	if done_path ~= "" then
+		pcall(shell.fs.write_atomic, done_path, "")
+	end
+end
+
+local function cancel_and_close(state: DialogState, reason: string)
+	settle_request(state, nil)
+	state.opened = false
+	pcall(shell.ui.close_modal, MODAL_ID, reason)
+end
+
+--------------------------------------------------------------------------------
+-- Option & Keybinding Parsing
+--------------------------------------------------------------------------------
+
+local function parse_options(raw_options: any): { SelectOption }
+	local out: { SelectOption } = {}
+	if type(raw_options) ~= "table" then
+		return out
+	end
+	for i, item in ipairs(raw_options) do
+		if type(item) == "string" then
+			local parts = split_tabs(item)
+			local icon = ""
+			local label = ""
+			local subtext = ""
+			if #parts == 1 then
+				label = parts[1]
+			elseif #parts == 2 then
+				icon = parts[1]
+				label = parts[2]
+			else
+				icon = parts[1]
+				label = parts[2]
+				local rest: { string } = {}
+				for p = 3, #parts do
+					table.insert(rest, parts[p])
+				end
+				subtext = table.concat(rest, "\t")
+			end
+			local value = if subtext ~= "" then label .. "\t" .. subtext else label
+			table.insert(out, {
+				index = i,
+				icon = icon,
+				label = label,
+				subtext = subtext,
+				value = value,
+				search_text = string.lower(label .. " " .. subtext),
+			})
+		elseif type(item) == "table" then
+			local icon = if type(item.icon) == "string" then item.icon else ""
+			local label = if type(item.label) == "string"
+				then item.label
+				elseif type(item.value) == "string" then item.value
+				else ""
+			local subtext = if type(item.subtext) == "string"
+				then item.subtext
+				elseif type(item.detail) == "string" then item.detail
+				else ""
+			local value = if type(item.value) == "string" and item.value ~= ""
+				then item.value
+				elseif subtext ~= "" then label .. "\t" .. subtext
+				else label
+			table.insert(out, {
+				index = i,
+				icon = icon,
+				label = label,
+				subtext = subtext,
+				value = value,
+				search_text = string.lower(label .. " " .. subtext),
+			})
+		end
+	end
+	return out
+end
+
+local function infer_kb_category(desc_lower: string, dispatcher_lower: string): string
+	if
+		string.find(desc_lower, "workspace", 1, true)
+		or string.find(dispatcher_lower, "workspace", 1, true)
+	then
+		return "Workspaces"
+	elseif
+		string.find(desc_lower, "window", 1, true)
+		or string.find(desc_lower, "focus", 1, true)
+		or string.find(desc_lower, "floating", 1, true)
+		or string.find(desc_lower, "full screen", 1, true)
+		or string.find(desc_lower, "resize", 1, true)
+	then
+		return "Windows"
+	elseif
+		string.find(desc_lower, "screenshot", 1, true)
+		or string.find(desc_lower, "screenrecord", 1, true)
+		or string.find(desc_lower, "color picker", 1, true)
+	then
+		return "Capture"
+	elseif
+		string.find(desc_lower, "audio", 1, true)
+		or string.find(desc_lower, "volume", 1, true)
+		or string.find(desc_lower, "brightness", 1, true)
+		or string.find(desc_lower, "media", 1, true)
+	then
+		return "Media"
+	elseif
+		string.find(desc_lower, "terminal", 1, true)
+		or string.find(desc_lower, "browser", 1, true)
+		or string.find(desc_lower, "launch", 1, true)
+		or string.find(desc_lower, "menu", 1, true)
+		or string.find(desc_lower, "emoji", 1, true)
+	then
+		return "Apps & Menus"
+	elseif
+		string.find(desc_lower, "lock", 1, true)
+		or string.find(desc_lower, "system", 1, true)
+		or string.find(desc_lower, "notification", 1, true)
+		or string.find(desc_lower, "clipboard", 1, true)
+	then
+		return "System"
+	end
+	return "General"
+end
+
+local function parse_keybinding_line(line: string, index: number): KeybindingRow?
+	local cleaned = trim(line)
+	if cleaned == "" then
+		return nil
+	end
+
+	local parts = split_tabs(line)
+	local first = parts[1] or ""
+	local dispatcher = if #parts >= 2 then trim(parts[2]) else ""
+	local arg = ""
+	if #parts >= 3 then
+		local rest: { string } = {}
+		for p = 3, #parts do
+			table.insert(rest, parts[p])
+		end
+		arg = table.concat(rest, "\t")
+	end
+
+	-- Format 1: "<keys> → <description>\t<dispatcher>\t<arg>" (omarchy-menu-keybindings --records)
+	local arrow_start, arrow_end = string.find(first, " → ", 1, true)
+	if arrow_start ~= nil and arrow_end ~= nil then
+		local keys = trim(string.sub(first, 1, arrow_start - 1))
+		local description = trim(string.sub(first, arrow_end + 1))
+		local category = infer_kb_category(string.lower(description), string.lower(dispatcher))
+		return {
+			index = index,
+			keys = keys,
+			description = description,
+			category = category,
+			dispatcher = dispatcher,
+			arg = arg,
+			search_text = string.lower(keys .. " " .. description .. " " .. category),
+		}
+	end
+
+	-- Format 2: "<keys>\t<description>\t<category>"
+	if #parts >= 2 then
+		local keys = trim(parts[1])
+		local description = trim(parts[2])
+		local category = if #parts >= 3 and trim(parts[3]) ~= ""
+			then trim(parts[3])
+			else infer_kb_category(string.lower(description), "")
+		return {
+			index = index,
+			keys = keys,
+			description = description,
+			category = category,
+			dispatcher = "",
+			arg = "",
+			search_text = string.lower(keys .. " " .. description .. " " .. category),
+		}
+	end
+
+	return {
+		index = index,
+		keys = "",
+		description = cleaned,
+		category = "General",
+		dispatcher = "",
+		arg = "",
+		search_text = string.lower(cleaned),
+	}
+end
+
+local function parse_keybindings(args: any): { KeybindingRow }
+	local out: { KeybindingRow } = {}
+	local tbl = if type(args) == "table" then args else {}
+	local structured = tbl.keybindings or tbl.bindings or tbl.rows
+
+	if type(structured) == "table" then
+		for i, item in ipairs(structured) do
+			if type(item) == "table" then
+				local keys = if type(item.keys) == "string"
+					then item.keys
+					elseif type(item.chord) == "string" then item.chord
+					else ""
+				local desc = if type(item.description) == "string"
+					then item.description
+					elseif type(item.action) == "string" then item.action
+					elseif type(item.label) == "string" then item.label
+					else ""
+				local dispatcher = if type(item.dispatcher) == "string" then item.dispatcher else ""
+				local arg = if type(item.arg) == "string" then item.arg else ""
+				local cat = if type(item.category) == "string" and trim(item.category) ~= ""
+					then trim(item.category)
+					else infer_kb_category(string.lower(desc), string.lower(dispatcher))
+				if keys ~= "" or desc ~= "" then
+					table.insert(out, {
+						index = i,
+						keys = keys,
+						description = desc,
+						category = cat,
+						dispatcher = dispatcher,
+						arg = arg,
+						search_text = string.lower(keys .. " " .. desc .. " " .. cat),
+					})
+				end
+			elseif type(item) == "string" then
+				local row = parse_keybinding_line(item, i)
+				if row ~= nil then
+					table.insert(out, row)
+				end
+			end
+		end
+		return out
+	end
+
+	local raw_records: string? = if type(tbl.records) == "string" then tbl.records else nil
+	if raw_records == nil and type(tbl.options) == "table" then
+		for i, line in ipairs(tbl.options) do
+			if type(line) == "string" then
+				local row = parse_keybinding_line(line, i)
+				if row ~= nil then
+					table.insert(out, row)
+				end
+			end
+		end
+		return out
+	end
+
+	if raw_records == nil then
+		local ok, proc_out = pcall(shell.process.run, "omarchy-menu-keybindings", { "--records" }, { timeout_ms = 2000 })
+		if ok and type(proc_out) == "table" and proc_out.exit_code == 0 and type(proc_out.stdout) == "string" then
+			raw_records = proc_out.stdout
+		end
+	end
+
+	if type(raw_records) == "string" and raw_records ~= "" then
+		local idx = 0
+		for line in string.gmatch(raw_records, "[^\r\n]+") do
+			idx += 1
+			local row = parse_keybinding_line(line, idx)
+			if row ~= nil then
+				table.insert(out, row)
+			end
+		end
+	end
+
+	return out
+end
+
+local function parse_on_change(raw: any): { string }
+	local cmd: { string } = {}
+	if type(raw) == "string" and trim(raw) ~= "" then
+		table.insert(cmd, trim(raw))
+	elseif type(raw) == "table" then
+		for _, part in ipairs(raw) do
+			if type(part) == "string" and part ~= "" then
+				table.insert(cmd, part)
+			end
+		end
+	end
+	return cmd
+end
+
+local function notify_highlight_change(state: DialogState)
+	if state.mode ~= "select" or #state.on_change_cmd == 0 then
+		return
+	end
+	if state.selected_index < 1 or state.selected_index > #state.filtered_options then
+		return
+	end
+	local opt = state.filtered_options[state.selected_index]
+	if opt == nil or state.last_notified_value == opt.value then
+		return
+	end
+	state.last_notified_value = opt.value
+
+	local program = state.on_change_cmd[1]
+	local argv: { string } = {}
+	for i = 2, #state.on_change_cmd do
+		table.insert(argv, state.on_change_cmd[i])
+	end
+	table.insert(argv, opt.value)
+	pcall(shell.process.spawn_detached, program, argv)
+end
+
+local function rebuild_filtered(state: DialogState, notify_change: boolean)
+	local q = string.lower(trim(state.query))
+
+	if state.mode == "select" then
+		local ranked: { { opt: SelectOption, score: number } } = {}
+		for _, opt in ipairs(state.options) do
+			local score = fuzzy_score(opt.search_text, q)
+			if score ~= nil then
+				table.insert(ranked, { opt = opt, score = score })
+			end
+		end
+		if q ~= "" then
+			table.sort(ranked, function(a, b)
+				if a.score ~= b.score then
+					return a.score < b.score
+				end
+				return a.opt.index < b.opt.index
+			end)
+		end
+		local out: { SelectOption } = {}
+		for _, item in ipairs(ranked) do
+			table.insert(out, item.opt)
+		end
+		state.filtered_options = out
+		if #out == 0 then
+			state.selected_index = 0
+		elseif state.selected_index < 1 or state.selected_index > #out then
+			state.selected_index = 1
+		end
+		if notify_change then
+			notify_highlight_change(state)
+		end
+	elseif state.mode == "keybindings" then
+		local ranked_kb: { { row: KeybindingRow, score: number } } = {}
+		for _, row in ipairs(state.keybindings) do
+			local score = fuzzy_score(row.search_text, q)
+			if score ~= nil then
+				table.insert(ranked_kb, { row = row, score = score })
+			end
+		end
+		if q ~= "" then
+			table.sort(ranked_kb, function(a, b)
+				if a.score ~= b.score then
+					return a.score < b.score
+				end
+				return a.row.index < b.row.index
+			end)
+		end
+		local out_kb: { KeybindingRow } = {}
+		for _, item in ipairs(ranked_kb) do
+			table.insert(out_kb, item.row)
+		end
+		state.filtered_keybindings = out_kb
+		if #out_kb == 0 then
+			state.selected_index = 0
+		elseif state.selected_index < 1 or state.selected_index > #out_kb then
+			state.selected_index = 1
+		end
+	end
+end
+
+local function toggle_checked_at(state: DialogState, idx: number)
+	if idx < 1 or idx > #state.filtered_options then
+		return
+	end
+	local opt = state.filtered_options[idx]
+	if opt == nil then
+		return
+	end
+	if state.checked[opt.value] then
+		state.checked[opt.value] = nil
+	else
+		state.checked[opt.value] = true
+	end
+end
+
+local function collect_multiple_selections(state: DialogState): { string }
+	local out: { string } = {}
+	for _, opt in ipairs(state.options) do
+		if state.checked[opt.value] then
+			table.insert(out, opt.value)
+		end
+	end
+	return out
+end
+
+local function submit_current(state: DialogState)
+	if state.mode == "input" then
+		settle_request(state, state.input_text)
+		state.opened = false
+		pcall(shell.ui.close_modal, MODAL_ID, "apply")
+		return
+	end
+
+	if state.mode == "select" then
+		if state.multiple then
+			local picked = collect_multiple_selections(state)
+			local joined = table.concat(picked, "\n")
+			settle_request(state, joined)
+			state.opened = false
+			pcall(shell.ui.close_modal, MODAL_ID, "apply")
+		else
+			if state.selected_index >= 1 and state.selected_index <= #state.filtered_options then
+				local opt = state.filtered_options[state.selected_index]
+				settle_request(state, opt.value)
+				state.opened = false
+				pcall(shell.ui.close_modal, MODAL_ID, "apply")
+			end
+		end
+		return
+	end
+
+	if state.mode == "keybindings" then
+		if state.selected_index >= 1 and state.selected_index <= #state.filtered_keybindings then
+			local row = state.filtered_keybindings[state.selected_index]
+			if row.dispatcher ~= "" then
+				pcall(shell.process.spawn_detached, "omarchy-menu-keybindings", { "--dispatch", row.dispatcher, row.arg })
+			end
+		end
+		settle_request(state, nil)
+		state.opened = false
+		pcall(shell.ui.close_modal, MODAL_ID, "apply")
+	end
+end
+
+local function move_selection(state: DialogState, delta: number)
+	local count = if state.mode == "keybindings" then #state.filtered_keybindings else #state.filtered_options
+	if count == 0 then
+		state.selected_index = 0
+		return
+	end
+	local prev = state.selected_index
+	local next_idx = ((prev - 1 + delta) % count) + 1
+	state.selected_index = next_idx
+	if next_idx ~= prev and state.mode == "select" then
+		notify_highlight_change(state)
+	end
+end
+
+local function infer_mode(tbl: { [string]: any }): string
+	if type(tbl.mode) == "string" then
+		local m = string.lower(trim(tbl.mode))
+		if m == "select" or m == "input" or m == "keybindings" then
+			return m
+		end
+	end
+	if tbl.keybindings ~= nil or tbl.bindings ~= nil or tbl.rows ~= nil or tbl.records ~= nil then
+		return "keybindings"
+	end
+	if type(tbl.options) == "table" then
+		return "select"
+	end
+	return "input"
+end
+
+--------------------------------------------------------------------------------
+-- Lifecycle Hooks
+--------------------------------------------------------------------------------
+
+function M.init(_ctx: any): DialogState
+	pcall(shell.ipc.register, "menu-dialog")
+	return {
+		opened = false,
+		mode = "select",
+		prompt = "Select",
+		placeholder = "",
+		password = false,
+		width = 460,
+		max_height = 460,
+		options = {},
+		filtered_options = {},
+		selected_index = 0,
+		multiple = false,
+		checked = {},
+		on_change_cmd = {},
+		last_notified_value = nil,
+		query = "",
+		input_text = "",
+		keybindings = {},
+		filtered_keybindings = {},
+		selection_file = "",
+		done_file = "",
+		request_settled = true,
+	}
+end
+
+function M.on_open(state: DialogState, args: any, _modal_ctx: any): any
+	-- If a prior request was still open without settlement, settle it as cancelled first.
+	if not state.request_settled then
+		settle_request(state, nil)
+	end
+
+	local tbl: { [string]: any } = if type(args) == "table" then args else {}
+	local mode = infer_mode(tbl)
+
+	state.opened = true
+	state.mode = mode
+	state.query = ""
+	state.selected_index = 1
+	state.last_notified_value = nil
+
+	local default_prompt = if mode == "input"
+		then "Input"
+		elseif mode == "keybindings" then "Keybindings"
+		else "Select"
+	state.prompt = if type(tbl.prompt) == "string" and tbl.prompt ~= "" then tbl.prompt else default_prompt
+	state.placeholder = if type(tbl.placeholder) == "string" then tbl.placeholder else ""
+	state.password = (tbl.password == true) or (tbl.secret == true)
+
+	local default_width = if mode == "keybindings" then 720 elseif mode == "input" then 420 else 460
+	state.width = if type(tbl.width) == "number" and tbl.width >= 240
+		then math.floor(tbl.width)
+		else default_width
+	state.max_height = if type(tbl.maxHeight) == "number" and tbl.maxHeight > 0
+		then math.floor(tbl.maxHeight)
+		elseif type(tbl.max_height) == "number" and tbl.max_height > 0 then math.floor(tbl.max_height)
+		else 460
+
+	local sel_file = tbl.selectionFile or tbl.selection_file
+	local done_file = tbl.doneFile or tbl.done_file
+	state.selection_file = if type(sel_file) == "string" then sel_file else ""
+	state.done_file = if type(done_file) == "string" then done_file else ""
+	state.request_settled = (state.selection_file == "" and state.done_file == "")
+
+	state.options = {}
+	state.filtered_options = {}
+	state.multiple = false
+	state.checked = {}
+	state.on_change_cmd = {}
+	state.keybindings = {}
+	state.filtered_keybindings = {}
+	state.input_text = ""
+
+	if mode == "select" then
+		state.options = parse_options(tbl.options)
+		state.multiple = tbl.multiple == true
+		state.on_change_cmd = parse_on_change(tbl.onChange or tbl.on_change)
+
+		if state.multiple and type(tbl.selected) == "table" then
+			local by_label: { [string]: string } = {}
+			local valid_values: { [string]: boolean } = {}
+			for _, opt in ipairs(state.options) do
+				valid_values[opt.value] = true
+				if by_label[opt.label] == nil then
+					by_label[opt.label] = opt.value
+				end
+			end
+			for _, sel in ipairs(tbl.selected) do
+				if type(sel) == "string" then
+					if valid_values[sel] then
+						state.checked[sel] = true
+					elseif by_label[sel] ~= nil then
+						state.checked[by_label[sel]] = true
+					end
+				end
+			end
+		end
+
+		rebuild_filtered(state, false)
+		if state.selected_index >= 1 and state.selected_index <= #state.filtered_options then
+			state.last_notified_value = state.filtered_options[state.selected_index].value
+		end
+	elseif mode == "input" then
+		local initial = tbl.initial or tbl.default or tbl.value
+		state.input_text = if type(initial) == "string" then initial else ""
+		state.selected_index = 0
+	elseif mode == "keybindings" then
+		state.keybindings = parse_keybindings(tbl)
+		rebuild_filtered(state, false)
+	end
+
+	return { cancel = false }
+end
+
+function M.on_close(state: DialogState, _reason: string)
+	-- Guarantee calling scripts never hang on outside-click, Escape, replace, or IPC close.
+	settle_request(state, nil)
+	state.opened = false
+end
+
+function M.destroy(state: DialogState)
+	settle_request(state, nil)
+end
+
+function M.on_key(state: DialogState, ev: any): boolean
+	if type(ev) ~= "table" then
+		return false
+	end
+	local key = if type(ev.key) == "string" then ev.key else ""
+	local text = if type(ev.text) == "string" then ev.text else nil
+	local ctrl = ev.ctrl == true
+	local alt = ev.alt == true
+	local super_mod = (ev.super == true) or (ev.meta == true)
+
+	if key == "Escape" or key == "Esc" then
+		cancel_and_close(state, "escape")
+		return true
+	end
+
+	if state.mode == "input" then
+		if key == "Enter" or key == "Return" then
+			submit_current(state)
+			return true
+		elseif key == "Backspace" then
+			if state.input_text ~= "" then
+				state.input_text = pop_utf8_char(state.input_text)
+			end
+			return true
+		elseif ctrl and (key == "u" or key == "U") then
+			state.input_text = ""
+			return true
+		elseif text ~= nil and not ctrl and not alt and not super_mod and is_printable_text(text) then
+			state.input_text = state.input_text .. text
+			return true
+		end
+		return false
+	end
+
+	-- Select & Keybindings modes
+	if key == "Up" or key == "ArrowUp" then
+		move_selection(state, -1)
+		return true
+	elseif key == "Down" or key == "ArrowDown" then
+		move_selection(state, 1)
+		return true
+	elseif key == "PageUp" then
+		move_selection(state, -MAX_VISIBLE_ROWS)
+		return true
+	elseif key == "PageDown" then
+		move_selection(state, MAX_VISIBLE_ROWS)
+		return true
+	elseif key == "Home" then
+		local count = if state.mode == "keybindings" then #state.filtered_keybindings else #state.filtered_options
+		if count > 0 and state.selected_index ~= 1 then
+			state.selected_index = 1
+			if state.mode == "select" then
+				notify_highlight_change(state)
+			end
+		end
+		return true
+	elseif key == "End" then
+		local count = if state.mode == "keybindings" then #state.filtered_keybindings else #state.filtered_options
+		if count > 0 and state.selected_index ~= count then
+			state.selected_index = count
+			if state.mode == "select" then
+				notify_highlight_change(state)
+			end
+		end
+		return true
+	elseif key == "Enter" or key == "Return" then
+		submit_current(state)
+		return true
+	elseif key == "Backspace" then
+		if state.query ~= "" then
+			state.query = pop_utf8_char(state.query)
+			state.selected_index = 1
+			rebuild_filtered(state, true)
+		end
+		return true
+	elseif ctrl and (key == "u" or key == "U") then
+		if state.query ~= "" then
+			state.query = ""
+			state.selected_index = 1
+			rebuild_filtered(state, true)
+		end
+		return true
+	end
+
+	-- Multi-select checkmark toggle via Space or Tab
+	local is_space = (key == "Space" or key == " " or text == " ")
+	if state.mode == "select" and state.multiple and (key == "Tab" or (is_space and not ctrl and not alt and not super_mod)) then
+		toggle_checked_at(state, state.selected_index)
+		return true
+	end
+
+	if text ~= nil and not ctrl and not alt and not super_mod and is_printable_text(text) then
+		state.query = state.query .. text
+		state.selected_index = 1
+		rebuild_filtered(state, true)
+		return true
+	end
+
+	return false
+end
+
+function M.on_action(state: DialogState, action_id: string, payload: any)
+	if action_id == "cancel" then
+		cancel_and_close(state, "escape")
+	elseif action_id == "submit" then
+		submit_current(state)
+	elseif action_id == "select_row" then
+		if type(payload) == "table" and type(payload.index) == "number" then
+			local idx = math.floor(payload.index)
+			if state.mode == "select" and idx >= 1 and idx <= #state.filtered_options then
+				state.selected_index = idx
+				notify_highlight_change(state)
+				if state.multiple then
+					toggle_checked_at(state, idx)
+				else
+					submit_current(state)
+				end
+			elseif state.mode == "keybindings" and idx >= 1 and idx <= #state.filtered_keybindings then
+				state.selected_index = idx
+				submit_current(state)
+			end
+		end
+	end
+end
+
+function M.on_ipc(state: DialogState, action: string, args: any): any
+	if action == "ping" then
+		return "ok"
+	elseif action == "state" then
+		local checked_list = collect_multiple_selections(state)
+		local filtered_count = if state.mode == "keybindings"
+			then #state.filtered_keybindings
+			else #state.filtered_options
+		return {
+			opened = state.opened,
+			mode = state.mode,
+			prompt = state.prompt,
+			query = state.query,
+			input_text = state.input_text,
+			selected_index = state.selected_index,
+			filtered_count = filtered_count,
+			multiple = state.multiple,
+			checked = checked_list,
+			request_settled = state.request_settled,
+		}
+	elseif action == "open" then
+		local open_args = if type(args) == "table" and type(args[1]) == "table" then args[1] else nil
+		pcall(shell.ui.open_modal, MODAL_ID, open_args)
+		return "ok"
+	end
+	return "error: unknown action '" .. action .. "'"
+end
+
+--------------------------------------------------------------------------------
+-- Rendering
+--------------------------------------------------------------------------------
+
+local function render_input_mode(state: DialogState, radius: number): any
+	local display_text: string
+	local is_placeholder = false
+	if state.input_text == "" then
+		display_text = if state.placeholder ~= "" then state.placeholder else "Type value..."
+		is_placeholder = true
+	elseif state.password then
+		display_text = string.rep("•", utf8_char_count(state.input_text))
+	else
+		display_text = state.input_text
+	end
+
+	return ui.col({
+		key = "menu-dialog-input",
+		width = state.width,
+		padding = 16,
+		gap = 12,
+	}, {
+		ui.text(state.prompt, {
+			key = "menu-input-prompt",
+			color = "text.strong",
+			font_size = 15,
+			font_weight = "semibold",
+		}),
+		ui.box({
+			key = "menu-input-field",
+			bg = "surface.raised",
+			border_color = "accent",
+			border_width = 1,
+			radius = radius,
+			padding = { v = 10, h = 12 },
+		}, {
+			ui.text(display_text, {
+				key = "menu-input-value",
+				color = if is_placeholder then "text.muted" else "text.strong",
+				font_size = 14,
+				ellipsize = true,
+			}),
+		}),
+		ui.row({
+			key = "menu-input-footer",
+			align = "center",
+			justify = "space-between",
+			padding = { top = 2 },
+		}, {
+			ui.text("Enter confirm · Esc cancel", {
+				key = "menu-input-hint",
+				color = "text.muted",
+				font_size = 11,
+			}),
+			ui.row({
+				key = "menu-input-buttons",
+				gap = 8,
+			}, {
+				ui.button({
+					key = "menu-input-cancel",
+					label = "Cancel",
+					variant = "ghost",
+					on_press = "cancel",
+				}),
+				ui.button({
+					key = "menu-input-submit",
+					label = "OK",
+					variant = "primary",
+					on_press = "submit",
+				}),
+			}),
+		}),
+	})
+end
+
+local function render_select_mode(state: DialogState, radius: number): any
+	local has_query = state.query ~= ""
+	local total = #state.filtered_options
+	local checked_count = #collect_multiple_selections(state)
+
+	local header = ui.row({
+		key = "menu-select-header",
+		align = "center",
+		justify = "space-between",
+		gap = 8,
+	}, {
+		ui.text(state.prompt, {
+			key = "menu-select-prompt",
+			color = "text.strong",
+			font_size = 15,
+			font_weight = "semibold",
+			ellipsize = true,
+			flex = 1,
+		}),
+		ui.text(
+			if state.multiple
+				then string.format("%d selected", checked_count)
+				else tostring(total),
+			{
+				key = "menu-select-count",
+				color = "text.muted",
+				font_size = 11,
+			}
+		),
+	})
+
+	local search_bar = ui.row({
+		key = "menu-select-search",
+		bg = "surface.raised",
+		border_color = "border",
+		border_width = 1,
+		radius = radius,
+		padding = { v = 8, h = 12 },
+		gap = 8,
+		align = "center",
+	}, {
+		ui.text("", {
+			key = "menu-select-search-icon",
+			color = if has_query then "accent" else "text.muted",
+			font_size = 13,
+		}),
+		ui.text(if has_query then state.query else "Filter options...", {
+			key = "menu-select-search-text",
+			flex = 1,
+			color = if has_query then "text.strong" else "text.muted",
+			font_size = 13,
+			ellipsize = true,
+		}),
+	})
+
+	local list_node: any
+	if total == 0 then
+		list_node = ui.box({
+			key = "menu-select-empty",
+			height = 120,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.text("No matching options", {
+				key = "menu-select-empty-text",
+				color = "text.muted",
+				font_size = 13,
+			}),
+		})
+	else
+		local sel = math.clamp(state.selected_index, 1, total)
+		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
+		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
+
+		local row_nodes: { any } = {}
+		for idx = start_idx, end_idx do
+			local opt = state.filtered_options[idx]
+			local is_sel = idx == sel
+			local is_checked = state.multiple and state.checked[opt.value] == true
+			local lead_icon = if state.multiple
+				then (if is_checked then "✓" else "○")
+				else opt.icon
+
+			local label_nodes: { any } = {
+				ui.text(opt.label, {
+					key = "menu-opt-label:" .. tostring(idx),
+					color = if is_sel then "text.strong" else "text",
+					font_size = 13,
+					font_weight = if is_sel then "semibold" else "normal",
+					ellipsize = true,
+				}),
+			}
+			if opt.subtext ~= "" then
+				table.insert(
+					label_nodes,
+					ui.text(opt.subtext, {
+						key = "menu-opt-subtext:" .. tostring(idx),
+						color = "text.muted",
+						font_size = 11,
+						ellipsize = true,
+					})
+				)
+			end
+
+			local row_children: { any } = {}
+			if lead_icon ~= "" then
+				table.insert(
+					row_children,
+					ui.text(lead_icon, {
+						key = "menu-opt-icon:" .. tostring(idx),
+						color = if is_checked or is_sel then "accent" else "text.muted",
+						font_size = 14,
+						width = 22,
+						align = "center",
+					})
+				)
+			end
+			table.insert(
+				row_children,
+				ui.col({
+					key = "menu-opt-text:" .. tostring(idx),
+					flex = 1,
+					gap = 2,
+				}, label_nodes)
+			)
+
+			table.insert(
+				row_nodes,
+				ui.row({
+					key = "menu-opt-row:" .. tostring(idx),
+					bg = if is_sel then "surface.raised" else "transparent",
+					border_color = if is_sel then "accent" else "transparent",
+					border_width = if is_sel then 1 else 0,
+					radius = math.min(radius, 8),
+					padding = { v = 8, h = 10 },
+					gap = 10,
+					align = "center",
+					on_press = ui.action("select_row", { index = idx }),
+				}, row_children)
+			)
+		end
+
+		list_node = ui.scroll({
+			key = "menu-select-scroll",
+			axis = "vertical",
+			max_height = state.max_height,
+		}, {
+			ui.col({
+				key = "menu-select-list",
+				gap = 4,
+			}, row_nodes),
+		})
+	end
+
+	local footer_children: { any } = {
+		ui.text(
+			if state.multiple
+				then "Space/Tab toggle · Enter apply · Esc cancel"
+				else "↑/↓ move · Enter select · Esc cancel",
+			{
+				key = "menu-select-hint",
+				color = "text.muted",
+				font_size = 11,
+				flex = 1,
+			}
+		),
+	}
+	if state.multiple then
+		table.insert(
+			footer_children,
+			ui.button({
+				key = "menu-select-apply-btn",
+				label = "Apply",
+				variant = "primary",
+				on_press = "submit",
+			})
+		)
+	end
+
+	return ui.col({
+		key = "menu-dialog-select",
+		width = state.width,
+		padding = 14,
+		gap = 10,
+	}, {
+		header,
+		search_bar,
+		list_node,
+		ui.separator({ key = "menu-select-sep" }),
+		ui.row({
+			key = "menu-select-footer",
+			align = "center",
+			justify = "space-between",
+			gap = 8,
+		}, footer_children),
+	})
+end
+
+local function render_keybindings_mode(state: DialogState, radius: number): any
+	local has_query = state.query ~= ""
+	local total = #state.filtered_keybindings
+
+	local header = ui.row({
+		key = "menu-kb-header",
+		align = "center",
+		justify = "space-between",
+		gap = 8,
+	}, {
+		ui.text(state.prompt, {
+			key = "menu-kb-title",
+			color = "text.strong",
+			font_size = 15,
+			font_weight = "semibold",
+		}),
+		ui.text(string.format("%d bindings", total), {
+			key = "menu-kb-count",
+			color = "text.muted",
+			font_size = 11,
+		}),
+	})
+
+	local search_bar = ui.row({
+		key = "menu-kb-search",
+		bg = "surface.raised",
+		border_color = "border",
+		border_width = 1,
+		radius = radius,
+		padding = { v = 8, h = 12 },
+		gap = 8,
+		align = "center",
+	}, {
+		ui.text("", {
+			key = "menu-kb-search-icon",
+			color = if has_query then "accent" else "text.muted",
+			font_size = 13,
+		}),
+		ui.text(if has_query then state.query else "Search keybindings, actions, or categories...", {
+			key = "menu-kb-search-text",
+			flex = 1,
+			color = if has_query then "text.strong" else "text.muted",
+			font_size = 13,
+			ellipsize = true,
+		}),
+	})
+
+	local table_node: any
+	if total == 0 then
+		table_node = ui.box({
+			key = "menu-kb-empty",
+			height = 140,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.text("No matching keybindings", {
+				key = "menu-kb-empty-text",
+				color = "text.muted",
+				font_size = 13,
+			}),
+		})
+	else
+		local sel = math.clamp(state.selected_index, 1, total)
+		local start_idx = math.max(1, math.min(sel - math.floor(MAX_VISIBLE_ROWS / 2), total - MAX_VISIBLE_ROWS + 1))
+		local end_idx = math.min(total, start_idx + MAX_VISIBLE_ROWS - 1)
+
+		local rows: { any } = {}
+		for idx = start_idx, end_idx do
+			local kb = state.filtered_keybindings[idx]
+			local is_sel = idx == sel
+			table.insert(
+				rows,
+				ui.row({
+					key = "menu-kb-row:" .. tostring(idx),
+					bg = if is_sel then "surface.raised" else "transparent",
+					border_color = if is_sel then "accent" else "transparent",
+					border_width = if is_sel then 1 else 0,
+					radius = math.min(radius, 8),
+					padding = { v = 7, h = 10 },
+					gap = 12,
+					align = "center",
+					on_press = ui.action("select_row", { index = idx }),
+				}, {
+					ui.box({
+						key = "menu-kb-keys-badge:" .. tostring(idx),
+						bg = "surface.raised",
+						border_color = "border",
+						border_width = 1,
+						radius = 6,
+						padding = { v = 3, h = 8 },
+						width = 210,
+					}, {
+						ui.text(kb.keys, {
+							key = "menu-kb-keys:" .. tostring(idx),
+							color = if is_sel then "accent" else "text.strong",
+							font_size = 12,
+							font_weight = "semibold",
+							ellipsize = true,
+						}),
+					}),
+					ui.text(kb.description, {
+						key = "menu-kb-desc:" .. tostring(idx),
+						flex = 1,
+						color = if is_sel then "text.strong" else "text",
+						font_size = 13,
+						ellipsize = true,
+					}),
+					ui.text(kb.category, {
+						key = "menu-kb-cat:" .. tostring(idx),
+						color = "text.muted",
+						font_size = 11,
+					}),
+				})
+			)
+		end
+
+		table_node = ui.scroll({
+			key = "menu-kb-scroll",
+			axis = "vertical",
+			max_height = state.max_height,
+		}, {
+			ui.col({
+				key = "menu-kb-table",
+				gap = 4,
+			}, rows),
+		})
+	end
+
+	return ui.col({
+		key = "menu-dialog-keybindings",
+		width = state.width,
+		padding = 14,
+		gap = 10,
+	}, {
+		header,
+		search_bar,
+		table_node,
+		ui.separator({ key = "menu-kb-sep" }),
+		ui.row({
+			key = "menu-kb-footer",
+			align = "center",
+			justify = "space-between",
+		}, {
+			ui.text("Type to filter · ↑/↓ navigate · Esc close", {
+				key = "menu-kb-hint",
+				color = "text.muted",
+				font_size = 11,
+			}),
+			ui.button({
+				key = "menu-kb-close-btn",
+				label = "Close",
+				variant = "ghost",
+				on_press = "cancel",
+			}),
+		}),
+	})
+end
+
+function M.render_modal(state: DialogState, modal_ctx: any): any
+	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
+		then modal_ctx.corner_radius
+		else 12
+	local radius = math.min(math.max(0, corner_radius), 10)
+
+	if state.mode == "input" then
+		return render_input_mode(state, radius)
+	elseif state.mode == "keybindings" then
+		return render_keybindings_mode(state, radius)
+	end
+	return render_select_mode(state, radius)
+end
+
+return M
