@@ -1618,6 +1618,7 @@ impl ShellController {
                 anchor_rect,
                 bar_edge,
                 bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                is_panel: false,
                 monitor_size: resolved.size,
                 monitor_global_id: resolved.global_id,
             },
@@ -2102,11 +2103,12 @@ impl ShellController {
             } => {
                 if let Some(tt) = self.tooltip_manager() {
                     let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
                     let resolved = self.resolve_target_monitor(
                         &snap,
                         None,
                         monitor_global_id,
-                        Some(&owner_id),
+                        Some(lookup_owner),
                     );
                     let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
                         self.effective_bar_geometry(&snap, resolved.name.as_deref());
@@ -2132,11 +2134,11 @@ impl ShellController {
                             .config
                             .bar
                             .layout
-                            .find_entry(&owner_id)
+                            .find_entry(lookup_owner)
                             .map(|(z, _)| bar_zone_to_section(z))
                             .unwrap_or(BarSection::Center);
                         self.bar_anchors
-                            .get(resolved.name.as_deref(), resolved.global_id, &owner_id)
+                            .get(resolved.name.as_deref(), resolved.global_id, lookup_owner)
                             .map(|a| {
                                 align_tooltip_anchor_to_bar(
                                     a.rect,
@@ -2164,6 +2166,52 @@ impl ShellController {
                             anchor_rect: resolved_anchor,
                             bar_edge,
                             bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: false,
+                            monitor_size: resolved.size,
+                            monitor_global_id: monitor_global_id.or(resolved.global_id),
+                        },
+                        Instant::now(),
+                    );
+                }
+            }
+            ShellAction::ShowPanelTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            } => {
+                if let Some(tt) = self.tooltip_manager() {
+                    let snap = self.hub.snapshot();
+                    let lookup_owner = owner_id.split(':').next().unwrap_or(&owner_id);
+                    let resolved = self.resolve_target_monitor(
+                        &snap,
+                        None,
+                        monitor_global_id,
+                        Some(lookup_owner),
+                    );
+                    let (bar_edge, _, bar_clearance, _, _, _, _) =
+                        self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                    let panel_anchor = LogicalRect::from_array(anchor_rect);
+                    let resolved_anchor = if panel_anchor.width > 0.0 && panel_anchor.height > 0.0 {
+                        panel_anchor
+                    } else if let Some(card) = self
+                        .popups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .active_rect()
+                    {
+                        card
+                    } else {
+                        return;
+                    };
+                    let _ = tt.hover_enter(
+                        TooltipRequest {
+                            owner_id,
+                            text,
+                            anchor_rect: resolved_anchor,
+                            bar_edge,
+                            bar_exclusive_zone: self.active_bar_exclusive_zone(bar_clearance),
+                            is_panel: true,
                             monitor_size: resolved.size,
                             monitor_global_id: monitor_global_id.or(resolved.global_id),
                         },
@@ -2391,6 +2439,8 @@ impl ShellController {
                         Response::ok(if now_visible { "opened" } else { "closed" })
                     } else {
                         self.dismiss_popouts_and_panels();
+                        let snap = self.hub.snapshot();
+                        self.sync_all_surfaces(&snap);
                         match self.hub.toggle_launcher(&route) {
                             Ok(msg) => Response::ok(msg),
                             Err(err) => Response::err(err.to_string()),
@@ -3342,6 +3392,17 @@ impl ShellController {
     /// Exposes `execute_action` for headless unit tests.
     pub(crate) fn execute_action_for_test(self: &Arc<Self>, action: ShellAction) {
         self.execute_action(action);
+    }
+
+    /// Returns the pending or visible [`TooltipRequest`] stored by [`TooltipManager`].
+    pub(crate) fn latest_tooltip_request_for_test(&self) -> Option<TooltipRequest> {
+        self.tooltip_manager()
+            .and_then(|tt| tt.pending_or_visible_request())
+    }
+
+    /// Simulates Wayland strut configuration state for exclusive-zone tooltip tests.
+    pub(crate) fn set_strut_configured_for_test(&self, configured: bool) {
+        self.strut_configured.store(configured, Ordering::Release);
     }
 }
 

@@ -119,6 +119,10 @@ pub struct TooltipRequest {
     /// Active Wayland exclusive-zone reservation along `bar_edge` (in logical pixels) so
     /// `OverlayPlacement::Rect` (`exclusive_zone = 0`) never double-counts bar thickness.
     pub bar_exclusive_zone: f32,
+    /// When `true`, `anchor_rect` belongs to a monitor-local panel control (not the bar strip),
+    /// so the tooltip sits below the control (flipping above near the bottom edge) regardless of
+    /// `bar_edge`.
+    pub is_panel: bool,
     pub monitor_size: (f32, f32),
     pub monitor_global_id: Option<u32>,
 }
@@ -396,6 +400,60 @@ pub fn compute_tooltip_rect(
         y: raw_y.round().clamp(edge_pad, max_y),
         width: tw,
         height: th,
+    }
+}
+
+/// Computes the clamped floating tooltip placement rectangle for a monitor-local panel control:
+/// centered horizontally over `anchor_rect`, placed `offset` px below it (flipping above when near
+/// the bottom edge of `monitor_size`).
+#[must_use]
+pub fn compute_panel_tooltip_rect(
+    anchor_rect: LogicalRect,
+    tooltip_size: (f32, f32),
+    monitor_size: (f32, f32),
+    offset: f32,
+) -> LogicalRect {
+    let tw = tooltip_size.0.max(24.0);
+    let th = tooltip_size.1.max(20.0);
+    let mon_w = monitor_size.0.max(tw + 16.0);
+    let mon_h = monitor_size.1.max(th + 16.0);
+    let edge_pad = 6.0_f32;
+    let max_x = (mon_w - tw - edge_pad).max(edge_pad);
+    let max_y = (mon_h - th - edge_pad).max(edge_pad);
+
+    let raw_x = anchor_rect.x + anchor_rect.width * 0.5 - tw * 0.5;
+    let below_y = anchor_rect.y + anchor_rect.height + offset;
+    let raw_y = if below_y + th <= mon_h - edge_pad {
+        below_y
+    } else {
+        anchor_rect.y - offset - th
+    };
+
+    LogicalRect {
+        x: raw_x.round().clamp(edge_pad, max_x),
+        y: raw_y.round().clamp(edge_pad, max_y),
+        width: tw,
+        height: th,
+    }
+}
+
+/// Computes the monitor-local tooltip rectangle for a [`TooltipRequest`] (bar or panel anchored).
+#[must_use]
+pub fn compute_request_tooltip_rect(
+    req: &TooltipRequest,
+    tooltip_size: (f32, f32),
+    offset: f32,
+) -> LogicalRect {
+    if req.is_panel {
+        compute_panel_tooltip_rect(req.anchor_rect, tooltip_size, req.monitor_size, offset)
+    } else {
+        compute_tooltip_rect(
+            req.anchor_rect,
+            tooltip_size,
+            req.bar_edge,
+            req.monitor_size,
+            offset,
+        )
     }
 }
 
@@ -682,6 +740,21 @@ impl TooltipManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Returns the pending or visible [`TooltipRequest`], if any (useful for deterministic tests).
+    #[must_use]
+    pub fn pending_or_visible_request(&self) -> Option<TooltipRequest> {
+        let guard = self
+            .machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.phase() {
+            TooltipPhase::Pending { request, .. } | TooltipPhase::Visible { request, .. } => {
+                Some(request.clone())
+            }
+            TooltipPhase::Idle | TooltipPhase::Cooldown { .. } => None,
+        }
+    }
+
     /// Records a pointer hover entry on a bar element and applies any immediate overlay update.
     pub fn hover_enter(&self, request: TooltipRequest, now: Instant) -> TooltipCommand {
         let (cmd, cmd_gen) = self.transition(|sm| sm.on_hover_enter(request, now), true);
@@ -811,13 +884,7 @@ fn apply_tooltip_command(overlay: &OverlayHandle<TooltipOverlayState>, cmd: &Too
     match cmd {
         TooltipCommand::Show(req) => {
             let est = estimate_tooltip_size(&req.text);
-            let rect = compute_tooltip_rect(
-                req.anchor_rect,
-                est,
-                req.bar_edge,
-                req.monitor_size,
-                TOOLTIP_OFFSET_PX,
-            );
+            let rect = compute_request_tooltip_rect(req, est, TOOLTIP_OFFSET_PX);
             let placement = tooltip_overlay_placement(rect, req.bar_edge, req.bar_exclusive_zone);
             let label = req.text.clone();
             overlay.set_display(display_target_for_output(req.monitor_global_id));

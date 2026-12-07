@@ -519,6 +519,12 @@ pub enum ShellAction {
         anchor_rect: [f32; 4],
         monitor_global_id: Option<u32>,
     },
+    ShowPanelTooltip {
+        owner_id: String,
+        text: String,
+        anchor_rect: [f32; 4],
+        monitor_global_id: Option<u32>,
+    },
     HideTooltip {
         owner_id: Option<String>,
     },
@@ -640,7 +646,26 @@ pub struct SurfaceHost {
 
 impl SurfaceHost {
     /// Emits a [`ShellAction`] through the host runtime dispatcher.
+    ///
+    /// Tooltips emitted from non-bar overlays (such as fullscreen `luau-panel` surfaces) already
+    /// carry monitor-local layout coordinates and are rewritten to
+    /// [`ShellAction::ShowPanelTooltip`] so they stay anchored to their panel control rather than
+    /// snapping onto the bar strip.
     pub fn dispatch(&self, action: ShellAction) {
+        let action = match action {
+            ShellAction::ShowTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            } if !self.component.spec().placement.is_bar() => ShellAction::ShowPanelTooltip {
+                owner_id,
+                text,
+                anchor_rect,
+                monitor_global_id,
+            },
+            other => other,
+        };
         self.dispatcher.dispatch(action);
     }
 }
