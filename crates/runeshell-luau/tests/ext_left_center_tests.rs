@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use runeshell_luau::{
-    BarSlotKind, Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge,
-    HostError, HostResult, MonitorCtx, PanelCtx, ProcessRunOutput, ProcessRunRequest,
-    ProcessSpawnRequest, ServiceDomain, SettingFieldKind, TimerSpec, UiCommand, ViewNode, XdgPaths,
+    Align, BarSlotKind, Capability, EdgeInsets, ExtensionKind, ExtensionManager, ExtensionStatus,
+    HostBridge, HostError, HostResult, Justify, MonitorCtx, PanelCtx, ProcessRunOutput,
+    ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, SettingFieldKind, TimerSpec, UiCommand,
+    ViewNode, XdgPaths,
 };
 use serde_json::{Value, json};
 
@@ -1066,6 +1067,22 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         .render_panel("omarchy.clock", &panel_ctx)
         .expect("clock calendar panel");
 
+    // Root panel column must not hardcode outer width or redundant padding (panel_card_frame owns card framing)
+    match &panel_node {
+        ViewNode::Col { props, .. } => {
+            assert_eq!(props.events.key.as_deref(), Some("omarchy.clock.panel"));
+            assert!(
+                props.style.width.is_none(),
+                "clock panel root must inherit panel_card_frame inner width instead of setting fixed width"
+            );
+            assert!(
+                props.style.padding.is_none(),
+                "clock panel root must not double-pad inside panel_card_frame"
+            );
+        }
+        other => panic!("expected root Col for clock panel, got {other:?}"),
+    }
+
     // Verify Hero (48px 󰃭), Year progress bar, and fixed 6x7+ISO-week grid (8 cols x 7 rows = 56 cells)
     match find_by_key(&panel_node, "clock-panel-hero") {
         Some(ViewNode::PanelHero {
@@ -1076,20 +1093,65 @@ fn clock_wall_timer_format_ring_iso_week_and_calendar_panel() {
         }
         other => panic!("expected PanelHero, got {other:?}"),
     }
+    match find_by_key(&panel_node, "clock-year-progress-header") {
+        Some(ViewNode::Row { props, .. }) => {
+            assert_eq!(props.style.justify, Some(Justify::SpaceBetween));
+            assert_eq!(props.style.align, Some(Align::Center));
+        }
+        other => panic!("expected clock-year-progress-header Row, got {other:?}"),
+    }
     assert!(find_by_key(&panel_node, "clock-year-progress").is_some());
     assert!(
         find_by_key(&panel_node, "clock-life-progress").is_none(),
         "life progress hidden while birthYear == 0"
     );
 
+    // Month nav: symmetric 32x32 ghost buttons and centered month title
+    for nav_btn_key in ["clock-prev-month", "clock-next-month"] {
+        match find_by_key(&panel_node, nav_btn_key) {
+            Some(ViewNode::Button { props, .. }) => {
+                assert_eq!(props.style.width, Some(32.0));
+                assert_eq!(props.style.height, Some(32.0));
+                assert_eq!(props.style.padding, Some(EdgeInsets::all(0.0)));
+            }
+            other => panic!("expected {nav_btn_key} Button, got {other:?}"),
+        }
+    }
+    match find_by_key(&panel_node, "clock-month-title") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.align, Some(Align::Center));
+            assert_eq!(props.style.justify, Some(Justify::Center));
+        }
+        other => panic!("expected clock-month-title Box, got {other:?}"),
+    }
+
     match find_by_key(&panel_node, "clock-calendar-grid") {
         Some(ViewNode::Grid {
-            columns, children, ..
+            columns,
+            row_gap,
+            col_gap,
+            children,
+            ..
         }) => {
             assert_eq!(*columns, 8);
+            assert_eq!(*row_gap, Some(4.0));
+            assert_eq!(*col_gap, Some(4.0));
             assert_eq!(children.len(), 56, "8 header cells + 6 rows * 8 cells = 56");
         }
         other => panic!("expected 8-column calendar Grid, got {other:?}"),
+    }
+
+    // Today's cell (2026-12-03) uses centered uniform height, rounded accent outline, and no narrow horizontal squeeze
+    match find_by_key(&panel_node, "clock-day-2026-12-03") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.height, Some(32.0));
+            assert_eq!(props.style.radius, Some(6.0));
+            assert_eq!(props.style.align, Some(Align::Center));
+            assert_eq!(props.style.justify, Some(Justify::Center));
+            assert_eq!(props.style.border_width, Some(1.0));
+            assert_eq!(props.style.border_color.as_deref(), Some("accent"));
+        }
+        other => panic!("expected today's clock-day-2026-12-03 Box, got {other:?}"),
     }
 
     // Double-click opens Memento Mori inline editor; NumberFields must NOT prematurely close on_commit

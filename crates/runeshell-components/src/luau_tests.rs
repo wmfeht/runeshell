@@ -1686,3 +1686,376 @@ fn textfield_numberfield_disabled_guards_custom_bar_font_and_panel_delete_key() 
     assert_eq!(events[0].1, "key");
     assert_eq!(events[0].2["key"], json!("Delete"));
 }
+
+fn layout_elements(tree: rune::El, viewport: (f32, f32)) -> Vec<rune::ElementInfo> {
+    fn view(tree: &rune::El, _cx: &mut rune::Cx<rune::El>) -> rune::El {
+        tree.clone()
+    }
+    let mut rt = rune::Runtime::new(tree, view, viewport, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.elements()
+}
+
+fn find_rect(elements: &[rune::ElementInfo], key: &str) -> [f32; 4] {
+    elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| {
+            let keys: Vec<_> = elements.iter().filter_map(|e| e.key.as_deref()).collect();
+            panic!("missing laid-out element with key `{key}`; available keys: {keys:?}")
+        })
+        .rect
+}
+
+#[test]
+fn grid_cells_have_equal_columns_and_space_between_row_fills_parent_width() {
+    let look = test_look();
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+    let ctx = RenderViewCtx::default();
+
+    let node = ViewNode::Col {
+        props: NodeProps {
+            style: NodeStyle {
+                width: Some(400.0),
+                padding: Some(EdgeInsets::all(10.0)),
+                gap: Some(8.0),
+                align: Some(Align::Center),
+                ..NodeStyle::default()
+            },
+            events: ActionBinding {
+                key: Some("root".to_owned()),
+                ..ActionBinding::default()
+            },
+        },
+        children: vec![
+            ViewNode::Row {
+                props: NodeProps {
+                    style: NodeStyle {
+                        justify: Some(Justify::SpaceBetween),
+                        align: Some(Align::Center),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("header-row".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                children: vec![
+                    ViewNode::Text {
+                        props: NodeProps {
+                            events: ActionBinding {
+                                key: Some("header-left".to_owned()),
+                                ..ActionBinding::default()
+                            },
+                            ..NodeProps::default()
+                        },
+                        text: "Year 2026".to_owned(),
+                        align: TextAlign::Left,
+                    },
+                    ViewNode::Text {
+                        props: NodeProps {
+                            events: ActionBinding {
+                                key: Some("header-right".to_owned()),
+                                ..ActionBinding::default()
+                            },
+                            ..NodeProps::default()
+                        },
+                        text: "93%".to_owned(),
+                        align: TextAlign::Right,
+                    },
+                ],
+            },
+            ViewNode::Progress {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("progress".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                fraction: 0.93,
+                tick: None,
+                pulsing: false,
+                height: Some(6.0),
+                color: Some("accent".to_owned()),
+                track_color: None,
+            },
+            ViewNode::Grid {
+                props: NodeProps {
+                    events: ActionBinding {
+                        key: Some("grid".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                    ..NodeProps::default()
+                },
+                columns: 4,
+                row_gap: Some(4.0),
+                col_gap: Some(4.0),
+                children: ["W", "Wednesday", "6", "31"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, label)| ViewNode::Box {
+                        props: NodeProps {
+                            style: NodeStyle {
+                                height: Some(32.0),
+                                align: Some(Align::Center),
+                                justify: Some(Justify::Center),
+                                border_width: (idx == 2).then_some(1.0),
+                                border_color: (idx == 2).then(|| "accent".to_owned()),
+                                radius: Some(6.0),
+                                ..NodeStyle::default()
+                            },
+                            events: ActionBinding {
+                                key: Some(format!("cell-{idx}")),
+                                ..ActionBinding::default()
+                            },
+                        },
+                        children: vec![ViewNode::Text {
+                            props: NodeProps {
+                                events: ActionBinding {
+                                    key: Some(format!("cell-txt-{idx}")),
+                                    ..ActionBinding::default()
+                                },
+                                ..NodeProps::default()
+                            },
+                            text: label.to_owned(),
+                            align: TextAlign::Center,
+                        }],
+                    })
+                    .collect(),
+            },
+        ],
+    };
+
+    let lowered = render_view_node(&node, "test.layout", &ctx, &look, &sink);
+    let elements = layout_elements(rune::col().w(600.0).h(400.0).child(lowered), (600.0, 400.0));
+
+    let root = find_rect(&elements, "test.layout:root");
+    let inner_left = root[0] + 10.0;
+    let inner_width = root[2] - 20.0;
+    let inner_right = inner_left + inner_width;
+
+    // Space-between row spans full inner width even inside a centered parent column, with no overflow.
+    let header_row = find_rect(&elements, "test.layout:header-row");
+    assert!(
+        (header_row[0] - inner_left).abs() < 0.5,
+        "header_row={header_row:?}"
+    );
+    assert!(
+        (header_row[2] - inner_width).abs() < 0.5,
+        "header_row={header_row:?}"
+    );
+
+    let header_left = find_rect(&elements, "test.layout:header-left");
+    let header_right = find_rect(&elements, "test.layout:header-right");
+    assert!((header_left[0] - inner_left).abs() < 0.5);
+    assert!(((header_right[0] + header_right[2]) - inner_right).abs() < 0.5);
+
+    // Progress bar spans full inner width cleanly.
+    let progress = find_rect(&elements, "test.layout:progress");
+    assert!(
+        (progress[0] - inner_left).abs() < 0.5,
+        "progress={progress:?}"
+    );
+    assert!(
+        (progress[2] - inner_width).abs() < 0.5,
+        "progress={progress:?}"
+    );
+
+    // Grid columns are strictly equal width (even with mixed 1-char "6" vs 9-char "Wednesday"),
+    // span the full inner width with zero right gap, and center their child text.
+    let expected_col_w = (inner_width - 3.0 * 4.0) / 4.0;
+    for idx in 0..4 {
+        let cell = find_rect(&elements, &format!("test.layout:cell-{idx}"));
+        let expected_x = inner_left + idx as f32 * (expected_col_w + 4.0);
+        assert!(
+            (cell[0] - expected_x).abs() < 0.5,
+            "cell {idx} x mismatch: got {}, expected {expected_x} (rect={cell:?})",
+            cell[0]
+        );
+        assert!(
+            (cell[2] - expected_col_w).abs() < 0.5,
+            "cell {idx} width mismatch: got {}, expected {expected_col_w} (rect={cell:?})",
+            cell[2]
+        );
+        assert!(
+            (cell[3] - 32.0).abs() < 0.5,
+            "cell {idx} height={}",
+            cell[3]
+        );
+
+        let txt = find_rect(&elements, &format!("test.layout:cell-txt-{idx}"));
+        let cell_cx = cell[0] + cell[2] * 0.5;
+        let txt_cx = txt[0] + txt[2] * 0.5;
+        assert!(
+            (cell_cx - txt_cx).abs() < 1.0,
+            "cell {idx} text must be centered: cell_cx={cell_cx}, txt_cx={txt_cx}"
+        );
+    }
+    let last_cell = find_rect(&elements, "test.layout:cell-3");
+    assert!(
+        ((last_cell[0] + last_cell[2]) - inner_right).abs() < 0.5,
+        "last grid column must reach inner_right={inner_right}, got {}",
+        last_cell[0] + last_cell[2]
+    );
+}
+
+#[test]
+fn omarchy_clock_panel_layout_has_zero_overflow_centered_nav_and_equal_calendar_columns() {
+    struct TimerHostBridge;
+    impl runeshell_luau::HostBridge for TimerHostBridge {
+        fn timer_schedule(
+            &self,
+            _ext_id: &str,
+            _spec: runeshell_luau::TimerSpec,
+        ) -> runeshell_luau::HostResult<String> {
+            Ok("clock-timer-1".to_owned())
+        }
+    }
+
+    let ext_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("extensions");
+    let mut manager = ExtensionManager::with_dirs(Arc::new(TimerHostBridge), Some(ext_dir), None);
+    let errs = manager.discover_and_load();
+    assert!(errs.is_empty(), "extensions should load cleanly: {errs:?}");
+
+    // Deterministic date: Sunday, 6 December 2026 12:00:00 UTC (same day as reported screenshot).
+    let fixed_ts = 1_796_558_400_i64;
+    let notified = manager.on_event("clock.tick", json!({ "timestamp": fixed_ts }));
+    assert!(notified.contains(&"omarchy.clock".to_owned()));
+
+    let extensions = Arc::new(Mutex::new(manager));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(NoopActionSink);
+
+    for card_width in [380.0_f32, 560.0_f32] {
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        popups.lock().expect("lock").request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: "omarchy.clock".to_owned(),
+                namespace: "runeshell-panel-clock".to_owned(),
+                section: BarSection::Center,
+                anchor_rect: LogicalRect {
+                    x: 860.0,
+                    y: 0.0,
+                    width: 120.0,
+                    height: 26.0,
+                },
+                card_size: (card_width, 460.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (1920.0, 1080.0),
+                monitor_global_id: Some(7),
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+
+        let panel_surface = LuauPanelSurface::new(
+            Arc::clone(&extensions),
+            Arc::clone(&sink),
+            Arc::clone(&popups),
+        );
+        let ctx = make_surface_ctx(ShellConfig::default(), ShellStyleConfig::default());
+        let panel_el = panel_surface.compose_panel_el(&ctx);
+        let elements = layout_elements(panel_el, (1920.0, 1080.0));
+
+        let card = find_rect(&elements, "luau-panel-card-omarchy.clock");
+        let panel_root = find_rect(&elements, "omarchy.clock:omarchy.clock.panel");
+        let inner_left = card[0] + 14.0;
+        let inner_width = card[2] - 28.0;
+        let inner_right = inner_left + inner_width;
+
+        // 1. Root column fits strictly inside card's symmetric 14px padding with zero overflow.
+        assert!(
+            (card[2] - card_width).abs() < 0.5,
+            "card width expected {card_width}, got {}",
+            card[2]
+        );
+        assert!(
+            (panel_root[0] - inner_left).abs() < 0.5 && (panel_root[2] - inner_width).abs() < 0.5,
+            "panel root must fit symmetric card padding at width {card_width}: card={card:?}, root={panel_root:?}"
+        );
+
+        // 2. Year progress header and bar span full inner width with zero right-edge overflow.
+        let year_header = find_rect(&elements, "omarchy.clock:clock-year-progress-header");
+        let year_bar = find_rect(&elements, "omarchy.clock:clock-year-progress");
+        assert!(
+            (year_header[0] - inner_left).abs() < 0.5
+                && ((year_header[0] + year_header[2]) - inner_right).abs() < 0.5,
+            "year header must span inner width without overflow at {card_width}: {year_header:?} vs [{inner_left}..{inner_right}]"
+        );
+        assert!(
+            (year_bar[0] - inner_left).abs() < 0.5
+                && ((year_bar[0] + year_bar[2]) - inner_right).abs() < 0.5,
+            "year progress bar must span inner width without overflow at {card_width}: {year_bar:?} vs [{inner_left}..{inner_right}]"
+        );
+
+        // 3. Month navigation row: symmetric prev/next chevrons & centered month title.
+        let prev_btn = find_rect(&elements, "omarchy.clock:clock-prev-month");
+        let title_box = find_rect(&elements, "omarchy.clock:clock-month-title");
+        let next_btn = find_rect(&elements, "omarchy.clock:clock-next-month");
+        assert!((prev_btn[2] - 32.0).abs() < 0.5 && (prev_btn[3] - 32.0).abs() < 0.5);
+        assert!((next_btn[2] - 32.0).abs() < 0.5 && (next_btn[3] - 32.0).abs() < 0.5);
+        assert!((prev_btn[0] - inner_left).abs() < 0.5);
+        assert!(((next_btn[0] + next_btn[2]) - inner_right).abs() < 0.5);
+        let card_cx = card[0] + card[2] * 0.5;
+        let title_cx = title_box[0] + title_box[2] * 0.5;
+        assert!(
+            (title_cx - card_cx).abs() < 1.0,
+            "month title must be horizontally centered at {card_width}: title_cx={title_cx}, card_cx={card_cx}"
+        );
+        let prev_cy = prev_btn[1] + prev_btn[3] * 0.5;
+        let title_cy = title_box[1] + title_box[3] * 0.5;
+        let next_cy = next_btn[1] + next_btn[3] * 0.5;
+        assert!(
+            (prev_cy - title_cy).abs() < 1.0 && (next_cy - title_cy).abs() < 1.0,
+            "nav row items must align vertically: prev_cy={prev_cy}, title_cy={title_cy}, next_cy={next_cy}"
+        );
+
+        // 4. Calendar grid: 8 strictly equal columns spanning [inner_left..inner_right].
+        let grid = find_rect(&elements, "omarchy.clock:clock-calendar-grid");
+        assert!(
+            (grid[0] - inner_left).abs() < 0.5 && (grid[2] - inner_width).abs() < 0.5,
+            "calendar grid must span inner width at {card_width}: grid={grid:?}"
+        );
+        let expected_col_w = (inner_width - 7.0 * 4.0) / 8.0;
+        let header_keys = [
+            "omarchy.clock:clock-week-header",
+            "omarchy.clock:clock-dow-1",
+            "omarchy.clock:clock-dow-2",
+            "omarchy.clock:clock-dow-3",
+            "omarchy.clock:clock-dow-4",
+            "omarchy.clock:clock-dow-5",
+            "omarchy.clock:clock-dow-6",
+            "omarchy.clock:clock-dow-7",
+        ];
+        for (col_idx, key) in header_keys.iter().enumerate() {
+            let hdr = find_rect(&elements, key);
+            let expected_x = inner_left + col_idx as f32 * (expected_col_w + 4.0);
+            assert!(
+                (hdr[0] - expected_x).abs() < 0.5 && (hdr[2] - expected_col_w).abs() < 0.5,
+                "header col {col_idx} ({key}) misaligned at {card_width}: got {hdr:?}, expected x={expected_x}, w={expected_col_w}"
+            );
+        }
+
+        // 5. Today's highlighted cell (Sunday, 6 Dec 2026) fills its column evenly under `Su`.
+        let su_hdr = find_rect(&elements, "omarchy.clock:clock-dow-7");
+        let today_cell = find_rect(&elements, "omarchy.clock:clock-day-2026-12-06");
+        assert!(
+            (today_cell[0] - su_hdr[0]).abs() < 0.5 && (today_cell[2] - su_hdr[2]).abs() < 0.5,
+            "today cell must align with and fill Su column at {card_width}: today={today_cell:?}, su={su_hdr:?}"
+        );
+        assert!(
+            today_cell[2] > today_cell[3],
+            "today cell should be balanced/wider than tall (not a skinny vertical box): {today_cell:?}"
+        );
+        assert!(
+            ((today_cell[0] + today_cell[2]) - inner_right).abs() < 0.5,
+            "Sunday column must reach inner_right={inner_right}, got {}",
+            today_cell[0] + today_cell[2]
+        );
+    }
+}

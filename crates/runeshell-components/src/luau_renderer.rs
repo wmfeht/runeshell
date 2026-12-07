@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::el::{Phase, PointerPress, ScrollSpec};
 use rune::{
-    Align as RuneAlign, Color, Cursor, Drag, El, Family, GesturePhase, Icon, ImageCache, Key,
-    KeyEvent, LineCap, Path as RunePath, Pixels, Shape, SurfaceFit, TextStyle, Tx, WheelEvent,
+    Align as RuneAlign, Color, Cursor, Drag, El, Family, GesturePhase, GridTrack, Icon, ImageCache,
+    Key, KeyEvent, LineCap, Path as RunePath, Pixels, Shape, SurfaceFit, TextStyle, Tx, WheelEvent,
     canvas, col, el, icon, row, spacer, text,
 };
 use runeshell_core::{BarEdge, LogicalRect, ShellAction, SurfaceContext, SurfaceHost};
@@ -977,7 +977,17 @@ fn render_node_at(
         ViewNode::Row { props, children } => {
             let mut rendered = render_ordered_children(children, ext_id, path, ctx, look, dispatch);
             rendered.extend(injected_children);
-            let element = row().children(rendered);
+            let mut element = row().children(rendered);
+            if props.style.width.is_none()
+                && props.style.flex.is_none()
+                && props.style.margin.is_none()
+                && matches!(
+                    props.style.justify,
+                    Some(Justify::SpaceBetween | Justify::SpaceAround | Justify::SpaceEvenly)
+                )
+            {
+                element = element.w_full().min_w(0.0);
+            }
             finish_element(element, props, &node_key, ext_id, ctx, look, dispatch)
         }
         ViewNode::Col { props, children } => {
@@ -1034,30 +1044,36 @@ fn render_node_at(
             children,
         } => {
             let cols = (*columns).max(1) as usize;
-            let r_gap = row_gap.or(props.style.gap).unwrap_or(4.0);
-            let c_gap = col_gap.or(props.style.gap).unwrap_or(4.0);
+            let r_gap = row_gap
+                .or(props.style.gap)
+                .filter(|g| g.is_finite() && *g >= 0.0)
+                .unwrap_or(4.0);
+            let c_gap = col_gap
+                .or(props.style.gap)
+                .filter(|g| g.is_finite() && *g >= 0.0)
+                .unwrap_or(4.0);
             let mut rendered = render_ordered_children(children, ext_id, path, ctx, look, dispatch);
             rendered.extend(injected_children);
-            let mut grid_col = col().w_full().gap(r_gap);
-            let mut iter = rendered.into_iter().peekable();
-            let mut row_idx = 0_usize;
-            while iter.peek().is_some() {
-                let mut grid_row = row()
-                    .key(format!("{node_key}-r{row_idx}"))
-                    .w_full()
-                    .gap(c_gap);
-                for _ in 0..cols {
-                    let cell = if let Some(child) = iter.next() {
-                        el().grow(1.0).min_w(0.0).child(child)
-                    } else {
-                        el().grow(1.0).min_w(0.0)
-                    };
-                    grid_row = grid_row.child(cell);
-                }
-                grid_col = grid_col.child(grid_row);
-                row_idx += 1;
+            let tracks = vec![GridTrack::new(0.0, 1.0); cols];
+            let grid_el = el()
+                .w_full()
+                .min_w(0.0)
+                .grid_columns(&tracks)
+                .gaps(r_gap, c_gap)
+                .children(rendered);
+            let mut styled = apply_node_style(grid_el, &props.style, look, true, true);
+            if row_gap.is_some() || col_gap.is_some() {
+                styled = styled.gaps(r_gap, c_gap);
             }
-            finish_element(grid_col, props, &node_key, ext_id, ctx, look, dispatch)
+            apply_action_binding(
+                styled,
+                &props.events,
+                &node_key,
+                ext_id,
+                ctx,
+                dispatch,
+                ActionWireOptions::all(),
+            )
         }
         ViewNode::Box { props, children } => {
             let mut rendered = render_ordered_children(children, ext_id, path, ctx, look, dispatch);
@@ -2089,10 +2105,30 @@ fn render_button_node(
                 .fill(fill)
                 .border(1.0, border);
 
-            if let Some(g) = glyph {
-                el_btn = el_btn.child(optical_glyph(g, &BarMetrics::default(), ink));
+            let btn_ink = props
+                .style
+                .color
+                .as_deref()
+                .and_then(|tok| resolve_color(tok, look))
+                .unwrap_or(ink);
+            let mut btn_font = kit.ty.ui_compact;
+            if let Some(sz) = props.style.font_size.filter(|v| v.is_finite() && *v > 0.0) {
+                let weight = props
+                    .style
+                    .font_weight
+                    .map_or(btn_font.weight, font_weight_to_f32);
+                btn_font = TextStyle::new(sz, weight);
+            } else if let Some(weight) = props.style.font_weight {
+                btn_font = TextStyle::new(btn_font.size, font_weight_to_f32(weight));
             }
-            el_btn = el_btn.child(text(label).font(kit.ty.ui_compact).color(ink).truncate());
+            if let Some(fam) = props.style.font_family.as_deref() {
+                btn_font = btn_font.family(resolve_font_family(fam));
+            }
+
+            if let Some(g) = glyph {
+                el_btn = el_btn.child(optical_glyph(g, &BarMetrics::default(), btn_ink));
+            }
+            el_btn = el_btn.child(text(label).font(btn_font).color(btn_ink).truncate());
 
             if disabled {
                 el_btn = el_btn.disabled(true).opacity(0.45);
@@ -2915,10 +2951,15 @@ fn render_progress_node(
         1.0
     };
 
-    let mut fill_row = row().w_full().h(rail_h).clip_rounded(rail_radius);
+    let mut fill_row = row()
+        .w_full()
+        .min_w(0.0)
+        .h(rail_h)
+        .clip_rounded(rail_radius);
     if clamped > 0.0 {
         fill_row = fill_row.child(
             el().grow(clamped)
+                .min_w(0.0)
                 .h(rail_h)
                 .radius(rail_radius)
                 .fill(bar_fill)
@@ -2926,13 +2967,14 @@ fn render_progress_node(
         );
     }
     if clamped < 1.0 {
-        fill_row = fill_row.child(el().grow(1.0 - clamped).h(rail_h));
+        fill_row = fill_row.child(el().grow(1.0 - clamped).min_w(0.0).h(rail_h));
     }
 
     let mut rail = el()
         .role("progressbar")
         .range_value(f64::from(clamped), 0.0, 1.0)
         .w_full()
+        .min_w(0.0)
         .h(rail_h)
         .radius(rail_radius)
         .fill(bg_fill)
@@ -2998,7 +3040,7 @@ fn render_panel_hero_node(
             icon_font: custom_sz,
             ..BarMetrics::default()
         };
-        let mut text_col = col().gap(2.0).child(
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
             text(title)
                 .font(look.ty.title)
                 .color(kit.c.text_strong)
@@ -3017,7 +3059,8 @@ fn render_panel_hero_node(
         let mut hero = row()
             .key(node_key)
             .w_full()
-            .gap(10.0)
+            .min_w(0.0)
+            .gap(12.0)
             .items_center()
             .child(
                 el().size(box_sz, box_sz)
@@ -3027,8 +3070,7 @@ fn render_panel_hero_node(
                     .border(1.0, kit.alpha(kit.c.bg_accent, 0.28))
                     .child(optical_glyph(g, &hero_metrics, kit.c.text_accent)),
             )
-            .child(text_col)
-            .child(spacer());
+            .child(text_col);
         if let Some(right) = trailing {
             hero = hero.child(right);
         }
@@ -3484,18 +3526,11 @@ fn apply_node_style(
         element = element.grow(flex);
     }
     if let Some(pad) = style.padding {
-        if pad.top != 0.0 {
-            element = element.pt(pad.top);
-        }
-        if pad.right != 0.0 {
-            element = element.pr(pad.right);
-        }
-        if pad.bottom != 0.0 {
-            element = element.pb(pad.bottom);
-        }
-        if pad.left != 0.0 {
-            element = element.pl(pad.left);
-        }
+        element = element
+            .pt(pad.top)
+            .pr(pad.right)
+            .pb(pad.bottom)
+            .pl(pad.left);
     }
     if let Some(margin) = style.margin {
         if margin.top != 0.0 {

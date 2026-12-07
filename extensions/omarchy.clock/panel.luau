@@ -55,11 +55,8 @@ local Panel = {}
 local WEEKDAY_SHORT_MON = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" }
 local WEEKDAY_SHORT_SUN = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" }
 
-function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): any
+function Panel.render(state: ClockState, _panel_ctx: any, helpers: DateHelpers): any
 	local today = state.now_parts
-	local width = if type(panel_ctx) == "table" and type(panel_ctx.width) == "number" and panel_ctx.width > 0
-		then panel_ctx.width
-		else 560
 
 	local today_z = helpers.days_from_civil(today.year, today.month, today.day)
 	local today_sun_dow = (today_z + 4) % 7
@@ -96,7 +93,7 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 			gap = 4,
 			on_double_press = "toggle_memento_editor",
 		}, {
-			ui.row({ justify = "space-between", align = "center" }, {
+			ui.row({ key = "clock-year-progress-header", justify = "space-between", align = "center" }, {
 				ui.text(string.format("Year %04d", today.year), { font_size = 11, opacity = 0.8 }),
 				ui.text(string.format("%d%%", year_pct), { font_size = 11, font_weight = "semibold" }),
 			}),
@@ -121,7 +118,7 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 				gap = 4,
 				on_double_press = "toggle_memento_editor",
 			}, {
-				ui.row({ justify = "space-between", align = "center" }, {
+				ui.row({ key = "clock-life-progress-header", justify = "space-between", align = "center" }, {
 					ui.text(
 						string.format("Life (%d / %d yrs)", math.max(0, math.floor(age_years)), life_exp),
 						{ font_size = 11, opacity = 0.8 }
@@ -141,14 +138,14 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 	if state.memento_editing then
 		table.insert(
 			progress_children,
-			ui.row({
+			ui.col({
 				key = "clock-memento-editor",
-				gap = 10,
-				align = "end",
-				padding = { v = 6, h = 8 },
+				gap = 8,
+				padding = { v = 8, h = 10 },
 				bg = "surface.raised",
 				border_color = "border",
 				border_width = 1,
+				radius = 6,
 			}, {
 				ui.number_field({
 					key = "memento-born-field",
@@ -157,7 +154,6 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 					min = 0,
 					max = 2100,
 					step = 1,
-					flex = 1,
 					on_change = "memento_born_change",
 				}),
 				ui.number_field({
@@ -168,7 +164,6 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 					max = 150,
 					step = 1,
 					unit = "yrs",
-					flex = 1,
 					on_change = "memento_live_to_change",
 				}),
 				ui.button({
@@ -198,12 +193,18 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 			key = "clock-prev-month",
 			label = "‹",
 			variant = "ghost",
+			width = 32,
+			height = 32,
+			padding = 0,
+			font_size = 18,
 			tooltip = "Previous month (h / [)",
 			on_press = "prev_month",
 		}),
 		ui.box({
 			key = "clock-month-title",
 			padding = { v = 4, h = 10 },
+			align = "center",
+			justify = "center",
 			tooltip = "Jump to today (t)",
 			on_press = "jump_today",
 		}, {
@@ -213,6 +214,10 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 			key = "clock-next-month",
 			label = "›",
 			variant = "ghost",
+			width = 32,
+			height = 32,
+			padding = 0,
+			font_size = 18,
 			tooltip = "Next month (l / ])",
 			on_press = "next_month",
 		}),
@@ -225,7 +230,8 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 	local grid_cells: { any } = {
 		ui.box({
 			key = "clock-week-header",
-			padding = { v = 4, h = 2 },
+			height = 24,
+			radius = 4,
 			align = "center",
 			justify = "center",
 			tooltip = "Toggle week start (Monday / Sunday)",
@@ -240,7 +246,7 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 			grid_cells,
 			ui.box({
 				key = "clock-dow-" .. tostring(idx),
-				padding = { v = 4, h = 2 },
+				height = 24,
 				align = "center",
 				justify = "center",
 			}, {
@@ -264,7 +270,7 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 			grid_cells,
 			ui.box({
 				key = "clock-iso-w-" .. tostring(row),
-				padding = { v = 6, h = 2 },
+				height = 32,
 				align = "center",
 				justify = "center",
 			}, {
@@ -284,7 +290,8 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 
 			local cell_props: { [string]: any } = {
 				key = string.format("clock-day-%04d-%02d-%02d", cy, cm, cd),
-				padding = { v = 6, h = 2 },
+				height = 32,
+				radius = 6,
 				align = "center",
 				justify = "center",
 			}
@@ -311,14 +318,12 @@ function Panel.render(state: ClockState, panel_ctx: any, helpers: DateHelpers): 
 	local calendar_grid = ui.grid({
 		key = "clock-calendar-grid",
 		columns = 8,
-		row_gap = 2,
+		row_gap = 4,
 		col_gap = 4,
 	}, grid_cells)
 
 	return ui.col({
 		key = "omarchy.clock.panel",
-		width = width,
-		padding = 16,
 		gap = 12,
 		on_key = "panel_key",
 		on_wheel = "panel_wheel",
