@@ -17,22 +17,23 @@ use runeshell::cli::{
     parse_settings_args, parse_startmenu_shim_args,
 };
 use runeshell_components::{
-    ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauPanelSurface, LuauStatusBar,
+    ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
+    LuauStatusBar,
 };
 use runeshell_core::{
-    BarEdge, BarSection, DisplayCutouts, FOCUS_PRIME_DURATION, KeyboardPanelSpec, LogicalRect,
-    PopoutKind, PopupCoordinator, RealHostBridge, RuntimeShellSettings,
-    ShellControllerSettingsHost, ShellPrefs, SurfaceContext,
+    ActiveModal, ActiveModalState, BarEdge, BarSection, DisplayCutouts, FOCUS_PRIME_DURATION,
+    KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCoordinator, RealHostBridge,
+    RuntimeShellSettings, ShellControllerSettingsHost, ShellPrefs, SurfaceContext,
 };
 use runeshell_ipc::Request;
-use runeshell_luau::{ExtensionManager, ExtensionStatus, HostBridge, ViewNode, XdgPaths};
+use runeshell_luau::{ExtensionManager, ExtensionStatus, HostBridge, ModalCtx, ViewNode, XdgPaths};
 use runeshell_services::{
     BarBackground, BarLayout, BarPosition, ServiceHub, ShellConfig, ThemeSource, WidgetEntry,
 };
 use serde_json::json;
 use startmenu_app::settings::{ExtensionHealth, ShellSettingsHost};
 
-/// All 16 real bundled `.luau` extensions forming the complete Omarchy bar parity suite.
+/// All 18 real bundled `.luau` extensions forming the complete Omarchy shell parity suite.
 const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "local.omarchy-startmenu",
     "omarchy.workspaces",
@@ -50,6 +51,8 @@ const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "omarchy.power",
     "omarchy.monitor",
     "io.github.ilkaydnc.omargb",
+    "omarchy.theme-picker",
+    "omarchy.background-picker",
 ];
 
 fn bundled_extensions_dir() -> PathBuf {
@@ -381,6 +384,76 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
         );
     }
     let _hud_el = hud_surface.compose_hud_el(&hud_ctx);
+
+    // 4b. Open and render both standalone modal picker extensions (`omarchy.theme-picker` &
+    //     `omarchy.background-picker`) through `LuauModalSurface`.
+    let active_modal: ActiveModalState = Arc::new(Mutex::new(None));
+    let modal_surface = LuauModalSurface::new(
+        Arc::clone(&extensions),
+        Arc::clone(&sink),
+        Arc::clone(&active_modal),
+    );
+    let modal_surface_ctx = make_surface_context(&hub, "luau-modal", None);
+    for (gen_idx, (alias, expected_id)) in [
+        ("picker.theme", "omarchy.theme-picker"),
+        ("picker.background", "omarchy.background-picker"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (resolved_id, spec) = {
+            let mgr = extensions.lock().expect("lock extensions");
+            let id = mgr
+                .resolve_modal_id(alias)
+                .unwrap_or_else(|| panic!("expected modal alias `{alias}` to resolve"));
+            assert_eq!(id, expected_id);
+            let spec = mgr
+                .modal_spec(&id)
+                .unwrap_or_else(|| panic!("expected ModalSpec for `{id}`"));
+            (id, spec)
+        };
+        let modal_ctx = ModalCtx {
+            monitor_name: "DP-1".to_owned(),
+            monitor_width: 1920,
+            monitor_height: 1080,
+            scale: 1.0,
+            font_scale: 1.0,
+            corner_radius: 8.0,
+            reduce_motion: false,
+            is_light: false,
+            open_generation: (gen_idx + 1) as u64,
+            args: json!({}),
+        };
+        let outcome = {
+            let mut mgr = extensions.lock().expect("lock extensions");
+            mgr.on_modal_open(&resolved_id, json!({}), &modal_ctx)
+                .expect("on_modal_open outcome")
+        };
+        assert!(!outcome.cancel, "modal `{resolved_id}` should open cleanly");
+        *active_modal.lock().expect("lock active_modal") = Some(ActiveModal {
+            ext_id: resolved_id.clone(),
+            spec,
+            open_generation: modal_ctx.open_generation,
+            args: json!({}),
+            monitor_global_id: Some(1),
+            monitor_name: Some("DP-1".to_owned()),
+        });
+        let modal_node = {
+            let mut mgr = extensions.lock().expect("lock extensions");
+            mgr.render_modal(&resolved_id, &modal_ctx)
+                .expect("rendered modal ViewNode")
+        };
+        assert!(
+            !contains_error_badge(&modal_node),
+            "unexpected ErrorBadge rendering modal `{resolved_id}`"
+        );
+        let _modal_el = modal_surface.compose_modal_el(&modal_surface_ctx);
+        {
+            let mut mgr = extensions.lock().expect("lock extensions");
+            mgr.on_modal_close(&resolved_id, "escape");
+        }
+        *active_modal.lock().expect("lock active_modal") = None;
+    }
 
     // 5. Verify IPC dispatch across key extension targets.
     {
