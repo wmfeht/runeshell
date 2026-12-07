@@ -17,6 +17,21 @@ const DEFAULT_IDLE_SCREENSAVER_SECS: u64 = 150;
 const DEFAULT_IDLE_LOCK_SECS: u64 = 300;
 const DEFAULT_GAPS_OUT: f32 = 8.0;
 
+pub const DEFAULT_NOTIFICATION_WIDTH: u32 = 344;
+pub const MIN_NOTIFICATION_WIDTH: u32 = 300;
+pub const MAX_NOTIFICATION_WIDTH: u32 = 440;
+pub const DEFAULT_NOTIFICATION_MAX_VISIBLE: usize = 4;
+pub const MIN_NOTIFICATION_MAX_VISIBLE: usize = 1;
+pub const MAX_NOTIFICATION_MAX_VISIBLE: usize = 8;
+pub const DEFAULT_NOTIFICATION_TIMEOUT_MS: u32 = 8_000;
+pub const DEFAULT_NOTIFICATION_LOW_TIMEOUT_MS: u32 = 5_000;
+pub const DEFAULT_NOTIFICATION_CRITICAL_TIMEOUT_MS: u32 = 0;
+pub const MIN_NOTIFICATION_TIMEOUT_MS: u32 = 1_000;
+pub const MAX_NOTIFICATION_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_NOTIFICATION_HISTORY_LIMIT: usize = 100;
+pub const MIN_NOTIFICATION_HISTORY_LIMIT: usize = 20;
+pub const MAX_NOTIFICATION_HISTORY_LIMIT: usize = 500;
+
 /// Quickshell no-op bar placeholder ID selected in `shell.json` (`bar.id`) when RuneShell owns
 /// the bar.
 pub const RUNESHELL_QUICKSHELL_BAR_ID: &str = "local.runeshell-bar";
@@ -291,6 +306,236 @@ const fn default_idle_lock() -> u64 {
     DEFAULT_IDLE_LOCK_SECS
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_notif_width() -> u32 {
+    DEFAULT_NOTIFICATION_WIDTH
+}
+
+const fn default_notif_max_visible() -> usize {
+    DEFAULT_NOTIFICATION_MAX_VISIBLE
+}
+
+const fn default_notif_timeout_ms() -> u32 {
+    DEFAULT_NOTIFICATION_TIMEOUT_MS
+}
+
+const fn default_notif_low_timeout_ms() -> u32 {
+    DEFAULT_NOTIFICATION_LOW_TIMEOUT_MS
+}
+
+const fn default_notif_critical_timeout_ms() -> u32 {
+    DEFAULT_NOTIFICATION_CRITICAL_TIMEOUT_MS
+}
+
+const fn default_notif_history_limit() -> usize {
+    DEFAULT_NOTIFICATION_HISTORY_LIMIT
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Screen corner or edge where notification toast cards are anchored (`notifications.anchor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationAnchor {
+    #[default]
+    TopRight,
+    TopCenter,
+    TopLeft,
+    BottomRight,
+    BottomCenter,
+    BottomLeft,
+}
+
+impl NotificationAnchor {
+    /// All six supported toast anchor positions.
+    pub const ALL: [Self; 6] = [
+        Self::TopRight,
+        Self::TopCenter,
+        Self::TopLeft,
+        Self::BottomRight,
+        Self::BottomCenter,
+        Self::BottomLeft,
+    ];
+
+    /// Returns `true` when toasts stack downward from the top edge.
+    #[must_use]
+    pub const fn is_top(self) -> bool {
+        matches!(self, Self::TopRight | Self::TopCenter | Self::TopLeft)
+    }
+
+    /// Returns `true` when toasts stack upward from the bottom edge.
+    #[must_use]
+    pub const fn is_bottom(self) -> bool {
+        !self.is_top()
+    }
+}
+
+/// Freedesktop notification urgency level (`0 = low`, `1 = normal`, `2 = critical`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationUrgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl NotificationUrgency {
+    /// Converts a Freedesktop D-Bus `urgency` byte (`0`, `1`, `2`) into [`Self`].
+    #[must_use]
+    pub const fn from_dbus_byte(raw: u8) -> Self {
+        match raw {
+            0 => Self::Low,
+            2 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Converts [`Self`] into its Freedesktop D-Bus `urgency` byte (`0`, `1`, `2`).
+    #[must_use]
+    pub const fn as_dbus_byte(self) -> u8 {
+        match self {
+            Self::Low => 0,
+            Self::Normal => 1,
+            Self::Critical => 2,
+        }
+    }
+}
+
+/// Ordered per-app / pattern notification matching rule (`notifications.rules[*]`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgency: Option<NotificationUrgency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mute: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass_dnd: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgency_override: Option<NotificationUrgency>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Native notification daemon & toast overlay configuration (`notifications` section of `shell.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationsConfig {
+    #[serde(default)]
+    pub anchor: NotificationAnchor,
+    #[serde(default = "default_notif_width")]
+    pub width: u32,
+    #[serde(default = "default_notif_max_visible")]
+    pub max_visible: usize,
+    #[serde(default = "default_notif_timeout_ms")]
+    pub default_timeout_ms: u32,
+    #[serde(default = "default_notif_low_timeout_ms")]
+    pub low_timeout_ms: u32,
+    #[serde(default = "default_notif_critical_timeout_ms")]
+    pub critical_timeout_ms: u32,
+    #[serde(default = "default_true")]
+    pub pause_on_hover: bool,
+    #[serde(default = "default_true")]
+    pub quiet_on_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub critical_bypasses_dnd: bool,
+    #[serde(default = "default_true")]
+    pub group_by_app: bool,
+    #[serde(default)]
+    pub sound_enabled: bool,
+    #[serde(default = "default_notif_history_limit")]
+    pub history_limit: usize,
+    #[serde(default = "default_true")]
+    pub persist_history: bool,
+    #[serde(default)]
+    pub muted_apps: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<NotificationRule>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            anchor: NotificationAnchor::TopRight,
+            width: DEFAULT_NOTIFICATION_WIDTH,
+            max_visible: DEFAULT_NOTIFICATION_MAX_VISIBLE,
+            default_timeout_ms: DEFAULT_NOTIFICATION_TIMEOUT_MS,
+            low_timeout_ms: DEFAULT_NOTIFICATION_LOW_TIMEOUT_MS,
+            critical_timeout_ms: DEFAULT_NOTIFICATION_CRITICAL_TIMEOUT_MS,
+            pause_on_hover: true,
+            quiet_on_fullscreen: true,
+            critical_bypasses_dnd: true,
+            group_by_app: true,
+            sound_enabled: false,
+            history_limit: DEFAULT_NOTIFICATION_HISTORY_LIMIT,
+            persist_history: true,
+            muted_apps: Vec::new(),
+            rules: Vec::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Returns a copy with all numeric knobs clamped to their approved safe bounds.
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        let mut out = self.clone();
+        out.width = out
+            .width
+            .clamp(MIN_NOTIFICATION_WIDTH, MAX_NOTIFICATION_WIDTH);
+        out.max_visible = out
+            .max_visible
+            .clamp(MIN_NOTIFICATION_MAX_VISIBLE, MAX_NOTIFICATION_MAX_VISIBLE);
+        out.default_timeout_ms = out
+            .default_timeout_ms
+            .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS);
+        out.low_timeout_ms = out
+            .low_timeout_ms
+            .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS);
+        out.critical_timeout_ms = if out.critical_timeout_ms == 0 {
+            0
+        } else {
+            out.critical_timeout_ms
+                .clamp(MIN_NOTIFICATION_TIMEOUT_MS, MAX_NOTIFICATION_TIMEOUT_MS)
+        };
+        out.history_limit = out.history_limit.clamp(
+            MIN_NOTIFICATION_HISTORY_LIMIT,
+            MAX_NOTIFICATION_HISTORY_LIMIT,
+        );
+        out
+    }
+}
+
+/// Alias matching design documentation referring to the `shell.json` root schema.
+pub type ShellJsonConfig = ShellConfig;
+
 /// Omarchy / RuneShell `shell.json` schema with lossless round-trip preservation of unknown fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,6 +544,8 @@ pub struct ShellConfig {
     pub bar: BarConfig,
     #[serde(default)]
     pub idle: IdleConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<NotificationsConfig>,
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -356,6 +603,15 @@ impl ShellConfig {
                 Self::default()
             }
         }
+    }
+
+    /// Returns the effective clamped [`NotificationsConfig`], falling back to approved defaults
+    /// when the optional `"notifications"` object is absent from `shell.json`.
+    #[must_use]
+    pub fn effective_notifications(&self) -> NotificationsConfig {
+        self.notifications
+            .as_ref()
+            .map_or_else(NotificationsConfig::default, NotificationsConfig::clamped)
     }
 
     /// Returns `true` if `plugin_id` is disabled for RuneShell.

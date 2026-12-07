@@ -81,6 +81,7 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         clipboard: Default::default(),
         polkit: Default::default(),
         background: Default::default(),
+        notifications: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     };

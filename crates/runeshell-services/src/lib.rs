@@ -9,11 +9,13 @@ pub mod fcitx5;
 pub mod fs_watch;
 pub mod hokum;
 pub mod hyprland;
+pub mod icon_lookup;
 pub mod idle;
 pub mod io_host;
 pub mod launcher;
 pub mod media;
 pub mod network;
+pub mod notifications;
 pub mod pam;
 pub mod pipewire;
 pub mod polkit;
@@ -41,7 +43,8 @@ pub use clipboard_history::{
 pub use clock::ClockSnapshot;
 pub use config::{
     BarBackground, BarConfig, BarLayout, BarPosition, BarZone, HyprlandGeometry, IdleConfig,
-    ShellConfig, ShellStyleConfig, WidgetEntry,
+    NotificationAnchor, NotificationRule, NotificationUrgency, NotificationsConfig, ShellConfig,
+    ShellJsonConfig, ShellStyleConfig, WidgetEntry,
 };
 pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
 pub use fs_watch::{WatchGuard, WatchTarget};
@@ -49,6 +52,11 @@ pub use hokum::{HokumClient, HokumSection, HokumSnapshot};
 pub use hyprland::{
     HyprlandClient, HyprlandClientInfo, HyprlandDevices, HyprlandEventBatch, HyprlandKeyboard,
     HyprlandMonitor, HyprlandMouse, HyprlandSnapshot, HyprlandWindow, HyprlandWorkspace,
+};
+pub use icon_lookup::{
+    DEFAULT_ICON_CACHE_CAPACITY, XdgIconCache, default_xdg_icon_dirs, detect_active_icon_themes,
+    detect_active_icon_themes_from, is_symbolic_icon, resolve_xdg_icon,
+    resolve_xdg_icon_with_themes,
 };
 pub use idle::{
     AppInhibitor, IdleAction, IdleMonitor, IdleMonitorCallbacks, IdleMonitorConfig,
@@ -63,6 +71,12 @@ pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use network::{
     ConnectivityState, IfaceByteCounters, NetworkDeviceInfo, NetworkKind, NetworkService,
     NetworkSnapshot, NetworkStats, WifiAccessPoint,
+};
+pub use notifications::{
+    ActiveToast, IncomingNotification, InvokeTarget, MarkupSpan, NotificationAction,
+    NotificationCloseReason, NotificationImageData, NotificationOverlayHint, NotificationPaths,
+    NotificationRecord, NotificationService, NotificationSnapshot, NotifyOutcome, ParsedBody,
+    RawImageData, RuleDecision, SoundPlayer, SoundRequest, spawn_validated_argv,
 };
 pub use pam::{
     DEFAULT_PAM_DIR, DEFAULT_PAM_SERVICE, FALLBACK_PAM_SERVICE, MockPamAuthenticator,
@@ -164,11 +178,12 @@ pub enum ServiceSlice {
     Clipboard,
     Polkit,
     Background,
+    Notifications,
 }
 
 impl ServiceSlice {
     /// All reactive domains in canonical order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Hyprland,
         Self::Theme,
         Self::Clock,
@@ -187,6 +202,7 @@ impl ServiceSlice {
         Self::Clipboard,
         Self::Polkit,
         Self::Background,
+        Self::Notifications,
     ];
 }
 
@@ -211,6 +227,7 @@ pub struct SliceRevisions {
     pub clipboard: u64,
     pub polkit: u64,
     pub background: u64,
+    pub notifications: u64,
 }
 
 impl SliceRevisions {
@@ -236,6 +253,7 @@ impl SliceRevisions {
             clipboard: 1,
             polkit: 1,
             background: 1,
+            notifications: 1,
         }
     }
 
@@ -260,6 +278,7 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => &mut self.clipboard,
             ServiceSlice::Polkit => &mut self.polkit,
             ServiceSlice::Background => &mut self.background,
+            ServiceSlice::Notifications => &mut self.notifications,
         };
         *slot = slot.saturating_add(1);
     }
@@ -286,6 +305,7 @@ impl SliceRevisions {
             ServiceSlice::Clipboard => self.clipboard,
             ServiceSlice::Polkit => self.polkit,
             ServiceSlice::Background => self.background,
+            ServiceSlice::Notifications => self.notifications,
         }
     }
 
@@ -330,6 +350,7 @@ pub struct ShellSnapshot {
     pub clipboard: Vec<ClipboardEntry>,
     pub polkit: PolkitSnapshot,
     pub background: BackgroundState,
+    pub notifications: NotificationSnapshot,
     pub slices: SliceRevisions,
     pub revision: u64,
 }
@@ -380,6 +401,7 @@ impl ShellSnapshot {
             clipboard: Vec::new(),
             polkit: PolkitSnapshot::default(),
             background: BackgroundState::default(),
+            notifications: NotificationSnapshot::default(),
             slices: SliceRevisions::initial(),
             revision: 1,
         }
@@ -571,6 +593,7 @@ struct ServiceHubInner {
     bluetooth: BluetoothService,
     clipboard: ClipboardHistoryService,
     polkit: Arc<PolkitAgent>,
+    notifications: NotificationService,
     theme_catalog: ThemeCatalogService,
     thumbnails: ThumbnailManager,
     preview_theme_slug: Mutex<Option<String>>,
@@ -630,6 +653,21 @@ impl ServiceHubInner {
                 });
             }
         });
+
+        let weak_notif = Arc::downgrade(inner);
+        inner.notifications.subscribe(move |next| {
+            if let Some(hub) = weak_notif.upgrade() {
+                let next_owned = next.clone();
+                hub.mutate_slice(ServiceSlice::Notifications, |snap| {
+                    if snap.notifications != next_owned {
+                        snap.notifications = next_owned;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        });
     }
 
     fn stop(&self) {
@@ -678,6 +716,7 @@ impl ServiceHubInner {
         drop(stopped_monitor);
         self.idle.stop();
         self.fcitx5.stop();
+        self.notifications.stop();
         self.thumbnails.shutdown();
     }
 
@@ -693,6 +732,10 @@ impl ServiceHubInner {
             return;
         };
         let next = client.snapshot();
+        let focused_fullscreen = next
+            .focused_monitor()
+            .is_some_and(|m| next.is_monitor_fullscreen(&m.name));
+        self.notifications.set_fullscreen_active(focused_fullscreen);
         self.mutate_slice(ServiceSlice::Hyprland, |snap| {
             if snap.hyprland != next {
                 snap.hyprland = next;
@@ -769,6 +812,7 @@ impl ServiceHubInner {
         };
 
         let mut updated_idle_cfg: Option<IdleConfig> = None;
+        let mut updated_notif_cfg: Option<NotificationsConfig> = None;
         self.mutate_slice(ServiceSlice::Config, |snap| {
             let mut changed = false;
             if let Some(cfg) = next_config
@@ -776,6 +820,9 @@ impl ServiceHubInner {
             {
                 if snap.config.idle != cfg.idle {
                     updated_idle_cfg = Some(cfg.idle.clone());
+                }
+                if snap.config.notifications != cfg.notifications {
+                    updated_notif_cfg = Some(cfg.effective_notifications());
                 }
                 snap.config = cfg;
                 changed = true;
@@ -788,6 +835,9 @@ impl ServiceHubInner {
             }
             changed
         });
+        if let Some(notif_cfg) = updated_notif_cfg {
+            self.notifications.update_config(notif_cfg);
+        }
         if let Some(idle_cfg) = updated_idle_cfg {
             let mon = self
                 .idle_monitor
@@ -835,6 +885,7 @@ impl ServiceHubInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let source = self.snapshot().theme_source;
         let next = self.config_paths.load_theme(&source);
+        self.notifications.invalidate_icon_cache();
         self.sync_hokum_theme_if_enabled(&next, "reload");
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             snap.theme = next;
@@ -903,6 +954,12 @@ impl ServiceHub {
         let thumbnails = ThumbnailManager::new(catalog_paths.thumbnail_cache_dir.clone());
         let theme_catalog = ThemeCatalogService::new(catalog_paths);
         let mut initial = ShellSnapshot::capture(theme_source, demo_if_disconnected);
+        let notifications = NotificationService::new(initial.config.effective_notifications());
+        let focused_fullscreen = initial
+            .hyprland
+            .focused_monitor()
+            .is_some_and(|m| initial.hyprland.is_monitor_fullscreen(&m.name));
+        notifications.set_fullscreen_active(focused_fullscreen);
         let idle_monitor = IdleMonitor::offline(
             IdleMonitorConfig::from(&initial.config.idle),
             Some(idle.clone()),
@@ -915,6 +972,7 @@ impl ServiceHub {
         initial.bluetooth = bluetooth.snapshot();
         initial.clipboard = clipboard.list();
         initial.polkit = polkit.snapshot();
+        initial.notifications = notifications.snapshot();
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(initial),
             subscribers: Mutex::new(Vec::new()),
@@ -936,6 +994,7 @@ impl ServiceHub {
             bluetooth,
             clipboard,
             polkit,
+            notifications,
             theme_catalog,
             thumbnails,
             preview_theme_slug: Mutex::new(None),
@@ -1116,6 +1175,10 @@ impl ServiceHub {
         let geometry = HyprlandGeometry::default();
         let config = ShellConfig::load_from_path(&shell_json).unwrap_or_default();
         let style = ShellStyleConfig::load_from_path(&shell_toml).unwrap_or_default();
+        let notifications = NotificationService::offline(
+            config.effective_notifications(),
+            state_root.join("notifications"),
+        );
         let idle_monitor = IdleMonitor::offline(
             IdleMonitorConfig::from(&config.idle),
             Some(idle.clone()),
@@ -1153,6 +1216,7 @@ impl ServiceHub {
             clipboard: clipboard.list(),
             polkit: polkit.snapshot(),
             background: background.snapshot(),
+            notifications: notifications.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -1178,6 +1242,7 @@ impl ServiceHub {
             bluetooth,
             clipboard,
             polkit,
+            notifications,
             theme_catalog,
             thumbnails,
             preview_theme_slug: Mutex::new(None),
@@ -1740,6 +1805,15 @@ impl ServiceHub {
             std::mem::replace(&mut *guard, live_monitor)
         };
         drop(old_monitor);
+
+        // 4. Native in-process Freedesktop `org.freedesktop.Notifications` v1.2 daemon.
+        for task in self
+            .inner
+            .notifications
+            .start(&rt, Arc::clone(&self.inner.running))
+        {
+            self.record_task(task);
+        }
     }
 
     /// Starts all live services including session-owned services with default [`IdleMonitorCallbacks`].
@@ -1817,14 +1891,21 @@ impl ServiceHub {
         let target = self.inner.config_paths.resolved_shell_json();
         next.save_atomic(&target)?;
         let updated = next.clone();
+        let mut updated_notif_cfg: Option<NotificationsConfig> = None;
         self.inner.mutate_slice(ServiceSlice::Config, |snap| {
             if snap.config != next {
+                if snap.config.notifications != next.notifications {
+                    updated_notif_cfg = Some(next.effective_notifications());
+                }
                 snap.config = next;
                 true
             } else {
                 false
             }
         });
+        if let Some(notif_cfg) = updated_notif_cfg {
+            self.inner.notifications.update_config(notif_cfg);
+        }
         Ok(updated)
     }
 
@@ -2171,6 +2252,12 @@ impl ServiceHub {
         &self.inner.polkit
     }
 
+    /// Returns a handle to the native [`NotificationService`].
+    #[must_use]
+    pub fn notifications(&self) -> &NotificationService {
+        &self.inner.notifications
+    }
+
     /// Returns the current [`IdleMonitorStatus`] snapshot from the active [`IdleMonitor`].
     #[must_use]
     pub fn idle_monitor_status(&self) -> IdleMonitorStatus {
@@ -2298,6 +2385,7 @@ impl ServiceHub {
             "clipboard" => self.query_clipboard(method, &args),
             "polkit" => self.query_polkit(method, &args),
             "background" => self.query_background(method, &args),
+            "notifications" => self.query_notifications(method, &args),
             _ => Err(ServiceError::Unsupported(format!(
                 "unknown service domain: {domain_name}"
             ))),
@@ -3218,6 +3306,101 @@ impl ServiceHub {
                 )?)
             }
             _ => Err(ServiceError::Unsupported(format!("background.{method}"))),
+        }
+    }
+
+    fn query_notifications(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let svc = &self.inner.notifications;
+        match method {
+            "status" | "state" => {
+                let snap = svc.snapshot();
+                Ok(serde_json::json!({
+                    "owned_dbus": snap.dbus_owned,
+                    "owner_name": snap.owner_name,
+                    "dnd": snap.dnd,
+                    "fullscreen_quiet_active": snap.fullscreen_quiet_active,
+                    "active_count": snap.active_toasts.len(),
+                    "history_count": snap.history.len(),
+                    "unread_count": snap.unread_count,
+                    "muted_apps": snap.muted_apps,
+                }))
+            }
+            "snapshot" => Ok(serde_json::to_value(svc.snapshot())?),
+            "list_active" => Ok(serde_json::to_value(svc.snapshot().active_toasts)?),
+            "list_history" => {
+                let limit = arg_u32(args, 0, "limit").map(|v| v as usize);
+                let mut history = svc.snapshot().history;
+                if let Some(max) = limit {
+                    history.truncate(max);
+                }
+                Ok(serde_json::to_value(history)?)
+            }
+            "is_dnd" => Ok(serde_json::Value::Bool(svc.is_dnd())),
+            "set_dnd" => {
+                let enabled = arg_bool(args, 0, "enabled").ok_or_else(|| {
+                    ServiceError::InvalidArgs("notifications.set_dnd requires boolean".to_owned())
+                })?;
+                Ok(serde_json::Value::Bool(svc.set_dnd(enabled)))
+            }
+            "toggle_dnd" => Ok(serde_json::Value::Bool(svc.toggle_dnd())),
+            "dismiss" => {
+                if let Some(id) = arg_u32(args, 0, "id") {
+                    Ok(serde_json::Value::Bool(svc.dismiss(id)))
+                } else if let Some(summary) = arg_str(args, 0, "summary") {
+                    Ok(serde_json::to_value(svc.dismiss_by_summary(&summary))?)
+                } else {
+                    Ok(serde_json::Value::Bool(svc.dismiss_newest().is_some()))
+                }
+            }
+            "dismiss_all" => Ok(serde_json::to_value(svc.dismiss_all())?),
+            "invoke" => {
+                let id = arg_u32(args, 0, "id");
+                let invoked = svc.invoke(id, None).is_some();
+                Ok(serde_json::Value::Bool(invoked))
+            }
+            "invoke_action" => {
+                let id = arg_u32(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("notifications.invoke_action requires id".to_owned())
+                })?;
+                let key = arg_str(args, 1, "key").ok_or_else(|| {
+                    ServiceError::InvalidArgs("notifications.invoke_action requires key".to_owned())
+                })?;
+                let invoked = svc.invoke_action(id, &key, None).is_some();
+                Ok(serde_json::Value::Bool(invoked))
+            }
+            "mark_all_read" => {
+                svc.mark_all_read();
+                Ok(serde_json::Value::Bool(true))
+            }
+            "remove_history" => {
+                let id = arg_u32(args, 0, "id").ok_or_else(|| {
+                    ServiceError::InvalidArgs("notifications.remove_history requires id".to_owned())
+                })?;
+                Ok(serde_json::Value::Bool(svc.remove_history(id)))
+            }
+            "clear_history" => {
+                svc.clear_history();
+                Ok(serde_json::Value::Bool(true))
+            }
+            "set_app_muted" => {
+                let app_name = arg_str(args, 0, "app_name").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "notifications.set_app_muted requires app_name".to_owned(),
+                    )
+                })?;
+                let muted = arg_bool(args, 1, "muted").ok_or_else(|| {
+                    ServiceError::InvalidArgs(
+                        "notifications.set_app_muted requires boolean muted".to_owned(),
+                    )
+                })?;
+                Ok(serde_json::Value::Bool(svc.set_app_muted(&app_name, muted)))
+            }
+            "send_test" => Ok(serde_json::json!(svc.send_test())),
+            _ => Err(ServiceError::Unsupported(format!("notifications.{method}"))),
         }
     }
 

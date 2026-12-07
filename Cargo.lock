@@ -3424,6 +3424,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-util",
+ "image",
  "libc",
  "notify",
  "serde",

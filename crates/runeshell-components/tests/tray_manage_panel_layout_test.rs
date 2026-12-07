@@ -115,6 +115,7 @@ fn make_surface_ctx(border_width: u32) -> SurfaceContext {
         clipboard: Default::default(),
         polkit: Default::default(),
         background: Default::default(),
+        notifications: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     };
