@@ -22,12 +22,14 @@ use crate::luau_bar::{TooltipSyncCallback, bar_position_to_edge, collect_view_no
 use crate::luau_renderer::{
     LuauActionSink, RenderViewCtx, ScaledImagePool, WheelAccumulator, alloc_scrollbar_pool_id,
     default_image_cache, drop_scrollbar_pool, key_event_to_json_with_repeat, render_view_node,
-    scaled_image_pool_for_cache, sync_scrollbar_pool_owner,
+    sync_scrollbar_pool_owner,
 };
 use crate::panel_ui::panel_card_frame_with_effects;
 
 /// Stable surface & IPC ID for the standalone fullscreen Luau modal overlay surface.
 pub const LUAU_MODAL_ID: &str = LUAU_MODAL_SURFACE_ID;
+/// Dedicated LRU handle cap for modal raster decodes (`active ± 4` = 9 visible cards + 2 cushion).
+pub const MODAL_SCALED_IMAGE_LRU_CAP: usize = 11;
 
 const MODAL_DOCK_MARGIN: f32 = 24.0;
 
@@ -48,6 +50,7 @@ pub struct LuauModalSurface {
 
 impl Drop for LuauModalSurface {
     fn drop(&mut self) {
+        self.scaled_image_pool.clear();
         drop_scrollbar_pool(self.scrollbar_pool_id);
     }
 }
@@ -61,7 +64,8 @@ impl LuauModalSurface {
         active_modal: ActiveModalState,
     ) -> Self {
         let image_cache = default_image_cache();
-        let scaled_image_pool = scaled_image_pool_for_cache(&image_cache);
+        let scaled_image_pool =
+            Arc::new(ScaledImagePool::with_capacity(MODAL_SCALED_IMAGE_LRU_CAP));
         Self {
             surface_id: LUAU_MODAL_ID,
             extensions,
@@ -76,10 +80,10 @@ impl LuauModalSurface {
         }
     }
 
-    /// Replaces the persistent [`ImageCache`] (and re-binds its paired [`ScaledImagePool`]).
+    /// Replaces the persistent [`ImageCache`] while preserving this modal's dedicated
+    /// [`ScaledImagePool`] so modal wallpaper decodes stay isolated from bar/panel icons.
     #[must_use]
     pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
-        self.scaled_image_pool = scaled_image_pool_for_cache(&image_cache);
         self.image_cache = image_cache;
         self
     }
@@ -89,6 +93,11 @@ impl LuauModalSurface {
     pub fn with_scaled_image_pool(mut self, pool: Arc<ScaledImagePool>) -> Self {
         self.scaled_image_pool = pool;
         self
+    }
+
+    /// Drops all retained raster handles in this modal's dedicated [`ScaledImagePool`].
+    pub fn clear_image_pool(&self) {
+        self.scaled_image_pool.clear();
     }
 
     /// Returns a shared handle to the persistent [`ImageCache`] attached to this surface.
@@ -196,6 +205,7 @@ impl LuauModalSurface {
         let mon_w = ctx.monitor_width();
         let mon_h = ctx.monitor_height();
         let Some((active, view_node)) = self.render_active_modal_node(ctx) else {
+            self.scaled_image_pool.clear();
             sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
             return el().key("luau-modal-empty").size(mon_w, mon_h);
         };
@@ -352,6 +362,8 @@ impl LuauModalSurface {
         if active.spec.dismiss_on_outside_click {
             let active_slot = Arc::clone(&self.active_modal);
             let extensions = Arc::clone(&self.extensions);
+            let scaled_image_pool = Arc::clone(&self.scaled_image_pool);
+            let scrollbar_pool_id = self.scrollbar_pool_id;
             let expected_id = active.ext_id.clone();
             scrim = scrim.on_background_press(move |host: &mut SurfaceHost| {
                 let closed_id = {
@@ -365,6 +377,8 @@ impl LuauModalSurface {
                     }
                 };
                 if let Some(ext_id) = closed_id {
+                    scaled_image_pool.clear();
+                    sync_scrollbar_pool_owner(scrollbar_pool_id, None);
                     {
                         let mut mgr = extensions
                             .lock()
@@ -438,6 +452,8 @@ impl LuauModalSurface {
                 }
             };
             if let Some(ext_id) = closed_id {
+                self.clear_image_pool();
+                sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
                 {
                     let mut mgr = self
                         .extensions
@@ -473,6 +489,11 @@ impl ShellComponent for LuauModalSurface {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<SurfaceHost>) -> El {
         self.compose_modal_el(ctx)
+    }
+
+    fn on_hide(&mut self) {
+        self.clear_image_pool();
+        sync_scrollbar_pool_owner(self.scrollbar_pool_id, None);
     }
 
     fn on_key(

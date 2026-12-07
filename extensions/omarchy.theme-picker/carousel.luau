@@ -66,12 +66,10 @@ local function card_transform(
 	end
 
 	local opacity = 1.0
-	if abs_d == 1 then
-		opacity = 0.72
-	elseif abs_d == 2 then
+	if abs_d == 3 then
 		opacity = 0.45
-	elseif abs_d >= 3 then
-		opacity = 0.20
+	elseif abs_d >= 4 then
+		opacity = 0.25
 	end
 
 	return {
@@ -82,8 +80,42 @@ local function card_transform(
 		scale = scale,
 		opacity = opacity,
 		z_index = 100 - abs_d * 10,
+		abs_delta = abs_d,
 		is_active = abs_d == 0,
 	}
+end
+
+local function render_diffuse_backdrop(
+	hero_w: number,
+	hero_h: number,
+	stage_w: number,
+	modal_ctx: any
+): any
+	local is_light: boolean = modal_ctx.is_light == true
+	local backdrop_w = math.floor(hero_w * 1.35)
+	local backdrop_h = math.floor(hero_h * 0.86)
+	local backdrop_r = math.floor(hero_h * 0.43)
+	local bg = if is_light then "#0000000a" else "#00000018"
+	local shadows = if is_light
+		then {
+			{ x = 0, y = 10, blur = 96, spread = 24, color = "#00000038" },
+			{ x = 0, y = 14, blur = 40, spread = 4, color = "#00000024" },
+		}
+		else {
+			{ x = 0, y = 12, blur = 110, spread = 32, color = "#00000080" },
+			{ x = 0, y = 16, blur = 48, spread = 6, color = "#0000005c" },
+		}
+	return ui.box({
+		key = "theme-carousel-diffuse-backdrop",
+		x = math.floor((stage_w - backdrop_w) * 0.5),
+		y = math.floor(24 + (hero_h - backdrop_h) * 0.5),
+		width = backdrop_w,
+		height = backdrop_h,
+		radius = backdrop_r,
+		bg = bg,
+		shadow = shadows,
+		z_index = 1,
+	})
 end
 
 local function render_filter_pill(state: ThemePickerState, modal_ctx: any): any
@@ -218,7 +250,12 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): any
 			local entry = state.filtered[idx]
 			local delta = idx - selected
 			local transform = card_transform(delta, hero_w, stage_w)
-			table.insert(stage_children, Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx))
+			local allow_fallback = entry.preview_path ~= nil
+				and state.allow_direct_fallback[entry.preview_path] == true
+			table.insert(
+				stage_children,
+				Card.render(entry, idx, hero_w, hero_h, transform, modal_ctx, allow_fallback)
+			)
 		end
 	else
 		local empty_msg = if state.filter ~= "" then "No matching themes" else "No themes found"
@@ -256,18 +293,32 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): any
 		table.insert(column_children, render_filter_pill(state, modal_ctx))
 	end
 
-	table.insert(
-		column_children,
-		ui.stack({
-			key = "theme-carousel-stage",
-			width = stage_w,
-			height = stage_h,
-			clip = true,
-			clip_fade = { 96, 0, 96, 0 },
-			on_wheel = "carousel_wheel",
-			on_drag = "carousel_drag",
-		}, stage_children)
-	)
+	local stage_el = ui.stack({
+		key = "theme-carousel-stage",
+		width = stage_w,
+		height = stage_h,
+		clip = true,
+		clip_fade = { 96, 0, 96, 0 },
+		z_index = 10,
+		on_wheel = "carousel_wheel",
+		on_drag = "carousel_drag",
+	}, stage_children)
+
+	if state.diffuse_backdrop ~= false and total > 0 then
+		table.insert(
+			column_children,
+			ui.stack({
+				key = "theme-carousel-stage-wrap",
+				width = stage_w,
+				height = stage_h,
+			}, {
+				render_diffuse_backdrop(hero_w, hero_h, stage_w, modal_ctx),
+				stage_el,
+			})
+		)
+	else
+		table.insert(column_children, stage_el)
+	end
 
 	local dot_rail = render_dot_rail(total, state.selected, modal_ctx)
 	if dot_rail ~= nil then

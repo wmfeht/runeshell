@@ -55,9 +55,13 @@ const MAX_INTERNED_FONT_FAMILIES: usize = 64;
 /// Maximum number of failed local image fingerprints retained to avoid corrupt-file re-decode loops.
 const MAX_FAILED_IMAGE_ENTRIES: usize = 256;
 /// Strict default LRU handle cap for [`ScaledImagePool`] so departing wallpapers release RGBA/GPU memory.
-pub const DEFAULT_SCALED_IMAGE_LRU_CAP: usize = 24;
-/// Maximum logical point edge length requested for scaled raster decodes (`768pt * scale`).
+pub const DEFAULT_SCALED_IMAGE_LRU_CAP: usize = 16;
+/// Maximum logical point edge length requested for scaled raster decodes (further clamped to
+/// [`MAX_SCALED_DECODE_PX`] physical pixels).
 pub const MAX_SCALED_DECODE_PT: f32 = 768.0;
+/// Hard physical pixel cap for scaled raster decodes (prevents 2× HiDPI `768pt` requests from
+/// decoding to `1536px` RGBA + mipmaps on the heap).
+pub const MAX_SCALED_DECODE_PX: u32 = 960;
 const SCALED_IO_WORKERS: usize = 2;
 const MAX_SCALED_IO_QUEUE: usize = 128;
 
@@ -151,6 +155,7 @@ struct ScaledLruEntry {
 struct ScaledImagePoolInner {
     capacity: usize,
     seq: u64,
+    generation: u64,
     entries: HashMap<ScaledImageKey, ScaledLruEntry>,
     in_flight: HashSet<ScaledImageKey>,
 }
@@ -173,8 +178,7 @@ struct ScaledIoJob {
     canonical_key: PathBuf,
     fp: FailedImageFingerprint,
     key: ScaledImageKey,
-    decode_max_pt: f32,
-    scale: f32,
+    generation: u64,
 }
 
 struct ScaledIoQueue {
@@ -227,19 +231,34 @@ fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
         let Some(pool) = job.pool.upgrade() else {
             continue;
         };
+        if pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+            != job.generation
+        {
+            continue;
+        }
 
         let bytes = match std::fs::read(&job.path) {
             Ok(bytes) => bytes,
             Err(_) => {
-                {
+                let still_current = {
                     let mut state = pool
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.in_flight.remove(&job.key);
-                }
-                record_failed_image(job.canonical_key, job.fp);
-                if let Some(waker) = &job.waker {
-                    waker();
+                    if state.generation == job.generation {
+                        state.in_flight.remove(&job.key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_current {
+                    record_failed_image(job.canonical_key, job.fp);
+                    if let Some(waker) = &job.waker {
+                        waker();
+                    }
                 }
                 continue;
             }
@@ -253,10 +272,13 @@ fn scaled_io_worker_loop(queue: &ScaledIoQueue) {
             let mut state = pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != job.generation {
+                continue;
+            }
             let img = job.cache.load_scaled_with_limits(
                 bytes,
-                job.decode_max_pt,
-                job.scale,
+                job.key.max_px as f32,
+                1.0,
                 PREVIEW_LIMITS,
             );
             let resolved = img.size().is_some() || img.error().is_some();
@@ -299,7 +321,7 @@ fn evict_lru_to_capacity(state: &mut ScaledImagePoolInner) {
 /// Tier-3 bounded LRU pool reading raster image bytes off the Rune UI thread and decoding them
 /// downscaled via [`ImageCache::load_scaled_with_limits`].
 ///
-/// Retaining at most `capacity` (default [`DEFAULT_SCALED_IMAGE_LRU_CAP`] = 24) active
+/// Retaining at most `capacity` (default [`DEFAULT_SCALED_IMAGE_LRU_CAP`] = 16) active
 /// [`rune::Image`] handles ensures departing wallpaper entries drop and allow [`ImageCache`]'s
 /// `Weak` storage to release decoded RGBA + GPU atlas memory promptly.
 pub struct ScaledImagePool {
@@ -313,7 +335,7 @@ impl Default for ScaledImagePool {
 }
 
 impl ScaledImagePool {
-    /// Creates a new [`ScaledImagePool`] with the default 24-entry LRU cap.
+    /// Creates a new [`ScaledImagePool`] with the default 16-entry LRU cap.
     #[must_use]
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_SCALED_IMAGE_LRU_CAP)
@@ -326,6 +348,7 @@ impl ScaledImagePool {
             inner: Arc::new(Mutex::new(ScaledImagePoolInner {
                 capacity: capacity.max(1),
                 seq: 0,
+                generation: 0,
                 entries: HashMap::new(),
                 in_flight: HashSet::new(),
             })),
@@ -357,12 +380,13 @@ impl ScaledImagePool {
         self.len() == 0
     }
 
-    /// Drops all retained [`rune::Image`] handles immediately.
+    /// Drops all retained [`rune::Image`] handles immediately and invalidates any in-flight jobs.
     pub fn clear(&self) {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
         state.entries.clear();
         state.in_flight.clear();
     }
@@ -392,7 +416,9 @@ impl ScaledImagePool {
         } else {
             1.0
         };
-        let max_px = (safe_pt * safe_scale).ceil().clamp(1.0, 8192.0) as u32;
+        let max_px = (safe_pt * safe_scale)
+            .ceil()
+            .clamp(1.0, MAX_SCALED_DECODE_PX as f32) as u32;
         let key = ScaledImageKey {
             canonical_path: canonical_key.clone(),
             len: fp.len,
@@ -424,6 +450,7 @@ impl ScaledImagePool {
                 ScaledImageStatus::Pending
             } else {
                 state.in_flight.insert(key.clone());
+                let generation = state.generation;
                 let job = ScaledIoJob {
                     pool: Arc::downgrade(&self.inner),
                     cache: Arc::clone(cache),
@@ -432,8 +459,7 @@ impl ScaledImagePool {
                     canonical_key: canonical_key.clone(),
                     fp,
                     key: key.clone(),
-                    decode_max_pt: safe_pt,
-                    scale: safe_scale,
+                    generation,
                 };
                 drop(state);
                 let queue = scaled_io_queue();
@@ -447,11 +473,12 @@ impl ScaledImagePool {
                         if let Some(evicted) = pending.pop_back()
                             && let Some(evicted_pool) = evicted.pool.upgrade()
                         {
-                            evicted_pool
+                            let mut evicted_state = evicted_pool
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .in_flight
-                                .remove(&evicted.key);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if evicted_state.generation == evicted.generation {
+                                evicted_state.in_flight.remove(&evicted.key);
+                            }
                         }
                     }
                 }
@@ -1145,7 +1172,9 @@ pub fn resolve_color(token: &str, look: &Look) -> Option<Color> {
         "muted" | "text.muted" => Some(c.text_muted),
         "subtle" | "faint" | "text.faint" => Some(c.text_faint),
         "inverse" | "text.inverse" => Some(c.text_inverse),
+        "bg.opaque" => Some(look.transparency.opaque(c.bg_base)),
         "surface" => Some(c.layer_01),
+        "surface.opaque" => Some(look.transparency.opaque(c.layer_01)),
         "surface.raised" | "surface.card" | "surface.tile" => Some(look.fill.muted),
         "surface.deep" => Some(c.bg_deep),
         "border" => Some(c.border_base),

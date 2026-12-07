@@ -26,16 +26,16 @@ pub use luau_bar::{
     LUAU_STATUS_BAR_ID, LuauStatusBar, RenderedBarZones, TRAY_DRAWER_SLOT_KEY, TRAY_EXTENSION_ID,
     bar_background_to_mode, bar_position_to_edge,
 };
-pub use luau_modal::{LUAU_MODAL_ID, LuauModalSurface};
+pub use luau_modal::{LUAU_MODAL_ID, LuauModalSurface, MODAL_SCALED_IMAGE_LRU_CAP};
 pub use luau_panel::{LUAU_HUD_ID, LUAU_PANEL_ID, LuauHudSurface, LuauPanelSurface};
 pub use luau_renderer::{
     CanvasLayerKind, DEFAULT_SCALED_IMAGE_LRU_CAP, DEFAULT_WHEEL_STEP_THRESHOLD,
-    ExtensionActionSink, LuauActionSink, MAX_SCALED_DECODE_PT, NoopActionSink, RenderViewCtx,
-    ScaledImagePool, ScaledImageStatus, WheelAccumulator, build_canvas_shape,
-    compute_marquee_offset, describe_key, key_event_to_json, key_event_to_json_with_repeat,
-    merge_event_payload, parse_hex_color, partition_canvas_layers, render_view_node, resolve_color,
-    resolve_font_family, resolve_named_icon, resolve_spring_spec, scaled_image_pool_for_cache,
-    snap_slider_value,
+    ExtensionActionSink, LuauActionSink, MAX_SCALED_DECODE_PT, MAX_SCALED_DECODE_PX,
+    NoopActionSink, RenderViewCtx, ScaledImagePool, ScaledImageStatus, WheelAccumulator,
+    build_canvas_shape, compute_marquee_offset, describe_key, key_event_to_json,
+    key_event_to_json_with_repeat, merge_event_payload, parse_hex_color, partition_canvas_layers,
+    render_view_node, resolve_color, resolve_font_family, resolve_named_icon, resolve_spring_spec,
+    scaled_image_pool_for_cache, snap_slider_value,
 };
 pub use panel_ui::{
     ActionTone, MenuRowSpec, PanelSliderSpec, SegmentOption, menu_row, normalize_slider_position,

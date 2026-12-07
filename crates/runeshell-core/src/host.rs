@@ -1820,7 +1820,8 @@ impl ShellController {
             hid_surface = true;
             let animated = snap.geometry.animations_enabled;
             surface.handle.release_keys();
-            surface.handle.update(move |_host, tx| {
+            surface.handle.update(move |host, tx| {
+                host.component.on_hide();
                 if animated {
                     tx.animated();
                 }

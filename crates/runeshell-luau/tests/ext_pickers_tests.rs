@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use runeshell_luau::{
     Capability, ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostResult, ImageFit,
     ManifestSource, ModalChrome, ModalCtx, ModalKeyPolicy, ModalPlacement, NodeProps,
-    ServiceDomain, SpringSpec, SurfaceEffectsRole, UiCommand, ViewNode,
+    ServiceDomain, SpringSpec, SurfaceEffectsRole, TimerSpec, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -138,6 +138,9 @@ struct PickerMockState {
     backgrounds: Vec<Value>,
     ui_commands: Vec<(String, UiCommand)>,
     service_calls: Vec<(String, ServiceDomain, String, Value)>,
+    scheduled_timers: Vec<(String, String, TimerSpec)>,
+    cancelled_timers: Vec<(String, String)>,
+    next_timer_id: u64,
 }
 
 struct PickerMockHost {
@@ -152,6 +155,9 @@ impl PickerMockHost {
                 backgrounds,
                 ui_commands: Vec::new(),
                 service_calls: Vec::new(),
+                scheduled_timers: Vec::new(),
+                cancelled_timers: Vec::new(),
+                next_timer_id: 1,
             }),
         })
     }
@@ -172,10 +178,28 @@ impl PickerMockHost {
             .clone()
     }
 
+    fn scheduled_timers(&self) -> Vec<(String, String, TimerSpec)> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .scheduled_timers
+            .clone()
+    }
+
+    fn cancelled_timers(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .cancelled_timers
+            .clone()
+    }
+
     fn clear_records(&self) {
         let mut s = self.state.lock().expect("lock mock state");
         s.ui_commands.clear();
         s.service_calls.clear();
+        s.scheduled_timers.clear();
+        s.cancelled_timers.clear();
     }
 
     fn set_backgrounds(&self, backgrounds: Vec<Value>) {
@@ -223,6 +247,22 @@ impl HostBridge for PickerMockHost {
             (ServiceDomain::Theme, _) => Ok(json!({ "ok": true })),
             _ => Ok(json!(true)),
         }
+    }
+
+    fn timer_schedule(&self, ext_id: &str, spec: TimerSpec) -> HostResult<String> {
+        let mut s = self.state.lock().expect("lock mock state");
+        let id = format!("timer-{}", s.next_timer_id);
+        s.next_timer_id += 1;
+        s.scheduled_timers
+            .push((ext_id.to_owned(), id.clone(), spec));
+        Ok(id)
+    }
+
+    fn timer_cancel(&self, ext_id: &str, timer_id: &str) -> HostResult<bool> {
+        let mut s = self.state.lock().expect("lock mock state");
+        s.cancelled_timers
+            .push((ext_id.to_owned(), timer_id.to_owned()));
+        Ok(true)
     }
 }
 
@@ -488,7 +528,7 @@ fn theme_picker_prefetch_ordering_carousel_transforms_and_minimal_chrome() {
                 "/themes/tokyo-night/preview.jpg",
                 "/themes/catppuccin/preview.jpg",
             ],
-            768
+            960
         ])
     );
 
@@ -545,16 +585,24 @@ fn theme_picker_prefetch_ordering_carousel_transforms_and_minimal_chrome() {
         })
     );
     assert!(find_by_key(&tree, "theme-active-badge:gruvbox").is_some());
+    let hero_scrim = find_by_key(&tree, "theme-card-scrim:gruvbox").expect("hero scrim");
+    assert_eq!(node_props(hero_scrim).style.opacity, Some(0.0));
 
     let right_neighbor = find_by_key(&tree, "theme-card:nord").expect("right neighbor card");
     let ns = &node_props(right_neighbor).style;
     assert!(ns.translate_x.unwrap_or(0.0) > 0.0);
     assert_eq!(ns.translate_y, Some(10.0));
     assert_eq!(ns.scale, Some(0.84));
-    assert_eq!(ns.opacity, Some(0.72));
+    assert_eq!(
+        ns.opacity,
+        Some(1.0),
+        "flanking ±1 card must stay opaque so overlapping cards never bleed through"
+    );
     assert_eq!(ns.z_index, Some(90));
     assert_eq!(ns.surface_effects, Some(SurfaceEffectsRole::None));
     assert!(ns.shadow.is_some());
+    let neighbor_scrim = find_by_key(&tree, "theme-card-scrim:nord").expect("neighbor scrim");
+    assert_eq!(node_props(neighbor_scrim).style.opacity, Some(0.28));
 
     // Matched dot rail
     let active_dot = find_by_key(&tree, "theme-dot-active").expect("active dot");
@@ -976,7 +1024,7 @@ fn background_picker_widescreen_carousel_minimal_chrome_and_actions() {
                 "/wallpapers/01-forest.jpg",
                 "/wallpapers/04-desert.webp",
             ],
-            768
+            960
         ])
     );
 
@@ -1386,4 +1434,605 @@ fn both_pickers_drag_cumulative_moves_and_cancelled_up_revert() {
             .any(|(_, d, m, _)| { *d == ServiceDomain::Theme && m == "prefetch_thumbnails" }),
         "reverted bg drag must refresh prioritized prefetch window"
     );
+}
+
+#[test]
+fn pickers_flanking_decode_sizes_opaque_scrims_and_large_uncached_fallback() {
+    // --- Background picker: 6 entries (active at index 1 so deltas 0..=4 are visible) ---
+    let mut bgs = vec![
+        make_bg(
+            "/wp/01-hero.png",
+            "01-hero.png",
+            "gruvbox",
+            true,
+            false,
+            Some("/cache/01-hero.jpg"),
+        ),
+        make_bg(
+            "/wp/02-flank1.png",
+            "02-flank1.png",
+            "gruvbox",
+            false,
+            false,
+            Some("/cache/02-flank1.jpg"),
+        ),
+        // Large (> 1 MiB) uncached wallpaper -> placeholder until thumbnail_ready!
+        make_bg(
+            "/wp/03-large-uncached.png",
+            "03-large-uncached.png",
+            "gruvbox",
+            false,
+            false,
+            None,
+        ),
+        // Uncached video (even small file_size) -> placeholder until thumbnail_ready!
+        json!({
+            "path": "/wp/04-video-uncached.mp4",
+            "filename": "04-video-uncached.mp4",
+            "label": "04-video-uncached.mp4",
+            "theme_slug": "gruvbox",
+            "is_user": false,
+            "is_video": true,
+            "is_active": false,
+            "thumbnail_path": null,
+            "file_size": 500_000,
+        }),
+        // Small (<= 1 MiB) uncached image -> safe to render path directly!
+        json!({
+            "path": "/wp/05-small-uncached.png",
+            "filename": "05-small-uncached.png",
+            "label": "05-small-uncached.png",
+            "theme_slug": "gruvbox",
+            "is_user": false,
+            "is_video": false,
+            "is_active": false,
+            "thumbnail_path": null,
+            "file_size": 250_000,
+        }),
+    ];
+    bgs.push(make_bg(
+        "/wp/06-offscreen.png",
+        "06-offscreen.png",
+        "gruvbox",
+        false,
+        false,
+        Some("/cache/06-offscreen.jpg"),
+    ));
+
+    // --- Theme picker: active hero + flanking + large uncached preview (> 1 MiB) + small preview ---
+    let themes = vec![
+        make_theme(
+            "hero-theme",
+            "Hero Theme",
+            true,
+            false,
+            Some("/themes/hero/preview.png"),
+            Some("/cache/hero.jpg"),
+        ),
+        make_theme(
+            "flank-theme",
+            "Flank Theme",
+            false,
+            false,
+            Some("/themes/flank/preview.png"),
+            Some("/cache/flank.jpg"),
+        ),
+        json!({
+            "slug": "huge-uncached",
+            "name": "Huge Uncached",
+            "dir": "/themes/huge-uncached",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": false,
+            "is_light": false,
+            "preview_path": "/themes/huge-uncached/preview-4k.png",
+            "preview_file_size": 5_500_000,
+            "thumbnail_path": null,
+            "background_count": 2,
+            "palette": sample_palette("#1a1b26", "#7aa2f7"),
+        }),
+        json!({
+            "slug": "small-uncached",
+            "name": "Small Uncached",
+            "dir": "/themes/small-uncached",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": false,
+            "is_light": false,
+            "preview_path": "/themes/small-uncached/preview-small.png",
+            "preview_file_size": 200_000,
+            "thumbnail_path": null,
+            "background_count": 1,
+            "palette": sample_palette("#1a1b26", "#7aa2f7"),
+        }),
+        make_theme(
+            "outer-theme",
+            "Outer Theme",
+            false,
+            false,
+            Some("/themes/outer/preview.png"),
+            Some("/cache/outer.jpg"),
+        ),
+    ];
+
+    let host = PickerMockHost::new(themes, bgs);
+    let mut mgr = load_both_pickers(host);
+    let ctx = default_modal_ctx();
+
+    // 1. Verify Background Picker flanking decode sizes, opaque ±1/±2 cards + scrims, and large fallback
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx)
+        .expect("open background picker");
+    let bg_tree = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render background picker");
+
+    fn must_find<'a>(root: &'a ViewNode, key: &str) -> &'a ViewNode {
+        find_by_key(root, key).unwrap_or_else(|| panic!("missing expected node `{key}`"))
+    }
+
+    let hero_img = must_find(&bg_tree, "bg-img:/wp/01-hero.png");
+    let flank_img = must_find(&bg_tree, "bg-img:/wp/02-flank1.png");
+    let (hero_dw, hero_dh) = match hero_img {
+        ViewNode::Image {
+            decode_width,
+            decode_height,
+            ..
+        } => (*decode_width, *decode_height),
+        other => panic!("expected hero ViewNode::Image, got {other:?}"),
+    };
+    let (flank_dw, flank_dh) = match flank_img {
+        ViewNode::Image {
+            decode_width,
+            decode_height,
+            ..
+        } => (*decode_width, *decode_height),
+        other => panic!("expected flank ViewNode::Image, got {other:?}"),
+    };
+    assert_eq!((hero_dw, hero_dh), (Some(660.0), Some(371.0)));
+    assert_eq!((flank_dw, flank_dh), (Some(363.0), Some(204.0)));
+    assert!(flank_dw.expect("flank dw") < hero_dw.expect("hero dw"));
+
+    // Opaque outer cards for delta 0, 1, 2; outer alpha fade only for |delta| >= 3
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card:/wp/01-hero.png"))
+            .style
+            .opacity,
+        Some(1.0)
+    );
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card:/wp/02-flank1.png"))
+            .style
+            .opacity,
+        Some(1.0)
+    );
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card:/wp/03-large-uncached.png"))
+            .style
+            .opacity,
+        Some(1.0)
+    );
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card:/wp/04-video-uncached.mp4"))
+            .style
+            .opacity,
+        Some(0.45)
+    );
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card:/wp/05-small-uncached.png"))
+            .style
+            .opacity,
+        Some(0.25)
+    );
+
+    // Smooth inner scrim dims flanking cards without letting behind-cards bleed through
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card-scrim:/wp/01-hero.png"))
+            .style
+            .opacity,
+        Some(0.0)
+    );
+    assert_eq!(
+        node_props(must_find(&bg_tree, "bg-card-scrim:/wp/02-flank1.png"))
+            .style
+            .opacity,
+        Some(0.28)
+    );
+    assert_eq!(
+        node_props(must_find(
+            &bg_tree,
+            "bg-card-scrim:/wp/03-large-uncached.png"
+        ))
+        .style
+        .opacity,
+        Some(0.48)
+    );
+    assert_eq!(
+        node_props(must_find(
+            &bg_tree,
+            "bg-card-scrim:/wp/04-video-uncached.mp4"
+        ))
+        .style
+        .opacity,
+        Some(0.62)
+    );
+
+    // Light mode uses slightly softer scrim opacities
+    let mut light_ctx = ctx.clone();
+    light_ctx.is_light = true;
+    let bg_light = mgr
+        .render_modal("omarchy.background-picker", &light_ctx)
+        .expect("render light background picker");
+    assert_eq!(
+        node_props(must_find(&bg_light, "bg-card-scrim:/wp/02-flank1.png"))
+            .style
+            .opacity,
+        Some(0.22)
+    );
+    assert_eq!(
+        node_props(must_find(
+            &bg_light,
+            "bg-card-scrim:/wp/03-large-uncached.png"
+        ))
+        .style
+        .opacity,
+        Some(0.38)
+    );
+    assert_eq!(
+        node_props(must_find(
+            &bg_light,
+            "bg-card-scrim:/wp/04-video-uncached.mp4"
+        ))
+        .style
+        .opacity,
+        Some(0.50)
+    );
+
+    // Large uncached image and uncached video render placeholders (NO raw 4K/video ViewNode::Image);
+    // small uncached image renders directly
+    assert!(find_by_key(&bg_tree, "bg-placeholder:/wp/03-large-uncached.png").is_some());
+    assert!(find_by_key(&bg_tree, "bg-img:/wp/03-large-uncached.png").is_none());
+    assert!(find_by_key(&bg_tree, "bg-placeholder:/wp/04-video-uncached.mp4").is_some());
+    assert!(find_by_key(&bg_tree, "bg-img:/wp/04-video-uncached.mp4").is_none());
+    assert!(matches!(
+        find_by_key(&bg_tree, "bg-img:/wp/05-small-uncached.png"),
+        Some(ViewNode::Image { source, .. }) if source == "/wp/05-small-uncached.png"
+    ));
+
+    // Once theme.thumbnail_ready arrives, large uncached wallpaper swaps cleanly to ViewNode::Image!
+    mgr.on_event(
+        "theme.thumbnail_ready",
+        json!({
+            "source_path": "/wp/03-large-uncached.png",
+            "thumbnail_path": "/cache/03-large-thumb.jpg",
+        }),
+    );
+    let bg_after_ready = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render after bg thumbnail_ready");
+    assert!(find_by_key(&bg_after_ready, "bg-placeholder:/wp/03-large-uncached.png").is_none());
+    assert!(matches!(
+        find_by_key(&bg_after_ready, "bg-img:/wp/03-large-uncached.png"),
+        Some(ViewNode::Image { source, .. }) if source == "/cache/03-large-thumb.jpg"
+    ));
+
+    // 2. Verify Theme Picker flanking decode sizes, opaque scrims, and large preview palette poster
+    mgr.on_modal_open("omarchy.theme-picker", json!({}), &ctx)
+        .expect("open theme picker");
+    let th_tree = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme picker");
+
+    let th_hero_img = must_find(&th_tree, "theme-img:hero-theme");
+    let th_flank_img = must_find(&th_tree, "theme-img:flank-theme");
+    let th_hero_dw = match th_hero_img {
+        ViewNode::Image { decode_width, .. } => decode_width.expect("hero decode_width"),
+        other => panic!("expected theme hero image, got {other:?}"),
+    };
+    let th_flank_dw = match th_flank_img {
+        ViewNode::Image { decode_width, .. } => decode_width.expect("flank decode_width"),
+        other => panic!("expected theme flank image, got {other:?}"),
+    };
+    assert_eq!(th_hero_dw, 580.0);
+    assert_eq!(th_flank_dw, 319.0);
+    assert!(th_flank_dw < th_hero_dw);
+
+    // Opaque outer cards for delta 0, 1, 2; outer alpha fade for |delta| >= 3
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card:flank-theme"))
+            .style
+            .opacity,
+        Some(1.0)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card:huge-uncached"))
+            .style
+            .opacity,
+        Some(1.0)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card:small-uncached"))
+            .style
+            .opacity,
+        Some(0.45)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card:outer-theme"))
+            .style
+            .opacity,
+        Some(0.25)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card-scrim:hero-theme"))
+            .style
+            .opacity,
+        Some(0.0)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card-scrim:flank-theme"))
+            .style
+            .opacity,
+        Some(0.28)
+    );
+    assert_eq!(
+        node_props(must_find(&th_tree, "theme-card-scrim:huge-uncached"))
+            .style
+            .opacity,
+        Some(0.48)
+    );
+
+    // Huge uncached theme preview (> 1 MiB) renders procedural palette poster until thumbnail_ready;
+    // small uncached preview renders directly
+    assert!(find_by_key(&th_tree, "theme-poster:huge-uncached").is_some());
+    assert!(find_by_key(&th_tree, "theme-img:huge-uncached").is_none());
+    assert!(matches!(
+        find_by_key(&th_tree, "theme-img:small-uncached"),
+        Some(ViewNode::Image { source, .. }) if source == "/themes/small-uncached/preview-small.png"
+    ));
+
+    mgr.on_event(
+        "theme.thumbnail_ready",
+        json!({
+            "source_path": "/themes/huge-uncached/preview-4k.png",
+            "thumbnail_path": "/cache/huge-uncached-thumb.jpg",
+        }),
+    );
+    let th_after_ready = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme picker after thumbnail_ready");
+    assert!(find_by_key(&th_after_ready, "theme-poster:huge-uncached").is_none());
+    assert!(matches!(
+        find_by_key(&th_after_ready, "theme-img:huge-uncached"),
+        Some(ViewNode::Image { source, .. }) if source == "/cache/huge-uncached-thumb.jpg"
+    ));
+}
+
+#[test]
+fn pickers_diffuse_backdrop_defaults_on_and_toggles_via_on_config_changed() {
+    let host = PickerMockHost::new(default_themes(), default_backgrounds());
+    let mut mgr = load_both_pickers(host);
+    let ctx = default_modal_ctx();
+
+    // Verify manifest schema exposes `diffuse_backdrop` defaulting to `true` for both pickers.
+    for ext_id in ["omarchy.theme-picker", "omarchy.background-picker"] {
+        let summary = mgr
+            .list_extensions()
+            .into_iter()
+            .find(|s| s.id == ext_id)
+            .expect("extension summary");
+        assert_eq!(
+            summary.manifest.defaults.get("diffuse_backdrop"),
+            Some(&json!(true)),
+            "{ext_id} must default diffuse_backdrop = true"
+        );
+        assert!(
+            summary
+                .manifest
+                .settings_schema
+                .iter()
+                .any(|f| f.key == "diffuse_backdrop"),
+            "{ext_id} must declare diffuse_backdrop in settings_schema"
+        );
+    }
+
+    for (ext_id, backdrop_key) in [
+        ("omarchy.theme-picker", "theme-carousel-diffuse-backdrop"),
+        ("omarchy.background-picker", "bg-carousel-diffuse-backdrop"),
+    ] {
+        mgr.on_modal_open(ext_id, json!({}), &ctx)
+            .expect("open picker");
+
+        // Rendered by default (`diffuse_backdrop = true`) behind the stage at z_index = 1
+        let tree_default = mgr.render_modal(ext_id, &ctx).expect("render default");
+        let backdrop = find_by_key(&tree_default, backdrop_key)
+            .unwrap_or_else(|| panic!("expected `{backdrop_key}` by default for {ext_id}"));
+        let style = &node_props(backdrop).style;
+        assert_eq!(style.z_index, Some(1));
+        assert_eq!(style.bg.as_deref(), Some("#00000018"));
+        assert_eq!(
+            style.shadow.as_ref().map(Vec::len),
+            Some(2),
+            "diffuse backdrop must apply two-layer diffused shadow"
+        );
+
+        // Light mode switches to subtler light fill & shadow palette
+        let mut light_ctx = ctx.clone();
+        light_ctx.is_light = true;
+        let tree_light = mgr.render_modal(ext_id, &light_ctx).expect("render light");
+        let light_backdrop =
+            find_by_key(&tree_light, backdrop_key).expect("light diffuse backdrop");
+        assert_eq!(
+            node_props(light_backdrop).style.bg.as_deref(),
+            Some("#0000000a")
+        );
+
+        // Disabling via on_config_changed omits the diffuse backdrop node completely
+        mgr.on_config_changed(ext_id, json!({ "diffuse_backdrop": false }))
+            .expect("disable diffuse_backdrop");
+        let tree_disabled = mgr.render_modal(ext_id, &ctx).expect("render disabled");
+        assert!(
+            find_by_key(&tree_disabled, backdrop_key).is_none(),
+            "{ext_id} must omit `{backdrop_key}` when diffuse_backdrop = false"
+        );
+
+        // Re-enabling restores it cleanly
+        mgr.on_config_changed(ext_id, json!({ "diffuse_backdrop": true }))
+            .expect("re-enable diffuse_backdrop");
+        let tree_reenabled = mgr.render_modal(ext_id, &ctx).expect("render re-enabled");
+        assert!(find_by_key(&tree_reenabled, backdrop_key).is_some());
+    }
+}
+
+#[test]
+fn pickers_thumb_fallback_timer_coalesces_and_falls_back_non_video_entries_only() {
+    let bgs = vec![
+        make_bg(
+            "/wp/large-a.exotic",
+            "large-a.exotic",
+            "gruvbox",
+            true,
+            false,
+            None,
+        ),
+        make_bg(
+            "/wp/video-b.mp4",
+            "video-b.mp4",
+            "gruvbox",
+            false,
+            true,
+            None,
+        ),
+        make_bg(
+            "/wp/large-c.exotic",
+            "large-c.exotic",
+            "gruvbox",
+            false,
+            false,
+            None,
+        ),
+    ];
+    let themes = vec![
+        json!({
+            "slug": "huge-theme",
+            "name": "Huge Theme",
+            "dir": "/themes/huge-theme",
+            "is_user": false,
+            "is_stock": true,
+            "deletable": false,
+            "is_active": true,
+            "is_light": false,
+            "preview_path": "/themes/huge-theme/preview.exotic",
+            "preview_file_size": 4_500_000,
+            "thumbnail_path": null,
+            "background_count": 1,
+            "palette": sample_palette("#1a1b26", "#7aa2f7"),
+        }),
+        make_theme(
+            "cached-theme",
+            "Cached Theme",
+            false,
+            false,
+            Some("/themes/cached/preview.png"),
+            Some("/cache/cached.jpg"),
+        ),
+    ];
+
+    let host = PickerMockHost::new(themes, bgs);
+    let mut mgr = load_both_pickers(host.clone());
+    let ctx = default_modal_ctx();
+
+    // --- Background Picker ---
+    host.clear_records();
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx)
+        .expect("open background picker");
+    assert_eq!(
+        host.scheduled_timers(),
+        vec![(
+            "omarchy.background-picker".to_owned(),
+            "timer-1".to_owned(),
+            TimerSpec::AfterMs {
+                delay_ms: 600,
+                topic: "thumb_fallback".to_owned(),
+            },
+        )],
+        "on_open with large uncached non-video wallpapers must schedule a single 600ms thumb_fallback timer"
+    );
+
+    // Stepping while the timer is still pending must coalesce (no duplicate timer scheduled).
+    assert!(mgr.on_modal_key("omarchy.background-picker", key_ev("ArrowRight")));
+    assert_eq!(
+        host.scheduled_timers().len(),
+        1,
+        "subsequent prefetch_window calls must coalesce onto the single pending fallback timer"
+    );
+
+    // Before thumb_fallback fires, both large non-video and video entries stay on opaque placeholder.
+    let bg_before = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render bg before fallback");
+    let bg_card = find_by_key(&bg_before, "bg-card:/wp/large-a.exotic").expect("bg card");
+    assert_eq!(
+        node_props(bg_card).style.bg.as_deref(),
+        Some("surface.opaque"),
+        "background picker cards must use surface.opaque so transparency never causes bleed-through"
+    );
+    assert!(find_by_key(&bg_before, "bg-placeholder:/wp/large-a.exotic").is_some());
+    assert!(find_by_key(&bg_before, "bg-img:/wp/large-a.exotic").is_none());
+    assert!(find_by_key(&bg_before, "bg-placeholder:/wp/video-b.mp4").is_some());
+    assert!(find_by_key(&bg_before, "bg-img:/wp/video-b.mp4").is_none());
+
+    // When thumb_fallback fires (e.g. vipsthumbnail missing or skipped format), non-video entries
+    // fall back to direct rendering via ScaledImagePool, while video entries remain on placeholder!
+    mgr.on_event("thumb_fallback", json!({}));
+    let bg_after = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render bg after fallback");
+    assert!(find_by_key(&bg_after, "bg-placeholder:/wp/large-a.exotic").is_none());
+    assert!(matches!(
+        find_by_key(&bg_after, "bg-img:/wp/large-a.exotic"),
+        Some(ViewNode::Image { source, .. }) if source == "/wp/large-a.exotic"
+    ));
+    assert!(matches!(
+        find_by_key(&bg_after, "bg-img:/wp/large-c.exotic"),
+        Some(ViewNode::Image { source, .. }) if source == "/wp/large-c.exotic"
+    ));
+    assert!(
+        find_by_key(&bg_after, "bg-placeholder:/wp/video-b.mp4").is_some(),
+        "uncached video entries must remain on placeholder even after thumb_fallback"
+    );
+    assert!(find_by_key(&bg_after, "bg-img:/wp/video-b.mp4").is_none());
+
+    // Re-opening resets allow_direct_fallback and starts clean on placeholder again; closing cancels timer.
+    host.clear_records();
+    mgr.on_modal_open("omarchy.background-picker", json!({}), &ctx)
+        .expect("reopen bg picker");
+    let bg_reopened = mgr
+        .render_modal("omarchy.background-picker", &ctx)
+        .expect("render reopened bg picker");
+    assert!(find_by_key(&bg_reopened, "bg-placeholder:/wp/large-a.exotic").is_some());
+    assert!(find_by_key(&bg_reopened, "bg-img:/wp/large-a.exotic").is_none());
+    mgr.on_modal_close("omarchy.background-picker", "escape");
+    assert_eq!(host.cancelled_timers().len(), 1);
+
+    // --- Theme Picker ---
+    host.clear_records();
+    mgr.on_modal_open("omarchy.theme-picker", json!({}), &ctx)
+        .expect("open theme picker");
+    assert_eq!(host.scheduled_timers().len(), 1);
+    let th_before = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme before fallback");
+    assert!(find_by_key(&th_before, "theme-poster:huge-theme").is_some());
+    assert!(find_by_key(&th_before, "theme-img:huge-theme").is_none());
+
+    mgr.on_event("thumb_fallback", json!({}));
+    let th_after = mgr
+        .render_modal("omarchy.theme-picker", &ctx)
+        .expect("render theme after fallback");
+    assert!(find_by_key(&th_after, "theme-poster:huge-theme").is_none());
+    assert!(matches!(
+        find_by_key(&th_after, "theme-img:huge-theme"),
+        Some(ViewNode::Image { source, .. }) if source == "/themes/huge-theme/preview.exotic"
+    ));
 }
