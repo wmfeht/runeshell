@@ -704,11 +704,15 @@ local function search_cities(state: ElsewhenState, query: string, include_remote
 	return out
 end
 
-local function restart_scrub_snapback(state: ElsewhenState)
+local function cancel_scrub_snapback(state: ElsewhenState)
 	if state.scrub_timer_id then
 		pcall(shell.timer.cancel, state.scrub_timer_id)
 		state.scrub_timer_id = nil
 	end
+end
+
+local function restart_scrub_snapback(state: ElsewhenState)
+	cancel_scrub_snapback(state)
 	if state.scrub_offset_mins ~= 0 then
 		local ok, tid = pcall(shell.timer.after_ms, SCRUB_SNAPBACK_MS, "elsewhen.scrub_snapback")
 		if ok and type(tid) == "string" then
@@ -717,7 +721,32 @@ local function restart_scrub_snapback(state: ElsewhenState)
 	end
 end
 
+local function clear_globe_drag(state: ElsewhenState)
+	state.dragging_globe = false
+	state.globe_drag_start_spin = nil
+	state.globe_drag_start_lat = nil
+end
+
+local function apply_globe_drag(state: ElsewhenState, dx: number, dy: number, width: number?, height: number?)
+	local start_spin = if state.globe_drag_start_spin ~= nil then state.globe_drag_start_spin else state.globe_spin
+	local start_lat = if state.globe_drag_start_lat ~= nil then state.globe_drag_start_lat else state.globe_view_lat
+	local w = if width ~= nil and width > 0 then width else 312
+	local h = if height ~= nil and height > 0 then height else 262
+	local r = math.max(40, math.min(w, h) * 0.42)
+	-- Orthographic center sensitivity 180 / (pi * r) deg/px (~0.52 deg/px for r ≈ 110px)
+	-- so dragging moves the grabbed point 1:1 with the cursor along both axes.
+	local lat_scale = 180 / (math.pi * r)
+	if state.slow_motion then
+		lat_scale *= 0.35
+	end
+	local cos_lat = math.max(0.35, math.cos(start_lat * (math.pi / 180)))
+	local lon_scale = lat_scale / cos_lat
+	state.globe_spin = ((start_spin - dx * lon_scale + 180) % 360) - 180
+	state.globe_view_lat = math.clamp(start_lat + dy * lat_scale, -75, 75)
+end
+
 local function fly_globe_to(state: ElsewhenState, lat: number?, lon: number?)
+	clear_globe_drag(state)
 	if lon ~= nil then
 		state.globe_spin = ((lon + 180) % 360) - 180
 	end
@@ -751,6 +780,8 @@ local function add_city_entry(state: ElsewhenState, zone: string, name: string?,
 	fill_coords_from_catalog(state, entry)
 	table.insert(state.cities, entry)
 	state.focused_index = #state.cities
+	state.reorder_drag_start_index = nil
+	state.reorder_drag_current_index = nil
 	persist_cities(state)
 	fetch_batch_weather(state, true)
 	recompute_clocks(state)
@@ -762,23 +793,32 @@ local function remove_city_at(state: ElsewhenState, idx: number)
 		if state.focused_index > #state.cities then
 			state.focused_index = #state.cities
 		end
+		state.reorder_drag_start_index = nil
+		state.reorder_drag_current_index = nil
 		persist_cities(state)
 		recompute_clocks(state)
 	end
 end
 
-local function move_city_by(state: ElsewhenState, idx: number, delta: number)
-	local target = idx + delta
-	if idx < 1 or idx > #state.cities or target < 1 or target > #state.cities then
-		return
+local function move_city_index(state: ElsewhenState, from_idx: number, to_idx: number, persist: boolean): boolean
+	if from_idx < 1 or from_idx > #state.cities or to_idx < 1 or to_idx > #state.cities or from_idx == to_idx then
+		return false
 	end
-	local item = table.remove(state.cities, idx)
+	local item = table.remove(state.cities, from_idx)
 	if item then
-		table.insert(state.cities, target, item)
-		state.focused_index = target
-		persist_cities(state)
+		table.insert(state.cities, to_idx, item)
+		state.focused_index = to_idx
+		if persist then
+			persist_cities(state)
+		end
 		recompute_clocks(state)
+		return true
 	end
+	return false
+end
+
+local function move_city_by(state: ElsewhenState, idx: number, delta: number)
+	move_city_index(state, idx, idx + delta, true)
 end
 
 local function set_here(state: ElsewhenState, city_name: string, zone_opt: string?, lat_opt: number?, lon_opt: number?)
@@ -866,12 +906,17 @@ function Elsewhen.init(ctx: any): ElsewhenState
 		globe_spin = home_lon,
 		globe_view_lat = math.clamp(home_lat, -55, 55),
 		dragging_globe = false,
+		globe_drag_start_spin = nil,
+		globe_drag_start_lat = nil,
 		selected_globe_city = nil,
 		panel_open = false,
 		focused_index = if #cities > 0 then 1 else 0,
 		hovered_index = nil,
 		scrub_offset_mins = 0,
+		scrub_drag_start_offset = nil,
 		scrub_timer_id = nil,
+		reorder_drag_start_index = nil,
+		reorder_drag_current_index = nil,
 		clock_timer_id = nil,
 		now_unix = os.time(),
 		moon_phase = 0,
@@ -949,6 +994,7 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		end
 		state.globe_mode = not state.globe_mode
 		state.slow_motion = type(payload) == "table" and payload.shift == true
+		clear_globe_drag(state)
 		if state.globe_mode then
 			ensure_world_rings(state)
 			local cur = state.cities[state.focused_index]
@@ -998,10 +1044,69 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		end
 	elseif action_id == "drag_reorder" then
 		if type(payload) == "table" then
-			local idx = tonumber(payload.index) or tonumber(payload.payload) or state.focused_index
+			local phase = if type(payload.phase) == "string" then payload.phase else nil
+			local cancelled = payload.cancelled == true or phase == "cancel"
+			local raw_idx = tonumber(payload.index)
+				or tonumber(payload.context)
+				or tonumber(payload.payload)
+				or state.focused_index
 			local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
-			if idx and math.abs(dy) >= 24 then
-				move_city_by(state, idx, if dy > 0 then 1 else -1)
+			local ph = tonumber(payload.h)
+			local step = if ph ~= nil and ph > 0 then math.max(24, ph) else 48
+			local slot_delta = if dy >= 0 then math.floor(dy / step + 0.5) else -math.floor((-dy) / step + 0.5)
+
+			if phase == "down" or phase == "start" then
+				if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities then
+					state.reorder_drag_start_index = raw_idx
+					state.reorder_drag_current_index = raw_idx
+				else
+					state.reorder_drag_start_index = nil
+					state.reorder_drag_current_index = nil
+				end
+			elseif phase == "up" or phase == "end" or cancelled then
+				local start_idx = state.reorder_drag_start_index
+				local cur_idx = state.reorder_drag_current_index
+				if start_idx ~= nil and cur_idx ~= nil then
+					if cancelled then
+						if cur_idx ~= start_idx then
+							move_city_index(state, cur_idx, start_idx, false)
+						end
+					else
+						local target = math.clamp(start_idx + slot_delta, 1, #state.cities)
+						if target ~= cur_idx then
+							move_city_index(state, cur_idx, target, false)
+							cur_idx = target
+						end
+						if cur_idx ~= start_idx then
+							persist_cities(state)
+						end
+					end
+				end
+				state.reorder_drag_start_index = nil
+				state.reorder_drag_current_index = nil
+			elseif phase == "move" then
+				if state.reorder_drag_start_index == nil then
+					if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities then
+						state.reorder_drag_start_index = raw_idx
+						state.reorder_drag_current_index = raw_idx
+					end
+				end
+				local start_idx = state.reorder_drag_start_index
+				local cur_idx = state.reorder_drag_current_index
+				if start_idx ~= nil and cur_idx ~= nil then
+					local target = math.clamp(start_idx + slot_delta, 1, #state.cities)
+					if target ~= cur_idx then
+						if move_city_index(state, cur_idx, target, false) then
+							state.reorder_drag_current_index = target
+						end
+					end
+				end
+			else
+				-- Legacy single-shot payload without `phase`
+				if raw_idx and raw_idx >= 1 and raw_idx <= #state.cities and slot_delta ~= 0 then
+					local target = math.clamp(raw_idx + slot_delta, 1, #state.cities)
+					move_city_index(state, raw_idx, target, true)
+				end
 			end
 		end
 	elseif action_id == "remove_city" then
@@ -1034,18 +1139,39 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		state.editing_people_index = nil
 	elseif action_id == "scrub_press" or action_id == "scrub_drag" then
 		if type(payload) == "table" then
+			local phase = if action_id == "scrub_drag" and type(payload.phase) == "string" then payload.phase else nil
+			local cancelled = payload.cancelled == true or phase == "cancel"
+
+			if phase == "down" or phase == "start" then
+				state.scrub_drag_start_offset = state.scrub_offset_mins
+			elseif cancelled then
+				if state.scrub_drag_start_offset ~= nil then
+					state.scrub_offset_mins = state.scrub_drag_start_offset
+				end
+				state.scrub_drag_start_offset = nil
+				restart_scrub_snapback(state)
+				recompute_clocks(state)
+				return
+			elseif action_id == "scrub_drag" and state.scrub_drag_start_offset == nil then
+				state.scrub_drag_start_offset = state.scrub_offset_mins
+			end
+
 			local idx = tonumber(payload.index) or state.focused_index
 			local row = state.computed_rows[idx]
 			local frac = tonumber(payload.fraction)
 			if frac == nil then
 				local x = tonumber(payload.x)
-				local w = tonumber(payload.width) or 280
+				local pw = tonumber(payload.w)
+				local w = if pw ~= nil and pw > 0 then pw else (tonumber(payload.width) or 280)
 				if x ~= nil and w > 0 then
 					frac = math.clamp(x / w, 0, 1)
 				else
 					local dx = tonumber(payload.dx) or 0
 					if w > 0 then
-						state.scrub_offset_mins = math.clamp(state.scrub_offset_mins + (dx / w) * 1440, -1440, 1440)
+						local base_offset = if state.scrub_drag_start_offset ~= nil
+							then state.scrub_drag_start_offset
+							else state.scrub_offset_mins
+						state.scrub_offset_mins = math.clamp(math.floor(base_offset + (dx / w) * 1440 + 0.5), -1440, 1440)
 					end
 				end
 			end
@@ -1055,15 +1181,18 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				local delta = target_mins - ((base_mins % 1440 + 1440) % 1440)
 				state.scrub_offset_mins = math.floor(delta + 0.5)
 			end
-			restart_scrub_snapback(state)
+			if phase == "down" or phase == "start" or phase == "move" then
+				cancel_scrub_snapback(state)
+			else
+				state.scrub_drag_start_offset = nil
+				restart_scrub_snapback(state)
+			end
 			recompute_clocks(state)
 		end
 	elseif action_id == "reset_scrub" then
 		state.scrub_offset_mins = 0
-		if state.scrub_timer_id then
-			pcall(shell.timer.cancel, state.scrub_timer_id)
-			state.scrub_timer_id = nil
-		end
+		state.scrub_drag_start_offset = nil
+		cancel_scrub_snapback(state)
 		recompute_clocks(state)
 	elseif action_id == "open_add_search" then
 		state.search_open = true
@@ -1115,15 +1244,52 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 		end
 	elseif action_id == "globe_drag" then
 		if type(payload) == "table" then
+			local phase = if type(payload.phase) == "string" then payload.phase else nil
+			local cancelled = payload.cancelled == true or phase == "cancel"
 			local dx = tonumber(payload.dx) or tonumber(payload.delta_x) or 0
 			local dy = tonumber(payload.dy) or tonumber(payload.delta_y) or 0
-			local scale = if state.slow_motion then 0.2 else 0.6
-			state.globe_spin = ((state.globe_spin - dx * scale + 180) % 360) - 180
-			state.globe_view_lat = math.clamp(state.globe_view_lat + dy * scale, -75, 75)
-			state.dragging_globe = payload.ended ~= true
+			local w = tonumber(payload.w) or tonumber(payload.width)
+			local h = tonumber(payload.h) or tonumber(payload.height)
+
+			if phase == "down" or phase == "start" then
+				state.globe_drag_start_spin = state.globe_spin
+				state.globe_drag_start_lat = state.globe_view_lat
+				state.dragging_globe = true
+				if dx ~= 0 or dy ~= 0 then
+					apply_globe_drag(state, dx, dy, w, h)
+				end
+			elseif phase == "up" or phase == "end" or cancelled then
+				if cancelled then
+					if state.globe_drag_start_spin ~= nil then
+						state.globe_spin = state.globe_drag_start_spin
+					end
+					if state.globe_drag_start_lat ~= nil then
+						state.globe_view_lat = state.globe_drag_start_lat
+					end
+				elseif state.globe_drag_start_spin ~= nil or state.globe_drag_start_lat ~= nil then
+					apply_globe_drag(state, dx, dy, w, h)
+				elseif dx ~= 0 or dy ~= 0 then
+					state.globe_drag_start_spin = state.globe_spin
+					state.globe_drag_start_lat = state.globe_view_lat
+					apply_globe_drag(state, dx, dy, w, h)
+				end
+				clear_globe_drag(state)
+			else
+				-- "move" or legacy payload without `phase`
+				if state.globe_drag_start_spin == nil or state.globe_drag_start_lat == nil then
+					state.globe_drag_start_spin = state.globe_spin
+					state.globe_drag_start_lat = state.globe_view_lat
+				end
+				apply_globe_drag(state, dx, dy, w, h)
+				if payload.ended == true then
+					clear_globe_drag(state)
+				else
+					state.dragging_globe = true
+				end
+			end
 		end
 	elseif action_id == "globe_click" then
-		state.dragging_globe = false
+		clear_globe_drag(state)
 		if type(payload) == "table" and tonumber(payload.x) and tonumber(payload.y) then
 			local w = tonumber(payload.width) or 312
 			local h = tonumber(payload.height) or 270
@@ -1284,6 +1450,7 @@ function Elsewhen.on_action(state: ElsewhenState, action_id: string, payload: an
 				Elsewhen.on_action(state, "reset_scrub", nil)
 			elseif state.globe_mode then
 				state.globe_mode = false
+				clear_globe_drag(state)
 			else
 				state.panel_open = false
 				pcall(shell.ui.close_panel, "omarchy.elsewhen")
@@ -1367,6 +1534,7 @@ function Elsewhen.on_event(state: ElsewhenState, topic: string, _payload: any)
 		recompute_clocks(state)
 	elseif topic == "elsewhen.scrub_snapback" then
 		state.scrub_timer_id = nil
+		state.scrub_drag_start_offset = nil
 		state.scrub_offset_mins = 0
 		recompute_clocks(state)
 	end
@@ -1468,6 +1636,7 @@ function Elsewhen.on_config_changed(state: ElsewhenState, new_config: any)
 		state.globe_enabled = new_config.globeEnabled
 		if not state.globe_enabled then
 			state.globe_mode = false
+			clear_globe_drag(state)
 		end
 	end
 	if type(new_config.smoothMotion) == "boolean" then
@@ -1475,6 +1644,8 @@ function Elsewhen.on_config_changed(state: ElsewhenState, new_config: any)
 	end
 	if type(new_config.cities) == "table" then
 		state.cities = clean_cities(new_config.cities)
+		state.reorder_drag_start_index = nil
+		state.reorder_drag_current_index = nil
 		fetch_github_avatars(state)
 	end
 	recompute_clocks(state)

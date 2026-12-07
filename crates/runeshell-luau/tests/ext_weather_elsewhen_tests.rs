@@ -2247,3 +2247,467 @@ fn regression_elsewhen_globe_and_list_layout_fit_strictly_within_panel_width() {
         other => panic!("expected Row for elsewhen-people-editor-1, got {other:?}"),
     }
 }
+
+fn selected_globe_marker_and_label_count(mgr: &mut ExtensionManager) -> ((f32, f32), usize) {
+    let panel = mgr
+        .render_panel(
+            "omarchy.elsewhen",
+            &PanelCtx {
+                width: 312.0,
+                max_height: 680.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("globe panel rendered");
+    let mut canvases = Vec::new();
+    collect_canvases(&panel, &mut canvases);
+    let (_, _, _, ops) = canvases
+        .iter()
+        .find(|(k, _, _, _)| k.as_deref() == Some("elsewhen-globe-canvas"))
+        .expect("elsewhen-globe-canvas present");
+    let marker = ops
+        .iter()
+        .find_map(|op| match op {
+            CanvasOp::Circle {
+                cx,
+                cy,
+                fill: Some(f),
+                ..
+            } if f == "#f7768e" => Some((*cx, *cy)),
+            _ => None,
+        })
+        .expect("selected city marker (#f7768e) visible on globe");
+    let label_count = ops
+        .iter()
+        .filter(|op| matches!(op, CanvasOp::Text { .. }))
+        .count();
+    (marker, label_count)
+}
+
+#[test]
+fn regression_elsewhen_globe_drag_cumulative_multiframe_direction_and_cancel() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        sample_elsewhen_batch_weather_json(),
+    );
+
+    let mut mgr = ExtensionManager::new(host);
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.elsewhen"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load elsewhen");
+
+    // Enter globe mode centered on Chicago (focused_index = 1)
+    assert_eq!(
+        mgr.on_ipc("omarchy.elsewhen", "globe", vec![])
+            .expect("enter globe mode"),
+        json!("globe")
+    );
+
+    // At panel width 312, globe canvas is 312x262 -> center is (156, 131)
+    let ((cx0, cy0), initial_labels) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        (cx0 - 156.0).abs() < 0.25,
+        "expected center x≈156, got {cx0}"
+    );
+    assert!(
+        (cy0 - 131.0).abs() < 0.25,
+        "expected center y≈131, got {cy0}"
+    );
+    assert!(initial_labels >= 3, "expected city labels before drag");
+
+    // 1. Multi-frame Rune drag: down -> 10 cumulative move frames (+20px right, +10px down) -> up
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({
+            "phase": "down",
+            "x": 156.0, "y": 131.0,
+            "w": 312.0, "h": 262.0,
+            "start_x": 156.0, "start_y": 131.0,
+            "dx": 0.0, "dy": 0.0,
+            "cancelled": false
+        }),
+    )
+    .expect("globe_drag down");
+    let ((down_x, down_y), down_labels) = selected_globe_marker_and_label_count(&mut mgr);
+    assert_eq!(down_labels, 0, "dragging_globe must be true on phase=down");
+    assert!((down_x - cx0).abs() < 0.01 && (down_y - cy0).abs() < 0.01);
+
+    let mut prev_x = down_x;
+    let mut prev_y = down_y;
+    for step in 1..=10 {
+        let dx = 2.0 * step as f64;
+        let dy = 1.0 * step as f64;
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "globe_drag",
+            json!({
+                "phase": "move",
+                "x": 156.0 + dx, "y": 131.0 + dy,
+                "w": 312.0, "h": 262.0,
+                "start_x": 156.0, "start_y": 131.0,
+                "dx": dx, "dy": dy,
+                "cancelled": false
+            }),
+        )
+        .expect("globe_drag move");
+        let ((mx, my), labels) = selected_globe_marker_and_label_count(&mut mgr);
+        assert_eq!(labels, 0, "dragging_globe must stay true during move");
+        assert!(
+            mx > prev_x && my > prev_y,
+            "step {step}: expected marker to move right & down monotonically, prev=({prev_x},{prev_y}) cur=({mx},{my})"
+        );
+        prev_x = mx;
+        prev_y = my;
+    }
+    let (multiframe_x, multiframe_y) = (prev_x, prev_y);
+
+    // Holding pointer stationary at (dx=20, dy=10) for 20 additional move frames must NOT drift or spin
+    for _ in 0..20 {
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "globe_drag",
+            json!({
+                "phase": "move",
+                "x": 176.0, "y": 141.0,
+                "w": 312.0, "h": 262.0,
+                "start_x": 156.0, "start_y": 131.0,
+                "dx": 20.0, "dy": 10.0,
+                "cancelled": false
+            }),
+        )
+        .expect("stationary globe_drag move");
+    }
+    let ((held_x, held_y), held_labels) = selected_globe_marker_and_label_count(&mut mgr);
+    assert_eq!(held_labels, 0);
+    assert!(
+        (held_x - multiframe_x).abs() < 0.001 && (held_y - multiframe_y).abs() < 0.001,
+        "stationary drag must not accumulate spin or drift to the pole: before=({multiframe_x},{multiframe_y}) after=({held_x},{held_y})"
+    );
+
+    // Releasing (phase=up) ends dragging_globe cleanly so labels reappear
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({
+            "phase": "up",
+            "x": 176.0, "y": 141.0,
+            "w": 312.0, "h": 262.0,
+            "start_x": 156.0, "start_y": 131.0,
+            "dx": 20.0, "dy": 10.0,
+            "cancelled": false
+        }),
+    )
+    .expect("globe_drag up");
+    let ((up_x, up_y), up_labels) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        up_labels >= 3,
+        "dragging_globe must reset to false on phase=up"
+    );
+    assert!((up_x - multiframe_x).abs() < 0.001 && (up_y - multiframe_y).abs() < 0.001);
+
+    // 2. Compare against a single-frame drag of the same total (dx=20, dy=10): MUST be identical (zero runaway!)
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("reset to Chicago");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "down", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("single down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "move", "w": 312.0, "h": 262.0, "dx": 20.0, "dy": 10.0, "cancelled": false}),
+    )
+    .expect("single move");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": 20.0, "dy": 10.0, "cancelled": false}),
+    )
+    .expect("single up");
+    let ((single_x, single_y), _) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        (single_x - multiframe_x).abs() < 0.01 && (single_y - multiframe_y).abs() < 0.01,
+        "10-frame drag ({multiframe_x},{multiframe_y}) must match 1-frame drag ({single_x},{single_y})"
+    );
+
+    // 3. Verify natural grab-the-globe direction and ~1:1 cursor tracking on all 4 cardinal axes
+    for (label, dx, dy) in [
+        ("right", 20.0_f64, 0.0_f64),
+        ("left", -20.0_f64, 0.0_f64),
+        ("down", 0.0_f64, 20.0_f64),
+        ("up", 0.0_f64, -20.0_f64),
+    ] {
+        mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+            .expect("fly_home");
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "globe_drag",
+            json!({"phase": "down", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": false}),
+        )
+        .expect("cardinal down");
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "globe_drag",
+            json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": dx, "dy": dy, "cancelled": false}),
+        )
+        .expect("cardinal up");
+        let ((px, py), labels) = selected_globe_marker_and_label_count(&mut mgr);
+        assert!(labels >= 3, "{label}: labels must be restored after up");
+        let moved_x = px - cx0;
+        let moved_y = py - cy0;
+        assert!(
+            (moved_x - dx as f32).abs() < 2.5,
+            "{label}: expected grabbed marker Δx≈{dx}, got {moved_x} (px={px})"
+        );
+        assert!(
+            (moved_y - dy as f32).abs() < 2.5,
+            "{label}: expected grabbed marker Δy≈{dy}, got {moved_y} (py={py})"
+        );
+    }
+
+    // 4. Cancelled drag restores the exact pre-drag globe orientation
+    mgr.on_action("omarchy.elsewhen", "fly_home", Value::Null)
+        .expect("fly_home before cancel");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "down", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("cancel down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "move", "w": 312.0, "h": 262.0, "dx": 60.0, "dy": 45.0, "cancelled": false}),
+    )
+    .expect("cancel move");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": 60.0, "dy": 45.0, "cancelled": true}),
+    )
+    .expect("cancel up");
+    let ((restored_x, restored_y), restored_labels) =
+        selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        restored_labels >= 3,
+        "cancelled drag must clear dragging_globe"
+    );
+    assert!(
+        (restored_x - cx0).abs() < 0.01 && (restored_y - cy0).abs() < 0.01,
+        "cancelled drag must restore exact start position: expected ({cx0},{cy0}), got ({restored_x},{restored_y})"
+    );
+
+    // 5. Synthetic move without prior down lazily snapshots start orientation (no runaway)
+    for step in 1..=5 {
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "globe_drag",
+            json!({"phase": "move", "w": 312.0, "h": 262.0, "dx": 4.0 * step as f64, "dy": 0.0, "cancelled": false}),
+        )
+        .expect("lazy move");
+    }
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": 20.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("lazy up");
+    let ((lazy_x, _), lazy_labels) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(lazy_labels >= 3);
+    assert!(
+        ((lazy_x - cx0) - 20.0).abs() < 2.5,
+        "lazy move sequence must rotate by 20px equivalent, got Δx={}",
+        lazy_x - cx0
+    );
+
+    // 6. Consecutive drag starts cleanly from previous resting orientation (does not snap back to Chicago)
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "down", "w": 312.0, "h": 262.0, "dx": 0.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("second down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "globe_drag",
+        json!({"phase": "up", "w": 312.0, "h": 262.0, "dx": 20.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("second up");
+    let ((second_x, _), _) = selected_globe_marker_and_label_count(&mut mgr);
+    assert!(
+        second_x > lazy_x + 12.0,
+        "second drag must continue from first resting point: first={lazy_x}, second={second_x}"
+    );
+}
+
+#[test]
+fn regression_elsewhen_scrub_drag_and_drag_reorder_cumulative_multiframe_and_cancel() {
+    let ext_dir = workspace_extensions_dir();
+    let host = MockExtHost::new(ext_dir.clone());
+    host.set_http_route(
+        "api.open-meteo.com/v1/forecast",
+        200,
+        sample_elsewhen_batch_weather_json(),
+    );
+
+    let mut mgr = ExtensionManager::new(host.clone());
+    mgr.load_extension_dir(
+        &ext_dir.join("omarchy.elsewhen"),
+        runeshell_luau::ManifestSource::Bundled,
+    )
+    .expect("load elsewhen");
+
+    // 1. Multi-frame cumulative dx-only scrub_drag: 10 frames reaching dx=70 on w=280 -> +6h (NOT +33h!)
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "down", "index": 1, "w": 280.0, "dx": 0.0, "cancelled": false}),
+    )
+    .expect("scrub down");
+    for step in 1..=10 {
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "scrub_drag",
+            json!({"phase": "move", "index": 1, "w": 280.0, "dx": 7.0 * step as f64, "cancelled": false}),
+        )
+        .expect("scrub move");
+    }
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "up", "index": 1, "w": 280.0, "dx": 70.0, "cancelled": false}),
+    )
+    .expect("scrub up");
+
+    let panel_6h = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("panel after +6h scrub");
+    let mut texts_6h = Vec::new();
+    collect_texts(&panel_6h, &mut texts_6h);
+    assert!(
+        texts_6h.iter().any(|t| t == "Scrubbing +6h"),
+        "10-frame cumulative dx=70/280 must scrub exactly +6h, got {texts_6h:?}"
+    );
+
+    // Cancelled scrub_drag restores the pre-drag +6h scrub offset
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "down", "index": 1, "w": 280.0, "dx": 0.0, "cancelled": false}),
+    )
+    .expect("scrub cancel down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "move", "index": 1, "w": 280.0, "dx": -70.0, "cancelled": false}),
+    )
+    .expect("scrub cancel move");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "scrub_drag",
+        json!({"phase": "up", "index": 1, "w": 280.0, "dx": -70.0, "cancelled": true}),
+    )
+    .expect("scrub cancel up");
+    let panel_restored = mgr
+        .render_panel("omarchy.elsewhen", &PanelCtx::default())
+        .expect("panel after cancelled scrub");
+    let mut texts_restored = Vec::new();
+    collect_texts(&panel_restored, &mut texts_restored);
+    assert!(
+        texts_restored.iter().any(|t| t == "Scrubbing +6h"),
+        "cancelled scrub_drag must restore +6h offset, got {texts_restored:?}"
+    );
+
+    // 2. Multi-frame cumulative drag_reorder on an UNFOCUSED city (London, index 3 while Chicago=1 is focused)
+    let city_order = |m: &mut ExtensionManager| -> Vec<String> {
+        m.on_ipc("omarchy.elsewhen", "times", vec![])
+            .expect("ipc times")
+            .as_array()
+            .expect("times array")
+            .iter()
+            .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        city_order(&mut mgr),
+        vec!["Chicago", "Sao Paulo", "London", "Dubai", "Tokyo"]
+    );
+
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "down", "index": 3, "h": 80.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("reorder down");
+    for dy in [45.0, 50.0, 60.0, 70.0, 80.0, 80.0, 80.0] {
+        mgr.on_action(
+            "omarchy.elsewhen",
+            "drag_reorder",
+            json!({"phase": "move", "index": 3, "h": 80.0, "dy": dy, "cancelled": false}),
+        )
+        .expect("reorder move");
+        assert_eq!(
+            city_order(&mut mgr),
+            vec!["Chicago", "Sao Paulo", "Dubai", "London", "Tokyo"],
+            "cumulative dy={dy} must keep London cleanly at slot 4 without oscillating or teleporting"
+        );
+    }
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "up", "index": 3, "h": 80.0, "dy": 80.0, "cancelled": false}),
+    )
+    .expect("reorder up");
+    assert_eq!(
+        city_order(&mut mgr),
+        vec!["Chicago", "Sao Paulo", "Dubai", "London", "Tokyo"]
+    );
+    let persisted_cfg = host.config_for("omarchy.elsewhen");
+    let persisted_names: Vec<&str> = persisted_cfg
+        .get("cities")
+        .and_then(Value::as_array)
+        .expect("persisted cities")
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        persisted_names,
+        vec!["Chicago", "Sao Paulo", "Dubai", "London", "Tokyo"]
+    );
+
+    // Cancelled drag_reorder (also verifying scalar `context` fallback) restores original order
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "down", "context": 1, "h": 80.0, "dy": 0.0, "cancelled": false}),
+    )
+    .expect("reorder cancel down");
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "move", "context": 1, "h": 80.0, "dy": 160.0, "cancelled": false}),
+    )
+    .expect("reorder cancel move");
+    assert_eq!(
+        city_order(&mut mgr),
+        vec!["Sao Paulo", "Dubai", "Chicago", "London", "Tokyo"]
+    );
+    mgr.on_action(
+        "omarchy.elsewhen",
+        "drag_reorder",
+        json!({"phase": "up", "context": 1, "h": 80.0, "dy": 160.0, "cancelled": true}),
+    )
+    .expect("reorder cancel up");
+    assert_eq!(
+        city_order(&mut mgr),
+        vec!["Chicago", "Sao Paulo", "Dubai", "London", "Tokyo"]
+    );
+}
