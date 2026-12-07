@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use rune::{
     App, AppHandle, AppSpec, DisplayTarget, KeyEvent, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlaySpec, Tx, el,
+    OverlayPlacement, OverlaySpec, Tx, el,
 };
 use runeshell_ipc::{
     Request, Response, bind_listener, default_socket_path, read_request, sd_notify_ready,
@@ -20,8 +20,8 @@ use runeshell_ipc::{
 };
 use runeshell_luau::{ExtensionManager, LuauError};
 use runeshell_services::{
-    BarPosition, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub, ServiceSlice,
-    ShellSnapshot, SliceRevisions,
+    BarPosition, BarZone, HokumSection, HyprlandClientInfo, LiveOmarchyDisk, ServiceHub,
+    ServiceSlice, ShellSnapshot, SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
@@ -43,8 +43,9 @@ use crate::luau_host::{
     wire_service_events_to_extensions,
 };
 use crate::overlay_host::{
-    BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCardSpec,
-    PopupCoordinator, TooltipManager, TooltipRequest, display_target_for_output,
+    BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
+    LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TooltipManager, TooltipRequest,
+    bar_zone_to_section, display_target_for_output, fallback_anchor_for_section,
 };
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
@@ -154,10 +155,22 @@ struct MountedSurface {
     spec: SurfaceSpec,
     handle: OverlayHandle<SurfaceHost>,
     visible: Arc<AtomicBool>,
-    monitor_global_id: Option<u32>,
+    monitor_global_id: Mutex<Option<u32>>,
     monitor_name: Mutex<Option<String>>,
+    last_display: Mutex<DisplayTarget>,
     last_size: Mutex<(f32, f32)>,
     last_input: Mutex<OverlayInput>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedMonitor {
+    name: Option<String>,
+    global_id: Option<u32>,
+    size: (f32, f32),
+}
+
+fn is_valid_monitor_size(width: f32, height: f32) -> bool {
+    width.is_finite() && height.is_finite() && width >= 320.0 && height >= 240.0
 }
 
 /// Heterogeneous surface kinds managed uniformly by [`ShellController`] (`WI-07`).
@@ -212,6 +225,7 @@ pub struct ShellController {
     socket_path_display: String,
     tooltips: Mutex<Option<Arc<TooltipManager>>>,
     popups: Arc<Mutex<PopupCoordinator>>,
+    bar_anchors: Arc<BarAnchorRegistry>,
     dispatcher: Mutex<Option<ShellDispatcher>>,
     settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
     runtime_settings: Arc<Mutex<RuntimeShellSettings>>,
@@ -664,7 +678,7 @@ impl ShellController {
         let placement = self.adjusted_placement(spec.placement, monitor_name.as_deref());
         let (size, mut options) = spec.overlay_options_for_size(monitor_size, &prefs);
         let (adj_size, adj_place) = placement.resolve_with_size(monitor_size, &prefs, false);
-        options.display = display;
+        options.display = display.clone();
         options.placement = Some(adj_place);
         options.input = effective_input;
 
@@ -720,8 +734,9 @@ impl ShellController {
             spec,
             handle,
             visible,
-            monitor_global_id,
+            monitor_global_id: Mutex::new(monitor_global_id),
             monitor_name: Mutex::new(monitor_name),
+            last_display: Mutex::new(display),
             last_size: Mutex::new(if adj_size.0 > 0.0 { adj_size } else { size }),
             last_input: Mutex::new(effective_input),
         });
@@ -967,18 +982,36 @@ impl ShellController {
                 let snap = self.hub.snapshot();
                 self.sync_all_surfaces(&snap);
             }
-            OutputChangeEvent::Removed { global_name, .. } => {
+            OutputChangeEvent::Removed {
+                global_name,
+                connector_name,
+            } => {
                 self.outputs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&global_name);
-                {
+                self.bar_anchors.clear_monitor_global_id(global_name);
+                self.bar_anchors.clear_monitor(&connector_name);
+                let dismissed_active = {
                     let mut popups = self
                         .popups
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     popups.clear_bar_targets_for_monitor(Some(global_name));
-                    popups.dismiss_for_monitor(global_name);
+                    popups.dismiss_for_monitor(global_name).is_some()
+                };
+                if let Some(panel) = self.component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let mut gid_guard = panel
+                        .monitor_global_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *gid_guard == Some(global_name) {
+                        *gid_guard = None;
+                    }
+                    drop(gid_guard);
+                    if dismissed_active {
+                        let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, false);
+                    }
                 }
                 let bar_id = format!("bar:{global_name}");
                 let _ = self.unmount_surface(&bar_id);
@@ -1088,6 +1121,13 @@ impl ShellController {
         Arc::clone(&self.popups)
     }
 
+    /// Returns the shared [`BarAnchorRegistry`] populated by rendered bar widgets and consumed
+    /// when positioning anchored popouts and tooltips.
+    #[must_use]
+    pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
+        Arc::clone(&self.bar_anchors)
+    }
+
     /// Returns `true` if a Rust component surface with `id` is currently mounted.
     #[must_use]
     pub fn has_component_surface(&self, id: &str) -> bool {
@@ -1096,6 +1136,267 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .is_some_and(|k| matches!(k, MountedSurfaceKind::Component(_)))
+    }
+
+    fn component_surface(&self, id: &str) -> Option<Arc<MountedSurface>> {
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .and_then(|kind| match kind {
+                MountedSurfaceKind::Component(s) => Some(Arc::clone(s)),
+                MountedSurfaceKind::Launcher(_) => None,
+            })
+    }
+
+    fn resolve_target_monitor(
+        &self,
+        snap: &ShellSnapshot,
+        requested_monitor: Option<&str>,
+        pinned_global_id: Option<u32>,
+        fallback_owner_id: Option<&str>,
+    ) -> ResolvedMonitor {
+        let outputs = self.outputs();
+        let fallback_axes = *self
+            .fallback_output_axes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requested_name = requested_monitor
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "primary");
+
+        let owner_anchor_hint = if pinned_global_id.is_none()
+            && requested_name.is_none()
+            && snap.hyprland.focused_monitor().is_none()
+        {
+            fallback_owner_id.and_then(|owner| self.bar_anchors.any_for_owner(owner))
+        } else {
+            None
+        };
+
+        let matched_output = if let Some(gid) = pinned_global_id {
+            outputs.get(&gid).cloned()
+        } else if let Some(name) = requested_name {
+            outputs
+                .values()
+                .find(|info| info.connector_name == name)
+                .cloned()
+        } else if let Some(focused) = snap.hyprland.focused_monitor() {
+            outputs
+                .values()
+                .find(|info| info.connector_name == focused.name)
+                .cloned()
+                .or_else(|| {
+                    (outputs.len() == 1)
+                        .then(|| outputs.values().next().cloned())
+                        .flatten()
+                })
+        } else if let Some(hint) = &owner_anchor_hint {
+            hint.monitor_global_id
+                .and_then(|gid| outputs.get(&gid).cloned())
+                .or_else(|| {
+                    outputs
+                        .values()
+                        .find(|info| info.connector_name == hint.monitor_name)
+                        .cloned()
+                })
+                .or_else(|| outputs.values().next().cloned())
+        } else {
+            outputs.values().next().cloned()
+        };
+
+        let resolved_name = matched_output
+            .as_ref()
+            .map(|o| o.connector_name.clone())
+            .or_else(|| requested_name.map(str::to_owned))
+            .or_else(|| snap.hyprland.focused_monitor().map(|m| m.name.clone()))
+            .or_else(|| {
+                owner_anchor_hint
+                    .as_ref()
+                    .filter(|h| h.monitor_name != "primary")
+                    .map(|h| h.monitor_name.clone())
+            });
+
+        let resolved_global_id = matched_output
+            .as_ref()
+            .map(|o| o.global_name)
+            .or(pinned_global_id)
+            .or_else(|| owner_anchor_hint.as_ref().and_then(|h| h.monitor_global_id));
+
+        let matched_hypr = resolved_name
+            .as_deref()
+            .and_then(|name| snap.hyprland.monitors.iter().find(|m| m.name == name))
+            .or_else(|| {
+                if requested_name.is_none() && pinned_global_id.is_none() {
+                    snap.hyprland.focused_monitor()
+                } else {
+                    None
+                }
+            });
+
+        let out_size = matched_output
+            .as_ref()
+            .map(OutputInfo::logical_size)
+            .filter(|&(w, h)| is_valid_monitor_size(w, h));
+        let hypr_size = matched_hypr
+            .map(runeshell_services::HyprlandMonitor::logical_size)
+            .filter(|&(w, h)| is_valid_monitor_size(w, h));
+
+        let size = match (out_size, hypr_size, matched_hypr) {
+            (Some(out), Some(hypr), Some(hm))
+                if hm.scale.is_finite()
+                    && hm.scale > 0.0
+                    && hm.scale.fract().abs() > 0.01
+                    && (out.0 >= out.1) == (hypr.0 >= hypr.1) =>
+            {
+                hypr
+            }
+            (Some(out), _, _) => out,
+            (None, Some(hypr), _) => hypr,
+            (None, None, _) => {
+                let base = monitor_logical_size(&snap.hyprland);
+                (
+                    fallback_axes.0.unwrap_or(base.0),
+                    fallback_axes.1.unwrap_or(base.1),
+                )
+            }
+        };
+
+        ResolvedMonitor {
+            name: resolved_name,
+            global_id: resolved_global_id,
+            size,
+        }
+    }
+
+    /// Computes `(bar_edge, effective_bar_thickness, bar_clearance, floating, floating_margin_x,
+    /// floating_margin_y, gaps_out)` for `monitor_name`.
+    fn effective_bar_geometry(
+        &self,
+        snap: &ShellSnapshot,
+        monitor_name: Option<&str>,
+    ) -> (BarEdge, f32, f32, bool, f32, f32, f32) {
+        let bar_edge = match snap.config.bar.position {
+            BarPosition::Top => BarEdge::Top,
+            BarPosition::Bottom => BarEdge::Bottom,
+            BarPosition::Left => BarEdge::Left,
+            BarPosition::Right => BarEdge::Right,
+        };
+        let font_scale = snap.style.font_scale();
+        let base_thickness = if bar_edge.is_horizontal() {
+            (26.0 * font_scale).round()
+        } else {
+            (28.0 * font_scale).round()
+        };
+        let rt = self
+            .runtime_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let effective_thickness = if rt.display_cutouts_enabled {
+            monitor_name.map_or(base_thickness, |connector| {
+                self.cutouts
+                    .effective_bar_size(connector, bar_edge, base_thickness)
+            })
+        } else {
+            base_thickness
+        };
+        let floating = self.is_bar_floating();
+        let outer_margin = if floating {
+            if bar_edge.is_horizontal() {
+                rt.floating_margin_y.max(0.0)
+            } else {
+                rt.floating_margin_x.max(0.0)
+            }
+        } else {
+            0.0
+        };
+        let bar_clearance = effective_thickness + outer_margin;
+        let gaps_out = if snap.geometry.gaps_out.is_finite() {
+            snap.geometry.gaps_out.max(0.0)
+        } else {
+            8.0
+        };
+        (
+            bar_edge,
+            effective_thickness,
+            bar_clearance,
+            floating,
+            rt.floating_margin_x,
+            rt.floating_margin_y,
+            gaps_out,
+        )
+    }
+
+    fn sync_bar_anchors_to_popups(
+        &self,
+        popups: &mut PopupCoordinator,
+        resolved: &ResolvedMonitor,
+    ) {
+        for anchor in self
+            .bar_anchors
+            .anchors_for_monitor(resolved.name.as_deref(), resolved.global_id)
+        {
+            popups.register_bar_target(BarHitTarget {
+                owner_id: anchor.owner_id,
+                section: anchor.section,
+                order: anchor.order,
+                rect: anchor.rect,
+                monitor_global_id: anchor.monitor_global_id.or(resolved.global_id),
+                has_panel: anchor.has_panel,
+            });
+        }
+    }
+
+    fn update_luau_panel_target(&self, resolved: &ResolvedMonitor) {
+        let Some(surface) = self.component_surface(LUAU_PANEL_SURFACE_ID) else {
+            return;
+        };
+        *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.global_id;
+        *surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.name.clone();
+
+        let target_display = display_target_for_output(resolved.global_id);
+        let display_changed = {
+            let mut last = surface
+                .last_display
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != target_display {
+                *last = target_display.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if display_changed {
+            surface.handle.set_display(target_display);
+        }
+
+        surface
+            .handle
+            .set_placement(Some(OverlayPlacement::FullScreen));
+
+        let resized = {
+            let mut last = surface
+                .last_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if (last.0 - resolved.size.0).abs() > 0.5 || (last.1 - resolved.size.1).abs() > 0.5 {
+                *last = resolved.size;
+                true
+            } else {
+                false
+            }
+        };
+        if resized {
+            surface.handle.resize(resolved.size);
+        }
     }
 
     /// Opens an anchored Luau `PopupCard` or `KeyboardPanel` owned by `owner_id`, closing the
@@ -1114,60 +1415,80 @@ impl ShellController {
         }
 
         let snap = self.hub.snapshot();
-        let bar_edge = match snap.config.bar.position {
-            BarPosition::Top => BarEdge::Top,
-            BarPosition::Bottom => BarEdge::Bottom,
-            BarPosition::Left => BarEdge::Left,
-            BarPosition::Right => BarEdge::Right,
-        };
-        let font_scale = snap.style.font_scale();
-        let bar_thickness = if bar_edge.is_horizontal() {
-            (26.0 * font_scale).round()
-        } else {
-            (28.0 * font_scale).round()
-        };
-        let gaps_out = if snap.geometry.gaps_out.is_finite() {
-            snap.geometry.gaps_out.max(0.0)
-        } else {
-            8.0
-        };
+        let resolved = self.resolve_target_monitor(&snap, monitor, None, Some(owner_id));
+        let (bar_edge, bar_thickness, bar_clearance, floating, fx, fy, gaps_out) =
+            self.effective_bar_geometry(&snap, resolved.name.as_deref());
 
-        let outputs = self.outputs();
-        let matched_output = monitor.and_then(|name| {
-            outputs
-                .values()
-                .find(|info| info.connector_name == name)
-                .cloned()
-        });
-        let monitor_global_id = matched_output.as_ref().map(|o| o.global_name);
-        let monitor_size = matched_output
-            .as_ref()
-            .map(OutputInfo::logical_size)
-            .unwrap_or_else(|| monitor_logical_size(&snap.hyprland));
+        let layout_zone = snap
+            .config
+            .bar
+            .layout
+            .find_entry(owner_id)
+            .map(|(zone, _)| zone);
+        let captured_anchor = self
+            .bar_anchors
+            .get(resolved.name.as_deref(), resolved.global_id, owner_id)
+            .or_else(|| {
+                (layout_zone == Some(BarZone::Tray))
+                    .then(|| {
+                        self.bar_anchors.get(
+                            resolved.name.as_deref(),
+                            resolved.global_id,
+                            "omarchy.tray",
+                        )
+                    })
+                    .flatten()
+            });
+
+        let section = layout_zone
+            .map(bar_zone_to_section)
+            .or_else(|| captured_anchor.as_ref().map(|a| a.section))
+            .unwrap_or(if is_card {
+                BarSection::Right
+            } else {
+                BarSection::Center
+            });
+
         let card_size = preferred_luau_panel_size(owner_id, panel_id, is_card);
-        let fallback_anchor = LogicalRect {
-            x: (monitor_size.0 * 0.5 - 20.0).max(0.0),
-            y: match bar_edge {
-                BarEdge::Bottom => (monitor_size.1 - bar_thickness).max(0.0),
-                _ => 0.0,
-            },
-            width: 40.0,
-            height: bar_thickness,
-        };
+
+        let mut popups = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sync_bar_anchors_to_popups(&mut popups, &resolved);
+
+        let anchor_rect = captured_anchor
+            .as_ref()
+            .map(|a| a.rect)
+            .or_else(|| {
+                popups
+                    .find_bar_target(owner_id, resolved.global_id)
+                    .map(|t| t.rect)
+            })
+            .unwrap_or_else(|| {
+                fallback_anchor_for_section(
+                    section,
+                    bar_edge,
+                    bar_thickness,
+                    floating.then_some((fx, fy)),
+                    gaps_out,
+                    resolved.size,
+                )
+            });
 
         let kind = if is_card {
             PopoutKind::Card(PopupCardSpec {
                 owner_id: owner_id.to_owned(),
                 namespace: format!("runeshell-popup-{owner_id}"),
-                section: BarSection::Right,
-                anchor_rect: fallback_anchor,
+                section,
+                anchor_rect,
                 size: card_size,
                 max_height: Some(card_size.1),
                 bar_edge,
-                bar_thickness,
+                bar_thickness: bar_clearance,
                 gaps_out,
-                monitor_size,
-                monitor_global_id,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
                 fit_height: true,
                 outside_click_dismiss: true,
             })
@@ -1175,23 +1496,22 @@ impl ShellController {
             PopoutKind::KeyboardPanel(KeyboardPanelSpec {
                 owner_id: owner_id.to_owned(),
                 namespace: format!("runeshell-panel-{owner_id}"),
-                section: BarSection::Center,
-                anchor_rect: fallback_anchor,
+                section,
+                anchor_rect,
                 card_size,
                 bar_edge,
-                bar_thickness,
+                bar_thickness: bar_clearance,
                 gaps_out,
-                monitor_size,
-                monitor_global_id,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
                 focus_prime_duration: FOCUS_PRIME_DURATION,
             })
         };
 
-        self.popups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .request_popout(kind, false, now);
+        popups.request_popout(kind, false, now);
+        drop(popups);
 
+        self.update_luau_panel_target(&resolved);
         if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
             let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, true);
         } else {
@@ -1247,21 +1567,38 @@ impl ShellController {
             return;
         };
         let snap = self.hub.snapshot();
-        let monitor_size = monitor_logical_size(&snap.hyprland);
-        let anchor_rect = LogicalRect {
-            x: (monitor_size.0 * 0.5 - 20.0).max(0.0),
-            y: 0.0,
-            width: 40.0,
-            height: (26.0 * snap.style.font_scale()).round(),
-        };
+        let resolved = self.resolve_target_monitor(&snap, None, None, Some(owner_id));
+        let (bar_edge, bar_thickness, _, floating, fx, fy, gaps_out) =
+            self.effective_bar_geometry(&snap, resolved.name.as_deref());
+        let section = snap
+            .config
+            .bar
+            .layout
+            .find_entry(owner_id)
+            .map(|(z, _)| bar_zone_to_section(z))
+            .unwrap_or(BarSection::Center);
+        let anchor_rect = self
+            .bar_anchors
+            .get(resolved.name.as_deref(), resolved.global_id, owner_id)
+            .map(|a| a.rect)
+            .unwrap_or_else(|| {
+                fallback_anchor_for_section(
+                    section,
+                    bar_edge,
+                    bar_thickness,
+                    floating.then_some((fx, fy)),
+                    gaps_out,
+                    resolved.size,
+                )
+            });
         let _ = tt.hover_enter(
             TooltipRequest {
                 owner_id: owner_id.to_owned(),
                 text,
                 anchor_rect,
-                bar_edge: BarEdge::Top,
-                monitor_size,
-                monitor_global_id: None,
+                bar_edge,
+                monitor_size: resolved.size,
+                monitor_global_id: resolved.global_id,
             },
             Instant::now(),
         );
@@ -1307,12 +1644,6 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fullscreen_passthrough;
         let active_popout_owner = self.effective_active_popout_owner();
-        let outputs_map = self.outputs();
-        let fallback_axes = *self
-            .fallback_output_axes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
         let mounted = self.component_surfaces();
 
         let strut_mgr = self
@@ -1328,20 +1659,25 @@ impl ShellController {
             let next_popout = active_popout_owner.clone();
             let is_visible = surface.visible.load(Ordering::Acquire);
 
-            let matched_output = surface
+            let pinned_gid = *surface
                 .monitor_global_id
-                .and_then(|gid| outputs_map.get(&gid));
-
-            let monitor_name = matched_output
-                .map(|o| o.connector_name.clone())
-                .or_else(|| {
-                    surface
-                        .monitor_name
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                })
-                .or_else(|| snapshot.hyprland.focused_monitor().map(|m| m.name.clone()));
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stored_name = surface
+                .monitor_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let requested_name =
+                if pinned_gid.is_some() || (surface.id == LUAU_PANEL_SURFACE_ID && is_visible) {
+                    stored_name.as_deref()
+                } else {
+                    None
+                };
+            let resolved = self.resolve_target_monitor(snapshot, requested_name, pinned_gid, None);
+            let monitor_name = resolved.name.or(stored_name);
+            let monitor_size = resolved.size;
+            let mon_gid = pinned_gid.or(resolved.global_id);
 
             if let Some(name) = &monitor_name {
                 *surface
@@ -1349,16 +1685,6 @@ impl ShellController {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.clone());
             }
-
-            let monitor_size = if let Some(out) = matched_output {
-                out.logical_size()
-            } else {
-                let base = monitor_logical_size(&snapshot.hyprland);
-                (
-                    fallback_axes.0.unwrap_or(base.0),
-                    fallback_axes.1.unwrap_or(base.1),
-                )
-            };
 
             let under_fullscreen = monitor_name
                 .as_deref()
@@ -1377,7 +1703,7 @@ impl ShellController {
                 mgr.set_output_zone(
                     &surface.id,
                     surface.spec.namespace,
-                    surface.monitor_global_id,
+                    pinned_gid,
                     edge,
                     effective_zone,
                 );
@@ -1425,9 +1751,26 @@ impl ShellController {
                 if input_changed {
                     surface.handle.set_input(desired_input);
                 }
+            } else if matches!(adjusted, SurfacePlacement::FullScreen) {
+                let resized = {
+                    let mut last = surface
+                        .last_size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if (last.0 - monitor_size.0).abs() > 0.5
+                        || (last.1 - monitor_size.1).abs() > 0.5
+                    {
+                        *last = monitor_size;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if resized {
+                    surface.handle.resize(monitor_size);
+                }
             }
 
-            let mon_gid = surface.monitor_global_id;
             surface.handle.update(move |host, _| {
                 host.ctx.snapshot = next_snap;
                 host.ctx.prefs = next_prefs;
@@ -1475,7 +1818,9 @@ impl ShellController {
                 }
 
                 let prev = surface.visible.swap(show, Ordering::AcqRel);
+                let snap = self.hub.snapshot();
                 if show {
+                    self.sync_all_surfaces(&snap);
                     surface.handle.show();
                     if surface.spec.keys.takes_keys() {
                         surface.handle.request_keys();
@@ -1485,9 +1830,8 @@ impl ShellController {
                         surface.handle.release_keys();
                     }
                     surface.handle.hide();
+                    self.sync_all_surfaces(&snap);
                 }
-                let snap = self.hub.snapshot();
-                self.sync_all_surfaces(&snap);
                 Ok(prev != show)
             }
         }
@@ -1632,24 +1976,86 @@ impl ShellController {
                 if let Some(tt) = self.tooltip_manager() {
                     let _ = tt.dismiss(now, false);
                 }
-                let monitor_size = monitor_global_id
-                    .and_then(|gid| self.outputs().get(&gid).map(OutputInfo::logical_size))
-                    .unwrap_or_else(|| monitor_logical_size(&self.hub.snapshot().hyprland));
-                self.popups
+                let snap = self.hub.snapshot();
+                let resolved =
+                    self.resolve_target_monitor(&snap, None, monitor_global_id, Some(&owner_id));
+                let (bar_edge, _, bar_clearance, _, _, _, gaps_out) =
+                    self.effective_bar_geometry(&snap, resolved.name.as_deref());
+                let section = snap
+                    .config
+                    .bar
+                    .layout
+                    .find_entry(&owner_id)
+                    .map(|(z, _)| bar_zone_to_section(z));
+                let mut popups = self
+                    .popups
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .request_anchored_card(
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.sync_bar_anchors_to_popups(&mut popups, &resolved);
+                let resolved_section = section
+                    .or_else(|| {
+                        popups
+                            .find_bar_target(&owner_id, resolved.global_id)
+                            .map(|t| t.section)
+                    })
+                    .unwrap_or(BarSection::Right);
+                let requested_anchor = LogicalRect::from_array(anchor_rect);
+                let already_cycled_panel = matches!(
+                    popups.active(),
+                    Some(active)
+                        if matches!(
+                            &active.kind,
+                            PopoutKind::KeyboardPanel(existing) if existing.owner_id == owner_id
+                        )
+                );
+
+                if already_cycled_panel {
+                    // `LuauPanelSurface` already switched `PopupCoordinator` to the next
+                    // same-section `KeyboardPanel` on `Tab` / `Shift+Tab`; refine its preferred
+                    // size and monitor geometry without toggling it off or downgrading to `Card`.
+                    let panel_size = preferred_luau_panel_size(&owner_id, None, false);
+                    let panel_spec = KeyboardPanelSpec {
+                        namespace: format!("runeshell-panel-{owner_id}"),
                         owner_id,
-                        LogicalRect::from_array(anchor_rect),
-                        (320.0, 260.0),
-                        monitor_size,
-                        monitor_global_id,
-                        now,
-                    );
-                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
-                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, true);
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        card_size: panel_size,
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        focus_prime_duration: FOCUS_PRIME_DURATION,
+                    };
+                    popups.request_popout(PopoutKind::KeyboardPanel(panel_spec), false, now);
                 } else {
-                    let snap = self.hub.snapshot();
+                    let card_size = preferred_luau_panel_size(&owner_id, None, true);
+                    let spec = PopupCardSpec {
+                        namespace: format!("runeshell-popup-{owner_id}"),
+                        owner_id,
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        size: card_size,
+                        max_height: Some(card_size.1),
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        fit_height: true,
+                        outside_click_dismiss: true,
+                    };
+                    popups.request_popout(PopoutKind::Card(spec), true, now);
+                }
+                let is_open = popups.active().is_some();
+                drop(popups);
+
+                if is_open {
+                    self.update_luau_panel_target(&resolved);
+                }
+                if self.has_component_surface(LUAU_PANEL_SURFACE_ID) {
+                    let _ = self.set_surface_visible(LUAU_PANEL_SURFACE_ID, is_open);
+                } else {
                     self.sync_all_surfaces(&snap);
                 }
             }
@@ -2148,6 +2554,7 @@ pub struct ShellHost {
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     luau_bridge: Option<Arc<RealHostBridge>>,
     popups: Option<Arc<Mutex<PopupCoordinator>>>,
+    bar_anchors: Option<Arc<BarAnchorRegistry>>,
 }
 
 impl ShellHost {
@@ -2165,6 +2572,7 @@ impl ShellHost {
             extensions: None,
             luau_bridge: None,
             popups: None,
+            bar_anchors: None,
         }
     }
 
@@ -2195,6 +2603,14 @@ impl ShellHost {
     #[must_use]
     pub fn with_popup_coordinator(mut self, popups: Arc<Mutex<PopupCoordinator>>) -> Self {
         self.popups = Some(popups);
+        self
+    }
+
+    /// Shares a pre-created [`BarAnchorRegistry`] between [`ShellController`] and mounted bar
+    /// components so popout panels align with live rendered widget positions.
+    #[must_use]
+    pub fn with_bar_anchors(mut self, anchors: Arc<BarAnchorRegistry>) -> Self {
+        self.bar_anchors = Some(anchors);
         self
     }
 
@@ -2266,6 +2682,9 @@ impl ShellHost {
         let popups = self
             .popups
             .unwrap_or_else(|| Arc::new(Mutex::new(PopupCoordinator::new())));
+        let bar_anchors = self
+            .bar_anchors
+            .unwrap_or_else(|| Arc::new(BarAnchorRegistry::new()));
         let controller = Arc::new(ShellController {
             app: app_handle.clone(),
             hub: self.hub.clone(),
@@ -2288,6 +2707,7 @@ impl ShellHost {
                 Some(initial_snap.theme.look.clone()),
             )))),
             popups,
+            bar_anchors,
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
@@ -2399,8 +2819,9 @@ impl ShellHost {
                         spec,
                         handle,
                         visible,
-                        monitor_global_id: None,
+                        monitor_global_id: Mutex::new(None),
                         monitor_name: Mutex::new(focused_monitor_name.clone()),
+                        last_display: Mutex::new(display_target_for_output(None)),
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(spec.input),
                     })),
@@ -2707,6 +3128,7 @@ impl ShellController {
             socket_path_display: "/tmp/test.sock".to_owned(),
             tooltips: Mutex::new(Some(Arc::new(TooltipManager::headless()))),
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
             dispatcher: Mutex::new(None),
             settings_window: Arc::new(Mutex::new(None)),
             runtime_settings: Arc::new(Mutex::new(RuntimeShellSettings::default())),
@@ -2762,8 +3184,9 @@ impl ShellController {
                         spec,
                         handle,
                         visible: Arc::new(AtomicBool::new(spec.visible_on_start)),
-                        monitor_global_id: None,
+                        monitor_global_id: Mutex::new(None),
                         monitor_name: Mutex::new(Some("DP-1".to_owned())),
+                        last_display: Mutex::new(DisplayTarget::Primary),
                         last_size: Mutex::new(size),
                         last_input: Mutex::new(spec.input),
                     })),

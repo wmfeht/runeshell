@@ -2048,3 +2048,762 @@ fn shell_controller_settings_host_resolves_shell_font_families_with_nerd_fallbac
 
     hub.stop();
 }
+
+#[test]
+fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_captured_anchors() {
+    use crate::exclusive_zone::OutputChangeEvent;
+    use crate::overlay_host::{BarWidgetAnchor, translate_bar_rect_to_monitor};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .left
+        .push(runeshell_services::WidgetEntry::new("omarchy.workspaces"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    cfg.bar
+        .layout
+        .center_end
+        .push(runeshell_services::WidgetEntry::new("omarchy.weather"));
+    cfg.bar
+        .layout
+        .right
+        .push(runeshell_services::WidgetEntry::new("omarchy.tray"));
+    cfg.bar
+        .layout
+        .right
+        .push(runeshell_services::WidgetEntry::new("omarchy.power"));
+    cfg.bar
+        .layout
+        .tray
+        .push(runeshell_services::WidgetEntry::new("omarchy.mv7plus"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![panel_stub], false);
+
+    // Announce a 3840x2160 Wayland output (`DP-1`, global 42) while Hyprland is disconnected.
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 42,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 3840.0,
+        logical_height: 2160.0,
+        scale: 1.0,
+    }));
+
+    // Record live captured bar widget bounding boxes on the 4K top bar.
+    let anchors = ctrl.bar_anchors();
+    for (owner, section, order, has_panel, local_rect) in [
+        (
+            "omarchy.workspaces",
+            BarSection::Left,
+            0,
+            false,
+            LogicalRect {
+                x: 12.0,
+                y: 0.0,
+                width: 96.0,
+                height: 26.0,
+            },
+        ),
+        (
+            "omarchy.clock",
+            BarSection::Center,
+            0,
+            true,
+            LogicalRect {
+                x: 1860.0,
+                y: 0.0,
+                width: 120.0,
+                height: 26.0,
+            },
+        ),
+        (
+            "omarchy.weather",
+            BarSection::CenterEnd,
+            0,
+            true,
+            LogicalRect {
+                x: 2010.0,
+                y: 0.0,
+                width: 64.0,
+                height: 26.0,
+            },
+        ),
+        (
+            "omarchy.tray",
+            BarSection::Right,
+            0,
+            true,
+            LogicalRect {
+                x: 3700.0,
+                y: 0.0,
+                width: 27.0,
+                height: 26.0,
+            },
+        ),
+        (
+            "omarchy.power",
+            BarSection::Right,
+            1,
+            true,
+            LogicalRect {
+                x: 3800.0,
+                y: 0.0,
+                width: 27.0,
+                height: 26.0,
+            },
+        ),
+    ] {
+        let translated =
+            translate_bar_rect_to_monitor(local_rect, BarEdge::Top, 26.0, None, (3840.0, 2160.0));
+        anchors.record(BarWidgetAnchor {
+            owner_id: owner.to_owned(),
+            monitor_name: "DP-1".to_owned(),
+            monitor_global_id: Some(42),
+            section,
+            order,
+            rect: translated,
+            has_panel,
+        });
+    }
+
+    // 1. Centered clock (`omarchy.clock`, 560px wide) opens dead-centered at x=1640 (center=1920),
+    //    NEVER at ~x=440..500 from a 1440x900 fallback!
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("clock active");
+        assert_eq!(active.kind.section(), BarSection::Center);
+        assert_eq!(active.kind.monitor_global_id(), Some(42));
+        let rect = coord.active_rect().expect("clock rect");
+        assert_eq!(rect.width, 560.0);
+        assert_eq!(rect.x, 1640.0); // 1860 + 60 - 280
+        assert_eq!(rect.y, 34.0); // 26 + 8 (gaps_out)
+    }
+
+    // 2. CenterEnd weather widget (480px wide) aligns directly under x=2010..2074 (center=2042).
+    ctrl.open_luau_popout("omarchy.weather", Some("omarchy.weather"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("weather active");
+        assert_eq!(active.kind.section(), BarSection::CenterEnd);
+        let rect = coord.active_rect().expect("weather rect");
+        assert_eq!(rect.x, 1802.0); // 2010 + 32 - 240
+        assert_eq!(rect.y, 34.0);
+    }
+
+    // 3. Left widget near x=12 clamps cleanly to left edge `gaps_out` (8.0).
+    ctrl.open_luau_popout("omarchy.workspaces", None, false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("left widget active");
+        assert_eq!(active.kind.section(), BarSection::Left);
+        let rect = coord.active_rect().expect("left rect");
+        assert_eq!(rect.x, 8.0);
+        assert_eq!(rect.y, 34.0);
+    }
+
+    // 4. Right widget (`omarchy.power`, 380px wide) clamps cleanly to right edge `3840 - 380 - 8`.
+    ctrl.open_luau_popout("omarchy.power", Some("omarchy.power"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("power active");
+        assert_eq!(active.kind.section(), BarSection::Right);
+        let rect = coord.active_rect().expect("power rect");
+        assert_eq!(rect.x, 3840.0 - 380.0 - 8.0);
+        assert_eq!(rect.y, 34.0);
+    }
+
+    // 5. Embedded `bar.layout.tray` widget without its own anchor inherits `omarchy.tray`'s rect.
+    ctrl.open_luau_popout("omarchy.mv7plus", Some("omarchy.mv7plus"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("tray widget active");
+        assert_eq!(active.kind.section(), BarSection::Right);
+        let rect = coord.active_rect().expect("tray widget rect");
+        assert_eq!(rect.x, 3840.0 - 380.0 - 8.0);
+        assert_eq!(rect.y, 34.0);
+    }
+
+    hub.stop();
+}
+
+#[test]
+fn open_luau_popout_fallback_aligns_by_bar_layout_zone_and_real_monitor_size_without_captured_rects()
+ {
+    use crate::exclusive_zone::OutputChangeEvent;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let shell_toml = dir.path().join("shell.toml");
+    let theme_dir = dir.path().join("theme");
+
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .left
+        .push(runeshell_services::WidgetEntry::new("omarchy.workspaces"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    cfg.bar
+        .layout
+        .right
+        .push(runeshell_services::WidgetEntry::new("omarchy.power"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        shell_toml,
+        theme_dir,
+    );
+
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 55,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 3840.0,
+        logical_height: 2160.0,
+        scale: 1.0,
+    }));
+
+    // No anchors recorded yet (e.g. IPC summon before layout): fallback must use real 3840x2160
+    // monitor size AND align by `bar.layout` zone.
+    assert!(ctrl.bar_anchors().is_empty());
+
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let rect = coord.active_rect().expect("fallback clock rect");
+        assert_eq!(rect.x, 1640.0); // centered on 3840px: 1920 - 280
+        assert_eq!(rect.y, 34.0);
+    }
+
+    ctrl.open_luau_popout("omarchy.workspaces", None, false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let rect = coord.active_rect().expect("fallback left rect");
+        assert_eq!(rect.x, 8.0); // flush left on 3840px
+    }
+
+    ctrl.open_luau_popout("omarchy.power", Some("omarchy.power"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let rect = coord.active_rect().expect("fallback right rect");
+        assert_eq!(rect.x, 3840.0 - 380.0 - 8.0); // flush right on 3840px
+    }
+
+    // Multi-monitor targeting: explicitly targeting a 1920x1080 secondary monitor centers on 1920.
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 56,
+        connector_name: "HDMI-A-1".to_owned(),
+        logical_width: 1920.0,
+        logical_height: 1080.0,
+        scale: 1.0,
+    }));
+    ctrl.open_luau_popout(
+        "omarchy.clock",
+        Some("omarchy.clock"),
+        false,
+        Some("HDMI-A-1"),
+    );
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("hdmi clock active");
+        assert_eq!(active.kind.monitor_global_id(), Some(56));
+        let rect = coord.active_rect().expect("hdmi clock rect");
+        assert_eq!(rect.x, 680.0); // centered on 1920px: 960 - 280
+        assert_eq!(rect.y, 34.0);
+    }
+
+    hub.stop();
+}
+
+#[test]
+fn popout_alignment_and_bar_origin_translation_cover_bottom_left_right_and_floating_bars() {
+    use crate::exclusive_zone::OutputChangeEvent;
+    use crate::overlay_host::{
+        BarWidgetAnchor, fallback_anchor_for_section, translate_bar_rect_to_monitor,
+    };
+
+    let mon_4k = (3840.0, 2160.0);
+
+    // 1. Bottom bar (docked): bar-local y=0 translates to monitor y = 2160 - 26 = 2134;
+    //    clock card (560x560) lands directly above the bar centered on x=1920.
+    let bottom_anchor = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 1860.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        BarEdge::Bottom,
+        26.0,
+        None,
+        mon_4k,
+    );
+    assert_eq!(bottom_anchor.x, 1860.0);
+    assert_eq!(bottom_anchor.y, 2134.0);
+    let bottom_card = compute_popup_rect(
+        bottom_anchor,
+        (560.0, 560.0),
+        BarEdge::Bottom,
+        26.0,
+        8.0,
+        mon_4k,
+    );
+    assert_eq!(bottom_card.x, 1640.0);
+    assert_eq!(bottom_card.y, 2160.0 - 26.0 - 8.0 - 560.0); // 1566.0
+
+    // 2. Left vertical bar (docked, thickness=28): bar-local widget at y=1060..1100 (center 1080)
+    //    opens card to the right of the bar (x = 28 + 8 = 36), centered at y=1080 (y = 880).
+    let left_anchor = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 0.0,
+            y: 1060.0,
+            width: 28.0,
+            height: 40.0,
+        },
+        BarEdge::Left,
+        28.0,
+        None,
+        mon_4k,
+    );
+    assert_eq!(left_anchor.x, 0.0);
+    assert_eq!(left_anchor.y, 1060.0);
+    let left_card = compute_popup_rect(
+        left_anchor,
+        (380.0, 400.0),
+        BarEdge::Left,
+        28.0,
+        8.0,
+        mon_4k,
+    );
+    assert_eq!(left_card.x, 36.0);
+    assert_eq!(left_card.y, 880.0);
+
+    // 3. Right vertical bar (docked, thickness=28): bar-local x=0 translates to monitor x=3812;
+    //    opens card to the left of the bar (x = 3840 - 28 - 8 - 380 = 3424), centered at y=1080.
+    let right_anchor = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 0.0,
+            y: 1060.0,
+            width: 28.0,
+            height: 40.0,
+        },
+        BarEdge::Right,
+        28.0,
+        None,
+        mon_4k,
+    );
+    assert_eq!(right_anchor.x, 3812.0);
+    assert_eq!(right_anchor.y, 1060.0);
+    let right_card = compute_popup_rect(
+        right_anchor,
+        (380.0, 400.0),
+        BarEdge::Right,
+        28.0,
+        8.0,
+        mon_4k,
+    );
+    assert_eq!(right_card.x, 3424.0);
+    assert_eq!(right_card.y, 880.0);
+
+    // 4. Vertical bar fallback anchors align Top (`Left` section) vs Bottom (`Right` section).
+    let left_top_fb =
+        fallback_anchor_for_section(BarSection::Left, BarEdge::Left, 28.0, None, 8.0, mon_4k);
+    let left_bot_fb =
+        fallback_anchor_for_section(BarSection::Right, BarEdge::Left, 28.0, None, 8.0, mon_4k);
+    assert_eq!(
+        compute_popup_rect(
+            left_top_fb,
+            (380.0, 400.0),
+            BarEdge::Left,
+            28.0,
+            8.0,
+            mon_4k
+        )
+        .y,
+        8.0
+    );
+    assert_eq!(
+        compute_popup_rect(
+            left_bot_fb,
+            (380.0, 400.0),
+            BarEdge::Left,
+            28.0,
+            8.0,
+            mon_4k
+        )
+        .y,
+        2160.0 - 400.0 - 8.0
+    );
+
+    // 5. Floating top bar translates bar-local X by floating_margin_x and clears `bar + fy + gaps`.
+    let floating_clock = translate_bar_rect_to_monitor(
+        LogicalRect {
+            x: 1850.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        BarEdge::Top,
+        26.0,
+        Some((10.0, 8.0)),
+        mon_4k,
+    );
+    assert_eq!(floating_clock.x, 1860.0);
+    assert_eq!(floating_clock.y, 8.0);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let (_app, ctrl) = crate::ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 70,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 3840.0,
+        logical_height: 2160.0,
+        scale: 1.0,
+    }));
+    ctrl.set_bar_floating(true);
+    ctrl.bar_anchors().record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(70),
+        section: BarSection::Center,
+        order: 0,
+        rect: floating_clock,
+        has_panel: true,
+    });
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let rect = coord.active_rect().expect("floating clock rect");
+        assert_eq!(rect.x, 1640.0);
+        // bar_thickness(26) + floating_margin_y(8) + gaps_out(8) = 42
+        assert_eq!(rect.y, 42.0);
+    }
+
+    // 6. Tall panel on a short monitor clamps height to stay clear of the top bar.
+    let short_card = compute_popup_rect(
+        LogicalRect {
+            x: 600.0,
+            y: 0.0,
+            width: 80.0,
+            height: 26.0,
+        },
+        (380.0, 760.0),
+        BarEdge::Top,
+        26.0,
+        8.0,
+        (1280.0, 720.0),
+    );
+    assert_eq!(short_card.y, 34.0);
+    assert_eq!(short_card.height, 720.0 - 26.0 - 16.0);
+
+    hub.stop();
+}
+
+#[test]
+fn bar_anchor_registry_prefers_concrete_monitor_over_stale_primary_entries() {
+    use crate::overlay_host::{BarAnchorRegistry, BarWidgetAnchor};
+
+    let reg = BarAnchorRegistry::new();
+
+    // 1. Pre-identification startup: only `"primary"` entries exist -> fallback works cleanly.
+    reg.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "primary".to_owned(),
+        monitor_global_id: None,
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 660.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    assert_eq!(
+        reg.get(Some("DP-1"), Some(42), "omarchy.clock")
+            .expect("pre-id primary fallback")
+            .rect
+            .x,
+        660.0
+    );
+    assert_eq!(reg.anchors_for_monitor(Some("DP-1"), Some(42)).len(), 1);
+
+    // 2. Once concrete monitor `"DP-1"` records its real 4K anchor, `"DP-1"` MUST NOT be
+    //    overwritten by the lexicographically-later stale `"primary"` entry!
+    reg.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(42),
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 1860.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    assert_eq!(
+        reg.get(Some("DP-1"), Some(42), "omarchy.clock")
+            .expect("exact DP-1 match")
+            .rect
+            .x,
+        1860.0
+    );
+    let dp1_anchors = reg.anchors_for_monitor(Some("DP-1"), Some(42));
+    assert_eq!(dp1_anchors.len(), 1);
+    assert_eq!(dp1_anchors[0].monitor_name, "DP-1");
+    assert_eq!(dp1_anchors[0].rect.x, 1860.0);
+
+    // 3. Explicitly requesting another concrete monitor (`"HDMI-A-1"`) while `"DP-1"` exists
+    //    must return `None` / empty rather than borrowing stale `"primary"` coordinates.
+    assert!(
+        reg.get(Some("HDMI-A-1"), Some(43), "omarchy.clock")
+            .is_none()
+    );
+    assert!(
+        reg.anchors_for_monitor(Some("HDMI-A-1"), Some(43))
+            .is_empty()
+    );
+}
+
+#[test]
+fn tab_panel_cycling_through_shell_controller_skips_panel_less_widgets_and_keeps_keyboard_panel_open()
+ {
+    use crate::exclusive_zone::OutputChangeEvent;
+    use crate::overlay_host::BarWidgetAnchor;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.spacer"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.weather"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![panel_stub], false);
+
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 88,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 3840.0,
+        logical_height: 2160.0,
+        scale: 1.0,
+    }));
+
+    // Record 3 center-zone widgets: clock (has_panel=true), spacer (has_panel=false), weather (has_panel=true).
+    let anchors = ctrl.bar_anchors();
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 1800.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.spacer".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 1,
+        rect: LogicalRect {
+            x: 1930.0,
+            y: 0.0,
+            width: 24.0,
+            height: 26.0,
+        },
+        has_panel: false,
+    });
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.weather".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 2,
+        rect: LogicalRect {
+            x: 1970.0,
+            y: 0.0,
+            width: 64.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+
+    // Open clock panel.
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+
+    // Simulate `LuauPanelSurface::handle_key_event(Key::Tab)` cycling forward:
+    // must skip panel-less `omarchy.spacer` and select `omarchy.weather`, then dispatch
+    // `ShellAction::RequestPopout` to `ShellController` without toggling off or downgrading to Card!
+    let peer = {
+        let popups = ctrl.popup_coordinator();
+        let mut coord = popups.lock().expect("lock");
+        let next_peer = coord
+            .cycle_same_section_panel(true)
+            .cloned()
+            .expect("next panel-capable peer");
+        assert_eq!(
+            next_peer.owner_id, "omarchy.weather",
+            "Tab must skip panel-less `omarchy.spacer`"
+        );
+        coord.request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: next_peer.owner_id.clone(),
+                namespace: format!("runeshell-panel-{}", next_peer.owner_id),
+                section: next_peer.section,
+                anchor_rect: next_peer.rect,
+                card_size: (380.0, 360.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (3840.0, 2160.0),
+                monitor_global_id: next_peer.monitor_global_id,
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+        next_peer
+    };
+
+    ctrl.execute_action_for_test(crate::ShellAction::RequestPopout {
+        owner_id: peer.owner_id,
+        anchor_rect: peer.rect.to_array(),
+        monitor_global_id: peer.monitor_global_id,
+    });
+
+    // Must remain visible, owned by `omarchy.weather`, remain a `KeyboardPanel`, and align
+    // with `omarchy.weather`'s 480px preferred width centered over x=1970..2034 (center=2002)!
+    assert!(
+        ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID),
+        "Tab cycling must NOT toggle luau-panel off"
+    );
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.weather")
+    );
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("weather active");
+        assert!(
+            matches!(active.kind, PopoutKind::KeyboardPanel(_)),
+            "Tab cycling must preserve KeyboardPanel kind, got {:?}",
+            active.kind
+        );
+        let rect = coord.active_rect().expect("weather rect");
+        assert_eq!(rect.width, 480.0);
+        assert_eq!(rect.x, 1970.0 + 32.0 - 240.0); // 1762.0
+        assert_eq!(rect.y, 34.0);
+    }
+
+    hub.stop();
+}

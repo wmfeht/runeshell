@@ -6,15 +6,16 @@
 //! lowering cached Luau [`ViewNode`] IR trees via [`render_view_node`], and composing all five
 //! zones via [`compose_five_zone_bar`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use rune::{Cx, El, KeyPolicy, OverlayInput, OverlayLevel, col, row};
 use runeshell_core::{
-    BarEdge, DisplayCutouts, LogicalRect, ShellAction, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceHost, SurfacePlacement, SurfaceSpec,
+    BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, DisplayCutouts, LogicalRect,
+    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
+    SurfaceSpec, bar_zone_to_section, translate_bar_rect_to_monitor,
 };
-use runeshell_luau::{ExtensionManager, MonitorCtx, ViewNode};
+use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, ViewNode};
 use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
 
 use crate::bar_chrome::{
@@ -44,6 +45,8 @@ pub struct RenderedBarZones {
     pub center_beside_right: bool,
     pub notch_floor: Option<f32>,
     pub quake_console_active: bool,
+    /// Extension IDs declaring `ExtensionKind::Panel` (used to mark panel-capable bar hit targets).
+    pub panel_owners: BTreeSet<String>,
 }
 
 /// Extension-driven 5-zone Wayland layer-shell status bar implementing [`ShellComponent`].
@@ -53,6 +56,7 @@ pub struct LuauStatusBar {
     cutouts: DisplayCutouts,
     initial_edge: BarEdge,
     initial_metrics: BarMetrics,
+    bar_anchors: Arc<BarAnchorRegistry>,
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
 }
@@ -68,9 +72,24 @@ impl LuauStatusBar {
             cutouts: DisplayCutouts::load_default(),
             initial_edge: BarEdge::Top,
             initial_metrics: BarMetrics::default(),
+            bar_anchors: Arc::new(BarAnchorRegistry::new()),
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attaches a shared [`BarAnchorRegistry`] so rendered widget bounding boxes are published
+    /// into [`runeshell_core::ShellController`] for popout alignment.
+    #[must_use]
+    pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
+        self.bar_anchors = bar_anchors;
+        self
+    }
+
+    /// Returns the shared [`BarAnchorRegistry`] updated by this bar's `El::on_layout` hooks.
+    #[must_use]
+    pub fn bar_anchors(&self) -> Arc<BarAnchorRegistry> {
+        Arc::clone(&self.bar_anchors)
     }
 
     /// Overrides the [`DisplayCutouts`] table (useful for deterministic headless testing).
@@ -180,6 +199,13 @@ impl LuauStatusBar {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let panel_owners: BTreeSet<String> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|summary| summary.manifest.kinds.contains(&ExtensionKind::Panel))
+            .map(|summary| summary.id)
+            .collect();
+
         let mut render_zone = |zone: BarZone| -> Vec<(String, ViewNode)> {
             let entries: &[WidgetEntry] = config.bar.layout.zone(zone);
             let mut out = Vec::new();
@@ -209,6 +235,7 @@ impl LuauStatusBar {
             center_beside_right,
             notch_floor,
             quake_console_active,
+            panel_owners,
         }
     }
 
@@ -236,24 +263,50 @@ impl LuauStatusBar {
                 .insert("tray_drawer_slot".to_owned(), tray_nodes.clone());
         }
 
-        let lower_zone = |items: Vec<(String, ViewNode)>| -> Vec<El> {
+        let base_thickness = rendered.metrics.bar_thickness(rendered.edge);
+        let effective_thickness = rendered
+            .notch_floor
+            .map_or(base_thickness, |floor| base_thickness.max(floor));
+        let capture = BarAnchorCaptureCtx {
+            edge: rendered.edge,
+            effective_thickness,
+            bar_anchors: Arc::clone(&self.bar_anchors),
+            layout_rects: Arc::clone(&self.layout_rects),
+        };
+        let panel_owners = &rendered.panel_owners;
+
+        let lower_zone = |zone: BarZone, items: Vec<(String, ViewNode)>| -> Vec<El> {
+            let section = bar_zone_to_section(zone);
             items
                 .into_iter()
-                .map(|(ext_id, node)| {
+                .enumerate()
+                .map(|(order, (ext_id, node))| {
                     let has_explicit_slot = ext_id == TRAY_EXTENSION_ID
                         && node_contains_key(&node, TRAY_DRAWER_SLOT_KEY);
                     let primary = render_view_node(&node, &ext_id, &render_ctx, look, &self.sink);
 
-                    if ext_id == TRAY_EXTENSION_ID && !tray_nodes.is_empty() && !has_explicit_slot {
+                    let widget_el = if ext_id == TRAY_EXTENSION_ID
+                        && !tray_nodes.is_empty()
+                        && !has_explicit_slot
+                    {
                         let mut drawer_children: Vec<El> = tray_nodes
                             .iter()
-                            .map(|(tray_ext_id, tray_node)| {
-                                render_view_node(
+                            .enumerate()
+                            .map(|(tray_order, (tray_ext_id, tray_node))| {
+                                let tray_el = render_view_node(
                                     tray_node,
                                     tray_ext_id,
                                     &render_ctx,
                                     look,
                                     &self.sink,
+                                );
+                                wrap_bar_widget_anchor(
+                                    tray_el,
+                                    tray_ext_id,
+                                    BarSection::Right,
+                                    1000 + tray_order,
+                                    panel_owners.contains(tray_ext_id),
+                                    &capture,
                                 )
                             })
                             .collect();
@@ -275,17 +328,26 @@ impl LuauStatusBar {
                         }
                     } else {
                         primary
-                    }
+                    };
+
+                    wrap_bar_widget_anchor(
+                        widget_el,
+                        &ext_id,
+                        section,
+                        order,
+                        panel_owners.contains(&ext_id),
+                        &capture,
+                    )
                 })
                 .collect()
         };
 
         let zones = FiveZoneSlots {
-            left: lower_zone(rendered.left),
-            center_begin: lower_zone(rendered.center_begin),
-            center: lower_zone(rendered.center),
-            center_end: lower_zone(rendered.center_end),
-            right: lower_zone(rendered.right),
+            left: lower_zone(BarZone::Left, rendered.left),
+            center_begin: lower_zone(BarZone::CenterBegin, rendered.center_begin),
+            center: lower_zone(BarZone::Center, rendered.center),
+            center_end: lower_zone(BarZone::CenterEnd, rendered.center_end),
+            right: lower_zone(BarZone::Right, rendered.right),
         };
 
         compose_five_zone_bar(
@@ -415,6 +477,76 @@ pub const fn bar_background_to_mode(bg: BarBackground) -> BarBackgroundMode {
         BarBackground::Glassy => BarBackgroundMode::Glassy,
         BarBackground::None => BarBackgroundMode::Transparent,
     }
+}
+
+const DEFAULT_FLOATING_MARGIN_X: f32 = 10.0;
+const DEFAULT_FLOATING_MARGIN_Y: f32 = 8.0;
+
+#[derive(Clone)]
+struct BarAnchorCaptureCtx {
+    edge: BarEdge,
+    effective_thickness: f32,
+    bar_anchors: Arc<BarAnchorRegistry>,
+    layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
+}
+
+fn wrap_bar_widget_anchor(
+    child: El,
+    ext_id: &str,
+    section: BarSection,
+    order: usize,
+    has_panel: bool,
+    capture: &BarAnchorCaptureCtx,
+) -> El {
+    let owner_id = ext_id.to_owned();
+    let anchors = Arc::clone(&capture.bar_anchors);
+    let rects = Arc::clone(&capture.layout_rects);
+    let edge = capture.edge;
+    let thickness = capture.effective_thickness;
+
+    let wrapper = if edge.is_horizontal() {
+        row()
+            .key(format!("bar-anchor:{ext_id}:{order}"))
+            .h_full()
+            .items_center()
+            .child(child)
+    } else {
+        col()
+            .key(format!("bar-anchor:{ext_id}:{order}"))
+            .w_full()
+            .items_center()
+            .child(child)
+    };
+
+    wrapper.on_layout(move |host: &mut SurfaceHost, rect: [f32; 4]| {
+        let local = LogicalRect::from_array(rect);
+        let monitor_size = (host.ctx.monitor_width(), host.ctx.monitor_height());
+        let floating_margins = host
+            .ctx
+            .prefs
+            .floating_bar
+            .then_some((DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y));
+        let monitor_rect =
+            translate_bar_rect_to_monitor(local, edge, thickness, floating_margins, monitor_size);
+        let monitor_name = host
+            .ctx
+            .monitor_name
+            .clone()
+            .unwrap_or_else(|| "primary".to_owned());
+        rects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(owner_id.clone(), monitor_rect);
+        anchors.record(BarWidgetAnchor {
+            owner_id: owner_id.clone(),
+            monitor_name,
+            monitor_global_id: host.ctx.monitor_global_id,
+            section,
+            order,
+            rect: monitor_rect,
+            has_panel,
+        });
+    })
 }
 
 const fn bar_edge_name(edge: BarEdge) -> &'static str {

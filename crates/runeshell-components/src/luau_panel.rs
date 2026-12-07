@@ -14,9 +14,10 @@ use std::time::Instant;
 
 use rune::{Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, Tx, el};
 use runeshell_core::{
-    ActivePopout, BarEdge, KeyboardPanelSpec, LogicalRect, PopoutKind, PopupCoordinator,
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec, compute_popup_rect, keyboard_panel_backdrop,
+    ActivePopout, BarEdge, BarSection, KeyboardPanelSpec, LogicalRect, PopoutKind,
+    PopupCoordinator, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost,
+    SurfacePlacement, SurfaceSpec, bar_zone_to_section, compute_popup_rect,
+    fallback_anchor_for_section, keyboard_panel_backdrop,
 };
 use runeshell_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, OverlayCtx, PanelCtx, ViewNode,
@@ -36,6 +37,48 @@ pub const LUAU_HUD_ID: &str = "luau-hud";
 
 const DEFAULT_PANEL_WIDTH: f32 = 380.0;
 const DEFAULT_PANEL_MAX_HEIGHT: f32 = 680.0;
+const PANEL_CARD_PADDING: f32 = 14.0;
+
+/// Computes the inner content `(width, max_height)` available inside [`panel_card_frame`] after
+/// subtracting its `14px` padding and border thickness on both sides.
+#[must_use]
+pub fn panel_inner_bounds(card_width: f32, max_height: f32, border_width: f32) -> (f32, f32) {
+    let chrome = PANEL_CARD_PADDING * 2.0 + border_width.max(0.0) * 2.0;
+    let inner_w = (card_width - chrome).max(160.0);
+    let inner_h = (max_height - chrome).max(120.0);
+    (inner_w, inner_h)
+}
+
+/// Computes the safe maximum card height for a panel positioned at `card_rect` on `bar_edge`.
+///
+/// - Horizontal top bars subtract top bar clearance + screen margins (`mon_h - card_rect.y - gaps`).
+/// - Horizontal bottom bars cap height to `card_rect.height` and `(mon_h - bar_clearance - gaps - card_rect.y)`
+///   so content growing downward from `card_rect.y` can never overlap the bottom bar or extend off-screen.
+/// - Vertical bars (`Left` / `Right`) never subtract horizontal `bar_clearance` from vertical space,
+///   bounding growth from `card_rect.y` to `mon_h - gaps`.
+#[must_use]
+pub fn compute_panel_max_height(
+    card_rect: LogicalRect,
+    preferred_max_h: f32,
+    bar_edge: BarEdge,
+    bar_clearance: f32,
+    gaps_out: f32,
+    monitor_height: f32,
+) -> f32 {
+    let margin = gaps_out.max(0.0);
+    let mon_h = monitor_height.max(240.0);
+    let clearance = bar_clearance.max(0.0);
+    let avail = match bar_edge {
+        BarEdge::Top => (mon_h - card_rect.y - margin).max(120.0),
+        BarEdge::Bottom => (mon_h - clearance - margin - card_rect.y)
+            .min(card_rect.height)
+            .max(120.0),
+        BarEdge::Left | BarEdge::Right => (mon_h - card_rect.y - margin)
+            .min(mon_h - margin * 2.0)
+            .max(120.0),
+    };
+    preferred_max_h.max(120.0).min(avail)
+}
 
 // ============================================================================
 // LuauPanelSurface (PopupCard & KeyboardPanel)
@@ -108,12 +151,22 @@ impl LuauPanelSurface {
             let owner_id = active.kind.owner_id().to_owned();
             let rect = active.kind.card_rect();
             let max_h = match &active.kind {
-                PopoutKind::Card(card) => card
-                    .max_height
-                    .unwrap_or(self.default_max_height.min(ctx.monitor_height() - 48.0)),
-                PopoutKind::KeyboardPanel(_) => self
-                    .default_max_height
-                    .min((ctx.monitor_height() - 48.0).max(200.0)),
+                PopoutKind::Card(card) => compute_panel_max_height(
+                    rect,
+                    card.max_height.unwrap_or(self.default_max_height),
+                    card.bar_edge,
+                    card.bar_thickness,
+                    card.gaps_out,
+                    card.monitor_size.1,
+                ),
+                PopoutKind::KeyboardPanel(panel) => compute_panel_max_height(
+                    rect,
+                    panel.card_size.1.max(self.default_max_height),
+                    panel.bar_edge,
+                    panel.bar_thickness,
+                    panel.gaps_out,
+                    panel.monitor_size.1,
+                ),
             };
             return Some((owner_id, rect, max_h, Some(active)));
         }
@@ -123,23 +176,48 @@ impl LuauPanelSurface {
         let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
         let bar_thickness = metrics.bar_thickness(edge);
         let mon_size = (ctx.monitor_width(), ctx.monitor_height());
-        let default_anchor = LogicalRect {
-            x: mon_size.0 * 0.5 - 20.0,
-            y: 0.0,
-            width: 40.0,
-            height: bar_thickness,
+        let gaps_out = if ctx.snapshot.geometry.gaps_out.is_finite() {
+            ctx.snapshot.geometry.gaps_out.max(0.0)
+        } else {
+            8.0
+        };
+        let section = ctx
+            .snapshot
+            .config
+            .bar
+            .layout
+            .find_entry(&owner_id)
+            .map(|(z, _)| bar_zone_to_section(z))
+            .unwrap_or(BarSection::Center);
+        let default_anchor = fallback_anchor_for_section(
+            section,
+            edge,
+            bar_thickness,
+            ctx.prefs.floating_bar.then_some((10.0, 8.0)),
+            gaps_out,
+            mon_size,
+        );
+        let bar_clearance = if ctx.prefs.floating_bar {
+            bar_thickness + if edge.is_horizontal() { 8.0 } else { 10.0 }
+        } else {
+            bar_thickness
         };
         let rect = compute_popup_rect(
             default_anchor,
             (self.default_width, 360.0),
             edge,
-            bar_thickness,
-            ctx.snapshot.geometry.gaps_out,
+            bar_clearance,
+            gaps_out,
             mon_size,
         );
-        let max_h = self
-            .default_max_height
-            .min((mon_size.1 - bar_thickness - 32.0).max(200.0));
+        let max_h = compute_panel_max_height(
+            rect,
+            self.default_max_height,
+            edge,
+            bar_clearance,
+            gaps_out,
+            mon_size.1,
+        );
         Some((owner_id, rect, max_h, None))
     }
 
@@ -147,14 +225,22 @@ impl LuauPanelSurface {
     #[must_use]
     pub fn render_active_panel_node(&self, ctx: &SurfaceContext) -> Option<(String, ViewNode)> {
         let (owner_id, card_rect, max_height, _) = self.resolve_active_target(ctx)?;
+        let border_width = ctx
+            .snapshot
+            .style
+            .popups
+            .border_width
+            .map_or(1.0, |w| w as f32);
+        let (inner_width, inner_max_height) =
+            panel_inner_bounds(card_rect.width, max_height, border_width);
         let panel_ctx = PanelCtx {
             monitor_name: ctx
                 .monitor_name
                 .clone()
                 .unwrap_or_else(|| "primary".to_owned()),
             panel_id: Some(owner_id.clone()),
-            width: card_rect.width,
-            max_height,
+            width: inner_width,
+            max_height: inner_max_height,
             font_scale: ctx.snapshot.style.font_scale(),
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
         };
@@ -177,14 +263,23 @@ impl LuauPanelSurface {
             return el().key("luau-panel-empty");
         };
 
+        let border_width = ctx
+            .snapshot
+            .style
+            .popups
+            .border_width
+            .map_or(1.0, |w| w as f32);
+        let (inner_width, inner_max_height) =
+            panel_inner_bounds(card_rect.width, max_height, border_width);
+
         let panel_ctx = PanelCtx {
             monitor_name: ctx
                 .monitor_name
                 .clone()
                 .unwrap_or_else(|| "primary".to_owned()),
             panel_id: Some(owner_id.clone()),
-            width: card_rect.width,
-            max_height,
+            width: inner_width,
+            max_height: inner_max_height,
             font_scale: ctx.snapshot.style.font_scale(),
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
         };
@@ -210,16 +305,10 @@ impl LuauPanelSurface {
             Arc::clone(&self.layout_rects),
             Arc::clone(&self.wheel_accum),
         );
-        render_ctx.default_slider_width = (card_rect.width - 32.0).max(120.0);
+        render_ctx.default_slider_width = (inner_width - 4.0).max(120.0);
 
         let body_el = render_view_node(&view_node, &owner_id, &render_ctx, look, &self.sink);
         let corner_radius = ctx.snapshot.geometry.corner_radius;
-        let border_width = ctx
-            .snapshot
-            .style
-            .popups
-            .border_width
-            .map_or(1.0, |w| w as f32);
 
         let card = panel_card_frame(
             &format!("luau-panel-card-{owner_id}"),
@@ -605,5 +694,280 @@ impl ShellComponent for LuauHudSurface {
             }
             other => Err(format!("luau-hud does not support action `{other}`")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use runeshell_core::{
+        BarEdge, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec, LogicalRect, PopoutKind,
+        PopupCoordinator, ShellPrefs, SurfaceContext,
+    };
+    use runeshell_luau::{ExtensionManager, NoopHostBridge, ViewNode};
+    use runeshell_services::{ServiceHub, ThemeSource, WidgetEntry};
+
+    use super::{LUAU_PANEL_ID, LuauPanelSurface, panel_inner_bounds};
+    use crate::luau_renderer::NoopActionSink;
+
+    fn sample_context(monitor_size: (f32, f32), active_owner: Option<&str>) -> SurfaceContext {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = ServiceHub::with_explicit_paths(
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            false,
+            dir.path().join("shell.json"),
+            dir.path().join("shell.toml"),
+            dir.path().join("theme"),
+        );
+        let mut snapshot = hub.snapshot();
+        hub.stop();
+        snapshot
+            .config
+            .bar
+            .layout
+            .left
+            .push(WidgetEntry::new("omarchy.workspaces"));
+        snapshot
+            .config
+            .bar
+            .layout
+            .center
+            .push(WidgetEntry::new("omarchy.clock"));
+        snapshot
+            .config
+            .bar
+            .layout
+            .right
+            .push(WidgetEntry::new("omarchy.power"));
+        snapshot.geometry.gaps_out = 8.0;
+        SurfaceContext {
+            surface_id: LUAU_PANEL_ID,
+            snapshot,
+            prefs: ShellPrefs::default(),
+            visible_surfaces: BTreeSet::new(),
+            preview_mode: true,
+            socket_label: "test.sock".to_owned(),
+            monitor_name: Some("DP-1".to_owned()),
+            monitor_global_id: Some(7),
+            monitor_size,
+            bar_hidden: false,
+            under_fullscreen: false,
+            active_popout_owner: active_owner.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn panel_inner_bounds_subtracts_frame_padding_and_border() {
+        // 560px card with 1px border -> 560 - 28 - 2 = 530px inner width.
+        let (inner_w, inner_h) = panel_inner_bounds(560.0, 560.0, 1.0);
+        assert_eq!(inner_w, 530.0);
+        assert_eq!(inner_h, 530.0);
+
+        // Wider 3px border -> 380 - 28 - 6 = 346px inner width.
+        let (inner_w2, _) = panel_inner_bounds(380.0, 400.0, 3.0);
+        assert_eq!(inner_w2, 346.0);
+    }
+
+    #[test]
+    fn luau_panel_surface_tracks_popup_coordinator_active_rect_and_passes_inner_width() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext_dir = dir.path().join("omarchy.clock");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            r#"
+id = "omarchy.clock"
+name = "Clock"
+version = "1.0.0"
+kinds = ["bar-widget", "panel"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
+local M = {}
+function M.init(_ctx) return {} end
+function M.render_panel(_state, panel_ctx)
+    return ui.text(string.format("w=%d", math.floor(panel_ctx.width)))
+end
+return M
+"#,
+        )
+        .expect("write init.luau");
+
+        let bridge = Arc::new(NoopHostBridge);
+        let mut mgr = ExtensionManager::with_dirs(bridge, Some(dir.path().to_path_buf()), None);
+        let errs = mgr.discover_and_load();
+        assert!(errs.is_empty(), "load errors: {errs:?}");
+
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let expected_rect = {
+            let mut coord = popups.lock().expect("lock");
+            coord.request_popout(
+                PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                    owner_id: "omarchy.clock".to_owned(),
+                    namespace: "runeshell-panel-omarchy.clock".to_owned(),
+                    section: BarSection::Center,
+                    anchor_rect: LogicalRect {
+                        x: 1860.0,
+                        y: 0.0,
+                        width: 120.0,
+                        height: 26.0,
+                    },
+                    card_size: (560.0, 560.0),
+                    bar_edge: BarEdge::Top,
+                    bar_thickness: 26.0,
+                    gaps_out: 8.0,
+                    monitor_size: (3840.0, 2160.0),
+                    monitor_global_id: Some(7),
+                    focus_prime_duration: FOCUS_PRIME_DURATION,
+                }),
+                false,
+                Instant::now(),
+            );
+            coord.active_rect().expect("active rect")
+        };
+
+        let surface = LuauPanelSurface::new(
+            Arc::new(Mutex::new(mgr)),
+            Arc::new(NoopActionSink),
+            Arc::clone(&popups),
+        );
+        let ctx = sample_context((3840.0, 2160.0), Some("omarchy.clock"));
+        let (owner, card_rect, _, _) = surface
+            .resolve_active_target(&ctx)
+            .expect("resolved active target");
+        assert_eq!(owner, "omarchy.clock");
+        assert_eq!(card_rect, expected_rect);
+        assert_eq!(card_rect.x, 1640.0);
+        assert_eq!(card_rect.y, 34.0);
+
+        // PanelCtx receives inner content width (560 - 28 - 2 = 530) so Luau panels never overflow.
+        let (_, node) = surface
+            .render_active_panel_node(&ctx)
+            .expect("rendered panel node");
+        assert!(
+            matches!(node, ViewNode::Text { ref text, .. } if text == "w=530"),
+            "expected PanelCtx width=530, got {node:?}"
+        );
+    }
+
+    #[test]
+    fn luau_panel_standalone_fallback_aligns_by_bar_layout_zone_on_4k() {
+        let bridge = Arc::new(NoopHostBridge);
+        let mgr = ExtensionManager::with_dirs(bridge, None, None);
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let surface =
+            LuauPanelSurface::new(Arc::new(Mutex::new(mgr)), Arc::new(NoopActionSink), popups);
+
+        let left_ctx = sample_context((3840.0, 2160.0), Some("omarchy.workspaces"));
+        let (_, left_rect, _, _) = surface
+            .resolve_active_target(&left_ctx)
+            .expect("left fallback");
+        assert_eq!(left_rect.x, 8.0);
+
+        let center_ctx = sample_context((3840.0, 2160.0), Some("omarchy.clock"));
+        let (_, center_rect, _, _) = surface
+            .resolve_active_target(&center_ctx)
+            .expect("center fallback");
+        assert_eq!(center_rect.x, 1920.0 - 190.0); // default_width 380 centered on 3840
+
+        let right_ctx = sample_context((3840.0, 2160.0), Some("omarchy.power"));
+        let (_, right_rect, _, _) = surface
+            .resolve_active_target(&right_ctx)
+            .expect("right fallback");
+        assert_eq!(right_rect.x, 3840.0 - 380.0 - 8.0);
+    }
+
+    #[test]
+    fn luau_panel_height_budget_respects_vertical_and_bottom_bar_edges() {
+        let bridge = Arc::new(NoopHostBridge);
+        let mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(bridge, None, None)));
+        let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+        let surface = LuauPanelSurface::new(
+            Arc::clone(&mgr),
+            Arc::new(NoopActionSink),
+            Arc::clone(&popups),
+        )
+        .with_default_bounds(380.0, 720.0);
+
+        // 1. Vertical Left bar on 1280x720: top-anchored panel must NOT subtract bar_thickness (28px)
+        //    from vertical space -> gets full `720 - 8 - 8 = 704px` (not `676px`).
+        {
+            let mut coord = popups.lock().expect("lock");
+            coord.request_popout(
+                PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                    owner_id: "omarchy.clock".to_owned(),
+                    namespace: "runeshell-panel-omarchy.clock".to_owned(),
+                    section: BarSection::Left,
+                    anchor_rect: LogicalRect {
+                        x: 0.0,
+                        y: 12.0,
+                        width: 28.0,
+                        height: 40.0,
+                    },
+                    card_size: (380.0, 704.0),
+                    bar_edge: BarEdge::Left,
+                    bar_thickness: 28.0,
+                    gaps_out: 8.0,
+                    monitor_size: (1280.0, 720.0),
+                    monitor_global_id: Some(7),
+                    focus_prime_duration: FOCUS_PRIME_DURATION,
+                }),
+                false,
+                Instant::now(),
+            );
+        }
+        let vert_ctx = sample_context((1280.0, 720.0), Some("omarchy.clock"));
+        let (_, vert_rect, vert_max_h, _) = surface
+            .resolve_active_target(&vert_ctx)
+            .expect("vertical active target");
+        assert_eq!(vert_rect.x, 36.0);
+        assert_eq!(vert_rect.y, 8.0);
+        assert_eq!(vert_max_h, 704.0);
+
+        // 2. Bottom bar on 3840x2160 with 560x560 clock panel (default_max_height=720 > 560):
+        //    max_h MUST cap to 560 so `rect.y + max_h == 2160 - 26 - 8 = 2126` (never overlapping bottom bar!).
+        {
+            let mut coord = popups.lock().expect("lock");
+            coord.request_popout(
+                PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                    owner_id: "omarchy.clock".to_owned(),
+                    namespace: "runeshell-panel-omarchy.clock".to_owned(),
+                    section: BarSection::Center,
+                    anchor_rect: LogicalRect {
+                        x: 1860.0,
+                        y: 2134.0,
+                        width: 120.0,
+                        height: 26.0,
+                    },
+                    card_size: (560.0, 560.0),
+                    bar_edge: BarEdge::Bottom,
+                    bar_thickness: 26.0,
+                    gaps_out: 8.0,
+                    monitor_size: (3840.0, 2160.0),
+                    monitor_global_id: Some(7),
+                    focus_prime_duration: FOCUS_PRIME_DURATION,
+                }),
+                false,
+                Instant::now(),
+            );
+        }
+        let bot_ctx = sample_context((3840.0, 2160.0), Some("omarchy.clock"));
+        let (_, bot_rect, bot_max_h, _) = surface
+            .resolve_active_target(&bot_ctx)
+            .expect("bottom active target");
+        assert_eq!(bot_rect.y, 2160.0 - 26.0 - 8.0 - 560.0);
+        assert_eq!(bot_max_h, 560.0);
+        assert!(
+            bot_rect.y + bot_max_h <= 2160.0 - 26.0 - 8.0,
+            "bottom-bar panel must never extend over the bottom bar"
+        );
     }
 }

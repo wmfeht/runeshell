@@ -25,6 +25,7 @@ use rune::{
     AppHandle, Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle,
     OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, col, el, text,
 };
+use runeshell_services::BarZone;
 use serde::{Deserialize, Serialize};
 use strata_kit::look::Look;
 
@@ -769,6 +770,335 @@ pub enum BarSection {
     Right,
 }
 
+/// Maps a `ShellConfig` [`BarZone`] from `bar.layout` into its [`BarSection`].
+#[must_use]
+pub const fn bar_zone_to_section(zone: BarZone) -> BarSection {
+    match zone {
+        BarZone::Left => BarSection::Left,
+        BarZone::CenterBegin => BarSection::CenterBegin,
+        BarZone::Center => BarSection::Center,
+        BarZone::CenterEnd => BarSection::CenterEnd,
+        BarZone::Right | BarZone::Tray => BarSection::Right,
+    }
+}
+
+/// Computes the top-left `(x, y)` origin of a bar overlay surface in monitor-local logical
+/// coordinates, accounting for bar edge and optional floating island `(margin_x, margin_y)` insets.
+#[must_use]
+pub fn bar_surface_origin(
+    edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+) -> (f32, f32) {
+    let mon_w = monitor_size.0.max(320.0);
+    let mon_h = monitor_size.1.max(240.0);
+    let thickness = bar_thickness.max(0.0);
+    let floating = floating_margins.is_some();
+    let (fx, fy) = floating_margins.map_or((0.0, 0.0), |(mx, my)| (mx.max(0.0), my.max(0.0)));
+
+    match edge {
+        BarEdge::Top => {
+            let bar_w = if floating {
+                (mon_w - 2.0 * fx).max(320.0).min(mon_w)
+            } else {
+                mon_w
+            };
+            (((mon_w - bar_w) * 0.5).max(0.0), fy)
+        }
+        BarEdge::Bottom => {
+            let bar_w = if floating {
+                (mon_w - 2.0 * fx).max(320.0).min(mon_w)
+            } else {
+                mon_w
+            };
+            (
+                ((mon_w - bar_w) * 0.5).max(0.0),
+                (mon_h - thickness - fy).max(0.0),
+            )
+        }
+        BarEdge::Left => (fx, fy),
+        BarEdge::Right => ((mon_w - thickness - fx).max(0.0), fy),
+    }
+}
+
+/// Translates a bar-surface-local bounding box (from `El::on_layout`) into monitor-local logical
+/// coordinates.
+#[must_use]
+pub fn translate_bar_rect_to_monitor(
+    bar_local_rect: LogicalRect,
+    edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+) -> LogicalRect {
+    let (ox, oy) = bar_surface_origin(edge, bar_thickness, floating_margins, monitor_size);
+    LogicalRect {
+        x: bar_local_rect.x + ox,
+        y: bar_local_rect.y + oy,
+        width: bar_local_rect.width,
+        height: bar_local_rect.height,
+    }
+}
+
+/// Computes a section-aware fallback anchor rectangle in monitor-local coordinates when no live
+/// `El::on_layout` bounding box has been captured yet (e.g. IPC summon before first layout).
+#[must_use]
+pub fn fallback_anchor_for_section(
+    section: BarSection,
+    bar_edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    gaps_out: f32,
+    monitor_size: (f32, f32),
+) -> LogicalRect {
+    let mon_w = monitor_size.0.max(320.0);
+    let mon_h = monitor_size.1.max(240.0);
+    let thickness = bar_thickness.max(1.0);
+    let edge_margin = gaps_out.max(8.0);
+    let slot = 40.0_f32;
+    let (origin_x, origin_y) =
+        bar_surface_origin(bar_edge, thickness, floating_margins, (mon_w, mon_h));
+
+    if bar_edge.is_horizontal() {
+        let min_x = (origin_x + edge_margin).min((mon_w - slot).max(0.0));
+        let max_x = (mon_w - origin_x - edge_margin - slot).max(min_x);
+        let x = match section {
+            BarSection::Left => min_x,
+            BarSection::CenterBegin => (mon_w * 0.5 - slot * 2.0).clamp(min_x, max_x),
+            BarSection::Center => (mon_w * 0.5 - slot * 0.5).clamp(min_x, max_x),
+            BarSection::CenterEnd => (mon_w * 0.5 + slot).clamp(min_x, max_x),
+            BarSection::Right => max_x,
+        };
+        LogicalRect {
+            x,
+            y: origin_y,
+            width: slot,
+            height: thickness,
+        }
+    } else {
+        let min_y = (origin_y + edge_margin).min((mon_h - slot).max(0.0));
+        let max_y = (mon_h - origin_y - edge_margin - slot).max(min_y);
+        let y = match section {
+            BarSection::Left => min_y,
+            BarSection::CenterBegin => (mon_h * 0.5 - slot * 2.0).clamp(min_y, max_y),
+            BarSection::Center => (mon_h * 0.5 - slot * 0.5).clamp(min_y, max_y),
+            BarSection::CenterEnd => (mon_h * 0.5 + slot).clamp(min_y, max_y),
+            BarSection::Right => max_y,
+        };
+        LogicalRect {
+            x: origin_x,
+            y,
+            width: thickness,
+            height: slot,
+        }
+    }
+}
+
+/// Recorded monitor-local bounding box for a rendered bar widget.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarWidgetAnchor {
+    pub owner_id: String,
+    pub monitor_name: String,
+    pub monitor_global_id: Option<u32>,
+    pub section: BarSection,
+    pub order: usize,
+    pub rect: LogicalRect,
+    /// Whether the widget's extension declares `ExtensionKind::Panel` and participates in
+    /// `Tab` / `Shift+Tab` same-section panel cycling.
+    pub has_panel: bool,
+}
+
+/// Thread-safe registry of live bar widget anchor rectangles keyed by `(monitor_name, owner_id)`.
+#[derive(Debug, Default)]
+pub struct BarAnchorRegistry {
+    entries: Mutex<BTreeMap<(String, String), BarWidgetAnchor>>,
+}
+
+impl BarAnchorRegistry {
+    /// Creates an empty [`BarAnchorRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records or updates a widget's monitor-local anchor rectangle.
+    ///
+    /// Ignores non-finite or zero-area rectangles so hidden/unlaid-out widgets never overwrite a
+    /// valid captured anchor.
+    pub fn record(&self, anchor: BarWidgetAnchor) {
+        let r = anchor.rect;
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            return;
+        }
+        let key = (anchor.monitor_name.clone(), anchor.owner_id.clone());
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, anchor);
+    }
+
+    /// Looks up a captured anchor for `owner_id` on `monitor_name` / `monitor_global_id`.
+    ///
+    /// Exact `(monitor_name, owner_id)` and `monitor_global_id` matches take priority so a
+    /// secondary monitor never borrows coordinates from a differently-sized monitor or stale
+    /// `"primary"` startup entry; `"primary"` is only used when explicitly requested or when no
+    /// concrete non-`"primary"` monitors have been recorded yet.
+    #[must_use]
+    pub fn get(
+        &self,
+        monitor_name: Option<&str>,
+        monitor_global_id: Option<u32>,
+        owner_id: &str,
+    ) -> Option<BarWidgetAnchor> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let normalized_name = monitor_name.filter(|s| !s.is_empty());
+
+        if let Some(name) = normalized_name
+            && let Some(exact) = guard.get(&(name.to_owned(), owner_id.to_owned()))
+        {
+            return Some(exact.clone());
+        }
+
+        if let Some(gid) = monitor_global_id
+            && let Some(by_gid) = guard
+                .values()
+                .find(|entry| entry.owner_id == owner_id && entry.monitor_global_id == Some(gid))
+        {
+            return Some(by_gid.clone());
+        }
+
+        let has_concrete_monitors = guard
+            .values()
+            .any(|entry| entry.monitor_name != "primary" || entry.monitor_global_id.is_some());
+        let concrete_monitor_requested =
+            normalized_name.is_some_and(|n| n != "primary") || monitor_global_id.is_some();
+
+        if (!concrete_monitor_requested || !has_concrete_monitors)
+            && let Some(primary) = guard.get(&("primary".to_owned(), owner_id.to_owned()))
+        {
+            return Some(primary.clone());
+        }
+
+        if normalized_name.is_none() && monitor_global_id.is_none() {
+            return guard
+                .values()
+                .find(|entry| entry.owner_id == owner_id)
+                .cloned();
+        }
+
+        None
+    }
+
+    /// Returns any recorded anchor for `owner_id` across connected monitors (used as a tie-breaker
+    /// when a popout request omits `monitor` and Hyprland reports no focused monitor).
+    #[must_use]
+    pub fn any_for_owner(&self, owner_id: &str) -> Option<BarWidgetAnchor> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|entry| entry.owner_id == owner_id)
+            .cloned()
+    }
+
+    /// Returns all recorded widget anchors matching `monitor_name` or `monitor_global_id`.
+    ///
+    /// When concrete monitor entries exist for the requested monitor, stale `"primary"` startup
+    /// entries are excluded so they can never overwrite real monitor-specific anchors.
+    #[must_use]
+    pub fn anchors_for_monitor(
+        &self,
+        monitor_name: Option<&str>,
+        monitor_global_id: Option<u32>,
+    ) -> Vec<BarWidgetAnchor> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normalized_name = monitor_name.filter(|s| !s.is_empty());
+
+        if normalized_name.is_some() || monitor_global_id.is_some() {
+            let concrete: Vec<BarWidgetAnchor> = guard
+                .values()
+                .filter(|entry| {
+                    let name_matches = normalized_name.is_some_and(|n| entry.monitor_name == n);
+                    let gid_matches =
+                        monitor_global_id.is_some_and(|gid| entry.monitor_global_id == Some(gid));
+                    name_matches || gid_matches
+                })
+                .cloned()
+                .collect();
+            if !concrete.is_empty() {
+                return concrete;
+            }
+            let has_other_concrete_monitors = guard
+                .values()
+                .any(|entry| entry.monitor_name != "primary" || entry.monitor_global_id.is_some());
+            if !has_other_concrete_monitors {
+                return guard
+                    .values()
+                    .filter(|entry| entry.monitor_name == "primary")
+                    .cloned()
+                    .collect();
+            }
+            return Vec::new();
+        }
+
+        let primary_only: Vec<BarWidgetAnchor> = guard
+            .values()
+            .filter(|entry| entry.monitor_name == "primary")
+            .cloned()
+            .collect();
+        if !primary_only.is_empty() {
+            primary_only
+        } else {
+            guard.values().cloned().collect()
+        }
+    }
+
+    /// Removes all anchors associated with connector `monitor_name`.
+    pub fn clear_monitor(&self, monitor_name: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(mon, _), _| mon != monitor_name);
+    }
+
+    /// Removes all anchors associated with `wl_output` global `monitor_global_id`.
+    pub fn clear_monitor_global_id(&self, monitor_global_id: u32) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, entry| entry.monitor_global_id != Some(monitor_global_id));
+    }
+
+    /// Returns the total number of recorded `(monitor, widget)` anchor entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` if no widget anchors have been recorded yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Computes an anchored popup or panel card rectangle clamped within `monitor_size` with `gaps_out`
 /// screen-edge margins.
 #[must_use]
@@ -781,10 +1111,21 @@ pub fn compute_popup_rect(
     monitor_size: (f32, f32),
 ) -> LogicalRect {
     let margin = gaps_out.max(0.0);
+    let clearance = bar_thickness.max(0.0);
     let mon_w = monitor_size.0.max(320.0);
     let mon_h = monitor_size.1.max(240.0);
-    let pw = popup_size.0.clamp(120.0, (mon_w - margin * 2.0).max(120.0));
-    let ph = popup_size.1.clamp(48.0, (mon_h - margin * 2.0).max(48.0));
+    let avail_w = if bar_edge.is_vertical() {
+        (mon_w - clearance - margin * 2.0).max(120.0)
+    } else {
+        (mon_w - margin * 2.0).max(120.0)
+    };
+    let avail_h = if bar_edge.is_horizontal() {
+        (mon_h - clearance - margin * 2.0).max(48.0)
+    } else {
+        (mon_h - margin * 2.0).max(48.0)
+    };
+    let pw = popup_size.0.clamp(120.0, avail_w);
+    let ph = popup_size.1.clamp(48.0, avail_h);
 
     let max_x = (mon_w - pw - margin).max(margin);
     let max_y = (mon_h - ph - margin).max(margin);
@@ -792,18 +1133,18 @@ pub fn compute_popup_rect(
     let (raw_x, raw_y) = match bar_edge {
         BarEdge::Top => (
             anchor_rect.x + anchor_rect.width * 0.5 - pw * 0.5,
-            bar_thickness + margin,
+            clearance + margin,
         ),
         BarEdge::Bottom => (
             anchor_rect.x + anchor_rect.width * 0.5 - pw * 0.5,
-            mon_h - bar_thickness - margin - ph,
+            mon_h - clearance - margin - ph,
         ),
         BarEdge::Left => (
-            bar_thickness + margin,
+            clearance + margin,
             anchor_rect.y + anchor_rect.height * 0.5 - ph * 0.5,
         ),
         BarEdge::Right => (
-            mon_w - bar_thickness - margin - pw,
+            mon_w - clearance - margin - pw,
             anchor_rect.y + anchor_rect.height * 0.5 - ph * 0.5,
         ),
     };
@@ -1076,11 +1417,35 @@ impl PopupCoordinator {
         self.active.as_ref()
     }
 
+    /// Returns the resolved monitor-local card rectangle for the currently active popout, if any.
+    #[must_use]
+    pub fn active_rect(&self) -> Option<LogicalRect> {
+        self.active.as_ref().map(|a| a.kind.card_rect())
+    }
+
     /// Returns the ID of the bar widget currently owning an open popup/panel (used by the bar to
     /// draw the `2px` accent indicator under that widget).
     #[must_use]
     pub fn active_popout_owner(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.kind.owner_id())
+    }
+
+    /// Looks up a registered [`BarHitTarget`] for `owner_id` on `monitor_global_id`.
+    #[must_use]
+    pub fn find_bar_target(
+        &self,
+        owner_id: &str,
+        monitor_global_id: Option<u32>,
+    ) -> Option<&BarHitTarget> {
+        self.bar_targets
+            .iter()
+            .find(|t| t.owner_id == owner_id && t.monitor_global_id == monitor_global_id)
+            .or_else(|| {
+                monitor_global_id
+                    .is_none()
+                    .then(|| self.bar_targets.iter().find(|t| t.owner_id == owner_id))
+                    .flatten()
+            })
     }
 
     /// Requests opening (or toggling) a popup or keyboard panel.
