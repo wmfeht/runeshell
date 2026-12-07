@@ -324,7 +324,7 @@ fn dry_run_makes_zero_filesystem_modifications_and_invokes_no_stubs() {
     );
     let install_stdout = String::from_utf8_lossy(&install_out.stdout);
     assert!(install_stdout.contains("[dry-run]"));
-    assert!(install_stdout.contains("omarchy.bar"));
+    assert!(install_stdout.contains("local.runeshell-bar"));
     assert!(install_stdout.contains("hyprctl reload"));
 
     assert_eq!(snapshot_tree(&sb.config_home), before_config);
@@ -384,12 +384,13 @@ fn install_local_full_flow_cutover_order_and_idempotency() {
         .join("runeshell/extensions/user.custom/init.luau");
     write_file(&user_override, "-- user override\nreturn {}\n");
 
-    // Pre-existing Omarchy shell.json with existing disabledPlugins & rich bar.layout
+    // Pre-existing Omarchy shell.json with existing disabledPlugins (including stale `omarchy.bar`
+    // from an earlier install) & rich bar.layout
     write_file(
         &sb.shell_json_path(),
         &serde_json::to_string_pretty(&json!({
             "version": 1,
-            "disabledPlugins": ["omarchy.notifications", "omarchy.osd"],
+            "disabledPlugins": ["omarchy.notifications", "omarchy.osd", "omarchy.bar"],
             "bar": {
                 "position": "top",
                 "layout": {
@@ -502,12 +503,31 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         ext_dest.display()
     )));
 
-    // 4. shell.json updated preserving existing disabledPlugins, bar.layout, and 0644 mode
+    // 4. Quickshell bar placeholder plugin installed & shell.json selects it via `.bar.id`,
+    //    stripping stale `omarchy.bar` from `disabledPlugins` while preserving existing entries,
+    //    bar.layout, and 0644 mode
+    let bar_plugin_dir = sb.config_home.join("omarchy/plugins/local.runeshell-bar");
+    assert!(bar_plugin_dir.join("manifest.json").is_file());
+    assert!(bar_plugin_dir.join("Bar.qml").is_file());
+    assert_eq!(file_mode(&bar_plugin_dir.join("manifest.json")), 0o644);
+    assert_eq!(file_mode(&bar_plugin_dir.join("Bar.qml")), 0o644);
+    assert_eq!(
+        fs::read(bar_plugin_dir.join("manifest.json")).expect("read installed bar manifest"),
+        fs::read(repo_root().join("quickshell/local.runeshell-bar/manifest.json"))
+            .expect("read repo bar manifest")
+    );
+    assert_eq!(
+        fs::read(bar_plugin_dir.join("Bar.qml")).expect("read installed bar qml"),
+        fs::read(repo_root().join("quickshell/local.runeshell-bar/Bar.qml"))
+            .expect("read repo bar qml")
+    );
+
     assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
+    assert_eq!(shell_val["bar"]["id"], "local.runeshell-bar");
     assert_eq!(
         shell_val["disabledPlugins"],
-        json!(["omarchy.notifications", "omarchy.osd", "omarchy.bar"])
+        json!(["omarchy.notifications", "omarchy.osd"])
     );
     assert_eq!(shell_val["bar"]["layout"]["center"][0]["format"], "HH:mm");
     assert_eq!(
@@ -694,11 +714,16 @@ fn install_local_initializes_shell_json_from_omarchy_default_when_absent_and_fal
 
     assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
-    assert_eq!(shell_val["disabledPlugins"], json!(["omarchy.bar"]));
+    assert_eq!(shell_val["bar"]["id"], "local.runeshell-bar");
     assert_eq!(shell_val["bar"]["layout"]["left"][0]["id"], "omarchy.menu");
     assert_eq!(
         shell_val["bar"]["layout"]["left"][1]["id"],
         "omarchy.workspaces"
+    );
+    assert!(
+        sb.config_home
+            .join("omarchy/plugins/local.runeshell-bar/manifest.json")
+            .is_file()
     );
 
     let calls = sb.invocations();
@@ -785,7 +810,15 @@ fn uninstall_local_restores_full_default_omarchy_stack_string_and_object_entries
         .join("runeshell/extensions/user.custom/init.luau");
     write_file(&user_cfg_file, "-- keep unless --purge-config\n");
 
-    // Broken symlinks for legacy plugin & bar-off toggle should also be removed cleanly.
+    // Broken symlinks for legacy plugin & bar-off toggle should also be removed cleanly,
+    // along with the installed Quickshell bar placeholder plugin.
+    let bar_placeholder_dir = sb.config_home.join("omarchy/plugins/local.runeshell-bar");
+    write_file(&bar_placeholder_dir.join("manifest.json"), "{}\n");
+    write_file(
+        &bar_placeholder_dir.join("Bar.qml"),
+        "import QtQuick\nItem {}\n",
+    );
+
     let legacy_plugin_dir = sb
         .config_home
         .join("omarchy/plugins/local.omarchy-startmenu");
@@ -806,6 +839,7 @@ fn uninstall_local_restores_full_default_omarchy_stack_string_and_object_entries
             "version": 1,
             "disabledPlugins": ["omarchy.notifications", "omarchy.bar", "omarchy.osd"],
             "bar": {
+                "id": "local.runeshell-bar",
                 "position": "top",
                 "layout": {
                     "left": [
@@ -850,13 +884,14 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Binaries, units, data, state, legacy plugin symlink, and bar-off symlink removed
+    // Binaries, units, data, state, Quickshell bar placeholder, legacy plugin symlink, and bar-off symlink removed
     assert!(!sb.bin_dir.join("runeshell").exists());
     assert!(fs::symlink_metadata(sb.bin_dir.join("omarchy-startmenu")).is_err());
     assert!(!sb.unit_path("runeshell.service").exists());
     assert!(!sb.unit_path("omarchy-startmenu.service").exists());
     assert!(!sb.data_home.join("runeshell").exists());
     assert!(!sb.state_home.join("runeshell").exists());
+    assert!(fs::symlink_metadata(&bar_placeholder_dir).is_err());
     assert!(fs::symlink_metadata(&legacy_plugin_dir).is_err());
     assert!(fs::symlink_metadata(sb.bar_off_path()).is_err());
 
@@ -871,9 +906,15 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/local/runeshell ipc call shell to
         "-- User binding before\no.bind(\"SUPER + RETURN\", \"Terminal\", \"ghostty\")\n"
     );
 
-    // shell.json restored BOTH object-form and string-form entries and preserved 0644 mode
+    // shell.json cleared `.bar.id`, removed legacy `omarchy.bar`, restored BOTH object-form and
+    // string-form entries, and preserved 0644 mode
     assert_eq!(file_mode(&sb.shell_json_path()), 0o644);
     let shell_val = sb.read_shell_json();
+    assert!(
+        shell_val["bar"].get("id").is_none(),
+        "expected .bar.id to be deleted on uninstall, got: {}",
+        shell_val["bar"]
+    );
     assert_eq!(
         shell_val["disabledPlugins"],
         json!(["omarchy.notifications", "omarchy.osd"])
@@ -987,6 +1028,7 @@ fn hyprctl_configerrors_fails_loudly_and_uninstall_still_restores_default_omarch
         &serde_json::to_string_pretty(&json!({
             "disabledPlugins": ["omarchy.bar", "omarchy.osd"],
             "bar": {
+                "id": "local.runeshell-bar",
                 "layout": {
                     "left": [{ "id": "local.omarchy-startmenu" }]
                 }
@@ -994,6 +1036,8 @@ fn hyprctl_configerrors_fails_loudly_and_uninstall_still_restores_default_omarch
         }))
         .expect("serialize shell.json"),
     );
+    let bar_placeholder = sb.config_home.join("omarchy/plugins/local.runeshell-bar");
+    write_file(&bar_placeholder.join("manifest.json"), "{}\n");
     let legacy_plugin = sb
         .config_home
         .join("omarchy/plugins/local.omarchy-startmenu");
@@ -1015,8 +1059,10 @@ fn hyprctl_configerrors_fails_loudly_and_uninstall_still_restores_default_omarch
 
     // Despite the Hyprland error, the default Omarchy bar & shell MUST have been restored!
     let shell_val = sb.read_shell_json();
+    assert!(shell_val["bar"].get("id").is_none());
     assert_eq!(shell_val["disabledPlugins"], json!(["omarchy.osd"]));
     assert_eq!(shell_val["bar"]["layout"]["left"][0]["id"], "omarchy.menu");
+    assert!(!bar_placeholder.exists());
     assert!(!legacy_plugin.exists());
     assert!(!sb.bar_off_path().exists());
     assert!(

@@ -66,6 +66,8 @@ runeshell_unit="$unit_dir/runeshell.service"
 startmenu_unit="$unit_dir/omarchy-startmenu.service"
 bindings_file="$config_home/hypr/bindings.lua"
 shell_json="$config_home/omarchy/shell.json"
+quickshell_bar_id="local.runeshell-bar"
+quickshell_bar_dir="$config_home/omarchy/plugins/$quickshell_bar_id"
 legacy_plugin_dir="$config_home/omarchy/plugins/local.omarchy-startmenu"
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
 
@@ -196,9 +198,11 @@ else
   fi
 fi
 
-# 4. Restore full default Omarchy bar & menu in shell.json, remove legacy plugin & bar-off toggle.
+# 4. Restore full default Omarchy bar & menu in shell.json, remove Quickshell bar placeholder,
+#    legacy plugin, and bar-off toggle.
 if ((dry_run)); then
-  dry "Would remove \"omarchy.bar\" from .disabledPlugins and replace \"local.omarchy-startmenu\" -> \"omarchy.menu\" in $shell_json (if present)"
+  dry "Would clear .bar.id = \"$quickshell_bar_id\", remove any legacy \"omarchy.bar\" from .disabledPlugins, and replace \"local.omarchy-startmenu\" -> \"omarchy.menu\" in $shell_json (if present)"
+  dry "Would remove Quickshell bar placeholder directory: $quickshell_bar_dir"
   dry "Would remove legacy plugin directory: $legacy_plugin_dir"
   dry "Would remove bar-off toggle: $bar_off_toggle"
   dry "Would restart Omarchy shell (omarchy-restart-shell, or fallback to omarchy-shell shell rescanPlugins)"
@@ -208,8 +212,11 @@ else
     tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
     CLEANUP_PATHS+=("$tmp_shell")
 
-    jq '
-      (if (.disabledPlugins | type) == "array" then
+    jq --arg bar_id "$quickshell_bar_id" '
+      (if (.bar | type) == "object" and .bar.id == $bar_id then
+        del(.bar.id)
+      else . end)
+      | (if (.disabledPlugins | type) == "array" then
         .disabledPlugins |= map(select(. != "omarchy.bar"))
       else . end)
       | (if (.bar | type) == "object" and (.bar.layout | type) == "object" then
@@ -231,6 +238,11 @@ else
     if ! cmp -s "$shell_json" "$tmp_shell"; then
       mv "$tmp_shell" "$shell_json"
     fi
+  fi
+
+  if [[ -e "$quickshell_bar_dir" || -L "$quickshell_bar_dir" ]]; then
+    log "Removing Quickshell bar placeholder $quickshell_bar_dir"
+    rm -rf "$quickshell_bar_dir"
   fi
 
   if [[ -e "$legacy_plugin_dir" || -L "$legacy_plugin_dir" ]]; then

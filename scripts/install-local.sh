@@ -7,8 +7,9 @@ usage() {
 Usage: install-local.sh [OPTIONS]
 
 Build (unless skipped) and install RuneShell locally for the current user,
-configure the systemd user service, disable Quickshell's omarchy.bar plugin,
-and rebind Hyprland SUPER + SPACE to RuneShell's embedded Start Menu.
+configure the systemd user service, switch Quickshell to RuneShell's no-op bar
+placeholder so omarchy.bar is unloaded, and rebind Hyprland SUPER + SPACE to
+RuneShell's embedded Start Menu.
 
 Options:
   --dry-run          Print every planned action without modifying disk or invoking services
@@ -85,12 +86,16 @@ unit_dir="$config_home/systemd/user"
 unit_dest="$unit_dir/runeshell.service"
 shell_json="$config_home/omarchy/shell.json"
 default_shell="$omarchy_path/config/omarchy/shell.json"
+omarchy_plugins_dir="$config_home/omarchy/plugins"
+quickshell_bar_id="local.runeshell-bar"
+quickshell_bar_dest="$omarchy_plugins_dir/$quickshell_bar_id"
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
 bindings_file="$config_home/hypr/bindings.lua"
 
 extensions_src="$REPO_ROOT/extensions"
 types_src="$REPO_ROOT/types/runeshell.d.luau"
 service_template="$REPO_ROOT/systemd/runeshell.service"
+quickshell_bar_src="$REPO_ROOT/quickshell/$quickshell_bar_id"
 
 if [[ -n "$binary_override" ]]; then
   source_binary="$binary_override"
@@ -188,6 +193,10 @@ if ((!dry_run)); then
     printf 'error: systemd service template not found at %s\n' "$service_template" >&2
     exit 1
   fi
+  if [[ ! -f "$quickshell_bar_src/manifest.json" || ! -f "$quickshell_bar_src/Bar.qml" ]]; then
+    printf 'error: Quickshell bar placeholder plugin not found at %s\n' "$quickshell_bar_src" >&2
+    exit 1
+  fi
   if ! command -v jq >/dev/null 2>&1; then
     printf 'error: `jq` is required to update %s\n' "$shell_json" >&2
     exit 1
@@ -277,35 +286,64 @@ else
   fi
 fi
 
-# 6. Disable Quickshell's omarchy.bar in shell.json, clear bar-off toggle, and restart Omarchy
-#    shell BEFORE starting runeshell.service so Quickshell drops its bar first.
+# 6. Install the no-op Quickshell bar placeholder (`local.runeshell-bar`), select it via
+#    `.bar.id` in shell.json so Quickshell unloads `omarchy.bar`, clear any bar-off toggle, and
+#    restart Omarchy shell BEFORE starting runeshell.service so Quickshell drops its bar first.
+#    (Omarchy's PluginRegistry ignores `disabledPlugins` for `kinds: ["bar"]` plugins and only
+#    unloads `omarchy.bar` when `.bar.id` selects another valid `bar` plugin.)
 if ((dry_run)); then
+  dry "Would install Quickshell bar placeholder plugin: $quickshell_bar_src -> $quickshell_bar_dest"
   if [[ ! -f "$shell_json" ]]; then
     dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
   fi
-  dry "Would ensure \"omarchy.bar\" is present in .disabledPlugins in $shell_json"
+  dry "Would set .bar.id = \"$quickshell_bar_id\" (and remove any stale \"omarchy.bar\" from .disabledPlugins) in $shell_json"
   dry "Would remove $bar_off_toggle if present"
   dry "Would run: omarchy-restart-shell (or fallback to omarchy-shell shell rescanPlugins)"
 else
-  log "Updating $shell_json to disable Quickshell omarchy.bar"
+  log "Installing Quickshell bar placeholder plugin to $quickshell_bar_dest"
+  install -d "$omarchy_plugins_dir"
+  tmp_bar_plugin="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.tmp.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp_bar_plugin")
+  install -Dm644 "$quickshell_bar_src/manifest.json" "$tmp_bar_plugin/manifest.json"
+  install -Dm644 "$quickshell_bar_src/Bar.qml" "$tmp_bar_plugin/Bar.qml"
+  chmod 0755 "$tmp_bar_plugin"
+
+  if [[ -e "$quickshell_bar_dest" || -L "$quickshell_bar_dest" ]]; then
+    backup_bar_parent="$(mktemp -d "$omarchy_plugins_dir/.${quickshell_bar_id}.bak.XXXXXX")"
+    mv -T "$quickshell_bar_dest" "$backup_bar_parent/prev"
+    if mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"; then
+      rm -rf "$backup_bar_parent"
+    else
+      mv -T "$backup_bar_parent/prev" "$quickshell_bar_dest" 2>/dev/null || true
+      rm -rf "$backup_bar_parent" 2>/dev/null || true
+      printf 'error: failed to swap Quickshell bar placeholder into %s\n' "$quickshell_bar_dest" >&2
+      exit 1
+    fi
+  else
+    mv -T "$tmp_bar_plugin" "$quickshell_bar_dest"
+  fi
+
+  log "Updating $shell_json to select $quickshell_bar_id and unload Quickshell omarchy.bar"
   install -d "$(dirname "$shell_json")"
   tmp_shell="$(mktemp "$shell_json.tmp.XXXXXX")"
   CLEANUP_PATHS+=("$tmp_shell")
 
   jq_filter='
-    def dedup: reduce .[] as $item ([]; if index($item) then . else . + [$item] end);
-    .disabledPlugins = (
-      ((if (.disabledPlugins | type) == "array" then .disabledPlugins else [] end) + ["omarchy.bar"])
-      | dedup
+    .bar = (
+      (if (.bar | type) == "object" then .bar else {} end)
+      | .id = $bar_id
     )
+    | (if (.disabledPlugins | type) == "array" then
+        .disabledPlugins |= map(select(. != "omarchy.bar"))
+      else . end)
   '
 
   if [[ -f "$shell_json" ]]; then
-    jq "$jq_filter" "$shell_json" > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" "$shell_json" > "$tmp_shell"
   elif [[ -f "$default_shell" ]]; then
-    jq "$jq_filter" "$default_shell" > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" "$default_shell" > "$tmp_shell"
   else
-    jq "$jq_filter" <<< '{}' > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" <<< '{}' > "$tmp_shell"
   fi
   set_temp_mode "$shell_json" "$tmp_shell"
   if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then

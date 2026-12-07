@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "local.runeshell-bar",
+  "name": "RuneShell (External Bar)",
+  "version": "1.0.0",
+  "author": "RuneShell",
+  "description": "No-op bar option so Omarchy's Quickshell host yields the status bar to RuneShell while keeping lock screen, polkit, overlays, and other services running.",
+  "kinds": [
+    "bar"
+  ],
+  "entryPoints": {
+    "bar": "Bar.qml"
+  }
+}
