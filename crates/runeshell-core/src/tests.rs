@@ -2086,11 +2086,12 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
 
     // Record live captured bar widget bounding boxes on the 4K top bar.
     let anchors = ctrl.bar_anchors();
-    for (owner, section, order, local_rect) in [
+    for (owner, section, order, has_panel, local_rect) in [
         (
             "omarchy.workspaces",
             BarSection::Left,
             0,
+            false,
             LogicalRect {
                 x: 12.0,
                 y: 0.0,
@@ -2102,6 +2103,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
             "omarchy.clock",
             BarSection::Center,
             0,
+            true,
             LogicalRect {
                 x: 1860.0,
                 y: 0.0,
@@ -2113,6 +2115,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
             "omarchy.weather",
             BarSection::CenterEnd,
             0,
+            true,
             LogicalRect {
                 x: 2010.0,
                 y: 0.0,
@@ -2124,6 +2127,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
             "omarchy.tray",
             BarSection::Right,
             0,
+            true,
             LogicalRect {
                 x: 3700.0,
                 y: 0.0,
@@ -2135,6 +2139,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
             "omarchy.power",
             BarSection::Right,
             1,
+            true,
             LogicalRect {
                 x: 3800.0,
                 y: 0.0,
@@ -2152,6 +2157,7 @@ fn open_luau_popout_aligns_left_center_and_right_widgets_on_4k_monitor_using_cap
             section,
             order,
             rect: translated,
+            has_panel,
         });
     }
 
@@ -2490,6 +2496,7 @@ fn popout_alignment_and_bar_origin_translation_cover_bottom_left_right_and_float
         section: BarSection::Center,
         order: 0,
         rect: floating_clock,
+        has_panel: true,
     });
     ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
     {
@@ -2517,6 +2524,250 @@ fn popout_alignment_and_bar_origin_translation_cover_bottom_left_right_and_float
     );
     assert_eq!(short_card.y, 34.0);
     assert_eq!(short_card.height, 720.0 - 26.0 - 16.0);
+
+    hub.stop();
+}
+
+#[test]
+fn bar_anchor_registry_prefers_concrete_monitor_over_stale_primary_entries() {
+    use crate::overlay_host::{BarAnchorRegistry, BarWidgetAnchor};
+
+    let reg = BarAnchorRegistry::new();
+
+    // 1. Pre-identification startup: only `"primary"` entries exist -> fallback works cleanly.
+    reg.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "primary".to_owned(),
+        monitor_global_id: None,
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 660.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    assert_eq!(
+        reg.get(Some("DP-1"), Some(42), "omarchy.clock")
+            .expect("pre-id primary fallback")
+            .rect
+            .x,
+        660.0
+    );
+    assert_eq!(reg.anchors_for_monitor(Some("DP-1"), Some(42)).len(), 1);
+
+    // 2. Once concrete monitor `"DP-1"` records its real 4K anchor, `"DP-1"` MUST NOT be
+    //    overwritten by the lexicographically-later stale `"primary"` entry!
+    reg.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(42),
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 1860.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    assert_eq!(
+        reg.get(Some("DP-1"), Some(42), "omarchy.clock")
+            .expect("exact DP-1 match")
+            .rect
+            .x,
+        1860.0
+    );
+    let dp1_anchors = reg.anchors_for_monitor(Some("DP-1"), Some(42));
+    assert_eq!(dp1_anchors.len(), 1);
+    assert_eq!(dp1_anchors[0].monitor_name, "DP-1");
+    assert_eq!(dp1_anchors[0].rect.x, 1860.0);
+
+    // 3. Explicitly requesting another concrete monitor (`"HDMI-A-1"`) while `"DP-1"` exists
+    //    must return `None` / empty rather than borrowing stale `"primary"` coordinates.
+    assert!(
+        reg.get(Some("HDMI-A-1"), Some(43), "omarchy.clock")
+            .is_none()
+    );
+    assert!(
+        reg.anchors_for_monitor(Some("HDMI-A-1"), Some(43))
+            .is_empty()
+    );
+}
+
+#[test]
+fn tab_panel_cycling_through_shell_controller_skips_panel_less_widgets_and_keeps_keyboard_panel_open()
+ {
+    use crate::exclusive_zone::OutputChangeEvent;
+    use crate::overlay_host::BarWidgetAnchor;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let mut cfg = runeshell_services::ShellConfig::default();
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.clock"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.spacer"));
+    cfg.bar
+        .layout
+        .center
+        .push(runeshell_services::WidgetEntry::new("omarchy.weather"));
+    cfg.save_atomic(&shell_json).expect("write shell.json");
+
+    let hub = runeshell_services::ServiceHub::with_explicit_paths(
+        runeshell_services::ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json,
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let panel_stub = Box::new(StubComponent {
+        spec: crate::surface::SurfaceSpec {
+            id: crate::LUAU_PANEL_SURFACE_ID,
+            namespace: "runeshell-luau-panel",
+            placement: SurfacePlacement::FullScreen,
+            level: OverlayLevel::AboveStatus,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            visible_on_start: false,
+            fit_height: false,
+        },
+    });
+    let (_app, ctrl) =
+        crate::ShellController::headless_for_test(hub.clone(), vec![panel_stub], false);
+
+    ctrl.handle_output_event(OutputChangeEvent::Added(OutputInfo {
+        global_name: 88,
+        connector_name: "DP-1".to_owned(),
+        logical_width: 3840.0,
+        logical_height: 2160.0,
+        scale: 1.0,
+    }));
+
+    // Record 3 center-zone widgets: clock (has_panel=true), spacer (has_panel=false), weather (has_panel=true).
+    let anchors = ctrl.bar_anchors();
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.clock".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 0,
+        rect: LogicalRect {
+            x: 1800.0,
+            y: 0.0,
+            width: 120.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.spacer".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 1,
+        rect: LogicalRect {
+            x: 1930.0,
+            y: 0.0,
+            width: 24.0,
+            height: 26.0,
+        },
+        has_panel: false,
+    });
+    anchors.record(BarWidgetAnchor {
+        owner_id: "omarchy.weather".to_owned(),
+        monitor_name: "DP-1".to_owned(),
+        monitor_global_id: Some(88),
+        section: BarSection::Center,
+        order: 2,
+        rect: LogicalRect {
+            x: 1970.0,
+            y: 0.0,
+            width: 64.0,
+            height: 26.0,
+        },
+        has_panel: true,
+    });
+
+    // Open clock panel.
+    ctrl.open_luau_popout("omarchy.clock", Some("omarchy.clock"), false, None);
+    assert!(ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID));
+    assert_eq!(ctrl.active_popout_owner().as_deref(), Some("omarchy.clock"));
+
+    // Simulate `LuauPanelSurface::handle_key_event(Key::Tab)` cycling forward:
+    // must skip panel-less `omarchy.spacer` and select `omarchy.weather`, then dispatch
+    // `ShellAction::RequestPopout` to `ShellController` without toggling off or downgrading to Card!
+    let peer = {
+        let popups = ctrl.popup_coordinator();
+        let mut coord = popups.lock().expect("lock");
+        let next_peer = coord
+            .cycle_same_section_panel(true)
+            .cloned()
+            .expect("next panel-capable peer");
+        assert_eq!(
+            next_peer.owner_id, "omarchy.weather",
+            "Tab must skip panel-less `omarchy.spacer`"
+        );
+        coord.request_popout(
+            PopoutKind::KeyboardPanel(KeyboardPanelSpec {
+                owner_id: next_peer.owner_id.clone(),
+                namespace: format!("runeshell-panel-{}", next_peer.owner_id),
+                section: next_peer.section,
+                anchor_rect: next_peer.rect,
+                card_size: (380.0, 360.0),
+                bar_edge: BarEdge::Top,
+                bar_thickness: 26.0,
+                gaps_out: 8.0,
+                monitor_size: (3840.0, 2160.0),
+                monitor_global_id: next_peer.monitor_global_id,
+                focus_prime_duration: FOCUS_PRIME_DURATION,
+            }),
+            false,
+            Instant::now(),
+        );
+        next_peer
+    };
+
+    ctrl.execute_action_for_test(crate::ShellAction::RequestPopout {
+        owner_id: peer.owner_id,
+        anchor_rect: peer.rect.to_array(),
+        monitor_global_id: peer.monitor_global_id,
+    });
+
+    // Must remain visible, owned by `omarchy.weather`, remain a `KeyboardPanel`, and align
+    // with `omarchy.weather`'s 480px preferred width centered over x=1970..2034 (center=2002)!
+    assert!(
+        ctrl.visible_set().contains(crate::LUAU_PANEL_SURFACE_ID),
+        "Tab cycling must NOT toggle luau-panel off"
+    );
+    assert_eq!(
+        ctrl.active_popout_owner().as_deref(),
+        Some("omarchy.weather")
+    );
+    {
+        let popups = ctrl.popup_coordinator();
+        let coord = popups.lock().expect("lock");
+        let active = coord.active().expect("weather active");
+        assert!(
+            matches!(active.kind, PopoutKind::KeyboardPanel(_)),
+            "Tab cycling must preserve KeyboardPanel kind, got {:?}",
+            active.kind
+        );
+        let rect = coord.active_rect().expect("weather rect");
+        assert_eq!(rect.width, 480.0);
+        assert_eq!(rect.x, 1970.0 + 32.0 - 240.0); // 1762.0
+        assert_eq!(rect.y, 34.0);
+    }
 
     hub.stop();
 }

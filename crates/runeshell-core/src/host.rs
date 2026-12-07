@@ -1343,7 +1343,7 @@ impl ShellController {
                 order: anchor.order,
                 rect: anchor.rect,
                 monitor_global_id: anchor.monitor_global_id.or(resolved.global_id),
-                has_panel: true,
+                has_panel: anchor.has_panel,
             });
         }
     }
@@ -1987,12 +1987,11 @@ impl ShellController {
                     .layout
                     .find_entry(&owner_id)
                     .map(|(z, _)| bar_zone_to_section(z));
-                let card_size = preferred_luau_panel_size(&owner_id, None, true);
-
                 let mut popups = self
                     .popups
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.sync_bar_anchors_to_popups(&mut popups, &resolved);
                 let resolved_section = section
                     .or_else(|| {
                         popups
@@ -2000,22 +1999,54 @@ impl ShellController {
                             .map(|t| t.section)
                     })
                     .unwrap_or(BarSection::Right);
-                let spec = PopupCardSpec {
-                    namespace: format!("runeshell-popup-{owner_id}"),
-                    owner_id,
-                    section: resolved_section,
-                    anchor_rect: LogicalRect::from_array(anchor_rect),
-                    size: card_size,
-                    max_height: Some(card_size.1),
-                    bar_edge,
-                    bar_thickness: bar_clearance,
-                    gaps_out,
-                    monitor_size: resolved.size,
-                    monitor_global_id: resolved.global_id,
-                    fit_height: true,
-                    outside_click_dismiss: true,
-                };
-                popups.request_popout(PopoutKind::Card(spec), true, now);
+                let requested_anchor = LogicalRect::from_array(anchor_rect);
+                let already_cycled_panel = matches!(
+                    popups.active(),
+                    Some(active)
+                        if matches!(
+                            &active.kind,
+                            PopoutKind::KeyboardPanel(existing) if existing.owner_id == owner_id
+                        )
+                );
+
+                if already_cycled_panel {
+                    // `LuauPanelSurface` already switched `PopupCoordinator` to the next
+                    // same-section `KeyboardPanel` on `Tab` / `Shift+Tab`; refine its preferred
+                    // size and monitor geometry without toggling it off or downgrading to `Card`.
+                    let panel_size = preferred_luau_panel_size(&owner_id, None, false);
+                    let panel_spec = KeyboardPanelSpec {
+                        namespace: format!("runeshell-panel-{owner_id}"),
+                        owner_id,
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        card_size: panel_size,
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        focus_prime_duration: FOCUS_PRIME_DURATION,
+                    };
+                    popups.request_popout(PopoutKind::KeyboardPanel(panel_spec), false, now);
+                } else {
+                    let card_size = preferred_luau_panel_size(&owner_id, None, true);
+                    let spec = PopupCardSpec {
+                        namespace: format!("runeshell-popup-{owner_id}"),
+                        owner_id,
+                        section: resolved_section,
+                        anchor_rect: requested_anchor,
+                        size: card_size,
+                        max_height: Some(card_size.1),
+                        bar_edge,
+                        bar_thickness: bar_clearance,
+                        gaps_out,
+                        monitor_size: resolved.size,
+                        monitor_global_id: resolved.global_id,
+                        fit_height: true,
+                        outside_click_dismiss: true,
+                    };
+                    popups.request_popout(PopoutKind::Card(spec), true, now);
+                }
                 let is_open = popups.active().is_some();
                 drop(popups);
 

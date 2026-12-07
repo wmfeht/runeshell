@@ -904,6 +904,9 @@ pub struct BarWidgetAnchor {
     pub section: BarSection,
     pub order: usize,
     pub rect: LogicalRect,
+    /// Whether the widget's extension declares `ExtensionKind::Panel` and participates in
+    /// `Tab` / `Shift+Tab` same-section panel cycling.
+    pub has_panel: bool,
 }
 
 /// Thread-safe registry of live bar widget anchor rectangles keyed by `(monitor_name, owner_id)`.
@@ -944,8 +947,9 @@ impl BarAnchorRegistry {
     /// Looks up a captured anchor for `owner_id` on `monitor_name` / `monitor_global_id`.
     ///
     /// Exact `(monitor_name, owner_id)` and `monitor_global_id` matches take priority so a
-    /// secondary monitor never borrows coordinates from a differently-sized monitor; when no
-    /// concrete monitor is specified, falls back to any recorded entry for `owner_id`.
+    /// secondary monitor never borrows coordinates from a differently-sized monitor or stale
+    /// `"primary"` startup entry; `"primary"` is only used when explicitly requested or when no
+    /// concrete non-`"primary"` monitors have been recorded yet.
     #[must_use]
     pub fn get(
         &self,
@@ -958,7 +962,9 @@ impl BarAnchorRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(name) = monitor_name.filter(|s| !s.is_empty())
+        let normalized_name = monitor_name.filter(|s| !s.is_empty());
+
+        if let Some(name) = normalized_name
             && let Some(exact) = guard.get(&(name.to_owned(), owner_id.to_owned()))
         {
             return Some(exact.clone());
@@ -972,11 +978,19 @@ impl BarAnchorRegistry {
             return Some(by_gid.clone());
         }
 
-        if let Some(primary) = guard.get(&("primary".to_owned(), owner_id.to_owned())) {
+        let has_concrete_monitors = guard
+            .values()
+            .any(|entry| entry.monitor_name != "primary" || entry.monitor_global_id.is_some());
+        let concrete_monitor_requested =
+            normalized_name.is_some_and(|n| n != "primary") || monitor_global_id.is_some();
+
+        if (!concrete_monitor_requested || !has_concrete_monitors)
+            && let Some(primary) = guard.get(&("primary".to_owned(), owner_id.to_owned()))
+        {
             return Some(primary.clone());
         }
 
-        if monitor_name.is_none() && monitor_global_id.is_none() {
+        if normalized_name.is_none() && monitor_global_id.is_none() {
             return guard
                 .values()
                 .find(|entry| entry.owner_id == owner_id)
@@ -999,6 +1013,9 @@ impl BarAnchorRegistry {
     }
 
     /// Returns all recorded widget anchors matching `monitor_name` or `monitor_global_id`.
+    ///
+    /// When concrete monitor entries exist for the requested monitor, stale `"primary"` startup
+    /// entries are excluded so they can never overwrite real monitor-specific anchors.
     #[must_use]
     pub fn anchors_for_monitor(
         &self,
@@ -1009,18 +1026,45 @@ impl BarAnchorRegistry {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        let normalized_name = monitor_name.filter(|s| !s.is_empty());
+
+        if normalized_name.is_some() || monitor_global_id.is_some() {
+            let concrete: Vec<BarWidgetAnchor> = guard
+                .values()
+                .filter(|entry| {
+                    let name_matches = normalized_name.is_some_and(|n| entry.monitor_name == n);
+                    let gid_matches =
+                        monitor_global_id.is_some_and(|gid| entry.monitor_global_id == Some(gid));
+                    name_matches || gid_matches
+                })
+                .cloned()
+                .collect();
+            if !concrete.is_empty() {
+                return concrete;
+            }
+            let has_other_concrete_monitors = guard
+                .values()
+                .any(|entry| entry.monitor_name != "primary" || entry.monitor_global_id.is_some());
+            if !has_other_concrete_monitors {
+                return guard
+                    .values()
+                    .filter(|entry| entry.monitor_name == "primary")
+                    .cloned()
+                    .collect();
+            }
+            return Vec::new();
+        }
+
+        let primary_only: Vec<BarWidgetAnchor> = guard
             .values()
-            .filter(|entry| {
-                let name_matches = monitor_name.is_some_and(|n| entry.monitor_name == n);
-                let gid_matches =
-                    monitor_global_id.is_some_and(|gid| entry.monitor_global_id == Some(gid));
-                let primary_fallback = monitor_name.is_none() && monitor_global_id.is_none()
-                    || entry.monitor_name == "primary";
-                name_matches || gid_matches || primary_fallback
-            })
+            .filter(|entry| entry.monitor_name == "primary")
             .cloned()
-            .collect()
+            .collect();
+        if !primary_only.is_empty() {
+            primary_only
+        } else {
+            guard.values().cloned().collect()
+        }
     }
 
     /// Removes all anchors associated with connector `monitor_name`.

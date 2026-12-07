@@ -6,7 +6,7 @@
 //! lowering cached Luau [`ViewNode`] IR trees via [`render_view_node`], and composing all five
 //! zones via [`compose_five_zone_bar`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use rune::{Cx, El, KeyPolicy, OverlayInput, OverlayLevel, col, row};
@@ -15,7 +15,7 @@ use runeshell_core::{
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
     SurfaceSpec, bar_zone_to_section, translate_bar_rect_to_monitor,
 };
-use runeshell_luau::{ExtensionManager, MonitorCtx, ViewNode};
+use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, ViewNode};
 use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
 
 use crate::bar_chrome::{
@@ -45,6 +45,8 @@ pub struct RenderedBarZones {
     pub center_beside_right: bool,
     pub notch_floor: Option<f32>,
     pub quake_console_active: bool,
+    /// Extension IDs declaring `ExtensionKind::Panel` (used to mark panel-capable bar hit targets).
+    pub panel_owners: BTreeSet<String>,
 }
 
 /// Extension-driven 5-zone Wayland layer-shell status bar implementing [`ShellComponent`].
@@ -197,6 +199,13 @@ impl LuauStatusBar {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let panel_owners: BTreeSet<String> = mgr
+            .list_extensions()
+            .into_iter()
+            .filter(|summary| summary.manifest.kinds.contains(&ExtensionKind::Panel))
+            .map(|summary| summary.id)
+            .collect();
+
         let mut render_zone = |zone: BarZone| -> Vec<(String, ViewNode)> {
             let entries: &[WidgetEntry] = config.bar.layout.zone(zone);
             let mut out = Vec::new();
@@ -226,6 +235,7 @@ impl LuauStatusBar {
             center_beside_right,
             notch_floor,
             quake_console_active,
+            panel_owners,
         }
     }
 
@@ -263,6 +273,7 @@ impl LuauStatusBar {
             bar_anchors: Arc::clone(&self.bar_anchors),
             layout_rects: Arc::clone(&self.layout_rects),
         };
+        let panel_owners = &rendered.panel_owners;
 
         let lower_zone = |zone: BarZone, items: Vec<(String, ViewNode)>| -> Vec<El> {
             let section = bar_zone_to_section(zone);
@@ -294,6 +305,7 @@ impl LuauStatusBar {
                                     tray_ext_id,
                                     BarSection::Right,
                                     1000 + tray_order,
+                                    panel_owners.contains(tray_ext_id),
                                     &capture,
                                 )
                             })
@@ -318,7 +330,14 @@ impl LuauStatusBar {
                         primary
                     };
 
-                    wrap_bar_widget_anchor(widget_el, &ext_id, section, order, &capture)
+                    wrap_bar_widget_anchor(
+                        widget_el,
+                        &ext_id,
+                        section,
+                        order,
+                        panel_owners.contains(&ext_id),
+                        &capture,
+                    )
                 })
                 .collect()
         };
@@ -476,6 +495,7 @@ fn wrap_bar_widget_anchor(
     ext_id: &str,
     section: BarSection,
     order: usize,
+    has_panel: bool,
     capture: &BarAnchorCaptureCtx,
 ) -> El {
     let owner_id = ext_id.to_owned();
@@ -524,6 +544,7 @@ fn wrap_bar_widget_anchor(
             section,
             order,
             rect: monitor_rect,
+            has_panel,
         });
     })
 }
