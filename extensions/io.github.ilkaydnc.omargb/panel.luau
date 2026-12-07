@@ -9,7 +9,6 @@ type SwatchEntry = model.SwatchEntry
 
 local M = {}
 
-local CARD_PADDING = 14
 local DEVICE_CONTROLS_INDENT = 26
 
 local function swatchRow(
@@ -21,10 +20,23 @@ local function swatchRow(
 	availableWidth: number
 ): ViewNode
 	local count = #swatches
+	local gap = 4
 	local diameter = 22
 	if count > 1 then
-		local maxDiameter = math.floor((availableWidth - (count - 1) * 4) / count)
-		diameter = model.clamp(maxDiameter, 16, 22)
+		local maxDiameterAt4 = math.floor((availableWidth - (count - 1) * 4) / count)
+		if maxDiameterAt4 >= 12 then
+			diameter = model.clamp(maxDiameterAt4, 12, 22)
+		else
+			gap = 2
+			local maxDiameterAt2 = math.floor((availableWidth - (count - 1) * 2) / count)
+			diameter = model.clamp(maxDiameterAt2, 8, 22)
+			if count * diameter + (count - 1) * gap > availableWidth then
+				gap = 1
+				diameter = math.max(1, math.floor((availableWidth - (count - 1)) / count))
+			end
+		end
+	elseif count == 1 then
+		diameter = model.clamp(math.floor(availableWidth), 8, 22)
 	end
 
 	local nodes: { ViewNode } = {}
@@ -54,7 +66,7 @@ local function swatchRow(
 	return ui.row({
 		key = keyPrefix .. ":row",
 		width = availableWidth,
-		gap = 4,
+		gap = gap,
 		align = "center",
 		justify = if count > 1 then "space-between" else "start",
 	}, nodes)
@@ -172,7 +184,7 @@ local function renderDeviceRow(
 	local rowChildren: { ViewNode } = { header }
 
 	if expanded then
-		local controlsWidth = math.max(160, innerWidth - DEVICE_CONTROLS_INDENT)
+		local controlsWidth = math.max(120, innerWidth - DEVICE_CONTROLS_INDENT)
 		local controlNodes: { ViewNode } = {}
 		table.insert(
 			controlNodes,
@@ -336,11 +348,8 @@ function M.render(state: any, panelCtx: PanelCtx): ViewNode
 	local deviceAccent = state.get_device_accent()
 	local swatches = model.swatches(deviceAccent)
 
-	local cardWidth = if panelCtx.width > 0 then panelCtx.width else 380
-	local innerWidth = math.max(240, cardWidth - CARD_PADDING * 2)
-	local maxHeight: number? = if panelCtx.max_height > 0
-		then math.max(200, panelCtx.max_height - CARD_PADDING * 2)
-		else nil
+	local innerWidth = if panelCtx.width > 0 then math.max(160, panelCtx.width) else 350
+	local maxHeight: number? = if panelCtx.max_height > 0 then math.max(120, panelCtx.max_height) else nil
 
 	local heroTrailing: ViewNode? = nil
 	if connected and #devices > 0 then
@@ -464,6 +473,7 @@ function M.render(state: any, panelCtx: PanelCtx): ViewNode
 					}, {
 						ui.text("Follow the theme accent", {
 							flex = 1,
+							min_width = 0,
 							color = "bar.fg",
 							ellipsize = true,
 							on_press = "toggle_theme_sync",

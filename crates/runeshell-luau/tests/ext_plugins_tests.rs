@@ -2084,26 +2084,30 @@ fn runegb_panel_fits_card_width_and_aligns_sections_and_expanded_controls() {
     mgr.on_action(&id, "toggle_expand", json!({ "index": 1 }))
         .expect("expand device 1");
 
-    for card_width in [380.0_f32, 320.0_f32] {
-        let expected_inner = (card_width - 28.0).max(240.0);
-        let expected_controls = (expected_inner - 26.0).max(160.0);
+    for inner_width in [350.0_f32, 290.0_f32, 160.0_f32] {
+        let expected_inner = inner_width.max(160.0);
+        let expected_controls = (expected_inner - 26.0).max(120.0);
+        assert!(
+            26.0 + expected_controls <= expected_inner,
+            "expanded controls must fit inside inner width {expected_inner}"
+        );
         let ctx = PanelCtx {
-            width: card_width,
+            width: inner_width,
             max_height: 600.0,
             ..PanelCtx::default()
         };
         let panel = mgr.render_panel(&id, &ctx).expect("panel node");
 
-        // 1. Root scroll must not add redundant outer padding and must fit inside panel_card_frame.
+        // 1. Root scroll must not add redundant outer padding and must use panelCtx inner bounds directly.
         match &panel {
             ViewNode::Scroll { props, .. } => {
                 assert_eq!(props.events.key.as_deref(), Some("omargb-panel"));
                 assert!(
                     props.style.padding.is_none(),
-                    "panel_card_frame already supplies 14px card padding"
+                    "panel_card_frame already supplies outer card padding"
                 );
                 assert_eq!(props.style.width, Some(expected_inner));
-                assert_eq!(props.style.max_height, Some(572.0));
+                assert_eq!(props.style.max_height, Some(600.0));
             }
             other => panic!("expected root ViewNode::Scroll, got {other:?}"),
         }
@@ -2128,11 +2132,31 @@ fn runegb_panel_fits_card_width_and_aligns_sections_and_expanded_controls() {
             other => panic!("expected PanelHero, got {other:?}"),
         }
 
-        // 3. Theme-sync row and device headers stay flush with inner_width (no inward drift).
+        // 3. Theme-sync row and device headers stay flush with inner_width (no inward drift),
+        //    and the flex label sets min_width = 0 so narrow widths truncate cleanly.
         match find_node_by_key(&panel, "theme-sync-row") {
-            Some(ViewNode::Col { props, .. }) => {
+            Some(ViewNode::Col {
+                props, children, ..
+            }) => {
                 assert_eq!(props.style.width, Some(expected_inner));
                 assert!(props.style.padding.is_none());
+                match children.first() {
+                    Some(ViewNode::Row {
+                        children: row_children,
+                        ..
+                    }) => match row_children.first() {
+                        Some(ViewNode::Text {
+                            text,
+                            props: text_props,
+                            ..
+                        }) => {
+                            assert_eq!(text, "Follow the theme accent");
+                            assert_eq!(text_props.style.min_width, Some(0.0));
+                        }
+                        other => panic!("expected theme-sync label Text, got {other:?}"),
+                    },
+                    other => panic!("expected theme-sync header Row, got {other:?}"),
+                }
             }
             other => panic!("expected theme-sync-row Col, got {other:?}"),
         }
@@ -2171,7 +2195,35 @@ fn runegb_panel_fits_card_width_and_aligns_sections_and_expanded_controls() {
         assert_eq!(refresh_w, Some(28.0));
         assert_eq!(power_w, refresh_w);
 
-        // 4. Expanded device controls fit strictly within inner_width - 26px indent.
+        // 4. Swatch rows (both all-devices and expanded per-device) never overflow their available width.
+        for (swatch_row_key, available) in [
+            ("swatch:all:row", expected_inner),
+            ("swatch:dev:1:row", expected_controls),
+        ] {
+            match find_node_by_key(&panel, swatch_row_key) {
+                Some(ViewNode::Row {
+                    props, children, ..
+                }) => {
+                    assert_eq!(props.style.width, Some(available));
+                    let gap = props.style.gap.unwrap_or(0.0);
+                    let dot_total: f32 = children
+                        .iter()
+                        .map(|c| match c {
+                            ViewNode::Dot { diameter, .. } => *diameter,
+                            other => panic!("expected Dot in `{swatch_row_key}`, got {other:?}"),
+                        })
+                        .sum();
+                    let min_row_w = dot_total + gap * children.len().saturating_sub(1) as f32;
+                    assert!(
+                        min_row_w <= available,
+                        "`{swatch_row_key}` min width {min_row_w} exceeds available {available}"
+                    );
+                }
+                other => panic!("expected `{swatch_row_key}` Row, got {other:?}"),
+            }
+        }
+
+        // 5. Expanded device controls fit strictly within inner_width - 26px indent.
         for key in [
             "device-mode:1",
             "swatch:dev:1:row",
