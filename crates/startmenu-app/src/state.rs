@@ -11,9 +11,10 @@ use rune::{
     PointerPress, TextEdit, Tx,
 };
 use startmenu_omarchy::{
-    AppBadge, DisplayRow, GuardResults, MenuItem, MenuKind, MenuTree, OmarchyPaths, OpenWindow,
-    PinEntry, PinStore, PowerAction, RecentFile, SessionInfo, actions, guards, jsonc,
-    load_menu_tree, providers, recent, search, system, windows,
+    AppBadge, BuiltInMenuRoute, DisplayRow, GuardResults, MenuItem, MenuKind, MenuTree,
+    OmarchyPaths, OpenWindow, PinEntry, PinStore, PowerAction, RecentFile, ResolvedMenuRoute,
+    RowSection, SessionInfo, actions, guards, jsonc, load_menu_tree, providers, recent,
+    resolve_omarchy_menu_route, search, system, windows,
 };
 use startmenu_style::{
     LauncherLayout, LauncherSettings, LiveHyprlandBorder, LiveThemeSnapshot, Look, OmarchyVariant,
@@ -312,6 +313,9 @@ pub struct MenuState {
     pub list_bar: ScrollBar,
 
     settings_window: Arc<Mutex<Option<SettingsWindowHandle>>>,
+    active_route_key: Option<String>,
+    active_route_slot: Option<Arc<Mutex<Option<String>>>>,
+    route_tree_slot: Option<Arc<Mutex<MenuTree>>>,
     theme_snapshot: Option<LiveThemeSnapshot>,
     theme_watcher_started: bool,
     external_windows_sync: bool,
@@ -365,13 +369,76 @@ impl MenuState {
         let session = SessionInfo::discover();
         let power_actions = system::footer_power_actions(&tree);
         let (bg_tx, bg_rx) = mpsc::channel();
-        let resolved_route = tree.resolve_route(initial_route);
-        let mode = if resolved_route == "root" {
-            ViewMode::Home
-        } else {
-            ViewMode::Browse {
-                route: resolved_route.clone(),
+        let resolved = resolve_omarchy_menu_route(&tree, initial_route);
+        let initial_key = resolved.canonical_route_key();
+        let (mode, active_menu, nav_stack, menu_folder, menu_stack) = match resolved {
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Apps) => (
+                ViewMode::Browse {
+                    route: "apps".to_owned(),
+                },
+                "apps".to_owned(),
+                vec!["root".to_owned()],
+                "root".to_owned(),
+                Vec::new(),
+            ),
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Windows) => (
+                ViewMode::Browse {
+                    route: "windows".to_owned(),
+                },
+                "windows".to_owned(),
+                vec!["root".to_owned()],
+                "root".to_owned(),
+                Vec::new(),
+            ),
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Recent) => (
+                ViewMode::Home,
+                "root".to_owned(),
+                Vec::new(),
+                RECENT_FOLDER_ID.to_owned(),
+                vec![("root".to_owned(), RECENT_FOLDER_ID.to_owned())],
+            ),
+            ResolvedMenuRoute::Submenu(path) if !path.is_empty() => {
+                let target = path.last().cloned().unwrap_or_else(|| "root".to_owned());
+                let mut stack = vec!["root".to_owned()];
+                stack.extend(path[..path.len().saturating_sub(1)].iter().cloned());
+                (
+                    ViewMode::Browse {
+                        route: target.clone(),
+                    },
+                    target,
+                    stack,
+                    "root".to_owned(),
+                    Vec::new(),
+                )
             }
+            ResolvedMenuRoute::Action { parent_path, .. } if !parent_path.is_empty() => {
+                let target = parent_path
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "root".to_owned());
+                let mut stack = vec!["root".to_owned()];
+                stack.extend(
+                    parent_path[..parent_path.len().saturating_sub(1)]
+                        .iter()
+                        .cloned(),
+                );
+                (
+                    ViewMode::Browse {
+                        route: target.clone(),
+                    },
+                    target,
+                    stack,
+                    "root".to_owned(),
+                    Vec::new(),
+                )
+            }
+            _ => (
+                ViewMode::Home,
+                "root".to_owned(),
+                Vec::new(),
+                "root".to_owned(),
+                Vec::new(),
+            ),
         };
 
         let mut state = Self {
@@ -384,11 +451,11 @@ impl MenuState {
             power_actions,
             mode,
             home_focus: HomeFocus::Menu,
-            active_menu: resolved_route,
-            nav_stack: Vec::new(),
+            active_menu,
+            nav_stack,
             query: TextEdit::new(""),
-            menu_folder: "root".to_owned(),
-            menu_stack: Vec::new(),
+            menu_folder,
+            menu_stack,
             tree_rows: Vec::new(),
             tree_selected: 0,
             pinned_tiles: Vec::new(),
@@ -413,6 +480,9 @@ impl MenuState {
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
             settings_window: Arc::new(Mutex::new(None)),
+            active_route_key: Some(initial_key),
+            active_route_slot: None,
+            route_tree_slot: None,
             theme_snapshot,
             theme_watcher_started: false,
             external_windows_sync,
@@ -451,6 +521,75 @@ impl MenuState {
         if !external_theme_sync && !self.theme_watcher_started {
             self.theme_watcher_started = true;
             self.spawn_theme_watcher();
+        }
+    }
+
+    /// Attaches shared route-tracking slots used by [`crate::LauncherOverlayHandle`] so
+    /// `toggle_route` knows the currently active canonical route and latest reloaded [`MenuTree`].
+    pub fn set_route_sync(
+        &mut self,
+        active_route: Arc<Mutex<Option<String>>>,
+        route_tree: Arc<Mutex<MenuTree>>,
+    ) {
+        *route_tree
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.tree.clone();
+        self.active_route_slot = Some(active_route);
+        self.route_tree_slot = Some(route_tree);
+    }
+
+    /// Returns the canonical route key of the currently active route, if any.
+    #[must_use]
+    pub fn active_route_key(&self) -> Option<&str> {
+        self.active_route_key.as_deref()
+    }
+
+    /// Computes the canonical route key for the currently visible view/folder.
+    #[must_use]
+    pub fn current_route_key(&self) -> String {
+        match &self.mode {
+            ViewMode::Home => {
+                if self.menu_folder == RECENT_FOLDER_ID {
+                    ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Recent).canonical_route_key()
+                } else if self.menu_folder != "root" {
+                    format!("submenu:{}", self.menu_folder)
+                } else {
+                    ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
+                }
+            }
+            ViewMode::Browse { route } => {
+                if route == "apps" {
+                    ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Apps).canonical_route_key()
+                } else if route == "windows" {
+                    ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Windows).canonical_route_key()
+                } else if route == "root" {
+                    ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key()
+                } else {
+                    format!("submenu:{route}")
+                }
+            }
+        }
+    }
+
+    fn sync_active_route_key(&mut self, key: Option<String>) {
+        self.active_route_key.clone_from(&key);
+        if let Some(slot) = &self.active_route_slot {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+        }
+    }
+
+    fn sync_current_view_route_key(&mut self) {
+        let key = self.current_route_key();
+        self.sync_active_route_key(Some(key));
+    }
+
+    fn sync_route_tree(&self) {
+        if let Some(slot) = &self.route_tree_slot {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.tree.clone();
         }
     }
 
@@ -526,6 +665,7 @@ impl MenuState {
     pub fn apply_open_windows(&mut self, windows: Vec<OpenWindow>) {
         self.external_windows_sync = true;
         self.open_windows = windows;
+        self.rebuild_browse_rows();
         self.rebuild_search_entries();
         self.clamp_selections();
     }
@@ -546,18 +686,39 @@ impl MenuState {
     /// when `item_id` or `command` maps to a native picker modal. Returns `true` if handled.
     #[must_use]
     pub fn try_open_modal_embedded(&self, item_id: &str, command: Option<&str>) -> bool {
+        let Some((modal_id, args_json)) = modal_request_for_action(item_id, command) else {
+            return false;
+        };
+        let args = serde_json::from_str::<serde_json::Value>(&args_json)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        self.try_open_modal_request_embedded(modal_id, args)
+    }
+
+    /// Attempts to open a specific in-process RuneShell modal by `(modal_id, args)` via
+    /// [`EmbeddedCallbacks::on_open_modal`]. Returns `true` if handled.
+    #[must_use]
+    pub fn try_open_modal_request_embedded(&self, modal_id: &str, args: serde_json::Value) -> bool {
         let Some(HostKind::Embedded { callbacks, .. }) = &self.host else {
             return false;
         };
         let Some(on_open_modal) = &callbacks.on_open_modal else {
             return false;
         };
-        let Some((modal_id, args_json)) = modal_request_for_action(item_id, command) else {
+        on_open_modal(modal_id, args)
+    }
+
+    /// Attempts to open Unified Shell Settings via [`EmbeddedCallbacks::on_open_settings`].
+    /// Returns `true` if handled.
+    #[must_use]
+    pub fn try_open_settings_embedded(&self, page: Option<&str>) -> bool {
+        let Some(HostKind::Embedded { callbacks, .. }) = &self.host else {
             return false;
         };
-        let args = serde_json::from_str::<serde_json::Value>(&args_json)
-            .unwrap_or_else(|_| serde_json::json!({}));
-        on_open_modal(modal_id, args)
+        let Some(on_open_settings) = &callbacks.on_open_settings else {
+            return false;
+        };
+        on_open_settings(page);
+        true
     }
 
     /// Re-reads the active Omarchy theme + Strata settings if they changed on disk.
@@ -846,6 +1007,8 @@ impl MenuState {
             ViewMode::Browse { route } => {
                 if route == "apps" {
                     "All apps".to_owned()
+                } else if route == "windows" {
+                    "Open windows".to_owned()
                 } else if route == "root" {
                     "Omarchy".to_owned()
                 } else {
@@ -886,9 +1049,82 @@ impl MenuState {
             })
     }
 
-    /// Opens a specific route, refreshes theme/recents/windows, resets search and cursor,
-    /// and focuses the query field.
+    /// Opens a specific Omarchy route (plain route string, dotted path, alias, or JSON payload),
+    /// refreshes theme/recents/windows, populates the submenu navigation stack, resets search and
+    /// cursor, and focuses the query field.
     pub fn open_route(&mut self, route: &str, tx: &mut Tx) {
+        let _ = self.open_route_inner(route, true, tx);
+    }
+
+    /// Variant of [`Self::open_route`] used by [`crate::LauncherOverlayHandle`] after it has
+    /// already attempted any direct modal/settings redirect synchronously.
+    pub(crate) fn open_route_without_redirect(&mut self, route: &str, tx: &mut Tx) {
+        let _ = self.open_route_inner(route, false, tx);
+    }
+
+    /// Toggles `route` on this [`MenuState`]:
+    /// - If currently visible on the same canonical route, dismisses and returns `false`.
+    /// - If currently visible on a different route (or currently hidden), opens `route` and
+    ///   returns `true` (or `false` if redirected to a native modal/settings and dismissed).
+    pub fn toggle_route(&mut self, route: &str, tx: &mut Tx) -> bool {
+        let resolved = resolve_omarchy_menu_route(&self.tree, route);
+        let target_key = resolved.canonical_route_key();
+        if self.is_host_visible() && self.active_route_key.as_deref() == Some(target_key.as_str()) {
+            self.dismiss(tx);
+            return false;
+        }
+        let remained_open = self.open_route_inner(route, true, tx);
+        if remained_open {
+            self.mark_host_visible(true);
+        }
+        remained_open
+    }
+
+    fn is_host_visible(&self) -> bool {
+        match &self.host {
+            Some(HostKind::Daemon { visible, .. } | HostKind::Embedded { visible, .. }) => {
+                visible.load(Ordering::Acquire)
+            }
+            Some(HostKind::Preview { .. }) | None => self.active_route_key.is_some(),
+        }
+    }
+
+    fn mark_host_visible(&self, shown: bool) {
+        match &self.host {
+            Some(HostKind::Daemon { visible, .. }) => {
+                visible.store(shown, Ordering::Release);
+            }
+            Some(HostKind::Embedded {
+                visible, callbacks, ..
+            }) => {
+                let was_visible = visible.swap(shown, Ordering::AcqRel);
+                if was_visible != shown {
+                    (callbacks.on_visibility_changed)(shown);
+                }
+            }
+            Some(HostKind::Preview { .. }) | None => {}
+        }
+    }
+
+    fn open_submenu_path(&mut self, path: &[String]) {
+        let Some(target) = path.last().cloned() else {
+            self.active_menu = "root".to_owned();
+            self.mode = ViewMode::Home;
+            self.nav_stack.clear();
+            return;
+        };
+        let mut stack = Vec::with_capacity(path.len());
+        stack.push("root".to_owned());
+        stack.extend(path[..path.len().saturating_sub(1)].iter().cloned());
+        self.nav_stack = stack;
+        self.active_menu = target.clone();
+        self.mode = ViewMode::Browse {
+            route: target.clone(),
+        };
+        self.ensure_provider_loaded(&target);
+    }
+
+    fn open_route_inner(&mut self, route: &str, allow_redirect: bool, tx: &mut Tx) -> bool {
         let prev_layout = self.look.launcher_layout;
         let prev_font = self.look.font.clone();
         if !matches!(
@@ -904,7 +1140,10 @@ impl MenuState {
         if self.look.font != prev_font {
             self.sync_font_families(tx);
         }
-        let resolved = self.tree.resolve_route(route);
+
+        let resolved = resolve_omarchy_menu_route(&self.tree, route);
+        let canonical_key = resolved.canonical_route_key();
+
         self.nav_stack.clear();
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
@@ -920,25 +1159,181 @@ impl MenuState {
         self.browse_selected = 0;
         self.search_selected = 0;
 
-        if resolved == "root" || self.tree.get(&resolved).is_none() {
-            self.active_menu = "root".to_owned();
-            self.mode = ViewMode::Home;
-        } else {
-            self.active_menu = resolved.clone();
-            self.mode = ViewMode::Browse { route: resolved };
-            self.ensure_provider_loaded(&self.active_menu.clone());
+        let mut preselect_browse_item: Option<String> = None;
+        let mut preselect_tree_item: Option<String> = None;
+
+        match resolved {
+            ResolvedMenuRoute::ModalRedirect { modal_id, args } => {
+                if allow_redirect && self.try_open_modal_request_embedded(modal_id, args) {
+                    self.dismiss(tx);
+                    return false;
+                }
+                if let Some(fallback_id) = modal_fallback_item_id(modal_id)
+                    && let Some(entry) = self.tree.get(fallback_id).cloned()
+                {
+                    let parent_path = if entry.parent.is_empty() || entry.parent == "root" {
+                        Vec::new()
+                    } else {
+                        self.tree.ancestor_path(&entry.parent)
+                    };
+                    if parent_path.is_empty() {
+                        self.active_menu = "root".to_owned();
+                        self.mode = ViewMode::Home;
+                        preselect_tree_item = Some(entry.id);
+                    } else {
+                        self.open_submenu_path(&parent_path);
+                        preselect_browse_item = Some(entry.id);
+                    }
+                } else {
+                    self.active_menu = "root".to_owned();
+                    self.mode = ViewMode::Home;
+                }
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Root) => {
+                self.active_menu = "root".to_owned();
+                self.mode = ViewMode::Home;
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Apps) => {
+                self.active_menu = "apps".to_owned();
+                self.mode = ViewMode::Browse {
+                    route: "apps".to_owned(),
+                };
+                self.nav_stack = vec!["root".to_owned()];
+                self.ensure_provider_loaded("apps");
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Windows) => {
+                self.active_menu = "windows".to_owned();
+                self.mode = ViewMode::Browse {
+                    route: "windows".to_owned(),
+                };
+                self.nav_stack = vec!["root".to_owned()];
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Recent) => {
+                self.active_menu = "root".to_owned();
+                self.mode = ViewMode::Home;
+                self.menu_folder = RECENT_FOLDER_ID.to_owned();
+                self.menu_stack = vec![("root".to_owned(), RECENT_FOLDER_ID.to_owned())];
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Settings) => {
+                if allow_redirect && self.try_open_settings_embedded(None) {
+                    self.dismiss(tx);
+                    return false;
+                }
+                if self.tree.get("setup").is_some() {
+                    self.open_submenu_path(&["setup".to_owned()]);
+                } else {
+                    self.active_menu = "root".to_owned();
+                    self.mode = ViewMode::Home;
+                }
+            }
+            ResolvedMenuRoute::BuiltInRoute(BuiltInMenuRoute::Keybindings) => {
+                if allow_redirect
+                    && self.try_open_modal_request_embedded(
+                        "runeshell.keybindings",
+                        serde_json::json!({}),
+                    )
+                {
+                    self.dismiss(tx);
+                    return false;
+                }
+                if let Some(entry) = self.tree.get("learn.keybindings").cloned() {
+                    let parent_path = self.tree.ancestor_path(&entry.parent);
+                    if parent_path.is_empty() {
+                        self.active_menu = "root".to_owned();
+                        self.mode = ViewMode::Home;
+                        preselect_tree_item = Some(entry.id);
+                    } else {
+                        self.open_submenu_path(&parent_path);
+                        preselect_browse_item = Some(entry.id);
+                    }
+                } else if self.tree.get("learn").is_some() {
+                    self.open_submenu_path(&["learn".to_owned()]);
+                } else {
+                    self.active_menu = "root".to_owned();
+                    self.mode = ViewMode::Home;
+                }
+            }
+            ResolvedMenuRoute::Submenu(path) => {
+                self.open_submenu_path(&path);
+            }
+            ResolvedMenuRoute::Action {
+                item_id,
+                parent_path,
+                command,
+            } => {
+                if allow_redirect
+                    && self.try_open_modal_embedded(
+                        &item_id,
+                        (!command.is_empty()).then_some(command.as_str()),
+                    )
+                {
+                    self.dismiss(tx);
+                    return false;
+                }
+                if parent_path.is_empty() {
+                    self.active_menu = "root".to_owned();
+                    self.mode = ViewMode::Home;
+                    preselect_tree_item = Some(item_id);
+                } else {
+                    self.open_submenu_path(&parent_path);
+                    preselect_browse_item = Some(item_id);
+                }
+            }
         }
 
+        self.sync_active_route_key(Some(canonical_key));
         self.rebuild_all();
+
+        if let Some(item_id) = preselect_browse_item {
+            if let Some(idx) = self
+                .browse_rows
+                .iter()
+                .position(|row| row.item_id == item_id && !row.disabled)
+                .or_else(|| {
+                    self.browse_rows
+                        .iter()
+                        .position(|row| row.item_id == item_id)
+                })
+            {
+                self.browse_selected = idx;
+                tx.scroll_into_view_in(LIST_VIEWPORT_KEY, row_element_key(idx));
+            }
+        } else if matches!(self.mode, ViewMode::Browse { .. }) {
+            self.browse_selected = self
+                .browse_rows
+                .iter()
+                .position(|row| !row.disabled)
+                .unwrap_or(0);
+        }
+
+        if let Some(item_id) = preselect_tree_item {
+            if let Some(idx) = self
+                .tree_rows
+                .iter()
+                .position(|row| row.item_id == item_id && !row.disabled)
+                .or_else(|| self.tree_rows.iter().position(|row| row.item_id == item_id))
+            {
+                self.tree_selected = idx;
+                tx.scroll_into_view_in(MENU_VIEWPORT_KEY, tree_row_key(&item_id));
+            }
+        } else if matches!(self.mode, ViewMode::Home) {
+            self.tree_selected = self
+                .tree_rows
+                .iter()
+                .position(|row| !row.disabled)
+                .unwrap_or(0);
+        }
+
         self.spawn_background_recent();
         self.spawn_background_windows();
         tx.focus(QUERY_FIELD_KEY, true);
+        true
     }
 
     /// Switches into the `All apps` browser view.
     pub fn open_all_apps(&mut self, tx: &mut Tx) {
         self.query.clear();
-        self.nav_stack.clear();
+        self.nav_stack = vec!["root".to_owned()];
         self.context_menu = None;
         self.active_menu = "apps".to_owned();
         self.mode = ViewMode::Browse {
@@ -946,6 +1341,7 @@ impl MenuState {
         };
         self.browse_selected = 0;
         self.ensure_provider_loaded("apps");
+        self.sync_current_view_route_key();
         self.rebuild_all();
         tx.focus(QUERY_FIELD_KEY, true);
     }
@@ -960,6 +1356,7 @@ impl MenuState {
         self.active_menu = "root".to_owned();
         self.mode = ViewMode::Home;
         self.tree_selected = 0;
+        self.sync_current_view_route_key();
         self.rebuild_all();
         tx.focus(QUERY_FIELD_KEY, true);
     }
@@ -981,6 +1378,7 @@ impl MenuState {
                 self.tree = tree;
                 self.power_actions = system::footer_power_actions(&self.tree);
                 self.providers_loaded.clear();
+                self.sync_route_tree();
             }
             Err(err) => {
                 tracing::warn!(error = %err, "menu reload failed; keeping previous items");
@@ -1247,6 +1645,39 @@ impl MenuState {
             ViewMode::Browse { route } => route.as_str(),
             ViewMode::Home => self.active_menu.as_str(),
         };
+        if route == "windows" {
+            self.browse_rows = self
+                .open_windows
+                .iter()
+                .enumerate()
+                .map(|(idx, win)| DisplayRow {
+                    item_id: window_launch_key(&win.address),
+                    kind: MenuKind::Action,
+                    badge: AppBadge::None,
+                    icon: String::new(),
+                    icon_font: String::new(),
+                    app_icon: String::new(),
+                    app_id: win.class.clone(),
+                    label: if win.title.is_empty() {
+                        win.class.clone()
+                    } else {
+                        win.title.clone()
+                    },
+                    target: String::new(),
+                    detail: format!("{} · WS {}", win.class, win.workspace),
+                    path: "Open windows".to_owned(),
+                    child_count: 0,
+                    action: windows::focus_window_action(&win.address),
+                    provider: String::new(),
+                    disabled: false,
+                    checked: false,
+                    pinned: false,
+                    score: i64::try_from(idx).unwrap_or(0),
+                    section: RowSection::Main,
+                })
+                .collect();
+            return;
+        }
         if route == "root" {
             let empty_pins = PinStore::default();
             self.browse_rows =
@@ -1482,6 +1913,7 @@ impl MenuState {
         if target != RECENT_FOLDER_ID {
             self.ensure_provider_loaded(target);
         }
+        self.sync_current_view_route_key();
         self.rebuild_all();
         self.tree_selected = self
             .tree_rows
@@ -1509,6 +1941,7 @@ impl MenuState {
         self.home_focus = HomeFocus::Menu;
         self.context_menu = None;
         self.last_pointer_pos = None;
+        self.sync_current_view_route_key();
         self.rebuild_all();
         if !entered_id.is_empty()
             && let Some(idx) = self
@@ -1576,6 +2009,7 @@ impl MenuState {
             self.browse_selected = 0;
             self.status_hint = None;
             self.ensure_provider_loaded(&target);
+            self.sync_current_view_route_key();
             self.rebuild_all();
             tx.focus(QUERY_FIELD_KEY, true);
             return;
@@ -1663,8 +2097,21 @@ impl MenuState {
             self.browse_selected = 0;
             self.status_hint = None;
             self.ensure_provider_loaded(&target);
+            self.sync_current_view_route_key();
             self.rebuild_all();
             tx.focus(QUERY_FIELD_KEY, true);
+            return;
+        }
+
+        if let Some(address) = row.item_id.strip_prefix("__window__.")
+            && self.try_focus_window_embedded(address)
+        {
+            match mode {
+                LaunchMode::Dismiss => self.dismiss(tx),
+                LaunchMode::KeepOpenUntilShiftRelease => {
+                    self.record_shift_launch(row.item_id, Some(&row.label), tx);
+                }
+            }
             return;
         }
 
@@ -1700,6 +2147,7 @@ impl MenuState {
                     self.query.clear();
                     self.browse_selected = 0;
                     self.ensure_provider_loaded(&target);
+                    self.sync_current_view_route_key();
                     self.rebuild_all();
                     tx.focus(QUERY_FIELD_KEY, true);
                 } else if !row.action.is_empty() {
@@ -1747,15 +2195,37 @@ impl MenuState {
         }
         match self.mode {
             ViewMode::Browse { .. } => {
+                let exited_route = self.active_menu.clone();
                 if let Some(prev) = self.nav_stack.pop() {
                     self.active_menu = prev.clone();
-                    self.mode = if prev == "root" {
-                        ViewMode::Home
+                    if prev == "root" {
+                        self.mode = ViewMode::Home;
+                        self.menu_folder = "root".to_owned();
+                        self.menu_stack.clear();
+                        self.browse_selected = 0;
+                        self.sync_current_view_route_key();
+                        self.rebuild_all();
                     } else {
-                        ViewMode::Browse { route: prev }
-                    };
-                    self.browse_selected = 0;
-                    self.rebuild_all();
+                        self.mode = ViewMode::Browse {
+                            route: prev.clone(),
+                        };
+                        self.ensure_provider_loaded(&prev);
+                        self.sync_current_view_route_key();
+                        self.rebuild_all();
+                        self.browse_selected = self
+                            .browse_rows
+                            .iter()
+                            .position(|row| row.item_id == exited_route && !row.disabled)
+                            .or_else(|| self.browse_rows.iter().position(|row| !row.disabled))
+                            .unwrap_or(0);
+                        if !self.browse_rows.is_empty() {
+                            tx.scroll_into_view_in(
+                                LIST_VIEWPORT_KEY,
+                                row_element_key(self.browse_selected),
+                            );
+                        }
+                    }
+                    tx.focus(QUERY_FIELD_KEY, true);
                 } else {
                     self.return_home(tx);
                 }
@@ -1819,6 +2289,7 @@ impl MenuState {
         self.last_pointer_pos = None;
         self.release_scrollbars();
         self.clear_launch_feedback();
+        self.sync_active_route_key(None);
         match &self.host {
             Some(HostKind::Daemon { overlay, visible }) => {
                 visible.store(false, Ordering::Release);
@@ -2369,6 +2840,9 @@ pub fn modal_request_for_action(
     match item_id {
         "appearance.theme" => return Some(("omarchy.theme-picker", "{}".to_owned())),
         "appearance.background" => return Some(("omarchy.background-picker", "{}".to_owned())),
+        "trigger.reminder.set" => return Some(("runeshell.reminders", "{}".to_owned())),
+        "trigger.clipboard-history" => return Some(("runeshell.clipboard", "{}".to_owned())),
+        "trigger.emoji" => return Some(("runeshell.emojis", "{}".to_owned())),
         _ => {}
     }
 
@@ -2394,9 +2868,56 @@ pub fn modal_request_for_action(
         if exe == Some("omarchy-theme-bg-switcher") {
             return Some(("omarchy.background-picker", "{}".to_owned()));
         }
+        if exe == Some("omarchy-menu-emoji") {
+            return Some(("runeshell.emojis", "{}".to_owned()));
+        }
+        if exe == Some("omarchy-reminder")
+            && cmd.split_whitespace().any(|tok| {
+                matches!(
+                    tok.trim_matches(|c| matches!(c, '\'' | '"')),
+                    "-i" | "--interactive"
+                )
+            })
+        {
+            return Some(("runeshell.reminders", "{}".to_owned()));
+        }
+        if exe == Some("omarchy-shell") {
+            if command_has_exact_token(cmd, "omarchy.clipboard")
+                || command_has_exact_token(cmd, "runeshell.clipboard")
+            {
+                return Some(("runeshell.clipboard", "{}".to_owned()));
+            }
+            if command_has_exact_token(cmd, "omarchy.emojis")
+                || command_has_exact_token(cmd, "runeshell.emojis")
+            {
+                return Some(("runeshell.emojis", "{}".to_owned()));
+            }
+            if command_has_exact_token(cmd, "omarchy.reminders")
+                || command_has_exact_token(cmd, "runeshell.reminders")
+            {
+                return Some(("runeshell.reminders", "{}".to_owned()));
+            }
+        }
     }
 
     None
+}
+
+fn command_has_exact_token(cmd: &str, needle: &str) -> bool {
+    cmd.split_whitespace()
+        .any(|tok| tok.trim_matches(|c| matches!(c, '\'' | '"')) == needle)
+}
+
+fn modal_fallback_item_id(modal_id: &str) -> Option<&'static str> {
+    match modal_id {
+        "runeshell.reminders" => Some("trigger.reminder.set"),
+        "omarchy.theme-picker" => Some("appearance.theme"),
+        "omarchy.background-picker" => Some("appearance.background"),
+        "runeshell.clipboard" => Some("trigger.clipboard-history"),
+        "runeshell.emojis" => Some("trigger.emoji"),
+        "runeshell.keybindings" => Some("learn.keybindings"),
+        _ => None,
+    }
 }
 
 /// Returns the remainder of `cmd` immediately following an exact whitespace-delimited
@@ -2706,6 +3227,9 @@ mod tests {
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),
             settings_window: Arc::new(Mutex::new(None)),
+            active_route_key: Some("builtin:root".to_owned()),
+            active_route_slot: None,
+            route_tree_slot: None,
             theme_snapshot: None,
             theme_watcher_started: false,
             external_windows_sync: false,
@@ -4602,6 +5126,342 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len(),
             3
+        );
+    }
+
+    fn subroute_fixture_state() -> (tempfile::TempDir, MenuState) {
+        let (dir, mut state) = fixture_state();
+        let entries = jsonc::parse_menu_jsonc(
+            r#"{
+                "apps": { "label": "Apps", "aliases": ["app", "applications"], "provider": "apps", "action": "omarchy-shell omarchy.dock apps" },
+                "appearance": { "label": "Appearance", "aliases": ["style"] },
+                "appearance.theme": { "label": "Theme", "aliases": ["theme"], "action": "omarchy-theme-switcher" },
+                "appearance.background": { "label": "Background", "aliases": ["background"], "action": "omarchy-theme-bg-switcher" },
+                "trigger": { "label": "Trigger" },
+                "trigger.capture": { "label": "Capture", "aliases": ["capture"] },
+                "trigger.capture.screenshot": { "label": "Screenshot", "action": "omarchy-capture-screenshot" },
+                "trigger.capture.screenrecord": { "label": "Screenrecord" },
+                "trigger.capture.screenrecord.no-audio": { "label": "With no audio", "action": "omarchy-capture-screenrecording" },
+                "trigger.capture.screenrecord.desktop-audio": { "label": "With desktop audio", "action": "omarchy-capture-screenrecording --with-desktop-audio" },
+                "trigger.share": { "label": "Share", "aliases": ["share"] },
+                "trigger.share.clipboard": { "label": "Clipboard", "action": "omarchy-menu-share clipboard" },
+                "trigger.share.file": { "label": "File", "action": "omarchy-menu-share file" },
+                "trigger.reminder": { "label": "Reminder", "aliases": ["reminder"] },
+                "trigger.reminder.set": { "label": "Set one", "aliases": ["reminder-set", "remind"], "action": "omarchy-reminder -i" },
+                "trigger.reminder.show": { "label": "Show all", "action": "omarchy-reminder show" },
+                "trigger.emoji": { "label": "Emoji", "aliases": ["emoji", "emojis"], "action": "omarchy-menu-emoji" },
+                "trigger.clipboard-history": { "label": "Clipboard History", "action": "omarchy-shell shell summon omarchy.clipboard" },
+                "setup": { "label": "Setup", "aliases": ["settings"] },
+                "setup.network": { "label": "Network", "aliases": ["network"] },
+                "setup.network.dns": { "label": "DNS", "action": "omarchy-dns DHCP" },
+                "learn": { "label": "Learn" },
+                "learn.keybindings": { "label": "Keybindings", "action": "omarchy-shell shell summon omarchy.menu '{\"mode\":\"keybindings\"}'" },
+                "system": { "label": "System", "aliases": ["power-menu"] },
+                "system.about": { "label": "About", "aliases": ["about"], "action": "omarchy-launch-about" },
+                "system.lock": { "label": "Lock", "action": "omarchy-system-lock" }
+            }"#,
+        )
+        .expect("parse subroute fixture jsonc");
+        let mut tree = jsonc::merge_menu_sources(&entries, &[], None);
+        jsonc::merge_app_rows(
+            &mut tree,
+            vec![MenuItem {
+                id: "apps.strata".to_owned(),
+                parent: "apps".to_owned(),
+                kind: MenuKind::App,
+                app_id: "io.github.lgse.Strata".to_owned(),
+                label: "Strata".to_owned(),
+                action: "uwsm-app -- strata".to_owned(),
+                ..MenuItem::default()
+            }],
+        );
+        state.tree = tree;
+        state.external_windows_sync = true;
+        state.rebuild_all();
+        (dir, state)
+    }
+
+    #[test]
+    fn open_route_populates_submenu_nav_stack_and_steps_back_cleanly() {
+        let (_dir, mut state) = subroute_fixture_state();
+        let mut app = rune::App::new(rune::AppSpec::new(
+            "TestSubrouteNavHost",
+            (1.0, 1.0),
+            || (),
+            |_, _| rune::el(),
+        ));
+        let visible_flag = Arc::new(AtomicBool::new(true));
+        let overlay = app.overlay(
+            rune::OverlaySpec::new("test-subroute-nav", (100.0, 100.0), crate::view::view),
+            fixture_state().1,
+        );
+        state.set_host(HostKind::Embedded {
+            overlay,
+            visible: Arc::clone(&visible_flag),
+            callbacks: EmbeddedCallbacks::default(),
+            external_theme_sync: true,
+            manage_global_fonts: false,
+        });
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (
+                crate::view::PANEL_WIDTH + 32.0,
+                crate::view::PANEL_HEIGHT + 32.0,
+            ),
+            rune::Env::new(false, 1.0),
+        );
+
+        // Open deep dotted submenu `trigger.capture.screenrecord`.
+        rt.update(|s, tx| s.open_route("trigger.capture.screenrecord", tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger.capture.screenrecord".to_owned()
+            }
+        );
+        assert_eq!(
+            rt.state.nav_stack,
+            vec!["root", "trigger", "trigger.capture"]
+        );
+        assert_eq!(rt.state.browse_rows.len(), 2);
+
+        // Step back #1 -> `trigger.capture` with `trigger.capture.screenrecord` selected.
+        rt.update(|s, tx| s.go_back_or_dismiss(tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger.capture".to_owned()
+            }
+        );
+        assert_eq!(rt.state.nav_stack, vec!["root", "trigger"]);
+        assert_eq!(
+            rt.state.browse_rows[rt.state.browse_selected].item_id,
+            "trigger.capture.screenrecord"
+        );
+
+        // Step back #2 -> `trigger` with `trigger.capture` selected.
+        rt.update(|s, tx| s.go_back_or_dismiss(tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger".to_owned()
+            }
+        );
+        assert_eq!(rt.state.nav_stack, vec!["root"]);
+        assert_eq!(
+            rt.state.browse_rows[rt.state.browse_selected].item_id,
+            "trigger.capture"
+        );
+
+        // Step back #3 -> Home (`root`), still visible.
+        rt.update(|s, tx| s.go_back_or_dismiss(tx));
+        assert_eq!(rt.state.mode, ViewMode::Home);
+        assert!(rt.state.nav_stack.is_empty());
+        assert!(visible_flag.load(Ordering::Acquire));
+
+        // Step back #4 (Escape at Home) -> dismisses cleanly.
+        rt.update(|s, tx| s.go_back_or_dismiss(tx));
+        assert!(!visible_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn open_route_handles_json_leaf_actions_builtins_modals_and_unknown_fallback() {
+        let (_dir, mut state) = subroute_fixture_state();
+        let mut app = rune::App::new(rune::AppSpec::new(
+            "TestSubrouteDispatchHost",
+            (1.0, 1.0),
+            || (),
+            |_, _| rune::el(),
+        ));
+        let visible_flag = Arc::new(AtomicBool::new(true));
+        let modal_calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let handle_modals = Arc::new(AtomicBool::new(true));
+        let focus_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let overlay = app.overlay(
+            rune::OverlaySpec::new("test-subroute-dispatch", (100.0, 100.0), crate::view::view),
+            fixture_state().1,
+        );
+        let modal_cb = Arc::clone(&modal_calls);
+        let modal_flag = Arc::clone(&handle_modals);
+        let focus_cb = Arc::clone(&focus_calls);
+        state.set_host(HostKind::Embedded {
+            overlay,
+            visible: Arc::clone(&visible_flag),
+            callbacks: EmbeddedCallbacks {
+                on_focus_window: Some(Arc::new(move |addr| {
+                    focus_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(addr.to_owned());
+                    true
+                })),
+                on_open_modal: Some(Arc::new(move |id, args| {
+                    modal_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((id.to_owned(), args));
+                    modal_flag.load(Ordering::Acquire)
+                })),
+                ..EmbeddedCallbacks::default()
+            },
+            external_theme_sync: true,
+            manage_global_fonts: false,
+        });
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (
+                crate::view::PANEL_WIDTH + 32.0,
+                crate::view::PANEL_HEIGHT + 32.0,
+            ),
+            rune::Env::new(false, 1.0),
+        );
+
+        // 1. JSON payload `{"menu":"share"}` navigates directly to `trigger.share`.
+        rt.update(|s, tx| s.open_route(r#"{"menu":"share"}"#, tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger.share".to_owned()
+            }
+        );
+        assert_eq!(rt.state.nav_stack, vec!["root", "trigger"]);
+        assert_eq!(rt.state.browse_rows.len(), 2);
+
+        // 2. Leaf action `about` opens parent submenu `system` with `system.about` pre-selected
+        //    (never an empty view).
+        rt.update(|s, tx| s.open_route("about", tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "system".to_owned()
+            }
+        );
+        assert_eq!(rt.state.nav_stack, vec!["root"]);
+        assert!(!rt.state.browse_rows.is_empty());
+        assert_eq!(
+            rt.state.browse_rows[rt.state.browse_selected].item_id,
+            "system.about"
+        );
+
+        // 3. Built-in `apps` via JSON `{"route":"apps"}` opens All apps browser.
+        rt.update(|s, tx| s.open_route(r#"{"route":"apps"}"#, tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "apps".to_owned()
+            }
+        );
+        assert_eq!(rt.state.browse_rows.len(), 1);
+        assert_eq!(rt.state.browse_rows[0].item_id, "apps.strata");
+
+        // 4. Built-in `windows` lists open windows and focuses zero-fork on activation.
+        rt.update(|s, tx| s.open_route("windows", tx));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "windows".to_owned()
+            }
+        );
+        assert_eq!(rt.state.browse_rows.len(), 1);
+        rt.update(|s, tx| s.activate_browse_index_with_mode(0, LaunchMode::Dismiss, tx));
+        assert_eq!(
+            *focus_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["0xabc".to_owned()]
+        );
+        assert!(!visible_flag.load(Ordering::Acquire));
+
+        // 5. Built-in `recent` opens the Recent folder inside Home.
+        visible_flag.store(true, Ordering::Release);
+        rt.update(|s, tx| s.open_route("recent", tx));
+        assert_eq!(rt.state.mode, ViewMode::Home);
+        assert_eq!(rt.state.menu_folder, RECENT_FOLDER_ID);
+
+        // 6. `reminder-set` redirects to `on_open_modal("runeshell.reminders", {})` and dismisses.
+        rt.update(|s, tx| s.open_route("reminder-set", tx));
+        assert!(!visible_flag.load(Ordering::Acquire));
+        assert_eq!(
+            *modal_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![("runeshell.reminders".to_owned(), serde_json::json!({}))]
+        );
+
+        // 7. When `on_open_modal` returns `false`, `reminder-set` falls back cleanly to
+        //    `trigger.reminder` with `trigger.reminder.set` pre-selected.
+        handle_modals.store(false, Ordering::Release);
+        visible_flag.store(true, Ordering::Release);
+        rt.update(|s, tx| s.open_route("reminder-set", tx));
+        assert!(visible_flag.load(Ordering::Acquire));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger.reminder".to_owned()
+            }
+        );
+        assert_eq!(
+            rt.state.browse_rows[rt.state.browse_selected].item_id,
+            "trigger.reminder.set"
+        );
+
+        // 8. `toggle_route` on `MenuState`: different route switches, same route closes.
+        let mut opened = false;
+        rt.update(|s, tx| {
+            opened = s.toggle_route("share", tx);
+        });
+        assert!(opened);
+        assert!(visible_flag.load(Ordering::Acquire));
+        assert_eq!(
+            rt.state.mode,
+            ViewMode::Browse {
+                route: "trigger.share".to_owned()
+            }
+        );
+        rt.update(|s, tx| {
+            opened = s.toggle_route(r#"{"menu":"trigger.share"}"#, tx);
+        });
+        assert!(!opened);
+        assert!(!visible_flag.load(Ordering::Acquire));
+
+        // 9. Unknown route safely falls back to `root` (`ViewMode::Home`) without panic.
+        rt.update(|s, tx| {
+            opened = s.toggle_route("unknown.nonexistent.route", tx);
+        });
+        assert!(opened);
+        assert_eq!(rt.state.mode, ViewMode::Home);
+        assert_eq!(rt.state.active_menu, "root");
+    }
+
+    #[test]
+    fn modal_request_for_action_covers_reminders_clipboard_and_emojis() {
+        assert_eq!(
+            modal_request_for_action("trigger.reminder.set", Some("omarchy-reminder -i")),
+            Some(("runeshell.reminders", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action("custom.remind", Some("omarchy-reminder -i")),
+            Some(("runeshell.reminders", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action("trigger.reminder.show", Some("omarchy-reminder show")),
+            None
+        );
+        assert_eq!(
+            modal_request_for_action(
+                "trigger.clipboard-history",
+                Some("omarchy-shell shell summon omarchy.clipboard"),
+            ),
+            Some(("runeshell.clipboard", "{}".to_owned()))
+        );
+        assert_eq!(
+            modal_request_for_action("trigger.emoji", Some("omarchy-menu-emoji")),
+            Some(("runeshell.emojis", "{}".to_owned()))
         );
     }
 }

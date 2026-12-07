@@ -9,6 +9,7 @@ pub mod model;
 pub mod pins;
 pub mod providers;
 pub mod recent;
+pub mod routes;
 pub mod search;
 pub mod system;
 pub mod windows;
@@ -21,6 +22,9 @@ pub use error::OmarchyError;
 pub use model::{AppBadge, DisplayRow, GuardResults, MenuItem, MenuKind, MenuTree, RowSection};
 pub use pins::{PinEntry, PinStore, PinTarget, PinnedChild};
 pub use recent::RecentFile;
+pub use routes::{
+    BuiltInMenuRoute, ResolvedMenuRoute, parse_omarchy_menu_route, resolve_omarchy_menu_route,
+};
 pub use system::{PowerAction, PowerActionKind, SessionInfo};
 pub use windows::OpenWindow;
 

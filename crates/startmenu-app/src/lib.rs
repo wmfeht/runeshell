@@ -15,3 +15,6 @@ pub use embed::{
 };
 pub use preview::run_preview;
 pub use settings::run_settings;
+pub use startmenu_omarchy::{
+    BuiltInMenuRoute, ResolvedMenuRoute, parse_omarchy_menu_route, resolve_omarchy_menu_route,
+};

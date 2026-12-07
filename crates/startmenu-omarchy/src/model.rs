@@ -165,6 +165,37 @@ impl MenuTree {
         raw
     }
 
+    /// Returns the ancestor chain from the top-level submenu below `root` down to `id` (inclusive).
+    /// Returns an empty vector for `"root"` or unknown ids.
+    #[must_use]
+    pub fn ancestor_path(&self, id: &str) -> Vec<String> {
+        if id.is_empty() || id == "root" || !self.items.contains_key(id) {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut current = self.get(id);
+        let mut guard = 0;
+        while let Some(entry) = current {
+            if entry.id == "root" || guard >= 32 || chain.iter().any(|seen| seen == &entry.id) {
+                break;
+            }
+            chain.push(entry.id.clone());
+            if entry.parent.is_empty() || entry.parent == "root" {
+                break;
+            }
+            current = self.get(&entry.parent);
+            guard += 1;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Resolves an Omarchy menu route string or JSON payload into a typed [`crate::ResolvedMenuRoute`].
+    #[must_use]
+    pub fn resolve_omarchy_route(&self, route: &str) -> crate::ResolvedMenuRoute {
+        crate::routes::resolve_omarchy_menu_route(self, route)
+    }
+
     /// Returns nesting depth below `root`.
     #[must_use]
     pub fn depth_for(&self, id: &str) -> usize {
