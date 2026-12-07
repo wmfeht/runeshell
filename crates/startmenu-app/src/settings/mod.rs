@@ -724,10 +724,18 @@ impl SettingsState {
         }
     }
 
-    /// Applies the active [`Look`]'s font families to Rune.
+    /// Applies the active [`Look`]'s font families to Rune (allowing an embedding shell host to
+    /// preserve registered Nerd Font fallback families).
     pub fn sync_font_families(&self, tx: &mut Tx) {
-        let (sans, mono) = self.look.font_families();
-        tx.set_font_families(sans, mono);
+        if let Some((sans, mono)) = self
+            .host
+            .resolve_font_families(self.settings.interface_font.as_deref())
+        {
+            tx.set_font_families(sans, mono);
+        } else {
+            let (sans, mono) = self.look.font_families();
+            tx.set_font_families(sans, mono);
+        }
     }
 
     /// Updates window activation state so the unfocused transparency multiplier applies live.

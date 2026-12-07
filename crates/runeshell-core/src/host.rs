@@ -2242,9 +2242,10 @@ impl ShellHost {
         rune::set_app_id(APP_ID);
         rune::warm_gpu(wgpu::Features::empty());
 
+        let shell_fonts = crate::fonts::shell_fonts();
         let mut app = App::new(AppSpec {
             fonts: strata_kit::fonts::FONTS,
-            families: strata_kit::fonts::FAMILIES,
+            families: shell_fonts.app_families(),
             ..AppSpec::new("RuneShell", (1.0, 1.0), || (), |_, _| el())
         })
         .windowless()
