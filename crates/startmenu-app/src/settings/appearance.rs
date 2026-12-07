@@ -27,7 +27,7 @@ const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant hokum kdl library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding panel border menu border popups tooltip launcher menu notifications scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow backdrop dim darken scrim animations reduce motion preset presets atmosphere reset theme defaults";
+pub const SEARCH_KEYWORDS: &str = "appearance theme omarchy quattro variant library palette colors dark light bundled strata text font typeface family typography base size scale layout omacast pinned tiles list shape corner roundness hyprland rounding panel border menu border popups tooltip launcher menu notifications scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused file icons catppuccin lucide effects element glow bar glow spread offset drop shadow bar shadow backdrop dim darken scrim animations reduce motion preset presets atmosphere reset theme defaults";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting on the Appearance page.
 #[must_use]
@@ -220,21 +220,6 @@ fn theme_source_section(
             look,
             RowSpec::new("current-theme", "Current theme", desc),
             preview,
-        )));
-    }
-
-    if matches("hokum theme kdl sync notifications colors") {
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "hokum-theme-sync",
-                "Sync Hokum theme (runeshell.kdl)",
-                "Automatically regenerate Hokum's theme palette whenever the active shell theme changes.",
-            ),
-            state.diagnostics.hokum_theme_sync,
-            |s, on, _| {
-                s.set_hokum_theme_sync(on);
-            },
         )));
     }
 

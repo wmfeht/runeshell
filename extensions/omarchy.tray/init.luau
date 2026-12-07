@@ -163,7 +163,7 @@ local function apply_config(state: TrayState, cfg: JsonObject?)
 		return
 	end
 	if cfg.pinned ~= nil then
-		state.pinned = copy_string_list(cfg.pinned, { "hokum" })
+		state.pinned = copy_string_list(cfg.pinned, {})
 	end
 	if cfg.hidden ~= nil then
 		state.hidden = copy_string_list(cfg.hidden, {})
@@ -317,7 +317,7 @@ local M = {}
 function M.init(ctx: InitCtx): TrayState
 	local state: TrayState = {
 		items = {},
-		pinned = copy_string_list(ctx.config.pinned, { "hokum" }),
+		pinned = copy_string_list(ctx.config.pinned, {}),
 		hidden = copy_string_list(ctx.config.hidden, {}),
 		hide_omarchy_owned = if ctx.config.hideOmarchyOwned ~= nil
 			then ctx.config.hideOmarchyOwned == true

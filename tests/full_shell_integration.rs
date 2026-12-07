@@ -33,7 +33,7 @@ use runeshell_services::{
 use serde_json::json;
 use startmenu_app::settings::{ExtensionHealth, ShellSettingsHost};
 
-/// All 27 real bundled `.luau` extensions forming the complete Quickshell-free RuneShell suite.
+/// All 28 real bundled `.luau` extensions forming the complete Quickshell-free RuneShell suite.
 const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "local.omarchy-startmenu",
     "omarchy.workspaces",
@@ -59,6 +59,7 @@ const ALL_BUNDLED_EXTENSION_IDS: &[&str] = &[
     "runeshell.clipboard",
     "runeshell.emojis",
     "runeshell.menu-dialog",
+    "runeshell.notifications",
     "runeshell.osd",
     "runeshell.polkit",
     "runeshell.reminders",
@@ -92,6 +93,7 @@ fn build_omarchy_parity_shell_config() -> ShellConfig {
             WidgetEntry::new("omarchy.network"),
             WidgetEntry::new("runeshell.audio"),
             WidgetEntry::new("runeshell.bluetooth"),
+            WidgetEntry::new("runeshell.notifications"),
             WidgetEntry::new("runeshell.agents"),
             WidgetEntry::new("omarchy.mv7plus"),
             WidgetEntry::new("omarchy.power"),
@@ -266,6 +268,7 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
         "runeshell.bluetooth",
         "runeshell.clipboard",
         "runeshell.emojis",
+        "runeshell.notifications",
         "runeshell.osd",
     ] {
         let desc = listed
@@ -319,6 +322,7 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
     assert!(right_ids.contains(&"omarchy.network"));
     assert!(right_ids.contains(&"runeshell.audio"));
     assert!(right_ids.contains(&"runeshell.bluetooth"));
+    assert!(right_ids.contains(&"runeshell.notifications"));
     assert!(right_ids.contains(&"omarchy.monitor"));
     assert!(right_ids.contains(&"io.github.ilkaydnc.omargb"));
 
@@ -361,6 +365,7 @@ fn full_bundled_extension_suite_loads_renders_bar_panels_hud_settings_and_ipc() 
         "runeshell.agents",
         "runeshell.audio",
         "runeshell.bluetooth",
+        "runeshell.notifications",
     ] {
         popups.lock().expect("lock popups").request_popout(
             PopoutKind::KeyboardPanel(KeyboardPanelSpec {

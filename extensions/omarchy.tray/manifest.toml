@@ -7,7 +7,7 @@ kinds = ["bar-widget", "panel"]
 capabilities = ["tray", "ui"]
 
 [defaults]
-pinned = ["hokum"]
+pinned = []
 hidden = []
 hideOmarchyOwned = true
 

@@ -14,7 +14,7 @@ use runeshell::cli::{
 use runeshell::debug_lock::run_debug_lock;
 use runeshell_components::{
     ExtensionActionSink, LuauActionSink, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
-    LuauStatusBar, QuickPanel,
+    LuauStatusBar, NotificationToastSurface, QuickPanel,
 };
 use runeshell_core::{
     ActiveModalState, BarAnchorRegistry, DisplayCutouts, PopupCoordinator, RealHostBridge,
@@ -176,6 +176,7 @@ fn build_shell_host(
         move || redraw_bridge.request_redraw()
     });
 
+    let notif_service = hub.notifications().clone();
     let mut host = ShellHost::new(hub)
         .with_prefs(ShellPrefs {
             floating_bar: flags.floating,
@@ -233,7 +234,11 @@ fn build_shell_host(
                 modal_tooltip_sync(mon_gid, updates);
             }),
     )
-    .register(LuauHudSurface::new(extensions, sink).with_image_cache(image_cache))
+    .register(LuauHudSurface::new(extensions, sink).with_image_cache(Arc::clone(&image_cache)))
+    .register_with_dispatcher(move |dispatcher| {
+        NotificationToastSurface::with_service(notif_service, dispatcher)
+            .with_image_cache(image_cache)
+    })
     .register(QuickPanel::new())
 }
 

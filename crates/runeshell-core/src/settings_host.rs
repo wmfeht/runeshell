@@ -34,7 +34,6 @@ pub const EXTENSION_SETTINGS_EXTRA_KEY: &str = "extensionSettings";
 pub struct RuntimeShellSettings {
     pub fullscreen_passthrough: bool,
     pub display_cutouts_enabled: bool,
-    pub hokum_theme_sync: bool,
     pub mirror_hyprland_rounding: bool,
     pub mirror_hyprland_animations: bool,
     pub top_inset_auto: bool,
@@ -49,7 +48,6 @@ impl Default for RuntimeShellSettings {
         Self {
             fullscreen_passthrough: true,
             display_cutouts_enabled: true,
-            hokum_theme_sync: true,
             mirror_hyprland_rounding: true,
             mirror_hyprland_animations: true,
             top_inset_auto: true,
@@ -171,13 +169,32 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
     }
 
     fn shell_config(&self) -> ShellConfig {
-        self.hub.snapshot().config
+        let snap = self.hub.snapshot();
+        let mut cfg = snap.config;
+        let mut effective_notif = cfg.effective_notifications();
+        // Surface any runtime-muted apps (e.g. muted via Notification Center or toast card).
+        for app in &snap.notifications.muted_apps {
+            if !effective_notif
+                .muted_apps
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(app))
+            {
+                effective_notif.muted_apps.push(app.clone());
+            }
+        }
+        if !effective_notif.muted_apps.is_empty() || cfg.notifications.is_some() {
+            cfg.notifications = Some(effective_notif);
+        }
+        cfg
     }
 
     fn update_shell_config(&self, next: ShellConfig) -> Result<(), String> {
+        let effective_notif = next.effective_notifications();
         next.save_atomic(&self.shell_json_path)
             .map_err(|err| format!("failed to save {}: {err}", self.shell_json_path.display()))?;
         self.hub.reload_config();
+        // Ensure live NotificationService picks up config/unmute edits even if disk config matched.
+        self.hub.notifications().update_config(effective_notif);
         if let Some(ctrl) = self.controller() {
             let snap = self.hub.snapshot();
             ctrl.sync_after_settings_change(&snap);
@@ -335,17 +352,6 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
         let (bar_hidden, floating_bar) = self.controller().map_or((false, false), |ctrl| {
             (ctrl.is_bar_hidden(), ctrl.is_bar_floating())
         });
-        let hokum_status = if snap.hokum.daemon_ready {
-            if snap.hokum.dnd {
-                "Ready (Do Not Disturb)".to_owned()
-            } else {
-                "Ready".to_owned()
-            }
-        } else if snap.hokum.available {
-            "Installed (daemon idle)".to_owned()
-        } else {
-            "Not detected".to_owned()
-        };
 
         let mut config_paths = vec![
             (
@@ -383,8 +389,9 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
             config_paths,
             ipc_socket: self.socket_path_display.clone(),
             compat_startmenu_socket: rt.compat_startmenu_socket,
-            hokum_status,
-            hokum_theme_sync: rt.hokum_theme_sync,
+            notifications_dbus_owned: snap.notifications.dbus_owned,
+            notifications_owner_name: snap.notifications.owner_name,
+            notifications_dnd: snap.notifications.dnd,
             monitor_workspace_blocks: load_monitor_workspace_blocks(&monitor_workspaces_path()),
             bar_hidden,
             fullscreen_passthrough: rt.fullscreen_passthrough,
@@ -453,13 +460,8 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
         Ok(())
     }
 
-    fn set_hokum_theme_sync(&self, enabled: bool) -> Result<(), String> {
-        self.runtime_settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hokum_theme_sync = enabled;
-        self.hub.set_hokum_theme_sync(enabled);
-        Ok(())
+    fn send_test_notification(&self) -> Result<u32, String> {
+        Ok(self.hub.notifications().send_test())
     }
 
     fn set_mirror_hyprland(&self, rounding: bool, animations: bool) -> Result<(), String> {
@@ -565,6 +567,11 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
                 cfg.idle = runeshell_services::IdleConfig::default();
                 self.update_shell_config(cfg)?;
             }
+            Some("notifications") => {
+                let mut cfg = self.hub.snapshot().config;
+                cfg.notifications = Some(runeshell_services::NotificationsConfig::default());
+                self.update_shell_config(cfg)?;
+            }
             _ => {
                 self.update_shell_config(ShellConfig::default())?;
                 self.update_shell_style(ShellStyleConfig::default())?;
@@ -574,7 +581,6 @@ impl ShellSettingsHost for ShellControllerSettingsHost {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     RuntimeShellSettings::default();
                 self.hub.reload_theme();
-                self.hub.set_hokum_theme_sync(true);
             }
         }
         Ok(())
@@ -825,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn set_hokum_theme_sync_propagates_to_service_hub_and_diagnostics() {
+    fn notifications_settings_persist_test_and_reset_via_settings_host() {
         let dir = tempfile::tempdir().expect("tempdir");
         let shell_json = dir.path().join("shell.json");
         let shell_toml = dir.path().join("shell.toml");
@@ -849,26 +855,39 @@ mod tests {
         )
         .with_config_paths(shell_json, shell_toml);
 
-        assert!(hub.hokum_theme_sync());
-        assert!(host.diagnostics().hokum_theme_sync);
+        let diag = host.diagnostics();
+        assert!(!diag.notifications_dbus_owned);
+        assert!(!diag.notifications_dnd);
 
-        host.set_hokum_theme_sync(false)
-            .expect("disable hokum theme sync");
-        assert!(!hub.hokum_theme_sync());
-        assert!(!host.diagnostics().hokum_theme_sync);
+        let sent_id = host
+            .send_test_notification()
+            .expect("send test notification via settings host");
+        assert_eq!(sent_id, 1);
+        assert_eq!(hub.snapshot().notifications.active_toasts.len(), 1);
 
-        host.set_hokum_theme_sync(true)
-            .expect("re-enable hokum theme sync");
-        assert!(hub.hokum_theme_sync());
-        assert!(host.diagnostics().hokum_theme_sync);
+        let mut cfg = host.shell_config();
+        let mut notif = cfg.effective_notifications();
+        notif.width = 400;
+        notif.max_visible = 6;
+        notif.group_by_app = false;
+        notif.muted_apps = vec!["Slack".to_owned()];
+        cfg.notifications = Some(notif);
+        host.update_shell_config(cfg)
+            .expect("persist notification settings");
+        assert_eq!(hub.snapshot().notifications.config.width, 400);
+        assert_eq!(hub.snapshot().notifications.config.max_visible, 6);
+        assert!(!hub.snapshot().notifications.config.group_by_app);
+        assert_eq!(
+            hub.snapshot().notifications.muted_apps,
+            vec!["Slack".to_owned()]
+        );
 
-        // Resetting all defaults restores ServiceHub's hokum_theme_sync to true.
-        host.set_hokum_theme_sync(false)
-            .expect("disable before reset");
-        assert!(!hub.hokum_theme_sync());
-        host.reset_defaults(None).expect("reset defaults");
-        assert!(hub.hokum_theme_sync());
-        assert!(host.diagnostics().hokum_theme_sync);
+        host.reset_defaults(Some("notifications"))
+            .expect("reset notifications defaults");
+        assert_eq!(
+            hub.snapshot().notifications.config,
+            runeshell_services::NotificationsConfig::default()
+        );
 
         hub.stop();
     }

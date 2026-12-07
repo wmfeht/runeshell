@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rune::{
-    App, AppHandle, AppSpec, DisplayTarget, KeyEvent, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlayPlacement, OverlaySpec, Tx, el,
+    App, AppHandle, AppSpec, DisplayTarget, KeyEvent, KeyPolicy, NativeDisplayId, OverlayHandle,
+    OverlayInput, OverlayPlacement, OverlaySpec, Tx, el,
 };
 use runeshell_ipc::{
     OmarchyCompatError, OmarchyCompatReply, OmarchyCompatServer, Request, Response, bind_listener,
@@ -23,9 +23,9 @@ use runeshell_luau::{
     ExtensionKind, ExtensionManager, LuauError, ManifestSource, ModalCtx, ModalKeyPolicy,
 };
 use runeshell_services::{
-    BackgroundState, BarBackground, BarPosition, BarZone, HokumSection, HyprlandClientInfo,
-    IdleMonitorCallbacks, LiveOmarchyDisk, PolkitPromptKind, ServiceHub, ServiceSlice,
-    ShellSnapshot, ShellTheme, SliceRevisions,
+    BackgroundState, BarBackground, BarPosition, BarZone, HyprlandClientInfo, IdleMonitorCallbacks,
+    LiveOmarchyDisk, PolkitPromptKind, ServiceHub, ServiceSlice, ShellSnapshot, ShellTheme,
+    SliceRevisions,
 };
 use startmenu_app::{
     EmbeddedLauncherConfig, LAUNCHER_OVERLAY_NAMESPACE, LauncherOverlayHandle, mount_overlay,
@@ -67,6 +67,10 @@ use crate::surface::{
 
 /// Canonical surface and IPC identifier for the in-process embedded Start Menu launcher.
 pub const LAUNCHER_SURFACE_ID: &str = "launcher";
+/// Surface ID of the native notification toast overlay mounted by [`ShellHost`].
+pub const NOTIFICATION_TOAST_SURFACE_ID: &str = "notifications-toast";
+/// Canonical extension ID of the first-party Notification Center bar & panel extension.
+pub const NOTIFICATION_CENTER_EXTENSION_ID: &str = "runeshell.notifications";
 
 /// Reactive [`ServiceSlice`]s that require pushing updates into the embedded Start Menu overlay
 /// (explicitly excluding 1s [`ServiceSlice::Clock`] ticks so the launcher never wakes on clock ticks).
@@ -282,6 +286,9 @@ pub struct ShellController {
     omarchy_compat_server: Mutex<Option<OmarchyCompatServer>>,
     osd_open: AtomicBool,
     nightlight_enabled: AtomicBool,
+    notification_toast_monitor: Mutex<Option<ResolvedMonitor>>,
+    notification_keyboard_mode: AtomicBool,
+    notification_expanded: AtomicBool,
 }
 
 impl ShellController {
@@ -1539,6 +1546,241 @@ impl ShellController {
         }
     }
 
+    fn update_notification_toast_target(&self, resolved: &ResolvedMonitor) {
+        let Some(surface) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) else {
+            return;
+        };
+        *surface
+            .monitor_global_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.global_id;
+        *surface
+            .monitor_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved.name.clone();
+
+        let target_display = display_target_for_output(resolved.global_id);
+        let display_changed = {
+            let mut last = surface
+                .last_display
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != target_display {
+                *last = target_display.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if display_changed {
+            surface.handle.set_display(target_display);
+        }
+
+        surface
+            .handle
+            .set_placement(Some(OverlayPlacement::FullScreen));
+
+        let resized = {
+            let mut last = surface
+                .last_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if (last.0 - resolved.size.0).abs() > 0.5 || (last.1 - resolved.size.1).abs() > 0.5 {
+                *last = resolved.size;
+                true
+            } else {
+                false
+            }
+        };
+        if resized {
+            surface.handle.resize(resolved.size);
+        }
+    }
+
+    /// Synchronizes the native [`NOTIFICATION_TOAST_SURFACE_ID`] overlay's zero-idle visibility
+    /// and pinned Hyprland monitor whenever active notification toasts transition `0 -> >0` or
+    /// `>0 -> 0`.
+    ///
+    /// - On `0 -> >0`: pins the focused Hyprland monitor (keeping it pinned until the stack
+    ///   empties so cards never teleport mid-read) and calls `handle.show()` without taking
+    ///   keyboard focus.
+    /// - On `>0 -> 0`: releases keyboard focus if keyboard mode was active, clears the pinned
+    ///   monitor, and calls `handle.hide()` immediately so Wayland unmaps the layer surface
+    ///   (0% idle CPU/VRAM and direct scanout).
+    pub fn sync_notification_toast_surface(&self, snap: &ShellSnapshot) {
+        let should_show = !snap.notifications.active_toasts.is_empty();
+        let Some(surface) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) else {
+            if !should_show {
+                *self
+                    .notification_toast_monitor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.notification_keyboard_mode
+                    .store(false, Ordering::Release);
+                self.notification_expanded.store(false, Ordering::Release);
+            } else {
+                let mut pinned = self
+                    .notification_toast_monitor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pinned.is_none() {
+                    *pinned = Some(self.resolve_target_monitor(snap, None, None, None));
+                }
+            }
+            return;
+        };
+
+        let currently_visible = surface.visible.load(Ordering::Acquire);
+        if should_show && !currently_visible {
+            let resolved = self.resolve_target_monitor(snap, None, None, None);
+            *self
+                .notification_toast_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved.clone());
+            self.update_notification_toast_target(&resolved);
+            surface.visible.store(true, Ordering::Release);
+            self.sync_all_surfaces(snap);
+            surface.handle.show();
+        } else if !should_show && currently_visible {
+            *self
+                .notification_toast_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.notification_expanded.store(false, Ordering::Release);
+            if self
+                .notification_keyboard_mode
+                .swap(false, Ordering::AcqRel)
+            {
+                surface.handle.release_keys();
+            }
+            surface.visible.store(false, Ordering::Release);
+            surface.handle.hide();
+            self.sync_all_surfaces(snap);
+        } else if !should_show {
+            *self
+                .notification_toast_monitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.notification_expanded.store(false, Ordering::Release);
+            self.notification_keyboard_mode
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns whether notification toast keyboard navigation mode is currently active.
+    #[must_use]
+    pub fn is_notification_keyboard_mode(&self) -> bool {
+        self.notification_keyboard_mode.load(Ordering::Acquire)
+    }
+
+    /// Returns the name of the Hyprland monitor currently pinned for active notification toasts.
+    #[must_use]
+    pub fn pinned_notification_monitor(&self) -> Option<String> {
+        self.notification_toast_monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|m| m.name.clone())
+    }
+
+    /// Enables or disables interactive keyboard navigation mode (`KeyPolicy::Exclusive` vs
+    /// `KeyPolicy::None`) on the native toast stack.
+    pub fn set_notification_keyboard_mode(&self, enabled: bool) -> bool {
+        if enabled {
+            let snap = self.hub.snapshot();
+            if snap.notifications.active_toasts.is_empty() {
+                self.notification_keyboard_mode
+                    .store(false, Ordering::Release);
+                return false;
+            }
+            self.sync_notification_toast_surface(&snap);
+            self.notification_keyboard_mode
+                .store(true, Ordering::Release);
+            if let Some(surface) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) {
+                surface.handle.update(|host, _| {
+                    let _ = host.component.on_ipc("keyboard-on", &[], &host.dispatcher);
+                });
+                surface.handle.request_keys();
+            }
+            true
+        } else {
+            let was_on = self
+                .notification_keyboard_mode
+                .swap(false, Ordering::AcqRel);
+            if let Some(surface) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) {
+                surface.handle.update(|host, _| {
+                    let _ = host.component.on_ipc("keyboard-off", &[], &host.dispatcher);
+                });
+                if was_on {
+                    surface.handle.release_keys();
+                }
+            }
+            false
+        }
+    }
+
+    /// Toggles interactive keyboard navigation mode on the active toast stack.
+    /// Returns `None` when 0 active toasts exist.
+    pub fn toggle_notification_keyboard_mode(&self) -> Option<bool> {
+        if self.hub.snapshot().notifications.active_toasts.is_empty() {
+            let _ = self.set_notification_keyboard_mode(false);
+            return None;
+        }
+        let next = !self.notification_keyboard_mode.load(Ordering::Acquire);
+        Some(self.set_notification_keyboard_mode(next))
+    }
+
+    /// Toggles expanded body/deck view on the active notification toast stack.
+    pub fn toggle_notification_expand(&self) -> bool {
+        if self.hub.snapshot().notifications.active_toasts.is_empty() {
+            self.notification_expanded.store(false, Ordering::Release);
+            return false;
+        }
+        let next = !self.notification_expanded.load(Ordering::Acquire);
+        self.notification_expanded.store(next, Ordering::Release);
+        if let Some(surface) = self.component_surface(NOTIFICATION_TOAST_SURFACE_ID) {
+            let cmd = if next { "expand-on" } else { "expand-off" };
+            surface.handle.update(move |host, _| {
+                let _ = host.component.on_ipc(cmd, &[], &host.dispatcher);
+            });
+        }
+        next
+    }
+
+    /// Opens or toggles the native `runeshell.notifications` Notification Center panel,
+    /// marking unread notifications as read when opened.
+    pub fn toggle_notification_center(&self) -> bool {
+        let open = self.toggle_luau_popout(NOTIFICATION_CENTER_EXTENSION_ID, None, false, None);
+        if open {
+            self.hub.notifications().mark_all_read();
+        }
+        open
+    }
+
+    /// Invokes a notification by `id` (or newest active when `None`) and executes its
+    /// `omarchy-exec-argv` or Hyprland sender window focus.
+    fn invoke_notification_target(&self, id: Option<u32>) -> bool {
+        let Some(target) = self.hub.notifications().invoke(id, None) else {
+            return false;
+        };
+        self.hub.execute_invoke_target(&target);
+        true
+    }
+
+    /// Invokes a named action key or 0-based action index on notification `id` and executes its
+    /// `omarchy-actions` argv or Hyprland sender window focus.
+    fn invoke_notification_action_target(&self, id: u32, key_or_index: &str) -> bool {
+        let Some(target) = self
+            .hub
+            .notifications()
+            .invoke_action(id, key_or_index, None)
+        else {
+            return false;
+        };
+        self.hub.execute_invoke_target(&target);
+        true
+    }
+
     fn update_luau_modal_target(&self, resolved: &ResolvedMonitor) {
         let Some(surface) = self.component_surface(LUAU_MODAL_SURFACE_ID) else {
             return;
@@ -2336,7 +2578,11 @@ impl ShellController {
                 // `luau-panel`) closes the embedded Start Menu launcher first (`release_keys();
                 // hide()`), while passive HUD overlays (`luau-hud`, e.g. `key-visualizer`) never
                 // dismiss an open Start Menu.
-                if show && !surface.spec.placement.is_bar() && surface.id != LUAU_HUD_SURFACE_ID {
+                if show
+                    && !surface.spec.placement.is_bar()
+                    && surface.id != LUAU_HUD_SURFACE_ID
+                    && surface.id != NOTIFICATION_TOAST_SURFACE_ID
+                {
                     self.hide_embedded_launcher_only();
                     if surface.id != LUAU_MODAL_SURFACE_ID {
                         self.close_active_modal(None, "replaced");
@@ -2352,7 +2598,11 @@ impl ShellController {
                         surface.handle.request_keys();
                     }
                 } else {
-                    if surface.spec.keys.takes_keys() {
+                    let release_toast_keys = surface.id == NOTIFICATION_TOAST_SURFACE_ID
+                        && self
+                            .notification_keyboard_mode
+                            .swap(false, Ordering::AcqRel);
+                    if surface.spec.keys.takes_keys() || release_toast_keys {
                         surface.handle.release_keys();
                     }
                     surface.handle.hide();
@@ -2484,30 +2734,35 @@ impl ShellController {
                 self.close_active_modal(modal_id.as_deref(), reason.as_deref().unwrap_or("ipc"));
             }
             ShellAction::ToggleDnd => {
-                if let Err(err) = self.hub.toggle_dnd() {
-                    tracing::warn!(error = %err, "failed to toggle Hokum Do Not Disturb");
-                }
+                let _ = self.hub.toggle_dnd();
             }
             ShellAction::DismissNotification { all } => {
-                if let Err(err) = self.hub.dismiss_notification(all) {
-                    tracing::warn!(all, error = %err, "failed to dismiss Hokum notification");
-                }
+                let _ = self.hub.dismiss_notification(all);
             }
             ShellAction::InvokeNotification => {
-                if let Err(err) = self.hub.invoke_notification() {
-                    tracing::warn!(error = %err, "failed to invoke Hokum notification");
+                let _ = self.invoke_notification_target(None);
+            }
+            ShellAction::TogglePanel(panel_id) => {
+                let _ = self.set_surface_visible("quick-panel", false);
+                let canonical = resolve_canonical_extension_id(&panel_id);
+                let open = self.toggle_luau_popout(canonical.as_ref(), None, false, None);
+                if open && canonical.as_ref() == NOTIFICATION_CENTER_EXTENSION_ID {
+                    self.hub.notifications().mark_all_read();
                 }
             }
-            ShellAction::OpenHokum(section) => {
-                let _ = self.set_surface_visible("quick-panel", false);
-                if let Err(err) = self.hub.open_hokum(section) {
-                    tracing::warn!(?section, error = %err, "failed to open Hokum");
-                }
+            ShellAction::SetNotificationKeyboardMode(enabled) => {
+                let _ = self.set_notification_keyboard_mode(enabled);
+            }
+            ShellAction::FocusNotificationWindow {
+                sender_pid,
+                desktop_entry,
+                app_name,
+            } => {
+                self.hub
+                    .focus_notification_window(sender_pid, desktop_entry, app_name);
             }
             ShellAction::SendTestNotification => {
-                if let Err(err) = self.hub.send_test_notification() {
-                    tracing::warn!(error = %err, "failed to send test notification");
-                }
+                let _ = self.hub.send_test_notification();
             }
             ShellAction::SpawnCommand(cmd) => {
                 if let Err(err) = self.hub.spawn_command(&cmd) {
@@ -2853,7 +3108,14 @@ impl ShellController {
                     "outputs": outputs,
                     "hyprland": snap.hyprland,
                     "launcher": snap.launcher,
-                    "hokum": snap.hokum,
+                    "notifications": {
+                        "owned_dbus": snap.notifications.dbus_owned,
+                        "owner_name": snap.notifications.owner_name,
+                        "dnd": snap.notifications.dnd,
+                        "active_count": snap.notifications.active_toasts.len(),
+                        "history_count": snap.notifications.history.len(),
+                        "unread_count": snap.notifications.unread_count,
+                    },
                     "surfaces": self.summaries(),
                 });
                 Response::ok_data("ok", data)
@@ -2893,6 +3155,153 @@ impl ShellController {
         action: &str,
         args: &[String],
     ) -> Response {
+        if target == "notifications" {
+            let svc = self.hub.notifications();
+            return match action {
+                "ping" => Response::ok("ok"),
+                "status" => {
+                    let snap = svc.snapshot();
+                    Response::ok_data(
+                        "ok",
+                        serde_json::json!({
+                            "ownedDbus": snap.dbus_owned,
+                            "ownerName": snap.owner_name,
+                            "toasts": snap.active_toasts.len(),
+                            "history": snap.history.len(),
+                            "unread": snap.unread_count,
+                            "doNotDisturb": snap.dnd,
+                            "dnd": snap.dnd,
+                            "mutedApps": snap.muted_apps,
+                        }),
+                    )
+                }
+                "dnd" => {
+                    let dnd = match args
+                        .first()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        None => svc.is_dnd(),
+                        Some("on" | "true" | "1") => svc.set_dnd(true),
+                        Some("off" | "false" | "0") => svc.set_dnd(false),
+                        Some("toggle") => svc.toggle_dnd(),
+                        Some(other) => {
+                            return Response::err(format!(
+                                "unknown dnd mode `{other}` (use on, off, or toggle)"
+                            ));
+                        }
+                    };
+                    Response::ok_data(
+                        if dnd { "on" } else { "off" },
+                        serde_json::json!({ "dnd": dnd }),
+                    )
+                }
+                "dismiss" => match args.first().map(String::as_str) {
+                    Some("--all" | "all") => {
+                        let ids = svc.dismiss_all();
+                        Response::ok_data(
+                            "ok",
+                            serde_json::json!({ "dismissed": ids.len(), "ids": ids }),
+                        )
+                    }
+                    Some(query) => {
+                        let trimmed = query.trim();
+                        if let Ok(id) = trimmed.parse::<u32>()
+                            && svc.dismiss(id)
+                        {
+                            return Response::ok_data("ok", serde_json::json!({ "id": id }));
+                        }
+                        let ids = svc.dismiss_by_summary(trimmed);
+                        if ids.is_empty() {
+                            Response::ok_data("none", serde_json::json!({ "dismissed": 0 }))
+                        } else {
+                            Response::ok_data(
+                                "ok",
+                                serde_json::json!({ "dismissed": ids.len(), "ids": ids }),
+                            )
+                        }
+                    }
+                    None => match svc.dismiss_newest() {
+                        Some(id) => Response::ok_data("ok", serde_json::json!({ "id": id })),
+                        None => Response::ok_data("none", serde_json::json!({ "dismissed": 0 })),
+                    },
+                },
+                "invoke" => {
+                    let id = match args.first() {
+                        Some(raw) => match raw.trim().parse::<u32>() {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                return Response::err(format!("invalid notification id `{raw}`"));
+                            }
+                        },
+                        None => None,
+                    };
+                    if self.invoke_notification_target(id) {
+                        Response::ok("ok")
+                    } else {
+                        Response::ok("none")
+                    }
+                }
+                "invoke-action" => {
+                    let Some(raw_id) = args.first() else {
+                        return Response::err("invoke-action requires <id> <key|index>");
+                    };
+                    let Ok(id) = raw_id.trim().parse::<u32>() else {
+                        return Response::err(format!("invalid notification id `{raw_id}`"));
+                    };
+                    let Some(key_or_index) = args.get(1) else {
+                        return Response::err("invoke-action requires <id> <key|index>");
+                    };
+                    if self.invoke_notification_action_target(id, key_or_index.trim()) {
+                        Response::ok("ok")
+                    } else {
+                        Response::ok("none")
+                    }
+                }
+                "keyboard" => match self.toggle_notification_keyboard_mode() {
+                    Some(true) => Response::ok_data("on", serde_json::json!({ "keyboard": true })),
+                    Some(false) => {
+                        Response::ok_data("off", serde_json::json!({ "keyboard": false }))
+                    }
+                    None => Response::ok_data("none", serde_json::json!({ "keyboard": false })),
+                },
+                "toggle" => {
+                    let open = self.toggle_notification_center();
+                    Response::ok_data(
+                        if open { "opened" } else { "closed" },
+                        serde_json::json!({ "open": open }),
+                    )
+                }
+                "history" => {
+                    let history = svc.snapshot().history;
+                    match serde_json::to_value(&history) {
+                        Ok(data) => Response::ok_data("ok", data),
+                        Err(err) => Response::err(err.to_string()),
+                    }
+                }
+                "count" => {
+                    let count = svc.snapshot().active_toasts.len();
+                    Response::ok_data(count.to_string(), serde_json::json!({ "count": count }))
+                }
+                "expand" => {
+                    let expanded = self.toggle_notification_expand();
+                    Response::ok_data(
+                        if expanded { "expanded" } else { "collapsed" },
+                        serde_json::json!({ "expanded": expanded }),
+                    )
+                }
+                "clear" => {
+                    svc.clear_history();
+                    Response::ok("cleared history")
+                }
+                "test" => {
+                    let id = svc.send_test();
+                    Response::ok_data("sent test notification", serde_json::json!({ "id": id }))
+                }
+                other => Response::err(format!("unknown notifications action `{other}`")),
+            };
+        }
+
         if target == "omarchy.bar" {
             return match action {
                 "syncHidden" | "sync-hidden" => {
@@ -2995,25 +3404,17 @@ impl ShellController {
                         Err(err) => Response::err(err.to_string()),
                     }
                 }
-                "invoke-notification" => match self.hub.invoke_notification() {
-                    Ok(()) => Response::ok("invoked notification"),
-                    Err(err) => Response::err(err.to_string()),
-                },
-                "open-hokum" => {
-                    let raw = args.first().map_or("notifications", String::as_str);
-                    let Some(section) = HokumSection::parse(raw) else {
-                        return Response::err(format!(
-                            "unknown Hokum section `{raw}` (use notifications, sound, or bt)"
-                        ));
-                    };
-                    let _ = self.set_surface_visible("quick-panel", false);
-                    match self.hub.open_hokum(section) {
-                        Ok(()) => Response::ok(format!("opened hokum ({raw})")),
-                        Err(err) => Response::err(err.to_string()),
+                "invoke-notification" => {
+                    if self.invoke_notification_target(None) {
+                        Response::ok("invoked notification")
+                    } else {
+                        Response::ok("none")
                     }
                 }
                 "test-notification" => match self.hub.send_test_notification() {
-                    Ok(()) => Response::ok("sent test notification"),
+                    Ok(id) => {
+                        Response::ok_data("sent test notification", serde_json::json!({ "id": id }))
+                    }
                     Err(err) => Response::err(err.to_string()),
                 },
                 "open-modal" => {
@@ -4117,7 +4518,7 @@ impl OmarchyCompatBackend for Arc<ShellController> {
     }
 
     fn notifications_is_dnd(&self) -> OmarchyCompatReply {
-        OmarchyCompatReply::ok(if self.hub.snapshot().hokum.dnd {
+        OmarchyCompatReply::ok(if self.hub.notifications().is_dnd() {
             "on"
         } else {
             "off"
@@ -4125,56 +4526,103 @@ impl OmarchyCompatBackend for Arc<ShellController> {
     }
 
     fn notifications_toggle_dnd(&self) -> OmarchyCompatReply {
-        let dnd = self
-            .hub
-            .toggle_dnd()
-            .unwrap_or_else(|_| self.hub.snapshot().hokum.dnd);
+        let dnd = self.hub.notifications().toggle_dnd();
         OmarchyCompatReply::ok(if dnd { "on" } else { "off" })
     }
 
     fn notifications_set_dnd(&self, enabled: bool) -> OmarchyCompatReply {
-        let dnd = self
-            .hub
-            .query_domain("hokum", "set_dnd", serde_json::Value::Bool(enabled))
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(enabled);
+        let dnd = self.hub.notifications().set_dnd(enabled);
         OmarchyCompatReply::ok(if dnd { "on" } else { "off" })
     }
 
-    fn notifications_dismiss(&self, _summary: &str) -> OmarchyCompatReply {
-        let _ = self.hub.dismiss_notification(false);
-        OmarchyCompatReply::ok("ok")
+    fn notifications_dismiss(&self, summary: &str) -> OmarchyCompatReply {
+        let svc = self.hub.notifications();
+        let trimmed = summary.trim();
+        if let Ok(id) = trimmed.parse::<u32>()
+            && svc.dismiss(id)
+        {
+            return OmarchyCompatReply::ok("ok");
+        }
+        let ids = svc.dismiss_by_summary(trimmed);
+        OmarchyCompatReply::ok(if ids.is_empty() { "none" } else { "ok" })
     }
 
     fn notifications_dismiss_one(&self) -> OmarchyCompatReply {
-        let _ = self.hub.dismiss_notification(false);
-        OmarchyCompatReply::ok("ok")
+        let dismissed = self.hub.notifications().dismiss_newest().is_some();
+        OmarchyCompatReply::ok(if dismissed { "ok" } else { "none" })
     }
 
     fn notifications_dismiss_all(&self) -> OmarchyCompatReply {
-        let _ = self.hub.dismiss_notification(true);
+        let _ = self.hub.notifications().dismiss_all();
         OmarchyCompatReply::ok("ok")
     }
 
     fn notifications_act(&self) -> OmarchyCompatReply {
-        let _ = self.hub.invoke_notification();
-        OmarchyCompatReply::ok("ok")
+        OmarchyCompatReply::ok(if self.invoke_notification_target(None) {
+            "ok"
+        } else {
+            "none"
+        })
     }
 
     fn notifications_invoke_last(&self) -> OmarchyCompatReply {
-        let _ = self.hub.invoke_notification();
-        OmarchyCompatReply::ok("ok")
+        self.notifications_act()
+    }
+
+    fn notifications_invoke_action(&self, index: usize) -> OmarchyCompatReply {
+        let newest_id = self
+            .hub
+            .notifications()
+            .snapshot()
+            .active_toasts
+            .first()
+            .map(|t| t.id());
+        let Some(id) = newest_id else {
+            return OmarchyCompatReply::ok("none");
+        };
+        let key_or_idx = index.to_string();
+        OmarchyCompatReply::ok(if self.invoke_notification_action_target(id, &key_or_idx) {
+            "ok"
+        } else {
+            "none"
+        })
+    }
+
+    fn notifications_keyboard(&self) -> OmarchyCompatReply {
+        match self.toggle_notification_keyboard_mode() {
+            Some(true) => OmarchyCompatReply::ok("on"),
+            Some(false) => OmarchyCompatReply::ok("off"),
+            None => OmarchyCompatReply::ok("none"),
+        }
     }
 
     fn notifications_show_history(&self) -> OmarchyCompatReply {
-        let _ = self.hub.open_hokum(HokumSection::Notifications);
+        let _ = self.toggle_notification_center();
         OmarchyCompatReply::ok("ok")
     }
 
+    fn notifications_count(&self) -> OmarchyCompatReply {
+        let count = self.hub.notifications().snapshot().active_toasts.len();
+        OmarchyCompatReply::ok(count.to_string())
+    }
+
+    fn notifications_expand(&self) -> OmarchyCompatReply {
+        let expanded = self.toggle_notification_expand();
+        OmarchyCompatReply::ok(if expanded { "expanded" } else { "collapsed" })
+    }
+
     fn notifications_probe(&self) -> OmarchyCompatReply {
-        let dnd = self.hub.snapshot().hokum.dnd;
-        OmarchyCompatReply::ok(serde_json::json!({ "toasts": 0, "doNotDisturb": dnd }).to_string())
+        let snap = self.hub.notifications().snapshot();
+        OmarchyCompatReply::ok(
+            serde_json::json!({
+                "ownedDbus": snap.dbus_owned,
+                "toasts": snap.active_toasts.len(),
+                "history": snap.history.len(),
+                "unread": snap.unread_count,
+                "doNotDisturb": snap.dnd,
+            })
+            .to_string(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -4419,12 +4867,15 @@ pub(crate) fn preferred_luau_panel_size(
     }
 }
 
+type DeferredComponentFactory = Box<dyn FnOnce(ShellDispatcher) -> Box<dyn ShellComponent> + Send>;
+
 /// Top-level shell host (Quickshell `ShellRoot` equivalent) managing registered components,
 /// the in-process embedded Start Menu overlay (`WI-07`), and the Unified Settings window (`WI-08`).
 pub struct ShellHost {
     hub: ServiceHub,
     prefs: ShellPrefs,
     components: Vec<Box<dyn ShellComponent>>,
+    deferred_components: Vec<DeferredComponentFactory>,
     bar_factory: Option<BarComponentFactory>,
     cutouts: Option<DisplayCutouts>,
     embedded_launcher: bool,
@@ -4445,6 +4896,7 @@ impl ShellHost {
             hub,
             prefs: ShellPrefs::default(),
             components: Vec::new(),
+            deferred_components: Vec::new(),
             bar_factory: None,
             cutouts: None,
             embedded_launcher: true,
@@ -4556,6 +5008,19 @@ impl ShellHost {
         self
     }
 
+    /// Registers a [`ShellComponent`] factory that receives the live [`ShellDispatcher`] once the
+    /// daemon controller initializes (ideal for surfaces like `NotificationToastSurface` whose
+    /// callbacks dispatch [`ShellAction`]s directly).
+    #[must_use]
+    pub fn register_with_dispatcher<C: ShellComponent>(
+        mut self,
+        factory: impl FnOnce(ShellDispatcher) -> C + Send + 'static,
+    ) -> Self {
+        self.deferred_components
+            .push(Box::new(move |dispatcher| Box::new(factory(dispatcher))));
+        self
+    }
+
     /// Launches the warm multi-overlay Wayland layer-shell daemon and IPC control server.
     ///
     /// # Errors
@@ -4647,6 +5112,9 @@ impl ShellHost {
             omarchy_compat_server: Mutex::new(None),
             osd_open: AtomicBool::new(false),
             nightlight_enabled: AtomicBool::new(false),
+            notification_toast_monitor: Mutex::new(None),
+            notification_keyboard_mode: AtomicBool::new(false),
+            notification_expanded: AtomicBool::new(false),
         });
         controller.attach_lock_state_sync();
         controller.sync_theme_to_session_services(&initial_snap);
@@ -4687,8 +5155,11 @@ impl ShellHost {
             .hyprland
             .focused_monitor()
             .map(|m| m.name.clone());
-        let initial_visible: BTreeSet<String> = self
-            .components
+        let mut all_components = self.components;
+        for factory in self.deferred_components {
+            all_components.push(factory(dispatcher.clone()));
+        }
+        let initial_visible: BTreeSet<String> = all_components
             .iter()
             .filter_map(|c| {
                 let spec = c.spec();
@@ -4707,11 +5178,17 @@ impl ShellHost {
             (rt.floating_margin_x, rt.floating_margin_y)
         };
         let mut start_visible = Vec::new();
-        for component in self.components {
+        for component in all_components {
             let spec = component.spec();
             let adjusted =
                 controller.adjusted_placement(spec.placement, focused_monitor_name.as_deref());
             let (_, mut options) = spec.overlay_options_for_size(monitor_size, &self.prefs);
+            // Allow dynamic `KeyPolicy::Exclusive` <-> `KeyPolicy::None` via `request_keys()` /
+            // `release_keys()` on the toast overlay while keeping `spec.keys == KeyPolicy::None`
+            // so normal toast presentation never steals keyboard focus.
+            if spec.id == NOTIFICATION_TOAST_SURFACE_ID {
+                options.keys = KeyPolicy::Exclusive;
+            }
             let bleed = if adjusted.is_bar() {
                 initial_bar_bleed
             } else {
@@ -4871,6 +5348,7 @@ impl ShellHost {
             }
         }
         controller.sync_all_surfaces(&initial_snap);
+        controller.sync_notification_toast_surface(&initial_snap);
         controller.sync_launcher_from_snapshot_inner(&initial_snap, true);
 
         // Wire reactive ServiceHub broadcasts to mounted bar/panel surfaces.
@@ -4909,6 +5387,9 @@ impl ShellHost {
                         .map(|(name, _)| name.clone())
                         .collect();
                     ctrl.sync_fullscreen_monitors(fs_mons);
+                }
+                if changed.contains(&ServiceSlice::Notifications) {
+                    ctrl.sync_notification_toast_surface(snapshot);
                 }
                 let any_non_clock = changed.iter().any(|s| *s != ServiceSlice::Clock);
                 let wants_clock = ctrl
@@ -5122,7 +5603,12 @@ impl ShellHost {
     /// # Errors
     /// Returns an error if the Rune preview window cannot start.
     pub fn run_preview(self) -> Result<()> {
-        crate::preview::run_preview(self.hub, self.prefs, self.components)
+        let mut components = self.components;
+        let noop = ShellDispatcher::noop();
+        for factory in self.deferred_components {
+            components.push(factory(noop.clone()));
+        }
+        crate::preview::run_preview(self.hub, self.prefs, components)
     }
 }
 
@@ -5316,6 +5802,9 @@ impl ShellController {
             omarchy_compat_server: Mutex::new(None),
             osd_open: AtomicBool::new(false),
             nightlight_enabled: AtomicBool::new(false),
+            notification_toast_monitor: Mutex::new(None),
+            notification_keyboard_mode: AtomicBool::new(false),
+            notification_expanded: AtomicBool::new(false),
         });
         controller.attach_lock_state_sync();
 

@@ -12,9 +12,8 @@ use runeshell_luau::{
     ExtensionManager, HostBridge, HostError, HostResult, ManifestSource, ServiceDomain, UiCommand,
 };
 use runeshell_services::{
-    ClockSnapshot, HokumSnapshot, HyprlandGeometry, HyprlandMonitor, HyprlandSnapshot,
-    LauncherSnapshot, ShellConfig, ShellSnapshot, ShellStyleConfig, ShellTheme, SliceRevisions,
-    ThemeSource,
+    ClockSnapshot, HyprlandGeometry, HyprlandMonitor, HyprlandSnapshot, LauncherSnapshot,
+    ShellConfig, ShellSnapshot, ShellStyleConfig, ShellTheme, SliceRevisions, ThemeSource,
 };
 use serde_json::{Value, json};
 
@@ -96,7 +95,6 @@ fn make_surface_ctx(border_width: u32) -> SurfaceContext {
         hyprland: hypr,
         clock: ClockSnapshot::now(),
         launcher: LauncherSnapshot::unavailable(),
-        hokum: HokumSnapshot::unavailable(),
         theme,
         theme_source: ThemeSource::Bundled {
             id: "catppuccin-mocha".to_owned(),

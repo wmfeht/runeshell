@@ -111,8 +111,6 @@ pub(crate) fn required_capability_for_topic(topic: &str) -> Option<Capability> {
         Some(Capability::Hyprland)
     } else if matches_ns("launcher") {
         Some(Capability::Launcher)
-    } else if matches_ns("hokum") {
-        Some(Capability::Hokum)
     } else if matches_ns("notifications") {
         Some(Capability::Notifications)
     } else if matches_ns("tray") {
@@ -271,7 +269,6 @@ pub(crate) fn register_shell_module_with_budget(
     // Desktop/system service domains
     shell.set("hyprland", build_hyprland_table(lua, &ctx)?)?;
     shell.set("launcher", build_launcher_table(lua, &ctx)?)?;
-    shell.set("hokum", build_hokum_table(lua, &ctx)?)?;
     shell.set("notifications", build_notifications_table(lua, &ctx)?)?;
     shell.set("tray", build_tray_table(lua, &ctx)?)?;
     shell.set("mpris", build_mpris_table(lua, &ctx)?)?;
@@ -1500,7 +1497,6 @@ fn invoke_service(
         .with_host_io(|| match domain {
             ServiceDomain::Hyprland => ctx.host.hyprland_call(&ctx.ext_id, method, params),
             ServiceDomain::Launcher => ctx.host.launcher_call(&ctx.ext_id, method, params),
-            ServiceDomain::Hokum => ctx.host.hokum_call(&ctx.ext_id, method, params),
             ServiceDomain::Notifications => {
                 ctx.host.notifications_call(&ctx.ext_id, method, params)
             }
@@ -1656,16 +1652,6 @@ fn build_launcher_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         })?,
     )?;
     Ok(t)
-}
-
-fn build_hokum_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
-    build_service_base(
-        lua,
-        ctx,
-        ServiceDomain::Hokum,
-        &["is_dnd", "set_dnd", "toggle_dnd", "notify"],
-        "hokum.changed",
-    )
 }
 
 const MAX_NOTIFICATION_HISTORY_LIMIT: usize = 500;

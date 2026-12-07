@@ -47,7 +47,7 @@ struct RichState {
     who_stdout: String,
     reminder_json: String,
     night_light_temp: i32,
-    hokum_dnd: bool,
+    notifications_dnd: bool,
     idle_inhibited: bool,
 
     // System update state
@@ -106,7 +106,7 @@ impl Default for RichState {
             who_stdout: String::new(),
             reminder_json: r#"{"count":0,"tooltip":""}"#.to_owned(),
             night_light_temp: 6500,
-            hokum_dnd: false,
+            notifications_dnd: false,
             idle_inhibited: true,
             updates_available: false,
         }
@@ -404,11 +404,6 @@ impl HostBridge for RichMockHost {
                 Ok(json!({ "ok": true }))
             }
             (ServiceDomain::Hyprland, "eval") => Ok(json!({ "ok": true })),
-            (ServiceDomain::Hokum, "is_dnd") => Ok(Value::Bool(s.hokum_dnd)),
-            (ServiceDomain::Hokum, "toggle_dnd") => {
-                s.hokum_dnd = !s.hokum_dnd;
-                Ok(Value::Bool(s.hokum_dnd))
-            }
             (ServiceDomain::Idle, "is_inhibited") => Ok(Value::Bool(s.idle_inhibited)),
             (ServiceDomain::Idle, "toggle") => {
                 s.idle_inhibited = !s.idle_inhibited;
@@ -430,6 +425,16 @@ impl HostBridge for RichMockHost {
             }
             _ => Ok(Value::Null),
         }
+    }
+
+    fn notifications_is_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Ok(self.state.lock().expect("lock").notifications_dnd)
+    }
+
+    fn notifications_toggle_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        let mut s = self.state.lock().expect("lock");
+        s.notifications_dnd = !s.notifications_dnd;
+        Ok(s.notifications_dnd)
     }
 }
 
@@ -641,7 +646,7 @@ fn discover_and_validate_all_five_left_center_extensions() {
         .and_then(Value::as_array)
         .expect("default items array");
     assert_eq!(default_items.len(), 8);
-    assert!(ind_manifest.has_capability(Capability::Hokum));
+    assert!(ind_manifest.has_capability(Capability::Notifications));
     assert!(ind_manifest.has_capability(Capability::Idle));
     assert!(ind_manifest.has_capability(Capability::PipeWire));
     assert!(ind_manifest.has_capability(Capability::Hyprland));
@@ -1421,7 +1426,7 @@ fn indicators_hover_reveal_and_all_eight_submodules() {
         s.who_stdout = "wmfeht pts/0 2026-12-06 14:00 (10.0.0.42)\n".to_owned();
         s.reminder_json = r#"{"count":2,"tooltip":"Buy milk\nCall Alice"}"#.to_owned();
         s.night_light_temp = 4000;
-        s.hokum_dnd = true;
+        s.notifications_dnd = true;
         s.idle_inhibited = true;
     });
 
@@ -1529,7 +1534,7 @@ fn indicators_hover_reveal_and_all_eight_submodules() {
     assert_eq!(nl_off.get("active"), Some(&Value::Bool(false)));
     assert_eq!(nl_off.get("temperature"), Some(&json!(6500)));
 
-    // 7. dnd (󰂛, wired to shell.hokum)
+    // 7. dnd (󰂛, wired to shell.notifications)
     match find_by_key(&bar_all_active, "indicator.dnd") {
         Some(ViewNode::BarIconButton { glyph, active, .. }) => {
             assert_eq!(glyph.as_deref(), Some("󰂛"));
@@ -1543,7 +1548,7 @@ fn indicators_hover_reveal_and_all_eight_submodules() {
         json!({ "id": "dnd" }),
     )
     .expect("dnd click");
-    host.with_state(|s| assert!(!s.hokum_dnd));
+    host.with_state(|s| assert!(!s.notifications_dnd));
 
     // 8. stay_awake (`idle` IPC toggle -> inhibited false)
     let idle_off = mgr
@@ -1712,7 +1717,7 @@ fn indicators_live_events_clicks_and_pascal_case_items() {
     .expect("pascal case config");
 
     // Live events update DND and StayAwake without polling
-    let _ = mgr.on_event("hokum.changed", json!({ "dnd": true }));
+    let _ = mgr.on_event("notifications.changed", json!({ "dnd": true }));
     let _ = mgr.on_event("idle.changed", json!({ "inhibited": false }));
     let bar = mgr
         .render_bar("omarchy.indicators", &ctx)

@@ -25,6 +25,7 @@ use crate::ServiceError;
 pub use crate::config::{
     NotificationAnchor, NotificationRule, NotificationUrgency, NotificationsConfig,
 };
+use crate::hyprland::HyprlandClientInfo;
 
 pub use dbus::{
     NOTIFICATIONS_BUS_NAME, NOTIFICATIONS_INTERFACE, NOTIFICATIONS_OBJECT_PATH, ParsedDbusHints,
@@ -85,6 +86,101 @@ pub fn spawn_validated_argv(argv: &[String]) -> Result<(), ServiceError> {
             let _ = child.wait();
         });
     Ok(())
+}
+
+/// Resolves the best matching Hyprland client window address for a notification invoke target.
+///
+/// Matching precedence:
+/// 1. Exact `sender_pid` (`client.pid == sender_pid`)
+/// 2. `desktop_entry` matched case-insensitively against `initial_class` / `class` (including
+///    reverse-DNS last-segment matching such as `org.mozilla.firefox` ↔ `firefox`)
+/// 3. `app_name` matched case-insensitively against `initial_class` / `class`
+#[must_use]
+pub fn match_notification_window_address(
+    clients: &[HyprlandClientInfo],
+    sender_pid: Option<u32>,
+    desktop_entry: Option<&str>,
+    app_name: &str,
+) -> Option<String> {
+    let candidates: Vec<&HyprlandClientInfo> = clients
+        .iter()
+        .filter(|c| c.mapped && !c.hidden && !c.address.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // 1. Exact sender PID match.
+    if let Some(pid) = sender_pid
+        && pid > 0
+        && let Ok(pid_i32) = i32::try_from(pid)
+        && let Some(found) = candidates.iter().find(|c| c.pid == pid_i32)
+    {
+        return Some(found.address.clone());
+    }
+
+    // 2. desktop-entry match against initialClass / class.
+    if let Some(raw_entry) = desktop_entry {
+        let trimmed = raw_entry.trim();
+        let stripped = trimmed
+            .strip_suffix(".desktop")
+            .unwrap_or(trimmed)
+            .trim()
+            .to_ascii_lowercase();
+        if !stripped.is_empty() {
+            if let Some(found) = find_client_by_class(&candidates, &stripped) {
+                return Some(found.address.clone());
+            }
+            if let Some(last_seg) = stripped.rsplit('.').next()
+                && last_seg != stripped
+                && !last_seg.is_empty()
+                && let Some(found) = find_client_by_class(&candidates, last_seg)
+            {
+                return Some(found.address.clone());
+            }
+        }
+    }
+
+    // 3. app_name match against initialClass / class.
+    let app_lower = app_name.trim().to_ascii_lowercase();
+    if !app_lower.is_empty() {
+        if let Some(found) = find_client_by_class(&candidates, &app_lower) {
+            return Some(found.address.clone());
+        }
+        let hyphenated = app_lower.replace(' ', "-");
+        if hyphenated != app_lower
+            && let Some(found) = find_client_by_class(&candidates, &hyphenated)
+        {
+            return Some(found.address.clone());
+        }
+    }
+
+    None
+}
+
+fn find_client_by_class<'a>(
+    candidates: &[&'a HyprlandClientInfo],
+    needle_lower: &str,
+) -> Option<&'a HyprlandClientInfo> {
+    candidates
+        .iter()
+        .copied()
+        .find(|c| {
+            c.initial_class.eq_ignore_ascii_case(needle_lower)
+                || c.class.eq_ignore_ascii_case(needle_lower)
+        })
+        .or_else(|| {
+            candidates.iter().copied().find(|c| {
+                c.initial_class
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|seg| seg.eq_ignore_ascii_case(needle_lower))
+                    || c.class
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|seg| seg.eq_ignore_ascii_case(needle_lower))
+            })
+        })
 }
 
 struct NotificationServiceInner {

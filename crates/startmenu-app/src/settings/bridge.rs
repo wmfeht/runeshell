@@ -210,8 +210,9 @@ pub struct ShellDiagnostics {
     pub config_paths: Vec<(String, String)>,
     pub ipc_socket: String,
     pub compat_startmenu_socket: bool,
-    pub hokum_status: String,
-    pub hokum_theme_sync: bool,
+    pub notifications_dbus_owned: bool,
+    pub notifications_owner_name: Option<String>,
+    pub notifications_dnd: bool,
     pub monitor_workspace_blocks: Vec<(String, String)>,
     pub bar_hidden: bool,
     pub fullscreen_passthrough: bool,
@@ -259,8 +260,9 @@ impl Default for ShellDiagnostics {
             ],
             ipc_socket: "runeshell.sock".to_owned(),
             compat_startmenu_socket: false,
-            hokum_status: "Unavailable (standalone)".to_owned(),
-            hokum_theme_sync: true,
+            notifications_dbus_owned: false,
+            notifications_owner_name: None,
+            notifications_dnd: false,
             monitor_workspace_blocks: Vec::new(),
             bar_hidden: false,
             fullscreen_passthrough: true,
@@ -384,13 +386,12 @@ pub trait ShellSettingsHost: Send + Sync {
         Ok(())
     }
 
-    /// Sets Hokum `runeshell.kdl` theme sync toggle.
+    /// Emits a sample test notification card and returns its assigned notification ID.
     ///
     /// # Errors
-    /// Returns an error if updating fails.
-    fn set_hokum_theme_sync(&self, enabled: bool) -> Result<(), String> {
-        let _ = enabled;
-        Ok(())
+    /// Returns an error if the notification service cannot emit a test card.
+    fn send_test_notification(&self) -> Result<u32, String> {
+        Ok(0)
     }
 
     /// Updates Hyprland geometry mirroring preferences (rounding & animations).
@@ -723,13 +724,8 @@ impl ShellSettingsHost for StandaloneSettingsHost {
         Ok(())
     }
 
-    fn set_hokum_theme_sync(&self, enabled: bool) -> Result<(), String> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.diagnostics.hokum_theme_sync = enabled;
-        Ok(())
+    fn send_test_notification(&self) -> Result<u32, String> {
+        Ok(1)
     }
 
     fn set_mirror_hyprland(&self, rounding: bool, animations: bool) -> Result<(), String> {
@@ -803,6 +799,10 @@ impl ShellSettingsHost for StandaloneSettingsHost {
             Some("system") => {
                 guard.config.idle = runeshell_services::IdleConfig::default();
             }
+            Some("notifications") => {
+                guard.config.notifications =
+                    Some(runeshell_services::NotificationsConfig::default());
+            }
             _ => {
                 guard.config = ShellConfig::default();
                 guard.config.bar.layout = default_sample_bar_layout();
@@ -849,7 +849,7 @@ pub fn default_sample_extensions() -> Vec<ExtensionSettingsDescriptor> {
     clock_values.insert("birthYear".to_owned(), json!(1992));
 
     let mut tray_values = Map::new();
-    tray_values.insert("pinned".to_owned(), json!(["hokum"]));
+    tray_values.insert("pinned".to_owned(), json!([]));
     tray_values.insert("filterDuplicates".to_owned(), json!(true));
 
     let mut elsewhen_values = Map::new();

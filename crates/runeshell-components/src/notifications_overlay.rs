@@ -330,25 +330,41 @@ impl NotificationToastCallbacks for ServiceNotificationCallbacks {
     }
 
     fn on_invoke(&self, id: u32) {
-        if let Some(target) = self.service.invoke(Some(id), None)
-            && let Some(argv) = target.omarchy_argv.as_deref()
-            && let Err(err) = spawn_validated_argv(argv)
-        {
-            tracing::warn!(id, error = %err, "failed to spawn omarchy notification exec argv");
+        if let Some(target) = self.service.invoke(Some(id), None) {
+            if let Some(argv) = target.omarchy_argv.as_deref() {
+                if let Err(err) = spawn_validated_argv(argv) {
+                    tracing::warn!(id, error = %err, "failed to spawn omarchy notification exec argv");
+                }
+            } else {
+                self.dispatcher
+                    .dispatch(ShellAction::FocusNotificationWindow {
+                        sender_pid: target.sender_pid,
+                        desktop_entry: target.desktop_entry,
+                        app_name: target.app_name,
+                    });
+            }
         }
     }
 
     fn on_invoke_action(&self, id: u32, key: &str) {
-        if let Some(target) = self.service.invoke_action(id, key, None)
-            && let Some(argv) = target.omarchy_argv.as_deref()
-            && let Err(err) = spawn_validated_argv(argv)
-        {
-            tracing::warn!(
-                id,
-                key,
-                error = %err,
-                "failed to spawn omarchy notification action argv"
-            );
+        if let Some(target) = self.service.invoke_action(id, key, None) {
+            if let Some(argv) = target.omarchy_argv.as_deref() {
+                if let Err(err) = spawn_validated_argv(argv) {
+                    tracing::warn!(
+                        id,
+                        key,
+                        error = %err,
+                        "failed to spawn omarchy notification action argv"
+                    );
+                }
+            } else {
+                self.dispatcher
+                    .dispatch(ShellAction::FocusNotificationWindow {
+                        sender_pid: target.sender_pid,
+                        desktop_entry: target.desktop_entry,
+                        app_name: target.app_name,
+                    });
+            }
         }
     }
 
@@ -1192,6 +1208,7 @@ fn toast_transition(anchor: NotificationAnchor, animations_enabled: bool) -> Tra
 #[derive(Default)]
 struct ToastOverlayState {
     keyboard_mode: bool,
+    expand_all: bool,
     selected_toast_id: Option<u32>,
     hovered_cards: HashSet<u32>,
     reported_paused: bool,
@@ -1602,6 +1619,7 @@ impl NotificationToastSurface {
                 st.card_heights.clear();
                 st.selected_toast_id = None;
                 st.keyboard_mode = false;
+                st.expand_all = false;
                 if st.reported_paused {
                     st.reported_paused = false;
                     true
@@ -1647,6 +1665,7 @@ impl NotificationToastSurface {
         // pushed into overflow while other toasts remain live.
         let (
             keyboard_mode,
+            expand_all,
             raw_selected_id,
             hovered_cards,
             expanded_toasts,
@@ -1670,6 +1689,7 @@ impl NotificationToastSurface {
             };
             (
                 st.keyboard_mode,
+                st.expand_all,
                 st.selected_toast_id,
                 st.hovered_cards.clone(),
                 st.expanded_toasts.clone(),
@@ -1728,7 +1748,7 @@ impl NotificationToastSurface {
         for entry in &visual_entries {
             let id = entry.toast.id();
             let is_hovered = hovered_cards.contains(&id);
-            let is_expanded_body = is_hovered || expanded_toasts.contains(&id);
+            let is_expanded_body = is_hovered || expand_all || expanded_toasts.contains(&id);
             let is_selected = effective_selected_id == Some(id);
             let measured_h = card_heights.get(&id).copied();
 
@@ -2439,6 +2459,19 @@ impl NotificationToastSurface {
                 .pixels_fit(img.pixels(), SurfaceFit::Fill),
         )
     }
+    fn handle_key_with_dispatcher(
+        &self,
+        ctx: &SurfaceContext,
+        key: &KeyEvent,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        let was_kbd = self.is_keyboard_mode();
+        let handled = self.handle_key(ctx, key);
+        if was_kbd && !self.is_keyboard_mode() {
+            dispatcher.dispatch(ShellAction::SetNotificationKeyboardMode(false));
+        }
+        handled
+    }
 }
 
 impl ShellComponent for NotificationToastSurface {
@@ -2476,6 +2509,7 @@ impl ShellComponent for NotificationToastSurface {
             st.card_heights.clear();
             st.selected_toast_id = None;
             st.keyboard_mode = false;
+            st.expand_all = false;
             if st.reported_paused {
                 st.reported_paused = false;
                 true
@@ -2493,9 +2527,9 @@ impl ShellComponent for NotificationToastSurface {
         ctx: &SurfaceContext,
         key: &KeyEvent,
         _tx: &mut Tx,
-        _dispatcher: &ShellDispatcher,
+        dispatcher: &ShellDispatcher,
     ) -> bool {
-        self.handle_key(ctx, key)
+        self.handle_key_with_dispatcher(ctx, key, dispatcher)
     }
 
     fn on_ipc(
@@ -2516,6 +2550,33 @@ impl ShellComponent for NotificationToastSurface {
             "toggle-keyboard" => {
                 let on = self.toggle_keyboard_mode();
                 Ok(if on { "on" } else { "off" }.to_owned())
+            }
+            "expand" => {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.expand_all = !st.expand_all;
+                Ok(if st.expand_all {
+                    "expanded"
+                } else {
+                    "collapsed"
+                }
+                .to_owned())
+            }
+            "expand-on" => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expand_all = true;
+                Ok("expanded".to_owned())
+            }
+            "expand-off" => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expand_all = false;
+                Ok("collapsed".to_owned())
             }
             "dismiss-all" => {
                 self.callbacks.on_dismiss_all();
@@ -2910,11 +2971,11 @@ mod tests {
         SurfacePlacement,
     };
     use runeshell_services::{
-        ActiveToast, BarConfig, BarPosition, ClockSnapshot, HokumSnapshot, HyprlandGeometry,
-        HyprlandMonitor, HyprlandSnapshot, LauncherSnapshot, MarkupSpan, NotificationAction,
-        NotificationAnchor, NotificationImageData, NotificationOverlayHint, NotificationRecord,
-        NotificationSnapshot, NotificationUrgency, NotificationsConfig, ShellConfig, ShellSnapshot,
-        ShellStyleConfig, ShellTheme, SliceRevisions, ThemeSource,
+        ActiveToast, BarConfig, BarPosition, ClockSnapshot, HyprlandGeometry, HyprlandMonitor,
+        HyprlandSnapshot, LauncherSnapshot, MarkupSpan, NotificationAction, NotificationAnchor,
+        NotificationImageData, NotificationOverlayHint, NotificationRecord, NotificationSnapshot,
+        NotificationUrgency, NotificationsConfig, ShellConfig, ShellSnapshot, ShellStyleConfig,
+        ShellTheme, SliceRevisions, ThemeSource,
     };
     use strata_kit::look::Look;
     use tempfile::TempDir;
@@ -2991,7 +3052,6 @@ mod tests {
             hyprland: hypr,
             clock: ClockSnapshot::now(),
             launcher: LauncherSnapshot::unavailable(),
-            hokum: HokumSnapshot::unavailable(),
             theme,
             theme_source: ThemeSource::Bundled {
                 id: "catppuccin-mocha".to_owned(),
@@ -4442,6 +4502,84 @@ mod tests {
         assert!(
             wakes.load(std::sync::atomic::Ordering::SeqCst) > wakes_before,
             "NotificationImagePool must invoke registered ImageCache redraw waker fallback"
+        );
+    }
+
+    #[test]
+    fn service_callbacks_focus_window_on_invoke_and_escape_exits_keyboard_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = runeshell_services::NotificationService::offline(
+            NotificationsConfig::default(),
+            dir.path(),
+        );
+        let dispatched = Arc::new(Mutex::new(Vec::<ShellAction>::new()));
+        let dispatched_sink = Arc::clone(&dispatched);
+        let dispatcher = ShellDispatcher::new(move |action| {
+            dispatched_sink.lock().expect("lock actions").push(action);
+        });
+
+        let n = svc.ingest(runeshell_services::IncomingNotification {
+            app_name: "Firefox".to_owned(),
+            desktop_entry: Some("firefox".to_owned()),
+            sender_pid: Some(4242),
+            summary: "Download Complete".to_owned(),
+            body: "archive.tar.gz".to_owned(),
+            ..runeshell_services::IncomingNotification::default()
+        });
+
+        let surface = NotificationToastSurface::with_service(svc.clone(), dispatcher.clone());
+        let snap = svc.snapshot();
+        let look = ShellTheme::load_from_dir(
+            &ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            },
+            Path::new("/nonexistent-omarchy-theme-dir"),
+        )
+        .look;
+        let mut ctx = make_ctx(snap.active_toasts, snap.config, look, false, 10.0);
+
+        // Calling on_invoke without omarchy-exec-argv dispatches FocusNotificationWindow.
+        surface.callbacks.on_invoke(n.id);
+        {
+            let actions = dispatched.lock().expect("lock actions");
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                ShellAction::FocusNotificationWindow {
+                    sender_pid: Some(4242),
+                    desktop_entry: Some(entry),
+                    app_name,
+                } if entry == "firefox" && app_name == "Firefox"
+            )));
+        }
+
+        // IPC "expand" toggles expand_all cleanly.
+        assert_eq!(
+            surface
+                .on_ipc("expand", &[], &dispatcher)
+                .expect("expand on"),
+            "expanded"
+        );
+        assert_eq!(
+            surface
+                .on_ipc("expand", &[], &dispatcher)
+                .expect("expand off"),
+            "collapsed"
+        );
+
+        // Re-seed a toast, activate keyboard mode, press Escape -> dispatches
+        // SetNotificationKeyboardMode(false) so ShellHost releases exclusive Wayland keys.
+        let _ = svc.send_test();
+        ctx.snapshot.notifications = svc.snapshot();
+        surface.set_keyboard_mode(true);
+        assert!(surface.is_keyboard_mode());
+        let esc = key_event(Key::Escape);
+        assert!(surface.handle_key_with_dispatcher(&ctx, &esc, &dispatcher));
+        assert!(!surface.is_keyboard_mode());
+        let actions = dispatched.lock().expect("lock actions");
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ShellAction::SetNotificationKeyboardMode(false)))
         );
     }
 }

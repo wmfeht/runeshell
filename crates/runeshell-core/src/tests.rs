@@ -6443,3 +6443,420 @@ fn config_update_self_persists_to_aliased_legacy_bar_layout_entry() {
 
     hub.stop();
 }
+
+#[test]
+fn notification_toast_surface_zero_idle_lifecycle_monitor_pinning_and_keyboard_mode() {
+    use rune::{KeyPolicy, OverlayInput, OverlayLevel};
+    use runeshell_services::{ServiceHub, ThemeSource};
+
+    use crate::{
+        NOTIFICATION_TOAST_SURFACE_ID, ShellComponent, ShellController, SurfaceContext,
+        SurfaceHost, SurfacePlacement, SurfaceSpec,
+    };
+
+    struct StubToastSurface;
+    impl ShellComponent for StubToastSurface {
+        fn spec(&self) -> SurfaceSpec {
+            SurfaceSpec {
+                id: NOTIFICATION_TOAST_SURFACE_ID,
+                namespace: "runeshell-notifications",
+                placement: SurfacePlacement::FullScreen,
+                level: OverlayLevel::AboveStatus,
+                keys: KeyPolicy::None,
+                input: OverlayInput::Regions,
+                visible_on_start: false,
+                fit_height: false,
+            }
+        }
+
+        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+            rune::el()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let (_app, ctrl) =
+        ShellController::headless_for_test(hub.clone(), vec![Box::new(StubToastSurface)], true);
+
+    // Initially 0 active toasts -> surface is hidden, monitor unpinned, keyboard mode off.
+    assert!(
+        !ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID),
+        "toast surface must start hidden for zero-idle unmap"
+    );
+    assert!(ctrl.pinned_notification_monitor().is_none());
+    assert!(!ctrl.is_notification_keyboard_mode());
+    assert_eq!(ctrl.toggle_notification_keyboard_mode(), None);
+
+    // 0 -> 1 active toast shows surface, pins focused monitor, and does NOT steal keyboard focus.
+    let id1 = hub.notifications().send_test();
+    assert_eq!(id1, 1);
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+    assert!(ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID));
+    let pinned_mon = ctrl.pinned_notification_monitor();
+    assert!(
+        pinned_mon.is_some(),
+        "focused Hyprland monitor must be pinned while toasts are live"
+    );
+    assert!(!ctrl.is_notification_keyboard_mode());
+
+    // Keyboard mode activates cleanly when toasts are visible, and toggles back off.
+    assert_eq!(ctrl.toggle_notification_keyboard_mode(), Some(true));
+    assert!(ctrl.is_notification_keyboard_mode());
+    assert!(!ctrl.set_notification_keyboard_mode(false));
+    assert!(!ctrl.is_notification_keyboard_mode());
+
+    // Re-enable keyboard mode, then dismiss last toast -> >0 -> 0 immediately hides surface,
+    // releases keyboard mode, and clears monitor pin!
+    assert!(ctrl.set_notification_keyboard_mode(true));
+    assert!(ctrl.is_notification_keyboard_mode());
+    let _ = hub.notifications().dismiss_all();
+    ctrl.sync_notification_toast_surface(&hub.snapshot());
+    assert!(
+        !ctrl.visible_set().contains(NOTIFICATION_TOAST_SURFACE_ID),
+        "toast surface must unmap immediately when 0 toasts remain"
+    );
+    assert!(ctrl.pinned_notification_monitor().is_none());
+    assert!(!ctrl.is_notification_keyboard_mode());
+
+    hub.stop();
+}
+
+#[test]
+fn notifications_omarchy_compat_and_native_ipc_full_parity() {
+    use runeshell_ipc::{OmarchyCompatReply, OmarchyCompatRequest, Response};
+    use runeshell_services::{IncomingNotification, NotificationUrgency, ServiceHub, ThemeSource};
+
+    use crate::{ShellController, dispatch_omarchy_compat};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        true,
+        dir.path().join("shell.json"),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+    let (_app, ctrl) = ShellController::headless_for_test(hub.clone(), Vec::new(), false);
+
+    let compat = |target: &str, method: &str, args: &[&str]| {
+        dispatch_omarchy_compat(
+            &ctrl,
+            &OmarchyCompatRequest {
+                target: target.to_owned(),
+                method: method.to_owned(),
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+            },
+        )
+    };
+
+    // 1. All 15 Omarchy compat `notifications` methods.
+    assert_eq!(
+        compat("notifications", "ping", &[]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        compat("notifications", "isDnd", &[]),
+        OmarchyCompatReply::ok("off")
+    );
+    assert_eq!(
+        compat("notifications", "setDnd", &["true"]),
+        OmarchyCompatReply::ok("on")
+    );
+    assert_eq!(
+        compat("notifications", "toggleDnd", &[]),
+        OmarchyCompatReply::ok("off")
+    );
+    assert_eq!(
+        compat("notifications", "count", &[]),
+        OmarchyCompatReply::ok("0")
+    );
+    assert_eq!(
+        compat("notifications", "keyboard", &[]),
+        OmarchyCompatReply::ok("none")
+    );
+    assert_eq!(
+        compat("notifications", "dismissOne", &[]),
+        OmarchyCompatReply::ok("none")
+    );
+    assert_eq!(
+        compat("notifications", "act", &[]),
+        OmarchyCompatReply::ok("none")
+    );
+
+    // Seed two notifications with actions.
+    let n1 = hub.notifications().ingest(IncomingNotification {
+        app_name: "Mail".to_owned(),
+        summary: "Quarterly Report".to_owned(),
+        body: "Ready for review".to_owned(),
+        actions: vec![
+            "default".to_owned(),
+            "Open".to_owned(),
+            "archive".to_owned(),
+            "Archive".to_owned(),
+        ],
+        urgency: NotificationUrgency::Normal,
+        ..IncomingNotification::default()
+    });
+    let n2 = hub.notifications().ingest(IncomingNotification {
+        app_name: "Chat".to_owned(),
+        summary: "Deploy Complete".to_owned(),
+        body: "All checks green".to_owned(),
+        actions: vec!["reply".to_owned(), "Reply".to_owned()],
+        urgency: NotificationUrgency::Normal,
+        ..IncomingNotification::default()
+    });
+    assert_eq!(
+        compat("notifications", "count", &[]),
+        OmarchyCompatReply::ok("2")
+    );
+    assert_eq!(
+        compat("notifications", "expand", &[]),
+        OmarchyCompatReply::ok("expanded")
+    );
+    assert_eq!(
+        compat("notifications", "expand", &[]),
+        OmarchyCompatReply::ok("collapsed")
+    );
+    assert_eq!(
+        compat("notifications", "keyboard", &[]),
+        OmarchyCompatReply::ok("on")
+    );
+    assert_eq!(
+        compat("notifications", "keyboard", &[]),
+        OmarchyCompatReply::ok("off")
+    );
+
+    let probe_reply = compat("notifications", "probe", &[]);
+    match probe_reply {
+        OmarchyCompatReply::Ok(body) => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&body).expect("probe reply must be valid JSON");
+            assert_eq!(parsed["ownedDbus"], serde_json::json!(false));
+            assert_eq!(parsed["toasts"], serde_json::json!(2));
+            assert_eq!(parsed["history"], serde_json::json!(2));
+            assert_eq!(parsed["unread"], serde_json::json!(2));
+            assert_eq!(parsed["doNotDisturb"], serde_json::json!(false));
+        }
+        other => panic!("expected Ok probe reply, got {other:?}"),
+    }
+
+    // invokeAction 0 on newest (n2) invokes "reply" and dismisses n2.
+    assert_eq!(
+        compat("notifications", "invokeAction", &["0"]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        compat("notifications", "count", &[]),
+        OmarchyCompatReply::ok("1")
+    );
+
+    // dismiss by summary substring dismisses n1.
+    assert_eq!(
+        compat("notifications", "dismiss", &["quarterly"]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(
+        compat("notifications", "count", &[]),
+        OmarchyCompatReply::ok("0")
+    );
+
+    // showHistory toggles Notification Center & marks unread as read.
+    assert_eq!(
+        compat("notifications", "showHistory", &[]),
+        OmarchyCompatReply::ok("ok")
+    );
+    assert_eq!(hub.notifications().snapshot().unread_count, 0);
+
+    // 2. Native `runeshell ipc call notifications <action>` parity.
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "ping", &[]),
+        Response::Ok { message: Some(ref m), .. } if m == "ok"
+    ));
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "test", &[]),
+        Response::Ok { .. }
+    ));
+    assert_eq!(hub.notifications().snapshot().active_toasts.len(), 1);
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "dnd", &["on".to_owned()]),
+        Response::Ok { message: Some(ref m), .. } if m == "on"
+    ));
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "dnd", &["off".to_owned()]),
+        Response::Ok { message: Some(ref m), .. } if m == "off"
+    ));
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "status", &[]),
+        Response::Ok { data: Some(ref d), .. } if d["toasts"] == 1
+    ));
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "history", &[]),
+        Response::Ok { data: Some(serde_json::Value::Array(ref arr)), .. } if arr.len() >= 3
+    ));
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "dismiss", &["--all".to_owned()]),
+        Response::Ok { message: Some(ref m), .. } if m == "ok"
+    ));
+    assert_eq!(hub.notifications().snapshot().active_toasts.len(), 0);
+    assert!(matches!(
+        ctrl.dispatch_target("notifications", "clear", &[]),
+        Response::Ok { .. }
+    ));
+    assert!(hub.notifications().snapshot().history.is_empty());
+
+    // Suppress unused variable warnings for n1/n2 ids.
+    assert!(n1.id > 0 && n2.id > n1.id);
+
+    hub.stop();
+}
+
+#[test]
+fn real_host_bridge_implements_all_15_notifications_methods_open_settings_and_event_fanout() {
+    use std::sync::Arc;
+
+    use runeshell_luau::{HostBridge, UiCommand};
+    use runeshell_services::{
+        IncomingNotification, NotificationUrgency, ServiceHub, ServiceSlice, ShellConfig,
+        ThemeSource,
+    };
+
+    use crate::{EXTENSION_EVENT_SLICES, RealHostBridge};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_json = dir.path().join("shell.json");
+    let hub = ServiceHub::with_explicit_paths(
+        ThemeSource::Bundled {
+            id: "tokyo-night".to_owned(),
+        },
+        false,
+        shell_json.clone(),
+        dir.path().join("shell.toml"),
+        dir.path().join("theme"),
+    );
+
+    let bridge =
+        Arc::new(RealHostBridge::new(hub.clone()).with_shell_json_path(shell_json.clone()));
+
+    // Verify all 15 HostBridge::notifications_* methods.
+    assert!(!bridge.notifications_is_dnd("ext").expect("is_dnd"));
+    assert!(bridge.notifications_set_dnd("ext", true).expect("set_dnd"));
+    assert!(bridge.notifications_is_dnd("ext").expect("is_dnd true"));
+    assert!(!bridge.notifications_toggle_dnd("ext").expect("toggle_dnd"));
+
+    let test_id = bridge.notifications_send_test("ext").expect("send_test");
+    assert!(test_id >= 1);
+
+    let n2 = hub.notifications().ingest(IncomingNotification {
+        app_name: "ChatApp".to_owned(),
+        summary: "Ping".to_owned(),
+        body: "Hello".to_owned(),
+        actions: vec![
+            "default".to_owned(),
+            "Open".to_owned(),
+            "reply".to_owned(),
+            "Reply".to_owned(),
+        ],
+        urgency: NotificationUrgency::Normal,
+        ..IncomingNotification::default()
+    });
+
+    let status = bridge.notifications_status("ext").expect("status");
+    assert_eq!(status["active_count"], serde_json::json!(2));
+    assert_eq!(status["history_count"], serde_json::json!(2));
+    assert_eq!(status["unread_count"], serde_json::json!(2));
+
+    let active = bridge
+        .notifications_list_active("ext")
+        .expect("list_active");
+    assert_eq!(active.as_array().map(Vec::len), Some(2));
+
+    let history = bridge
+        .notifications_list_history("ext", Some(1))
+        .expect("list_history");
+    assert_eq!(history.as_array().map(Vec::len), Some(1));
+
+    assert!(
+        bridge
+            .notifications_invoke_action("ext", n2.id, "reply")
+            .expect("invoke_action")
+    );
+    assert!(
+        bridge
+            .notifications_invoke("ext", Some(test_id))
+            .expect("invoke")
+    );
+
+    let test_id2 = bridge.notifications_send_test("ext").expect("send_test 2");
+    assert!(
+        bridge
+            .notifications_dismiss("ext", Some(test_id2))
+            .expect("dismiss")
+    );
+    let _ = bridge.notifications_send_test("ext").expect("send_test 3");
+    assert_eq!(
+        bridge
+            .notifications_dismiss_all("ext")
+            .expect("dismiss_all"),
+        1
+    );
+
+    bridge
+        .notifications_mark_all_read("ext")
+        .expect("mark_all_read");
+    assert_eq!(hub.notifications().snapshot().unread_count, 0);
+
+    assert!(
+        bridge
+            .notifications_remove_history("ext", test_id)
+            .expect("remove_history")
+    );
+    bridge
+        .notifications_clear_history("ext")
+        .expect("clear_history");
+    assert!(hub.notifications().snapshot().history.is_empty());
+
+    // set_app_muted updates NotificationService (lowercase-normalized) and persists into shell.json.
+    bridge
+        .notifications_set_app_muted("ext", "Slack", true)
+        .expect("set_app_muted");
+    assert_eq!(
+        hub.notifications().snapshot().muted_apps,
+        vec!["slack".to_owned()]
+    );
+    let disk_cfg = ShellConfig::load_from_path(&shell_json).expect("reload shell.json");
+    assert_eq!(
+        disk_cfg.effective_notifications().muted_apps,
+        vec!["slack".to_owned()]
+    );
+
+    // UiCommand::Custom { name: "open_settings", payload } handles requested page cleanly.
+    let res = bridge
+        .ui_command(
+            "runeshell.notifications",
+            UiCommand::Custom {
+                name: "open_settings".to_owned(),
+                payload: serde_json::json!("notifications"),
+            },
+        )
+        .expect("open_settings custom command");
+    assert_eq!(res["ok"], serde_json::json!(true));
+    assert_eq!(res["page"], serde_json::json!("notifications"));
+
+    // ServiceSlice::Notifications is in EXTENSION_EVENT_SLICES.
+    assert!(EXTENSION_EVENT_SLICES.contains(&ServiceSlice::Notifications));
+
+    bridge.shutdown();
+    hub.stop();
+}

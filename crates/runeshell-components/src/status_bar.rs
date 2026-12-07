@@ -1,5 +1,5 @@
 //! Primary shell status bar component rendered via the 5-zone Omarchy bar composer
-//! ([`crate::bar_chrome`]), displaying live Hyprland workspaces, active window title, Hokum
+//! ([`crate::bar_chrome`]), displaying live Hyprland workspaces, active window title, native
 //! controls, theme switcher, wall clock, and Quick Panel trigger.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,6 @@ use runeshell_core::{
     BarEdge, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost,
     SurfacePlacement, SurfaceSpec, compute_bar_bleed_insets,
 };
-use runeshell_services::HokumSection;
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 
@@ -139,7 +138,7 @@ impl ShellComponent for StatusBar {
             center: vec![clock_pill(ctx, look, self.metrics)],
             center_end: Vec::new(),
             right: vec![
-                hokum_tray_group(ctx, look, self.edge, self.metrics),
+                native_controls_group(ctx, look, self.edge, self.metrics),
                 theme_chip(ctx, look, self.metrics),
                 controls_button(ctx, look, self.edge, self.metrics),
             ],
@@ -402,26 +401,31 @@ fn theme_chip(ctx: &SurfaceContext, look: &Look, metrics: BarMetrics) -> El {
         .child(text(&theme.name).font(kit.ty.small).color(kit.c.text_muted))
 }
 
-fn hokum_tray_group(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: BarMetrics) -> El {
+fn native_controls_group(
+    ctx: &SurfaceContext,
+    look: &Look,
+    edge: BarEdge,
+    metrics: BarMetrics,
+) -> El {
     let kit = &look.kit;
-    let hokum = &ctx.snapshot.hokum;
-    let dnd = hokum.dnd;
+    let notif = &ctx.snapshot.notifications;
+    let dnd = notif.dnd;
     let dnd_color = if dnd {
         kit.c.danger.fg
-    } else if hokum.daemon_ready {
+    } else if notif.dbus_owned {
         kit.c.text_strong
     } else {
         kit.c.text_muted
     };
 
     row()
-        .key("bar-hokum-group")
+        .key("bar-native-controls-group")
         .h(metrics.size_horizontal)
         .items_center()
         .child(bar_icon_button(
             BarIconButtonSpec {
-                key: "bar-hokum-sound",
-                a11y_label: "Open Hokum Sound",
+                key: "bar-audio",
+                a11y_label: "Open Sound Controls",
                 glyph: BarGlyph::Lucide(IconName::Volume),
                 slot: BarSlotKind::Status,
                 bar_edge: edge,
@@ -432,13 +436,13 @@ fn hokum_tray_group(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: B
             },
             look,
             |host: &mut SurfaceHost| {
-                host.dispatch(ShellAction::OpenHokum(HokumSection::Sound));
+                host.dispatch(ShellAction::TogglePanel("runeshell.audio".to_owned()));
             },
         ))
         .child(bar_icon_button(
             BarIconButtonSpec {
-                key: "bar-hokum-bt",
-                a11y_label: "Open Hokum Bluetooth",
+                key: "bar-bluetooth",
+                a11y_label: "Open Bluetooth Controls",
                 glyph: BarGlyph::Lucide(IconName::Network),
                 slot: BarSlotKind::Status,
                 bar_edge: edge,
@@ -449,13 +453,13 @@ fn hokum_tray_group(ctx: &SurfaceContext, look: &Look, edge: BarEdge, metrics: B
             },
             look,
             |host: &mut SurfaceHost| {
-                host.dispatch(ShellAction::OpenHokum(HokumSection::Bluetooth));
+                host.dispatch(ShellAction::TogglePanel("runeshell.bluetooth".to_owned()));
             },
         ))
         .child(bar_icon_button(
             BarIconButtonSpec {
-                key: "bar-hokum-dnd",
-                a11y_label: "Toggle Hokum Do Not Disturb",
+                key: "bar-dnd",
+                a11y_label: "Toggle Do Not Disturb",
                 glyph: BarGlyph::Lucide(if dnd {
                     IconName::VolumeMute
                 } else {

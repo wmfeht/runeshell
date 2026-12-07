@@ -26,6 +26,7 @@ pub const LEGACY_EXTENSION_ALIASES: &[(&str, &str)] = &[
     ("omarchy.reminders", "runeshell.reminders"),
     ("omarchy.agents", "runeshell.agents"),
     ("omarchy.lock", "runeshell.lock"),
+    ("omarchy.notifications", "runeshell.notifications"),
 ];
 
 /// Resolves a legacy `omarchy.*` extension identifier to its canonical `runeshell.*` identifier.
@@ -44,6 +45,7 @@ pub fn resolve_canonical_extension_id(id: &str) -> Cow<'_, str> {
         "omarchy.reminders" => Cow::Borrowed("runeshell.reminders"),
         "omarchy.agents" => Cow::Borrowed("runeshell.agents"),
         "omarchy.lock" => Cow::Borrowed("runeshell.lock"),
+        "omarchy.notifications" => Cow::Borrowed("runeshell.notifications"),
         _ => Cow::Borrowed(id),
     }
 }
@@ -675,6 +677,7 @@ pub fn dispatch_omarchy_compat(
         "nightlight" => dispatch_nightlight(backend, &req.method, args),
         "battery" => dispatch_battery(backend, &req.method, args),
         "osd" => dispatch_osd(backend, &req.method, args),
+        "polkit" => backend.call_extension_ipc("runeshell.polkit", &req.method, args),
         "image-selector" => dispatch_image_selector(backend, &req.method, args),
         "omarchy.dock" => dispatch_dock(backend, &req.method, args),
         target if is_extension_target(target) => {
@@ -2224,5 +2227,31 @@ mod tests {
 
         drop(server);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn notifications_alias_and_short_polkit_target_route_canonically() {
+        assert_eq!(
+            resolve_canonical_extension_id("omarchy.notifications"),
+            "runeshell.notifications"
+        );
+        assert_eq!(
+            legacy_extension_alias("runeshell.notifications"),
+            Some("omarchy.notifications")
+        );
+
+        let router = OmarchyCompatRouter::new(RecordingBackend::default());
+        assert_eq!(
+            router.dispatch(&req("omarchy.notifications", "toggle", &[])),
+            OmarchyCompatReply::ok("runeshell.notifications.toggle")
+        );
+        assert_eq!(
+            router.dispatch(&req("polkit", "status", &[])),
+            OmarchyCompatReply::ok("runeshell.polkit.status")
+        );
+        assert_eq!(
+            router.dispatch(&req("polkit", "cancel", &["req-1"])),
+            OmarchyCompatReply::ok("runeshell.polkit.cancel")
+        );
     }
 }

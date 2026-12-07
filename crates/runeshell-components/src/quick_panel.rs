@@ -6,10 +6,9 @@ use rune::{
     col, el, row, spacer, text,
 };
 use runeshell_core::{
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec,
+    NOTIFICATION_CENTER_EXTENSION_ID, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
+    SurfaceHost, SurfacePlacement, SurfaceSpec,
 };
-use runeshell_services::HokumSection;
 use strata_kit::look::Look;
 
 use crate::panel_ui::resolve_panel_card_border;
@@ -84,22 +83,19 @@ impl ShellComponent for QuickPanel {
         } else {
             "unavailable"
         };
-        let hokum_state = if ctx.snapshot.hokum.daemon_ready {
-            if ctx.snapshot.hokum.dnd {
-                "hokum (DND)"
+        let notif = &ctx.snapshot.notifications;
+        let notif_state = if notif.dbus_owned {
+            if notif.dnd {
+                "org.freedesktop.Notifications (DND)"
             } else {
-                "hokum (active)"
+                "org.freedesktop.Notifications (Active)"
             }
-        } else if ctx.snapshot.hokum.available {
-            "hokum (starting)"
+        } else if notif.dnd {
+            "Standby (DND)"
         } else {
-            "unavailable"
+            "Standby"
         };
-        let dnd_label = if ctx.snapshot.hokum.dnd {
-            "Do Not Disturb: On"
-        } else {
-            "Do Not Disturb: Off"
-        };
+        let dnd_label = if notif.dnd { "DND: On" } else { "DND: Off" };
         let floating_label = if ctx.prefs.floating_bar {
             "Switch Bar to Docked Top"
         } else {
@@ -128,7 +124,7 @@ impl ShellComponent for QuickPanel {
                 look,
                 session_state,
                 launcher_state,
-                hokum_state,
+                notif_state,
                 &monitor_desc,
                 hypr.active_workspace_id,
                 hypr.total_windows(),
@@ -142,36 +138,40 @@ impl ShellComponent for QuickPanel {
                     .gap(6.0)
                     .child(
                         row()
-                            .key("qp-hokum-row")
+                            .key("qp-native-row")
                             .w_full()
                             .gap(6.0)
                             .child(compact_button(
-                                "qp-hokum-notif",
-                                "Notif",
+                                "qp-notif-center",
+                                "Notifications",
                                 false,
                                 look,
                                 |host| {
-                                    host.dispatch(ShellAction::OpenHokum(
-                                        HokumSection::Notifications,
+                                    host.dispatch(ShellAction::TogglePanel(
+                                        NOTIFICATION_CENTER_EXTENSION_ID.to_owned(),
                                     ));
                                 },
                             ))
                             .child(compact_button(
-                                "qp-hokum-sound",
+                                "qp-audio-panel",
                                 "Sound",
                                 false,
                                 look,
                                 |host| {
-                                    host.dispatch(ShellAction::OpenHokum(HokumSection::Sound));
+                                    host.dispatch(ShellAction::TogglePanel(
+                                        "runeshell.audio".to_owned(),
+                                    ));
                                 },
                             ))
                             .child(compact_button(
-                                "qp-hokum-bt",
+                                "qp-bluetooth-panel",
                                 "Bluetooth",
                                 false,
                                 look,
                                 |host| {
-                                    host.dispatch(ShellAction::OpenHokum(HokumSection::Bluetooth));
+                                    host.dispatch(ShellAction::TogglePanel(
+                                        "runeshell.bluetooth".to_owned(),
+                                    ));
                                 },
                             )),
                     )
@@ -181,15 +181,15 @@ impl ShellComponent for QuickPanel {
                             .w_full()
                             .gap(6.0)
                             .child(compact_button(
-                                "qp-hokum-dnd",
+                                "qp-notif-dnd",
                                 dnd_label,
-                                ctx.snapshot.hokum.dnd,
+                                notif.dnd,
                                 look,
                                 |host| host.dispatch(ShellAction::ToggleDnd),
                             ))
                             .child(compact_button(
-                                "qp-hokum-test",
-                                "Test Card",
+                                "qp-notif-test",
+                                "Test",
                                 false,
                                 look,
                                 |host| {
@@ -197,8 +197,8 @@ impl ShellComponent for QuickPanel {
                                 },
                             ))
                             .child(compact_button(
-                                "qp-hokum-dismiss",
-                                "Clear",
+                                "qp-notif-dismiss",
+                                "Dismiss All",
                                 false,
                                 look,
                                 |host| {
@@ -344,7 +344,7 @@ fn telemetry_block(
     look: &Look,
     session_state: &str,
     launcher_state: &str,
-    hokum_state: &str,
+    notif_state: &str,
     monitor_desc: &str,
     active_ws: i32,
     total_windows: u32,
@@ -371,7 +371,12 @@ fn telemetry_block(
             kit.c.text_base,
             look,
         ))
-        .child(telemetry_line("Hokum", hokum_state, kit.c.text_base, look))
+        .child(telemetry_line(
+            "Notifications",
+            notif_state,
+            kit.c.text_base,
+            look,
+        ))
         .child(telemetry_line(
             "Monitor",
             monitor_desc,

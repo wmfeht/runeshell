@@ -35,7 +35,8 @@ pub use fonts::{
     select_registered_family, shell_fonts,
 };
 pub use host::{
-    BarComponentFactory, LAUNCHER_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
+    BarComponentFactory, LAUNCHER_SURFACE_ID, NOTIFICATION_CENTER_EXTENSION_ID,
+    NOTIFICATION_TOAST_SURFACE_ID, ShellController, ShellHost, bar_off_state_path,
     convert_hyprland_clients_to_open_windows, effective_bar_input, effective_bar_input_with_bleed,
     hyprland_border_from_geometry, is_bar_off_at, merge_configure_size, set_bar_off_at,
 };

@@ -24,9 +24,9 @@ use runeshell_luau::{
     ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 use runeshell_services::{
-    HttpHostRequest, ProcessRunSpec, ProcessSpawnSpec, ServiceError, ServiceHub, ServiceSlice,
-    ShellConfig, ShellSnapshot, SliceRevisions, TcpSocketManager, ThumbnailReady,
-    UnixSocketManager, WatchGuard, WatchTarget,
+    HttpHostRequest, NotificationRecord, ProcessRunSpec, ProcessSpawnSpec, ServiceError,
+    ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot, SliceRevisions, TcpSocketManager,
+    ThumbnailReady, UnixSocketManager, WatchGuard, WatchTarget,
     config::{resolve_shell_json_path, write_file_atomic},
     fs_watch::{DEFAULT_DEBOUNCE, spawn_debounced_watcher},
     io_host,
@@ -61,7 +61,7 @@ pub const LUAU_MODAL_SURFACE_ID: &str = "luau-modal";
 pub const EXTENSION_EVENT_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Hyprland,
     ServiceSlice::Theme,
-    ServiceSlice::Hokum,
+    ServiceSlice::Notifications,
     ServiceSlice::Config,
     ServiceSlice::Geometry,
     ServiceSlice::Tray,
@@ -912,6 +912,26 @@ impl HostBridge for RealHostBridge {
                 }
                 Ok(Value::Bool(true))
             }
+            UiCommand::Custom { name, payload } if name == "open_settings" => {
+                let page = payload
+                    .as_str()
+                    .or_else(|| payload.get("page").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ctrl) = self.controller() {
+                    if self.is_extensions_locked() {
+                        let page_owned = page.clone();
+                        self.hub.spawn_blocking(move || {
+                            ctrl.open_unified_settings(page_owned.as_deref());
+                        });
+                        return Ok(json!({ "ok": true, "queued": true, "page": page }));
+                    }
+                    ctrl.open_unified_settings(page.as_deref());
+                    return Ok(json!({ "ok": true, "page": page }));
+                }
+                Ok(json!({ "ok": true, "attached": false, "page": page }))
+            }
             UiCommand::Custom { name, payload } => {
                 tracing::debug!(
                     extension = %ext_id,
@@ -949,7 +969,10 @@ impl HostBridge for RealHostBridge {
             // Core Rust targets can invoke modal/launcher mutual exclusion (which acquires
             // `ExtensionManager`'s mutex). Offload when already inside a Luau turn to avoid
             // same-thread re-entrant deadlocks; otherwise dispatch synchronously.
-            if matches!(target, "shell" | "launcher" | "omarchy.bar" | "settings") {
+            if matches!(
+                target,
+                "shell" | "launcher" | "omarchy.bar" | "settings" | "notifications"
+            ) {
                 if self.is_extensions_locked() {
                     let target_owned = target.to_owned();
                     let action_owned = action.to_owned();
@@ -1458,6 +1481,139 @@ impl HostBridge for RealHostBridge {
             .query_domain(domain.as_str(), method, params)
             .map_err(map_service_err)
     }
+
+    fn notifications_status(&self, _ext_id: &str) -> HostResult<Value> {
+        let snap = self.hub.notifications().snapshot();
+        Ok(json!({
+            "owned_dbus": snap.dbus_owned,
+            "dbus_owned": snap.dbus_owned,
+            "owner_name": snap.owner_name,
+            "dnd": snap.dnd,
+            "fullscreen_quiet_active": snap.fullscreen_quiet_active,
+            "active_count": snap.active_toasts.len(),
+            "history_count": snap.history.len(),
+            "unread_count": snap.unread_count,
+            "muted_apps": snap.muted_apps,
+        }))
+    }
+
+    fn notifications_list_active(&self, _ext_id: &str) -> HostResult<Value> {
+        let snap = self.hub.notifications().snapshot();
+        Ok(Value::Array(
+            snap.active_toasts
+                .iter()
+                .map(|toast| notification_record_to_luau_json(&toast.record, true))
+                .collect(),
+        ))
+    }
+
+    fn notifications_list_history(&self, _ext_id: &str, limit: Option<usize>) -> HostResult<Value> {
+        let snap = self.hub.notifications().snapshot();
+        let active_ids: HashSet<u32> = snap.active_toasts.iter().map(|t| t.id()).collect();
+        let cap = limit.unwrap_or(snap.history.len());
+        Ok(Value::Array(
+            snap.history
+                .iter()
+                .take(cap)
+                .map(|rec| notification_record_to_luau_json(rec, active_ids.contains(&rec.id)))
+                .collect(),
+        ))
+    }
+
+    fn notifications_is_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Ok(self.hub.notifications().is_dnd())
+    }
+
+    fn notifications_set_dnd(&self, _ext_id: &str, enabled: bool) -> HostResult<bool> {
+        Ok(self.hub.notifications().set_dnd(enabled))
+    }
+
+    fn notifications_toggle_dnd(&self, _ext_id: &str) -> HostResult<bool> {
+        Ok(self.hub.notifications().toggle_dnd())
+    }
+
+    fn notifications_dismiss(&self, _ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        let svc = self.hub.notifications();
+        Ok(match id {
+            Some(nid) => svc.dismiss(nid),
+            None => svc.dismiss_newest().is_some(),
+        })
+    }
+
+    fn notifications_dismiss_all(&self, _ext_id: &str) -> HostResult<usize> {
+        Ok(self.hub.notifications().dismiss_all().len())
+    }
+
+    fn notifications_invoke(&self, _ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        let Some(target) = self.hub.notifications().invoke(id, None) else {
+            return Ok(false);
+        };
+        self.hub.execute_invoke_target(&target);
+        Ok(true)
+    }
+
+    fn notifications_invoke_action(&self, _ext_id: &str, id: u32, key: &str) -> HostResult<bool> {
+        let Some(target) = self.hub.notifications().invoke_action(id, key, None) else {
+            return Ok(false);
+        };
+        self.hub.execute_invoke_target(&target);
+        Ok(true)
+    }
+
+    fn notifications_mark_all_read(&self, _ext_id: &str) -> HostResult<()> {
+        self.hub.notifications().mark_all_read();
+        Ok(())
+    }
+
+    fn notifications_remove_history(&self, _ext_id: &str, id: u32) -> HostResult<bool> {
+        Ok(self.hub.notifications().remove_history(id))
+    }
+
+    fn notifications_clear_history(&self, _ext_id: &str) -> HostResult<()> {
+        self.hub.notifications().clear_history();
+        Ok(())
+    }
+
+    fn notifications_set_app_muted(
+        &self,
+        _ext_id: &str,
+        app_name: &str,
+        muted: bool,
+    ) -> HostResult<()> {
+        let changed = self.hub.notifications().set_app_muted(app_name, muted);
+        if changed && (self.shell_json_path.is_some() || !self.hub.is_offline()) {
+            let mut next = self.hub.snapshot().config;
+            let mut notif = next.effective_notifications();
+            notif.muted_apps = self.hub.notifications().snapshot().muted_apps;
+            next.notifications = Some(notif);
+            let target = self.resolved_shell_json_path();
+            if let Err(err) = next.save_atomic(&target) {
+                tracing::warn!(
+                    path = %target.display(),
+                    error = %err,
+                    "failed to persist muted notification apps to shell.json"
+                );
+            } else {
+                self.hub.reload_config();
+            }
+        }
+        Ok(())
+    }
+
+    fn notifications_send_test(&self, _ext_id: &str) -> HostResult<u32> {
+        Ok(self.hub.notifications().send_test())
+    }
+}
+
+fn notification_record_to_luau_json(rec: &NotificationRecord, is_active: bool) -> Value {
+    let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("is_active".to_owned(), Value::Bool(is_active));
+        if let Some(glyph) = rec.overlay.omarchy_glyph.as_ref() {
+            obj.insert("omarchy_glyph".to_owned(), Value::String(glyph.clone()));
+        }
+    }
+    val
 }
 
 // ============================================================================
@@ -1685,10 +1841,40 @@ fn collect_slice_events(
                     events.push(("hyprland.configreloaded", val));
                 }
             }
-            ServiceSlice::Hokum => {
-                if let Ok(val) = serde_json::to_value(&snap.hokum) {
-                    events.push(("hokum.changed", val));
-                }
+            ServiceSlice::Notifications => {
+                let n = &snap.notifications;
+                let active_ids: HashSet<u32> = n.active_toasts.iter().map(|t| t.id()).collect();
+                let active_val = Value::Array(
+                    n.active_toasts
+                        .iter()
+                        .map(|toast| notification_record_to_luau_json(&toast.record, true))
+                        .collect(),
+                );
+                let history_val = Value::Array(
+                    n.history
+                        .iter()
+                        .map(|rec| {
+                            notification_record_to_luau_json(rec, active_ids.contains(&rec.id))
+                        })
+                        .collect(),
+                );
+                events.push((
+                    "notifications.changed",
+                    json!({
+                        "owned_dbus": n.dbus_owned,
+                        "dbus_owned": n.dbus_owned,
+                        "owner_name": n.owner_name,
+                        "dnd": n.dnd,
+                        "fullscreen_quiet_active": n.fullscreen_quiet_active,
+                        "active_count": n.active_toasts.len(),
+                        "history_count": n.history.len(),
+                        "unread_count": n.unread_count,
+                        "muted_apps": n.muted_apps,
+                        "active": active_val,
+                        "active_toasts": active_val,
+                        "history": history_val,
+                    }),
+                ));
             }
             ServiceSlice::Tray => {
                 events.push(("tray.changed", snap.tray.to_json()));
@@ -1759,7 +1945,7 @@ fn collect_slice_events(
             ServiceSlice::Config => {
                 config_changed = true;
             }
-            ServiceSlice::Clock | ServiceSlice::Launcher | ServiceSlice::Notifications => {}
+            ServiceSlice::Clock | ServiceSlice::Launcher => {}
         }
     }
 

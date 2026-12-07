@@ -14,7 +14,8 @@ use rune::{
     WindowHandle, WindowOptions, WindowSpec, col, el, row, text,
 };
 use runeshell_services::{
-    BarBackground, BarPosition, BarZone, ShellConfig, ShellStyleConfig, WidgetEntry,
+    BarBackground, BarPosition, BarZone, NotificationsConfig, ShellConfig, ShellStyleConfig,
+    WidgetEntry,
 };
 use serde_json::Value;
 use startmenu_style::{
@@ -37,6 +38,7 @@ mod controls;
 pub mod extensions;
 pub mod font_picker;
 mod launcher;
+mod notifications;
 mod system;
 
 pub use bridge::{
@@ -94,17 +96,19 @@ pub enum SettingsPage {
     Appearance,
     Bar,
     Launcher,
+    Notifications,
     WidgetsExtensions,
     SystemIntegrations,
     About,
 }
 
 impl SettingsPage {
-    /// All six settings pages in left-rail declaration order.
-    pub const ALL: [Self; 6] = [
+    /// All seven settings pages in left-rail declaration order.
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Bar,
         Self::Launcher,
+        Self::Notifications,
         Self::WidgetsExtensions,
         Self::SystemIntegrations,
         Self::About,
@@ -117,10 +121,13 @@ impl SettingsPage {
             "appearance" | "theme" | "style" => Some(Self::Appearance),
             "bar" | "layout" | "zones" => Some(Self::Bar),
             "launcher" | "startmenu" | "menu" => Some(Self::Launcher),
+            "notifications" | "notification" | "notif" | "toasts" | "dnd" => {
+                Some(Self::Notifications)
+            }
             "widgets" | "extensions" | "widgets-extensions" | "plugins" | "luau" => {
                 Some(Self::WidgetsExtensions)
             }
-            "system" | "integrations" | "system-integrations" | "idle" | "ipc" | "hokum" => {
+            "system" | "integrations" | "system-integrations" | "idle" | "ipc" => {
                 Some(Self::SystemIntegrations)
             }
             "about" | "diagnostics" | "info" => Some(Self::About),
@@ -135,6 +142,7 @@ impl SettingsPage {
             Self::Appearance => "Appearance",
             Self::Bar => "Bar",
             Self::Launcher => "Launcher",
+            Self::Notifications => "Notifications",
             Self::WidgetsExtensions => "Widgets & Extensions",
             Self::SystemIntegrations => "System & Integrations",
             Self::About => "About & Diagnostics",
@@ -148,6 +156,7 @@ impl SettingsPage {
             Self::Appearance => "appearance",
             Self::Bar => "bar",
             Self::Launcher => "launcher",
+            Self::Notifications => "notifications",
             Self::WidgetsExtensions => "widgets-extensions",
             Self::SystemIntegrations => "system-integrations",
             Self::About => "about",
@@ -162,7 +171,7 @@ struct NavEntry {
     icon: IconName,
 }
 
-const NAV_ENTRIES: [NavEntry; 6] = [
+const NAV_ENTRIES: [NavEntry; 7] = [
     NavEntry {
         page: SettingsPage::Appearance,
         label: "Appearance",
@@ -182,6 +191,12 @@ const NAV_ENTRIES: [NavEntry; 6] = [
         icon: IconName::AppWindow,
     },
     NavEntry {
+        page: SettingsPage::Notifications,
+        label: "Notifications",
+        subtitle: "Anchor, decks, timeouts, rules",
+        icon: IconName::ListChecks,
+    },
+    NavEntry {
         page: SettingsPage::WidgetsExtensions,
         label: "Widgets & Extensions",
         subtitle: "Luau plugins & schema settings",
@@ -190,7 +205,7 @@ const NAV_ENTRIES: [NavEntry; 6] = [
     NavEntry {
         page: SettingsPage::SystemIntegrations,
         label: "System & Integrations",
-        subtitle: "Idle, monitors, IPC, Hokum",
+        subtitle: "Idle, monitors, IPC",
         icon: IconName::Sliders,
     },
     NavEntry {
@@ -522,6 +537,7 @@ impl SettingsState {
             SettingsPage::Appearance => appearance::matches_search(&needle),
             SettingsPage::Bar => bar::matches_search(self, &needle),
             SettingsPage::Launcher => launcher::matches_search(self, &needle),
+            SettingsPage::Notifications => notifications::matches_search(self, &needle),
             SettingsPage::WidgetsExtensions => extensions::matches_search(self, &needle),
             SettingsPage::SystemIntegrations => system::matches_search(self, &needle),
             SettingsPage::About => about::matches_search(self, &needle),
@@ -789,9 +805,28 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Toggles Hokum theme KDL synchronization via `self.host`.
-    pub fn set_hokum_theme_sync(&mut self, enabled: bool) {
-        self.record_host_result(self.host.set_hokum_theme_sync(enabled), None);
+    /// Persists updated native [`NotificationsConfig`] into `shell.json` via `self.host`.
+    pub fn set_notifications_config(&mut self, next_notif: NotificationsConfig) {
+        let mut next = self.shell_config.clone();
+        next.notifications = Some(next_notif.clamped());
+        self.record_host_result(self.host.update_shell_config(next), None);
+        self.refresh_from_host();
+    }
+
+    /// Removes `app_name` (case-insensitively) from `notifications.muted_apps` and persists.
+    pub fn remove_muted_notification_app(&mut self, app_name: &str) {
+        let mut next_notif = self.shell_config.effective_notifications();
+        let needle = app_name.trim();
+        next_notif
+            .muted_apps
+            .retain(|a| !a.trim().eq_ignore_ascii_case(needle));
+        self.set_notifications_config(next_notif);
+    }
+
+    /// Sends a sample test notification card via `self.host`.
+    pub fn send_test_notification(&mut self) {
+        let res = self.host.send_test_notification().map(|_| ());
+        self.record_host_result(res, Some("Sent test notification".to_owned()));
         self.refresh_from_host();
     }
 
@@ -1448,6 +1483,7 @@ fn build_main_column(state: &SettingsState, look: &Look, menu_layer: &mut Vec<El
         SettingsPage::Appearance => appearance::build(state, menu_layer),
         SettingsPage::Bar => bar::build(state, menu_layer),
         SettingsPage::Launcher => launcher::build(state),
+        SettingsPage::Notifications => notifications::build(state, menu_layer),
         SettingsPage::WidgetsExtensions => extensions::build(state, menu_layer),
         SettingsPage::SystemIntegrations => system::build(state),
         SettingsPage::About => about::build(state),
@@ -2373,7 +2409,8 @@ mod tests {
             floating_bar: false,
             top_inset_auto: true,
             ipc_socket: "/run/user/1000/custom-runeshell-xyz.sock".to_owned(),
-            hokum_status: "Ready (CustomDnd)".to_owned(),
+            notifications_dbus_owned: false,
+            notifications_owner_name: Some("org.example.CustomDaemon".to_owned()),
             monitor_workspace_blocks: vec![("2".to_owned(), "HDMI-CUSTOM-9".to_owned())],
             version_info: "runeshell-custom-build-999".to_owned(),
             config_paths: vec![(
@@ -2485,7 +2522,7 @@ mod tests {
         // 3. Dynamic search alignment: every matching dynamic query renders non-empty page content!
         let checks = [
             (SettingsPage::SystemIntegrations, "custom-runeshell-xyz"),
-            (SettingsPage::SystemIntegrations, "customdnd"),
+            (SettingsPage::Notifications, "customdaemon"),
             (SettingsPage::SystemIntegrations, "hdmi-custom-9"),
             (SettingsPage::About, "custom-build-999"),
             (SettingsPage::About, "special.toml"),
@@ -2501,6 +2538,7 @@ mod tests {
             );
             let mut menu_layer = Vec::new();
             let built = match page {
+                SettingsPage::Notifications => notifications::build(&state, &mut menu_layer),
                 SettingsPage::SystemIntegrations => system::build(&state),
                 SettingsPage::About => about::build(&state),
                 SettingsPage::WidgetsExtensions => extensions::build(&state, &mut menu_layer),
@@ -3321,5 +3359,106 @@ color1 = "#e67e80"
             title_rect[0] + title_rect[2] <= controls_rect[0],
             "Long preset status title {title_rect:?} must not overlap trailing controls {controls_rect:?}"
         );
+    }
+
+    #[test]
+    fn notifications_settings_page_renders_mutates_persists_and_unmutes_apps() {
+        use runeshell_services::{NotificationAnchor, NotificationsConfig};
+
+        assert_eq!(
+            SettingsPage::parse("notifications"),
+            Some(SettingsPage::Notifications)
+        );
+        assert_eq!(
+            SettingsPage::parse("dnd"),
+            Some(SettingsPage::Notifications)
+        );
+
+        let cfg = ShellConfig {
+            notifications: Some(NotificationsConfig {
+                muted_apps: vec!["Slack".to_owned(), "Discord".to_owned()],
+                ..NotificationsConfig::default()
+            }),
+            ..ShellConfig::default()
+        };
+        let diag = ShellDiagnostics {
+            notifications_dbus_owned: true,
+            notifications_dnd: false,
+            ..ShellDiagnostics::default()
+        };
+        let host = Arc::new(StandaloneSettingsHost::with_state(
+            cfg,
+            ShellStyleConfig::default(),
+            Vec::new(),
+            diag,
+        ));
+
+        let state = SettingsState::with_host(
+            LauncherSettings::default(),
+            None,
+            None,
+            true,
+            None,
+            Arc::clone(&host) as Arc<dyn ShellSettingsHost>,
+            SettingsPage::Notifications,
+        );
+
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "notifications-send-test-btn"));
+        assert!(
+            keys.iter()
+                .any(|k| k == "settings-choice-notifications-anchor-toggle")
+        );
+        assert!(keys.iter().any(|k| k == "notifications-unmute-slack"));
+        assert!(keys.iter().any(|k| k == "notifications-unmute-discord"));
+
+        // Mutate anchor, stack layout, width, max_visible, timeouts, sound, and unmute app.
+        let mut next = rt.state.shell_config.effective_notifications();
+        next.anchor = NotificationAnchor::BottomLeft;
+        next.group_by_app = false;
+        next.width = 400;
+        next.max_visible = 6;
+        next.default_timeout_ms = 12_000;
+        next.low_timeout_ms = 3_000;
+        next.pause_on_hover = false;
+        next.quiet_on_fullscreen = false;
+        next.critical_bypasses_dnd = false;
+        next.sound_enabled = true;
+        next.persist_history = false;
+        rt.state.set_notifications_config(next.clone());
+        rt.state.remove_muted_notification_app("slack");
+        rt.state.send_test_notification();
+        rt.frame(1.0 / 60.0);
+
+        let persisted = host.shell_config().effective_notifications();
+        assert_eq!(persisted.anchor, NotificationAnchor::BottomLeft);
+        assert!(!persisted.group_by_app);
+        assert_eq!(persisted.width, 400);
+        assert_eq!(persisted.max_visible, 6);
+        assert_eq!(persisted.default_timeout_ms, 12_000);
+        assert_eq!(persisted.low_timeout_ms, 3_000);
+        assert!(!persisted.pause_on_hover);
+        assert!(!persisted.quiet_on_fullscreen);
+        assert!(!persisted.critical_bypasses_dnd);
+        assert!(persisted.sound_enabled);
+        assert!(!persisted.persist_history);
+        assert_eq!(persisted.muted_apps, vec!["Discord".to_owned()]);
+        assert_eq!(
+            rt.state.status_banner.as_deref(),
+            Some("Sent test notification")
+        );
+
+        // Reset restores defaults cleanly.
+        rt.state.reset_defaults(Some("notifications"));
+        let reset_cfg = host.shell_config().effective_notifications();
+        assert_eq!(reset_cfg, NotificationsConfig::default());
     }
 }

@@ -387,10 +387,7 @@ fn discovers_and_validates_all_three_extension_manifests() {
     let tray_manifest = mgr
         .extension_manifest("omarchy.tray")
         .expect("omarchy.tray manifest");
-    assert_eq!(
-        tray_manifest.defaults.get("pinned"),
-        Some(&json!(["hokum"]))
-    );
+    assert_eq!(tray_manifest.defaults.get("pinned"), Some(&json!([])));
     assert_eq!(tray_manifest.defaults.get("hidden"), Some(&json!([])));
     assert_eq!(
         tray_manifest.defaults.get("hideOmarchyOwned"),
@@ -520,6 +517,10 @@ fn tray_filtering_pinning_drawer_slot_and_hover_reveal() {
     host.set_tray_items(sample_tray_items());
     let mut mgr = load_manager(Arc::clone(&host));
     let ctx = MonitorCtx::default();
+
+    // Explicitly pin the mock `hokum` tray item so we verify pinned slot vs collapsed drawer.
+    mgr.on_config_changed("omarchy.tray", json!({ "pinned": ["hokum"] }))
+        .expect("pin mock tray item");
 
     // Collapsed by default: pinned `hokum` visible in 27px slot; drawer items hidden;
     // `tray-drawer-slot` container present inside collapsed drawer so LuauStatusBar can splice into it.
@@ -1052,7 +1053,7 @@ fn tray_item_interactions_dbusmenu_submenu_drilldown_and_manage_persistence() {
     assert_eq!(patches[0].0, "omarchy.tray");
     assert_eq!(
         patches[1].1,
-        json!({ "pinned": ["hokum", "steam"], "hidden": ["wine-foobar"] })
+        json!({ "pinned": ["steam"], "hidden": ["wine-foobar"] })
     );
 
     // After closing manage popup, `steam` is now pinned (visible collapsed) and `wine-foobar` stays hidden even on hover.

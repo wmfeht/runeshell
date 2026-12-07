@@ -9,7 +9,7 @@ use rune::{
     OverlayPlacement, ScreenEdge, Tx,
 };
 use runeshell_luau::ModalSpec;
-use runeshell_services::{HokumSection, HyprlandSnapshot, ShellSnapshot, ThemeSource};
+use runeshell_services::{HyprlandSnapshot, ShellSnapshot, ThemeSource};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_MONITOR_WIDTH: f32 = 1440.0;
@@ -671,7 +671,13 @@ pub enum ShellAction {
         all: bool,
     },
     InvokeNotification,
-    OpenHokum(HokumSection),
+    TogglePanel(String),
+    SetNotificationKeyboardMode(bool),
+    FocusNotificationWindow {
+        sender_pid: Option<u32>,
+        desktop_entry: Option<String>,
+        app_name: String,
+    },
     SendTestNotification,
     SpawnCommand(String),
     RequestPopout {
