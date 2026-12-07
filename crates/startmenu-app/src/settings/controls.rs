@@ -674,7 +674,7 @@ impl<'a> RowSpec<'a> {
 #[must_use]
 pub fn option_row(look: &Look, spec: RowSpec<'_>, control: El) -> El {
     let c = &look.kit.c;
-    let mut title_line = row().gap(look.space.xs).items_center();
+    let mut title_line = row().w_full().min_w(0.0).gap(look.space.xs).items_center();
     if spec.indented {
         title_line = title_line.child(look.icon_el(
             IconName::CornerDownRight,
@@ -684,8 +684,12 @@ pub fn option_row(look: &Look, spec: RowSpec<'_>, control: El) -> El {
     }
     title_line = title_line.child(
         text(spec.title.to_owned())
+            .key(format!("settings-row-title-{}", spec.key))
             .font(row_title_font(look))
-            .color(c.text_base),
+            .color(c.text_base)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
     );
     if spec.overridden {
         title_line = title_line.child(

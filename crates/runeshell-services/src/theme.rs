@@ -123,18 +123,24 @@ pub(crate) fn load_live_shell_settings() -> LauncherSettings {
     }
 }
 
+/// Returns `true` when `settings` allow Hyprland's active border to be used for panels/popouts,
+/// accounting for both manual settings and curated theme atmosphere presets + overrides.
+#[must_use]
+pub(crate) fn may_use_hyprland_border(settings: &LauncherSettings) -> bool {
+    if settings.theme_effect_presets {
+        settings.atmosphere_overrides.panel_border != Some(false)
+            && settings.atmosphere_overrides.hyprland_border != Some(false)
+    } else {
+        settings.panel_border && settings.hyprland_border
+    }
+}
+
 impl ShellTheme {
     /// Resolves a [`ShellTheme`] from `source`, honoring live [`LauncherSettings`] from disk.
     #[must_use]
     pub fn load(source: &ThemeSource) -> Self {
         let settings = load_live_shell_settings();
-        let may_use_hyprland_border = if settings.theme_effect_presets {
-            settings.atmosphere_overrides.panel_border != Some(false)
-                && settings.atmosphere_overrides.hyprland_border != Some(false)
-        } else {
-            settings.panel_border && settings.hyprland_border
-        };
-        let live_hyprland_border = may_use_hyprland_border
+        let live_hyprland_border = may_use_hyprland_border(&settings)
             .then(read_live_hyprland_border_raw)
             .flatten();
         Self::load_from_dir_with_settings_and_hyprland(

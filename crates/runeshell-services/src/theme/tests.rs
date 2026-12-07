@@ -578,3 +578,178 @@ hyprland_active_border = "#3ee0e8 #27b2b9 #108389 #914208 #c25c11 #f2751a 45deg"
     assert!(mirai_no_border.effects.glow_on);
     assert_eq!(mirai_no_border.menu_backdrop_dim, 42);
 }
+
+#[test]
+fn may_use_hyprland_border_honors_presets_and_overrides() {
+    use startmenu_style::AtmosphereOverrides;
+
+    // 1. Presets enabled with flat fields both false still permits live Hyprland IPC queries.
+    let preset_flat_off = LauncherSettings {
+        theme_effect_presets: true,
+        panel_border: false,
+        hyprland_border: false,
+        ..LauncherSettings::default()
+    };
+    assert!(may_use_hyprland_border(&preset_flat_off));
+
+    // 2. Explicit `panel_border = Some(false)` override disables Hyprland IPC queries.
+    let panel_override_off = LauncherSettings {
+        theme_effect_presets: true,
+        atmosphere_overrides: AtmosphereOverrides {
+            panel_border: Some(false),
+            ..AtmosphereOverrides::default()
+        },
+        ..LauncherSettings::default()
+    };
+    assert!(!may_use_hyprland_border(&panel_override_off));
+
+    // 3. Explicit `hyprland_border = Some(false)` override disables Hyprland IPC queries.
+    let hypr_override_off = LauncherSettings {
+        theme_effect_presets: true,
+        atmosphere_overrides: AtmosphereOverrides {
+            hyprland_border: Some(false),
+            ..AtmosphereOverrides::default()
+        },
+        ..LauncherSettings::default()
+    };
+    assert!(!may_use_hyprland_border(&hypr_override_off));
+
+    // 4. Manual mode (`theme_effect_presets = false`) relies strictly on flat fields.
+    assert!(may_use_hyprland_border(&LauncherSettings {
+        theme_effect_presets: false,
+        panel_border: true,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    }));
+    assert!(!may_use_hyprland_border(&LauncherSettings {
+        theme_effect_presets: false,
+        panel_border: false,
+        hyprland_border: true,
+        ..LauncherSettings::default()
+    }));
+    assert!(!may_use_hyprland_border(&LauncherSettings {
+        theme_effect_presets: false,
+        panel_border: true,
+        hyprland_border: false,
+        ..LauncherSettings::default()
+    }));
+}
+
+#[test]
+fn look_and_shell_theme_resolve_identical_atmosphere_across_namespaces() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let current = dir.path().join("current");
+    let theme_dir = current.join("theme");
+    fs::create_dir_all(&theme_dir).expect("mkdir");
+
+    let assert_atmosphere_parity =
+        |label: &str, look: &startmenu_style::Look, shell: &ShellTheme| {
+            let a = &look.effects;
+            let b = &shell.effects;
+            assert_eq!(a.glow_on, b.glow_on, "{label}: glow_on");
+            assert_eq!(a.glow_color, b.glow_color, "{label}: glow_color");
+            assert!(
+                (a.glow_opacity - b.glow_opacity).abs() < f32::EPSILON,
+                "{label}: glow_opacity"
+            );
+            assert!(
+                (a.glow_blur - b.glow_blur).abs() < f32::EPSILON,
+                "{label}: glow_blur"
+            );
+            assert!(
+                (a.glow_spread - b.glow_spread).abs() < f32::EPSILON,
+                "{label}: glow_spread"
+            );
+            assert!(
+                (a.glow_offset_x - b.glow_offset_x).abs() < f32::EPSILON,
+                "{label}: glow_offset_x"
+            );
+            assert!(
+                (a.glow_offset_y - b.glow_offset_y).abs() < f32::EPSILON,
+                "{label}: glow_offset_y"
+            );
+            assert_eq!(a.bar_glow, b.bar_glow, "{label}: bar_glow");
+            assert_eq!(a.shadow_on, b.shadow_on, "{label}: shadow_on");
+            assert_eq!(a.shadow_color, b.shadow_color, "{label}: shadow_color");
+            assert!(
+                (a.shadow_opacity - b.shadow_opacity).abs() < f32::EPSILON,
+                "{label}: shadow_opacity"
+            );
+            assert!(
+                (a.shadow_blur - b.shadow_blur).abs() < f32::EPSILON,
+                "{label}: shadow_blur"
+            );
+            assert!(
+                (a.shadow_spread - b.shadow_spread).abs() < f32::EPSILON,
+                "{label}: shadow_spread"
+            );
+            assert!(
+                (a.shadow_offset_x - b.shadow_offset_x).abs() < f32::EPSILON,
+                "{label}: shadow_offset_x"
+            );
+            assert!(
+                (a.shadow_offset_y - b.shadow_offset_y).abs() < f32::EPSILON,
+                "{label}: shadow_offset_y"
+            );
+            assert_eq!(a.bar_shadow, b.bar_shadow, "{label}: bar_shadow");
+            assert_eq!(a.bar_border, b.bar_border, "{label}: bar_border");
+            assert_eq!(a.panel_border, b.panel_border, "{label}: panel_border");
+            assert_eq!(
+                a.panel_border_color.is_some(),
+                b.panel_border_color.is_some(),
+                "{label}: panel_border_color presence"
+            );
+            assert_eq!(
+                look.menu_backdrop_dim, shell.menu_backdrop_dim,
+                "{label}: menu_backdrop_dim"
+            );
+        };
+
+    // 1. Omarchy namespace parity: mirai, lumon, rose-pine (light), vantablack
+    let omarchy_cases = [
+        (
+            "mirai",
+            "mode = \"dark\"\nbackground = \"#071114\"\ndark_background = \"#050c0f\"\nforeground = \"#cde3e0\"\naccent = \"#3ee0e8\"\nhyprland_active_border = \"#3ee0e8 #f2751a 45deg\"\n",
+        ),
+        (
+            "lumon",
+            "mode = \"dark\"\nbackground = \"#16242d\"\ndark_background = \"#101b21\"\nforeground = \"#d6e2ee\"\naccent = \"#8bc9eb\"\n",
+        ),
+        (
+            "rose-pine",
+            "mode = \"light\"\nbackground = \"#faf4ed\"\ndark_background = \"#ede7e1\"\nforeground = \"#575279\"\naccent = \"#56949f\"\n",
+        ),
+        (
+            "vantablack",
+            "mode = \"dark\"\nbackground = \"#000000\"\nforeground = \"#ffffff\"\naccent = \"#8d8d8d\"\n",
+        ),
+    ];
+    let omarchy_settings = LauncherSettings::fresh_user_defaults();
+    for (slug, toml_str) in omarchy_cases {
+        fs::write(current.join("theme.name"), format!("{slug}\n")).expect("write slug");
+        fs::write(theme_dir.join("colors.toml"), toml_str).expect("write colors");
+        let look = startmenu_style::Look::resolve(&omarchy_settings, Some((slug, toml_str)), true);
+        let shell = ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::OmarchyLive,
+            &current,
+            &omarchy_settings,
+        );
+        assert_atmosphere_parity(&format!("omarchy/{slug}"), &look, &shell);
+    }
+
+    // 2. Strata namespace parity: rose-pine (dark), outrun-dark
+    for id in ["rose-pine", "outrun-dark"] {
+        let strata_settings = LauncherSettings {
+            mode: ThemeMode::Theme,
+            theme: id.to_owned(),
+            ..LauncherSettings::fresh_user_defaults()
+        };
+        let look = startmenu_style::Look::resolve(&strata_settings, None, true);
+        let shell = ShellTheme::load_from_dir_with_settings(
+            &ThemeSource::OmarchyLive,
+            &current,
+            &strata_settings,
+        );
+        assert_atmosphere_parity(&format!("strata/{id}"), &look, &shell);
+    }
+}

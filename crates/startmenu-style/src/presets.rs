@@ -2434,6 +2434,26 @@ mod tests {
         assert_eq!(ov.glow_blur, None);
         assert_eq!(ov.override_count(), 1);
 
+        // Signed negative zero (-0.0) and within-epsilon edits auto-clear back to None.
+        ov.set_glow_offset_x(4.0, &mirai);
+        ov.set_glow_offset_y(-4.0, &mirai);
+        ov.set_glow_blur(30.0, &mirai);
+        ov.set_shadow_blur(32.0, &mirai);
+        assert_eq!(ov.glow_offset_x, Some(4.0));
+        assert_eq!(ov.glow_offset_y, Some(-4.0));
+        assert_eq!(ov.glow_blur, Some(30.0));
+        assert_eq!(ov.shadow_blur, Some(32.0));
+
+        ov.set_glow_offset_x(-0.0, &mirai);
+        ov.set_glow_offset_y(-0.0, &mirai);
+        ov.set_glow_blur(mirai.glow_blur + 0.004, &mirai);
+        ov.set_shadow_blur(mirai.shadow_blur - 0.004, &mirai);
+        assert_eq!(ov.glow_offset_x, None);
+        assert_eq!(ov.glow_offset_y, None);
+        assert_eq!(ov.glow_blur, None);
+        assert_eq!(ov.shadow_blur, None);
+        assert_eq!(ov.override_count(), 1);
+
         ov.clear();
         assert!(ov.is_empty());
     }

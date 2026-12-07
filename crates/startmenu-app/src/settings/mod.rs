@@ -3266,4 +3266,60 @@ color1 = "#e67e80"
         assert_eq!(persisted.menu_backdrop_dim, 42);
         assert!((persisted.glow_blur - 22.0).abs() < f32::EPSILON);
     }
+
+    #[test]
+    fn long_preset_status_title_truncates_without_overlapping_trailing_controls() {
+        let settings = LauncherSettings {
+            mode: startmenu_style::ThemeMode::Theme,
+            theme: "gruvbox-material-dark-medium".to_owned(),
+            theme_effect_presets: true,
+            atmosphere_overrides: AtmosphereOverrides {
+                shadow_blur: Some(30.0),
+                menu_backdrop_dim: Some(25),
+                ..AtmosphereOverrides::default()
+            },
+            ..LauncherSettings::default()
+        };
+        let state = SettingsState::new(settings, None, None, true, None);
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll_settings);
+
+        rt.update(|s, _| s.search_query = TextEdit::new("atmosphere"));
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.look.theme_name, "Gruvbox Material Dark, Medium");
+
+        let title_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-row-title-atmosphere-preset-status"))
+            .map(|e| e.rect)
+            .expect("status title rect");
+        let controls_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-atmosphere-status-controls-2"))
+            .map(|e| e.rect)
+            .expect("trailing status controls rect");
+        let reset_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-reset-atmosphere-preset"))
+            .map(|e| e.rect)
+            .expect("reset button rect");
+
+        assert!(
+            reset_rect[0] + reset_rect[2] <= SETTINGS_WIDTH,
+            "Reset to preset button must stay strictly inside SETTINGS_WIDTH ({SETTINGS_WIDTH}), got {reset_rect:?}"
+        );
+        assert!(
+            title_rect[0] + title_rect[2] <= controls_rect[0],
+            "Long preset status title {title_rect:?} must not overlap trailing controls {controls_rect:?}"
+        );
+    }
 }
