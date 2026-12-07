@@ -201,7 +201,7 @@ fi
 # 4. Restore full default Omarchy bar & menu in shell.json, remove Quickshell bar placeholder,
 #    legacy plugin, and bar-off toggle.
 if ((dry_run)); then
-  dry "Would clear .bar.id = \"$quickshell_bar_id\", remove any legacy \"omarchy.bar\" from .disabledPlugins, and replace \"local.omarchy-startmenu\" -> \"omarchy.menu\" in $shell_json (if present)"
+  dry "Would clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins out of .disabledPlugins, remove any legacy \"omarchy.bar\" from .disabledPlugins, and replace \"local.omarchy-startmenu\" -> \"omarchy.menu\" in $shell_json (if present)"
   dry "Would remove Quickshell bar placeholder directory: $quickshell_bar_dir"
   dry "Would remove legacy plugin directory: $legacy_plugin_dir"
   dry "Would remove bar-off toggle: $bar_off_toggle"
@@ -213,12 +213,16 @@ else
     CLEANUP_PATHS+=("$tmp_shell")
 
     jq --arg bar_id "$quickshell_bar_id" '
-      (if (.bar | type) == "object" and .bar.id == $bar_id then
+      (if (.runeshellOwnedPlugins | type) == "array" then
+        .runeshellOwnedPlugins
+      else [] end) as $owned
+      | (if (.bar | type) == "object" and .bar.id == $bar_id then
         del(.bar.id)
       else . end)
       | (if (.disabledPlugins | type) == "array" then
-        .disabledPlugins |= map(select(. != "omarchy.bar"))
+        .disabledPlugins |= map(select(. != "omarchy.bar" and (. as $p | ($owned | index($p)) == null)))
       else . end)
+      | del(.runeshellOwnedPlugins)
       | (if (.bar | type) == "object" and (.bar.layout | type) == "object" then
         .bar.layout |= with_entries(
           if (.value | type) == "array" then

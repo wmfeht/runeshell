@@ -284,6 +284,8 @@ pub struct ShellConfig {
     pub idle: IdleConfig,
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runeshell_owned_plugins: Vec<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -339,10 +341,42 @@ impl ShellConfig {
         }
     }
 
-    /// Returns `true` if `plugin_id` is listed in `disabledPlugins`.
+    /// Returns `true` if `plugin_id` is disabled for RuneShell.
+    ///
+    /// Plugins listed in `runeshellOwnedPlugins` are always considered enabled in RuneShell even
+    /// when also listed in `disabledPlugins` (which suppresses Quickshell's duplicate panel or
+    /// background service while RuneShell natively renders the extension).
     #[must_use]
     pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
+        if self
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == plugin_id)
+        {
+            return false;
+        }
         self.disabled_plugins.iter().any(|id| id == plugin_id)
+    }
+
+    /// Marks `plugin_id` as disabled or enabled in `shell.json`.
+    ///
+    /// When disabling a plugin, any matching entry in `runeshellOwnedPlugins` is also removed so
+    /// RuneShell honors the explicit disable. When enabling a plugin that is already owned by
+    /// RuneShell (`runeshellOwnedPlugins`), `disabledPlugins` is left intact so Quickshell's
+    /// duplicate overlay/service stays suppressed.
+    pub fn set_plugin_disabled(&mut self, plugin_id: &str, disabled: bool) {
+        if disabled {
+            self.runeshell_owned_plugins.retain(|id| id != plugin_id);
+            if !self.disabled_plugins.iter().any(|id| id == plugin_id) {
+                self.disabled_plugins.push(plugin_id.to_owned());
+            }
+        } else if !self
+            .runeshell_owned_plugins
+            .iter()
+            .any(|id| id == plugin_id)
+        {
+            self.disabled_plugins.retain(|id| id != plugin_id);
+        }
     }
 
     /// Applies an inline settings patch to the widget matching `widget_id` across all bar zones

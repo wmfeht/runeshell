@@ -89,6 +89,10 @@ default_shell="$omarchy_path/config/omarchy/shell.json"
 omarchy_plugins_dir="$config_home/omarchy/plugins"
 quickshell_bar_id="local.runeshell-bar"
 quickshell_bar_dest="$omarchy_plugins_dir/$quickshell_bar_id"
+# Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces and must
+# suppress in Quickshell via `.disabledPlugins` while keeping enabled in RuneShell via
+# `.runeshellOwnedPlugins`.
+runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb"]'
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
 bindings_file="$config_home/hypr/bindings.lua"
 
@@ -296,7 +300,7 @@ if ((dry_run)); then
   if [[ ! -f "$shell_json" ]]; then
     dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
   fi
-  dry "Would set .bar.id = \"$quickshell_bar_id\" (and remove any stale \"omarchy.bar\" from .disabledPlugins) in $shell_json"
+  dry "Would set .bar.id = \"$quickshell_bar_id\", suppress Quickshell duplicates ($runeshell_owned_candidates) in .disabledPlugins + .runeshellOwnedPlugins (preserving any already user-disabled plugins), and remove any stale \"omarchy.bar\" from .disabledPlugins in $shell_json"
   dry "Would remove $bar_off_toggle if present"
   dry "Would run: omarchy-restart-shell (or fallback to omarchy-shell shell rescanPlugins)"
 else
@@ -329,21 +333,37 @@ else
   CLEANUP_PATHS+=("$tmp_shell")
 
   jq_filter='
-    .bar = (
-      (if (.bar | type) == "object" then .bar else {} end)
-      | .id = $bar_id
-    )
+    $owned_candidates as $candidates
     | (if (.disabledPlugins | type) == "array" then
-        .disabledPlugins |= map(select(. != "omarchy.bar"))
-      else . end)
+        .disabledPlugins | map(select(. != "omarchy.bar"))
+      else [] end) as $prev_disabled
+    | (if (.runeshellOwnedPlugins | type) == "array" then
+        .runeshellOwnedPlugins
+      else [] end) as $prev_owned
+    | ($candidates | map(select(
+        (. as $p | ($prev_disabled | index($p)) == null)
+        or (. as $p | ($prev_owned | index($p)) != null)
+      ))) as $to_own
+    | ($prev_owned + ($to_own | map(select(. as $p | ($prev_owned | index($p)) == null)))) as $next_owned
+    | ($prev_disabled + ($next_owned | map(select(. as $p | ($prev_disabled | index($p)) == null)))) as $next_disabled
+    | .bar = (
+        (if (.bar | type) == "object" then .bar else {} end)
+        | .id = $bar_id
+      )
+    | .disabledPlugins = $next_disabled
+    | (if ($next_owned | length) > 0 then
+        .runeshellOwnedPlugins = $next_owned
+      else
+        del(.runeshellOwnedPlugins)
+      end)
   '
 
   if [[ -f "$shell_json" ]]; then
-    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" "$shell_json" > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" "$shell_json" > "$tmp_shell"
   elif [[ -f "$default_shell" ]]; then
-    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" "$default_shell" > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" "$default_shell" > "$tmp_shell"
   else
-    jq --arg bar_id "$quickshell_bar_id" "$jq_filter" <<< '{}' > "$tmp_shell"
+    jq --arg bar_id "$quickshell_bar_id" --argjson owned_candidates "$runeshell_owned_candidates" "$jq_filter" <<< '{}' > "$tmp_shell"
   fi
   set_temp_mode "$shell_json" "$tmp_shell"
   if [[ ! -f "$shell_json" ]] || ! cmp -s "$shell_json" "$tmp_shell"; then

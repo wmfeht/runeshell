@@ -509,12 +509,31 @@ local function horizontalAlign(position: string): Align
 	return "center"
 end
 
+-- Minimum vertical clearance (logical px) from the top edge so top-half HUD cards always
+-- sit cleanly below the top bar (26 * fontScale docked or +8px floating) with breathing room.
+function M.minTopClearance(fontScale: number): number
+	local scale = if type(fontScale) == "number" and fontScale > 0 then fontScale else 1.0
+	local barClearance = math.ceil(26 * scale) + 8
+	return math.max(48, barClearance + 14)
+end
+
 function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	if state.paused or #state.entries == 0 then
 		return nil
 	end
 
-	local screenH = if overlayCtx.height > 0 then overlayCtx.height else 1080
+	local ctxAny: any = overlayCtx
+	local screenW = if type(ctxAny) == "table" and type(ctxAny.width) == "number" and ctxAny.width > 0
+		then ctxAny.width
+		else 1920
+	local screenH = if type(ctxAny) == "table" and type(ctxAny.height) == "number" and ctxAny.height > 0
+		then ctxAny.height
+		else 1080
+	local fontScale = if type(ctxAny) == "table"
+			and type(ctxAny.font_scale) == "number"
+			and ctxAny.font_scale > 0
+		then ctxAny.font_scale
+		else 1.0
 	local anchorY = M.anchorY(state, screenH)
 	local topHalf = anchorY < (screenH / 2)
 	local rows = M.displayModel(state.entries, topHalf)
@@ -641,15 +660,29 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	end
 
 	local marginPx = state.config.margin
-	local padTop = if topHalf then math.max(0, anchorY + state.combo.shake_y) else 0
+	local minTop = math.min(math.floor(screenH / 2), M.minTopClearance(fontScale))
+	local padTop = if topHalf then math.max(minTop, anchorY + state.combo.shake_y) else 0
 	local padBottom = if not topHalf then math.max(0, (screenH - anchorY) - state.combo.shake_y) else 0
 	local padLeft = math.max(0, marginPx + state.config.offsetX + state.combo.shake_x)
 	local padRight = math.max(0, marginPx - state.config.offsetX - state.combo.shake_x)
 
+	local rootChildren: { ViewNode } = {}
+	if not topHalf then
+		table.insert(rootChildren, ui.spacer())
+	end
+	table.insert(
+		rootChildren,
+		ui.col({
+			key = "kv-group",
+			gap = 8,
+			align = horizontalAlign(state.config.position),
+		}, groupChildren)
+	)
+
 	return ui.col({
 		key = "kv-overlay-root",
-		width = overlayCtx.width,
-		height = overlayCtx.height,
+		width = screenW,
+		height = screenH,
 		align = horizontalAlign(state.config.position),
 		justify = if topHalf then "start" else "end",
 		padding = {
@@ -658,13 +691,7 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 			bottom = padBottom,
 			left = padLeft,
 		},
-	}, {
-		ui.col({
-			key = "kv-group",
-			gap = 8,
-			align = horizontalAlign(state.config.position),
-		}, groupChildren),
-	})
+	}, rootChildren)
 end
 
 return M

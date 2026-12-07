@@ -527,7 +527,16 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
     assert_eq!(shell_val["bar"]["id"], "local.runeshell-bar");
     assert_eq!(
         shell_val["disabledPlugins"],
-        json!(["omarchy.notifications", "omarchy.osd"])
+        json!([
+            "omarchy.notifications",
+            "omarchy.osd",
+            "felixzsh.key-visualizer",
+            "io.github.ilkaydnc.omargb"
+        ])
+    );
+    assert_eq!(
+        shell_val["runeshellOwnedPlugins"],
+        json!(["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"])
     );
     assert_eq!(shell_val["bar"]["layout"]["center"][0]["format"], "HH:mm");
     assert_eq!(
@@ -1071,5 +1080,154 @@ fn hyprctl_configerrors_fails_loudly_and_uninstall_still_restores_default_omarch
             .any(|c| c == "omarchy-restart-shell"),
         "uninstall must still restart Omarchy shell on hyprctl configerrors, got: {:?}",
         sb.invocations()
+    );
+}
+
+#[test]
+fn install_and_uninstall_dedup_quickshell_plugins_idempotently_and_respect_user_disabled() {
+    // 1. Pre-existing user-disabled `felixzsh.key-visualizer` must NOT be re-enabled in
+    //    `runeshellOwnedPlugins`, while `io.github.ilkaydnc.omargb` is owned by RuneShell.
+    let sb = TestSandbox::new();
+    write_file(
+        &sb.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "disabledPlugins": [
+                "omarchy.notifications",
+                "felixzsh.key-visualizer",
+                "omarchy.osd"
+            ],
+            "bar": {
+                "position": "top",
+                "layout": {
+                    "right": [
+                        { "id": "felixzsh.key-visualizer" },
+                        { "id": "io.github.ilkaydnc.omargb" }
+                    ]
+                }
+            }
+        }))
+        .expect("serialize initial shell.json"),
+    );
+
+    let out1 = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out1.status.success(),
+        "install 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let shell_after_1 = sb.read_shell_json();
+    assert_eq!(
+        shell_after_1["disabledPlugins"],
+        json!([
+            "omarchy.notifications",
+            "felixzsh.key-visualizer",
+            "omarchy.osd",
+            "io.github.ilkaydnc.omargb"
+        ])
+    );
+    assert_eq!(
+        shell_after_1["runeshellOwnedPlugins"],
+        json!(["io.github.ilkaydnc.omargb"])
+    );
+
+    // Second install must be byte-for-byte idempotent.
+    let raw_after_1 = fs::read_to_string(sb.shell_json_path()).expect("read shell.json 1");
+    let out2 = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out2.status.success(),
+        "install 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(sb.shell_json_path()).expect("read shell.json 2"),
+        raw_after_1
+    );
+
+    // Uninstall removes only RuneShell-owned plugins from `disabledPlugins` and deletes
+    // `runeshellOwnedPlugins`, leaving user-disabled `felixzsh.key-visualizer` disabled.
+    let uninst = sb.run_script("uninstall-local.sh", &[], None);
+    assert!(
+        uninst.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    let shell_restored = sb.read_shell_json();
+    assert!(shell_restored.get("runeshellOwnedPlugins").is_none());
+    assert_eq!(
+        shell_restored["disabledPlugins"],
+        json!([
+            "omarchy.notifications",
+            "felixzsh.key-visualizer",
+            "omarchy.osd"
+        ])
+    );
+
+    // 2. Full install -> uninstall round-trip when neither plugin was user-disabled restores both
+    //    for Quickshell while keeping unrelated `disabledPlugins`.
+    let sb2 = TestSandbox::new();
+    write_file(
+        &sb2.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "disabledPlugins": ["omarchy.notifications", "omarchy.osd"],
+            "bar": {
+                "position": "top",
+                "layout": {
+                    "right": [
+                        { "id": "felixzsh.key-visualizer" },
+                        { "id": "io.github.ilkaydnc.omargb" }
+                    ]
+                }
+            }
+        }))
+        .expect("serialize sb2 shell.json"),
+    );
+
+    let inst2 = sb2.run_script(
+        "install-local.sh",
+        &["--binary", sb2.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        inst2.status.success(),
+        "sb2 install failed: {}",
+        String::from_utf8_lossy(&inst2.stderr)
+    );
+    let sb2_installed = sb2.read_shell_json();
+    assert_eq!(
+        sb2_installed["disabledPlugins"],
+        json!([
+            "omarchy.notifications",
+            "omarchy.osd",
+            "felixzsh.key-visualizer",
+            "io.github.ilkaydnc.omargb"
+        ])
+    );
+    assert_eq!(
+        sb2_installed["runeshellOwnedPlugins"],
+        json!(["felixzsh.key-visualizer", "io.github.ilkaydnc.omargb"])
+    );
+
+    let uninst2 = sb2.run_script("uninstall-local.sh", &[], None);
+    assert!(
+        uninst2.status.success(),
+        "sb2 uninstall failed: {}",
+        String::from_utf8_lossy(&uninst2.stderr)
+    );
+    let sb2_restored = sb2.read_shell_json();
+    assert!(sb2_restored.get("runeshellOwnedPlugins").is_none());
+    assert_eq!(
+        sb2_restored["disabledPlugins"],
+        json!(["omarchy.notifications", "omarchy.osd"])
     );
 }
