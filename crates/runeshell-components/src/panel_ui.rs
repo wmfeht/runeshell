@@ -18,6 +18,85 @@ pub enum ActionTone {
     Danger,
 }
 
+/// Panel-level corner rounding and typography scale overrides propagated into panel UI primitives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelStyle {
+    /// Effective surface corner radius (`0.0` for strict square corners).
+    pub corner_radius: f32,
+    /// Typography scale factor (`base_size / 12.0`, clamped to `[0.5, 2.5]`).
+    pub font_scale: f32,
+}
+
+impl Default for PanelStyle {
+    fn default() -> Self {
+        Self {
+            corner_radius: 100.0,
+            font_scale: 1.0,
+        }
+    }
+}
+
+/// Clamps a typography scale factor into a safe rendering range (`[0.5, 2.5]`, defaulting to `1.0`).
+#[must_use]
+pub fn clamp_font_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    }
+}
+
+/// Scales a Rune [`TextStyle`] by `font_scale` while preserving family, weight, features, and
+/// proportional line-height.
+#[must_use]
+pub fn scale_text_style(mut style: TextStyle, font_scale: f32) -> TextStyle {
+    let scale = clamp_font_scale(font_scale);
+    if (scale - 1.0).abs() < f32::EPSILON {
+        return style;
+    }
+    style.size = (style.size * scale).max(1.0);
+    if style.line_height > 0.0 {
+        style.line_height *= scale;
+    }
+    style
+}
+
+/// Resolves a requested corner radius against the active surface `corner_radius`.
+///
+/// When `corner_radius <= 0.0` (e.g. Hyprland `decoration:rounding = 0`), always returns `0.0`
+/// for strict square corners. When positive, clamps normal box/control radii to `corner_radius`
+/// while preserving explicit pill radii (`>= 50.0`).
+#[must_use]
+pub fn resolve_panel_radius(requested: f32, corner_radius: f32) -> f32 {
+    if !corner_radius.is_finite()
+        || corner_radius <= 0.0
+        || !requested.is_finite()
+        || requested <= 0.0
+    {
+        return 0.0;
+    }
+    if requested >= 50.0 {
+        requested
+    } else {
+        requested.min(corner_radius)
+    }
+}
+
+/// Resolves a pill/circular control radius (such as toggle tracks/knobs or slider tracks/thumbs)
+/// against the active surface `corner_radius`. Returns `0.0` when `corner_radius <= 0.0`.
+#[must_use]
+pub fn resolve_pill_radius(pill_radius: f32, corner_radius: f32) -> f32 {
+    if !corner_radius.is_finite()
+        || corner_radius <= 0.0
+        || !pill_radius.is_finite()
+        || pill_radius <= 0.0
+    {
+        0.0
+    } else {
+        pill_radius
+    }
+}
+
 /// Wraps panel body children in a standard Omarchy / Strata panel card frame (`1px` border,
 /// elevated surface fill, configurable corner radius, optional glow shadow).
 #[must_use]
@@ -31,6 +110,11 @@ pub fn panel_card_frame(
     children: impl IntoIterator<Item = El>,
 ) -> El {
     let kit = &look.kit;
+    let safe_radius = if corner_radius.is_finite() {
+        corner_radius.max(0.0)
+    } else {
+        0.0
+    };
     let mut card = col()
         .key(key)
         .role("dialog")
@@ -38,7 +122,7 @@ pub fn panel_card_frame(
         .w(width)
         .padding(14.0)
         .gap(10.0)
-        .radius(corner_radius)
+        .radius(safe_radius)
         .fill(kit.alpha(kit.c.bg_base, 0.96))
         .border(border_width, kit.c.border_base)
         .children(children);
@@ -64,6 +148,28 @@ pub fn panel_hero(
     trailing: Option<El>,
     look: &Look,
 ) -> El {
+    panel_hero_styled(
+        key,
+        glyph,
+        title,
+        subtitle,
+        trailing,
+        look,
+        PanelStyle::default(),
+    )
+}
+
+/// Panel hero banner respecting [`PanelStyle`] corner rounding and font scaling.
+#[must_use]
+pub fn panel_hero_styled(
+    key: &str,
+    glyph: Option<BarGlyph<'_>>,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<El>,
+    look: &Look,
+    style: PanelStyle,
+) -> El {
     let kit = &look.kit;
     let hero_metrics = BarMetrics {
         icon_canvas: 36.0,
@@ -74,7 +180,7 @@ pub fn panel_hero(
 
     let mut text_col = col().gap(2.0).child(
         text(title)
-            .font(look.ty.title)
+            .font(scale_text_style(look.ty.title, style.font_scale))
             .color(kit.c.text_strong)
             .truncate(),
     );
@@ -83,7 +189,7 @@ pub fn panel_hero(
     {
         text_col = text_col.child(
             text(sub)
-                .font(kit.ty.small)
+                .font(scale_text_style(kit.ty.small, style.font_scale))
                 .color(kit.c.text_muted)
                 .truncate(),
         );
@@ -95,7 +201,7 @@ pub fn panel_hero(
         hero = hero.child(
             el().size(40.0, 40.0)
                 .center()
-                .radius(look.round(6.0))
+                .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
                 .fill(kit.alpha(kit.c.bg_accent, 0.14))
                 .border(1.0, kit.alpha(kit.c.bg_accent, 0.28))
                 .child(optical_glyph(g, &hero_metrics, kit.c.text_accent)),
@@ -112,6 +218,18 @@ pub fn panel_hero(
 /// Compact muted section header row with optional trailing label or control.
 #[must_use]
 pub fn panel_section_header(key: &str, title: &str, trailing: Option<El>, look: &Look) -> El {
+    panel_section_header_styled(key, title, trailing, look, PanelStyle::default())
+}
+
+/// Compact muted section header row respecting [`PanelStyle`] font scaling.
+#[must_use]
+pub fn panel_section_header_styled(
+    key: &str,
+    title: &str,
+    trailing: Option<El>,
+    look: &Look,
+    style: PanelStyle,
+) -> El {
     let kit = &look.kit;
     let mut header = row()
         .key(key)
@@ -120,7 +238,10 @@ pub fn panel_section_header(key: &str, title: &str, trailing: Option<El>, look: 
         .items_center()
         .child(
             text(title.to_ascii_uppercase())
-                .font(TextStyle::new(10.5, 600.0).tracking(0.6))
+                .font(scale_text_style(
+                    TextStyle::new(10.5, 600.0).tracking(0.6),
+                    style.font_scale,
+                ))
                 .color(kit.c.text_muted),
         )
         .child(spacer());
@@ -146,6 +267,20 @@ pub fn toggle_switch<S: 'static>(
     look: &Look,
     on_toggle: impl Fn(&mut S) + 'static,
 ) -> El {
+    toggle_switch_styled(key, label, checked, look, PanelStyle::default(), on_toggle)
+}
+
+/// Strata-styled interactive boolean toggle switch row respecting [`PanelStyle`] corner rounding
+/// and font scaling.
+#[must_use]
+pub fn toggle_switch_styled<S: 'static>(
+    key: &str,
+    label: &str,
+    checked: bool,
+    look: &Look,
+    style: PanelStyle,
+    on_toggle: impl Fn(&mut S) + 'static,
+) -> El {
     let kit = &look.kit;
     let track_w = 34.0;
     let track_h = 18.0;
@@ -161,7 +296,7 @@ pub fn toggle_switch<S: 'static>(
 
     let pill = el()
         .size(track_w, track_h)
-        .radius(track_h * 0.5)
+        .radius(resolve_pill_radius(track_h * 0.5, style.corner_radius))
         .fill(track_fill)
         .border(
             1.0,
@@ -174,7 +309,7 @@ pub fn toggle_switch<S: 'static>(
         .child(
             el().absolute(knob_x, (track_h - knob_d) * 0.5)
                 .size(knob_d, knob_d)
-                .radius(knob_d * 0.5)
+                .radius(resolve_pill_radius(knob_d * 0.5, style.corner_radius))
                 .fill(knob_fill),
         );
 
@@ -187,13 +322,13 @@ pub fn toggle_switch<S: 'static>(
         .px(8.0)
         .gap(10.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .hover_fill(kit.c.hover)
         .cursor(Cursor::Pointer)
         .on_press(on_toggle)
         .child(
             text(label)
-                .font(kit.ty.ui_compact)
+                .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
                 .color(kit.c.text_base)
                 .truncate(),
         )
@@ -216,6 +351,27 @@ pub fn segmented_control<S: 'static>(
     look: &Look,
     on_select: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
+    segmented_control_styled(
+        key,
+        options,
+        selected_index,
+        look,
+        PanelStyle::default(),
+        on_select,
+    )
+}
+
+/// Horizontal multi-option segmented control respecting [`PanelStyle`] corner rounding and font
+/// scaling.
+#[must_use]
+pub fn segmented_control_styled<S: 'static>(
+    key: &str,
+    options: &[SegmentOption<'_>],
+    selected_index: usize,
+    look: &Look,
+    style: PanelStyle,
+    on_select: impl Fn(&mut S, usize) + Clone + 'static,
+) -> El {
     let kit = &look.kit;
     let mut bar = row()
         .key(key)
@@ -224,9 +380,12 @@ pub fn segmented_control<S: 'static>(
         .padding(2.0)
         .gap(2.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_muted);
+
+    let seg_radius = resolve_panel_radius(look.round(4.0), style.corner_radius);
+    let seg_font = scale_text_style(kit.ty.small_medium, style.font_scale);
 
     for (idx, opt) in options.iter().enumerate() {
         let active = idx == selected_index;
@@ -240,7 +399,7 @@ pub fn segmented_control<S: 'static>(
             .h(26.0)
             .px(8.0)
             .center()
-            .radius(look.round(4.0))
+            .radius(seg_radius)
             .fill(if active {
                 kit.c.bg_accent
             } else {
@@ -251,7 +410,7 @@ pub fn segmented_control<S: 'static>(
             .on_press(move |state: &mut S| cb(state, idx))
             .child(
                 text(opt.label)
-                    .font(kit.ty.small_medium)
+                    .font(seg_font)
                     .color(if active {
                         kit.c.text_inverse
                     } else {
@@ -295,6 +454,17 @@ pub fn panel_slider<S: 'static>(
     look: &Look,
     on_change: impl Fn(&mut S, f32, &mut Tx) + 'static,
 ) -> El {
+    panel_slider_styled(spec, look, PanelStyle::default(), on_change)
+}
+
+/// Strata-styled horizontal slider respecting [`PanelStyle`] corner rounding and font scaling.
+#[must_use]
+pub fn panel_slider_styled<S: 'static>(
+    spec: PanelSliderSpec<'_>,
+    look: &Look,
+    style: PanelStyle,
+    on_change: impl Fn(&mut S, f32, &mut Tx) + 'static,
+) -> El {
     let kit = &look.kit;
     let clamped = spec.value.clamp(0.0, 1.0);
     let track_w = spec.track_width.max(60.0);
@@ -303,18 +473,25 @@ pub fn panel_slider<S: 'static>(
     let knob_d = 12.0;
     let fill_w = (track_w * clamped).clamp(0.0, track_w);
     let knob_x = (fill_w - knob_d * 0.5).clamp(0.0, (track_w - knob_d).max(0.0));
+    let track_r = resolve_pill_radius(track_h * 0.5, style.corner_radius);
+    let tick_r = resolve_pill_radius(1.0, style.corner_radius);
+    let knob_r = resolve_pill_radius(knob_d * 0.5, style.corner_radius);
 
     let mut header = row()
         .w_full()
         .items_center()
         .child(
             text(spec.label)
-                .font(kit.ty.small_medium)
+                .font(scale_text_style(kit.ty.small_medium, style.font_scale))
                 .color(kit.c.text_base),
         )
         .child(spacer());
     if let Some(val_txt) = spec.value_label {
-        header = header.child(text(val_txt).font(kit.ty.small).color(kit.c.text_muted));
+        header = header.child(
+            text(val_txt)
+                .font(scale_text_style(kit.ty.small, style.font_scale))
+                .color(kit.c.text_muted),
+        );
     }
 
     let mut track = el()
@@ -332,13 +509,13 @@ pub fn panel_slider<S: 'static>(
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(track_w, track_h)
-                .radius(track_h * 0.5)
+                .radius(track_r)
                 .fill(kit.c.layer_02),
         )
         .child(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(fill_w, track_h)
-                .radius(track_h * 0.5)
+                .radius(track_r)
                 .fill(kit.c.bg_accent),
         );
 
@@ -349,7 +526,7 @@ pub fn panel_slider<S: 'static>(
             track = track.child(
                 el().absolute(tx_pos, (hit_h - 2.0) * 0.5)
                     .size(2.0, 2.0)
-                    .radius(1.0)
+                    .radius(tick_r)
                     .fill(kit.alpha(kit.c.text_muted, 0.5)),
             );
         }
@@ -358,7 +535,7 @@ pub fn panel_slider<S: 'static>(
     track = track.child(
         el().absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
-            .radius(knob_d * 0.5)
+            .radius(knob_r)
             .fill(kit.c.knob_on)
             .border(1.0, kit.c.border_strong),
     );
@@ -380,6 +557,28 @@ pub fn panel_action_button<S: 'static>(
     glyph: Option<BarGlyph<'_>>,
     tone: ActionTone,
     look: &Look,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    panel_action_button_styled(
+        key,
+        label,
+        glyph,
+        tone,
+        look,
+        PanelStyle::default(),
+        on_press,
+    )
+}
+
+/// Strata-styled panel action button respecting [`PanelStyle`] corner rounding and font scaling.
+#[must_use]
+pub fn panel_action_button_styled<S: 'static>(
+    key: &str,
+    label: &str,
+    glyph: Option<BarGlyph<'_>>,
+    tone: ActionTone,
+    look: &Look,
+    style: PanelStyle,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
@@ -414,7 +613,7 @@ pub fn panel_action_button<S: 'static>(
         .px(10.0)
         .gap(8.0)
         .items_center()
-        .radius(look.round(6.0))
+        .radius(resolve_panel_radius(look.round(6.0), style.corner_radius))
         .fill(fill)
         .hover_fill(hover)
         .press_scale(0.98)
@@ -426,7 +625,12 @@ pub fn panel_action_button<S: 'static>(
         btn = btn.child(optical_glyph(g, &metrics, ink));
     }
 
-    btn.child(text(label).font(kit.ty.ui_compact).color(ink).truncate())
+    btn.child(
+        text(label)
+            .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
+            .color(ink)
+            .truncate(),
+    )
 }
 
 /// Configuration for [`menu_row`].
@@ -446,6 +650,17 @@ pub struct MenuRowSpec<'a> {
 pub fn menu_row<S: 'static>(
     spec: MenuRowSpec<'_>,
     look: &Look,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    menu_row_styled(spec, look, PanelStyle::default(), on_press)
+}
+
+/// Interactive panel/popup menu row respecting [`PanelStyle`] corner rounding and font scaling.
+#[must_use]
+pub fn menu_row_styled<S: 'static>(
+    spec: MenuRowSpec<'_>,
+    look: &Look,
+    style: PanelStyle,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let kit = &look.kit;
@@ -472,7 +687,7 @@ pub fn menu_row<S: 'static>(
         .px(10.0)
         .gap(8.0)
         .items_center()
-        .radius(look.round(5.0))
+        .radius(resolve_panel_radius(look.round(5.0), style.corner_radius))
         .fill(fill);
 
     if !spec.disabled {
@@ -490,7 +705,7 @@ pub fn menu_row<S: 'static>(
     item = item
         .child(
             text(spec.label)
-                .font(kit.ty.ui_compact)
+                .font(scale_text_style(kit.ty.ui_compact, style.font_scale))
                 .color(fg)
                 .truncate(),
         )
@@ -499,11 +714,15 @@ pub fn menu_row<S: 'static>(
     if let Some(right_txt) = spec.trailing
         && !right_txt.is_empty()
     {
-        item = item.child(text(right_txt).font(kit.ty.small).color(if spec.selected {
-            kit.c.text_accent
-        } else {
-            kit.c.text_muted
-        }));
+        item = item.child(
+            text(right_txt)
+                .font(scale_text_style(kit.ty.small, style.font_scale))
+                .color(if spec.selected {
+                    kit.c.text_accent
+                } else {
+                    kit.c.text_muted
+                }),
+        );
     }
 
     item

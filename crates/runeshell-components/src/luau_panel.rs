@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rune::{Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, Tx, el};
+use rune::{Cx, El, ImageCache, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, Tx, el};
 use runeshell_core::{
     ActivePopout, BarEdge, BarSection, KeyboardPanelSpec, LogicalRect, PopoutKind,
     PopupCoordinator, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost,
@@ -96,6 +96,7 @@ pub struct LuauPanelSurface {
     default_max_height: f32,
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+    image_cache: Arc<ImageCache>,
 }
 
 impl LuauPanelSurface {
@@ -115,7 +116,21 @@ impl LuauPanelSurface {
             default_max_height: DEFAULT_PANEL_MAX_HEIGHT,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
+            image_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
         }
+    }
+
+    /// Replaces the persistent [`ImageCache`] used to decode local panel images and SVGs.
+    #[must_use]
+    pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
+        self.image_cache = image_cache;
+        self
+    }
+
+    /// Returns a shared handle to the persistent [`ImageCache`] owned by this panel surface.
+    #[must_use]
+    pub fn image_cache(&self) -> Arc<ImageCache> {
+        Arc::clone(&self.image_cache)
     }
 
     /// Overrides the surface ID (default: [`LUAU_PANEL_ID`]).
@@ -297,13 +312,15 @@ impl LuauPanelSurface {
 
         let look = &ctx.snapshot.theme.look;
         let edge = bar_position_to_edge(ctx.snapshot.config.bar.position);
-        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
-        let mut render_ctx = RenderViewCtx::from_surface_context(
+        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size)
+            .with_corner_radius(ctx.snapshot.geometry.corner_radius);
+        let mut render_ctx = RenderViewCtx::from_surface_context_with_cache(
             ctx,
             edge,
             metrics,
             Arc::clone(&self.layout_rects),
             Arc::clone(&self.wheel_accum),
+            Arc::clone(&self.image_cache),
         );
         render_ctx.default_slider_width = (inner_width - 4.0).max(120.0);
 
@@ -518,6 +535,7 @@ pub struct LuauHudSurface {
     visible_on_start: bool,
     layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     wheel_accum: Arc<Mutex<HashMap<String, WheelAccumulator>>>,
+    image_cache: Arc<ImageCache>,
 }
 
 impl LuauHudSurface {
@@ -534,7 +552,21 @@ impl LuauHudSurface {
             visible_on_start: true,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
+            image_cache: Arc::new(ImageCache::new(Arc::new(|| {}))),
         }
+    }
+
+    /// Replaces the persistent [`ImageCache`] used to decode local HUD overlay images and SVGs.
+    #[must_use]
+    pub fn with_image_cache(mut self, image_cache: Arc<ImageCache>) -> Self {
+        self.image_cache = image_cache;
+        self
+    }
+
+    /// Returns a shared handle to the persistent [`ImageCache`] owned by this HUD surface.
+    #[must_use]
+    pub fn image_cache(&self) -> Arc<ImageCache> {
+        Arc::clone(&self.image_cache)
     }
 
     /// Pins this HUD surface to an explicit list of extension IDs (instead of auto-discovering all
@@ -630,13 +662,15 @@ impl LuauHudSurface {
     #[must_use]
     pub fn compose_hud_el(&self, ctx: &SurfaceContext) -> El {
         let look = &ctx.snapshot.theme.look;
-        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size);
-        let render_ctx = RenderViewCtx::from_surface_context(
+        let metrics = BarMetrics::from_base_size(ctx.snapshot.style.font.base_size)
+            .with_corner_radius(ctx.snapshot.geometry.corner_radius);
+        let render_ctx = RenderViewCtx::from_surface_context_with_cache(
             ctx,
             BarEdge::Top,
             metrics,
             Arc::clone(&self.layout_rects),
             Arc::clone(&self.wheel_accum),
+            Arc::clone(&self.image_cache),
         );
 
         let nodes = self.collect_overlay_nodes(ctx);
