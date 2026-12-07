@@ -376,6 +376,15 @@ fn dry_run_makes_zero_filesystem_modifications_and_invokes_no_stubs() {
     );
     write_file(&sb.bar_off_path(), "");
     write_file(
+        &sb.config_home.join("hokum/config.kdl"),
+        "// user hokum config\n",
+    );
+    write_file(
+        &sb.data_home
+            .join("dbus-1/services/app.hokum.Notifications.service"),
+        "[D-BUS Service]\nName=org.freedesktop.Notifications\nSystemdService=hokum.service\n",
+    );
+    write_file(
         &sb.config_home
             .join("runeshell/extensions/user.custom/manifest.toml"),
         "id = \"user.custom\"\n",
@@ -411,6 +420,8 @@ fn dry_run_makes_zero_filesystem_modifications_and_invokes_no_stubs() {
     assert!(install_stdout.contains("[dry-run]"));
     assert!(install_stdout.contains("omarchy-launch-shell"));
     assert!(install_stdout.contains("omarchy-restart-shell"));
+    assert!(install_stdout.contains("hokum.service"));
+    assert!(install_stdout.contains("org.runeshell.Notifications.service"));
     assert!(install_stdout.contains("key-visualizer.lua"));
     assert!(install_stdout.contains("quickshell kill"));
     assert!(install_stdout.contains("hyprctl reload"));
@@ -464,6 +475,8 @@ fn dry_run_makes_zero_filesystem_modifications_and_invokes_no_stubs() {
     assert!(uninstall_stdout.contains("[dry-run]"));
     assert!(uninstall_stdout.contains("purge user config"));
     assert!(uninstall_stdout.contains("managed shims"));
+    assert!(uninstall_stdout.contains("unmask hokum.service"));
+    assert!(uninstall_stdout.contains("org.runeshell.Notifications.service"));
 
     assert_eq!(snapshot_tree(&sb.config_home), before_config);
     assert_eq!(snapshot_tree(&sb.data_home), before_data);
@@ -538,6 +551,11 @@ fn install_local_full_flow_cutover_order_and_idempotency() {
                 { "id": "omakade.guide" },
                 { "id": "user.keep-me" }
             ],
+            "pluginSettings": {
+                "omarchy.tray": {
+                    "pinned": ["hokum", "discord"]
+                }
+            },
             "bar": {
                 "id": "local.runeshell-bar",
                 "position": "top",
@@ -704,23 +722,25 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         fs::read(repo_root().join("hooks/key-visualizer.lua")).expect("read repo hook")
     );
 
-    // 3. Systemd unit rendered cleanly with quoted paths, 0644 mode, and malloc envs
+    // 3. Systemd unit rendered cleanly with quoted paths, 0644 mode, Conflicts, Type=notify, and
+    //    malloc envs (without legacy RUNESHELL_HOKUM_CONFIG_HOME)
     let unit_path = sb.unit_path("runeshell.service");
     let unit_text = fs::read_to_string(&unit_path).expect("read rendered unit");
     assert_eq!(file_mode(&unit_path), 0o644);
     assert!(!unit_text.contains("@BIN@"));
     assert!(!unit_text.contains("@EXTENSIONS_DIR@"));
+    assert!(unit_text.contains("Type=notify"));
+    assert!(
+        unit_text.contains("Conflicts=hokum.service mako.service dunst.service swaync.service")
+    );
     assert!(unit_text.contains(&format!("ExecStart=\"{}\" daemon", installed_bin.display())));
     assert!(unit_text.contains(&format!(
         "Environment=\"RUNESHELL_EXTENSIONS_DIR={}\"",
         ext_dest.display()
     )));
-    assert_eq!(
-        unit_text
-            .lines()
-            .filter(|line| *line == "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config")
-            .count(),
-        1
+    assert!(
+        !unit_text.contains("RUNESHELL_HOKUM_CONFIG_HOME"),
+        "rendered unit must not contain legacy RUNESHELL_HOKUM_CONFIG_HOME:\n{unit_text}"
     );
     assert_eq!(
         unit_text
@@ -737,6 +757,19 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         1
     );
 
+    // 3b. Managed D-Bus activation file installed with 0644 mode & marker
+    let dbus_service = sb
+        .data_home
+        .join("dbus-1/services/org.runeshell.Notifications.service");
+    assert!(dbus_service.is_file());
+    assert_eq!(file_mode(&dbus_service), 0o644);
+    let dbus_service_text = fs::read_to_string(&dbus_service).expect("read dbus service");
+    assert!(dbus_service_text.contains("# managed-by: runeshell"));
+    assert!(dbus_service_text.contains("[D-BUS Service]"));
+    assert!(dbus_service_text.contains("Name=org.freedesktop.Notifications"));
+    assert!(dbus_service_text.contains(&format!("Exec={} daemon", installed_bin.display())));
+    assert!(dbus_service_text.contains("SystemdService=runeshell.service"));
+
     // 4. Temporary `local.runeshell-bar` removed & shell.json cleaned for Quickshell-free mode
     assert!(
         !stale_bar_plugin.exists(),
@@ -750,9 +783,10 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
         shell_val["bar"]
     );
     assert!(shell_val.get("runeshellOwnedPlugins").is_none());
+    assert_eq!(shell_val["disabledPlugins"], json!(["omarchy.osd"]));
     assert_eq!(
-        shell_val["disabledPlugins"],
-        json!(["omarchy.notifications", "omarchy.osd"])
+        shell_val["pluginSettings"]["omarchy.tray"]["pinned"],
+        json!(["discord"])
     );
     assert_eq!(shell_val["plugins"], json!([{ "id": "user.keep-me" }]));
     assert_eq!(
@@ -768,6 +802,7 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             { "id": "omarchy.network" },
             { "id": "runeshell.audio" },
             { "id": "runeshell.bluetooth" },
+            { "id": "runeshell.notifications" },
             {
                 "id": "runeshell.agents",
                 "providers": {
@@ -850,6 +885,18 @@ o.rebind(\"SUPER + SPACE\", \"Start menu\", \"/old/bin/omarchy-startmenu toggle\
             installed_bin.display()
         ),
         "o.rebind(\"SUPER + CTRL + X\", \"Agents\", \"omarchy-shell shell toggle runeshell.agents\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + comma\", \"Invoke newest notification\", \"omarchy-shell notifications act\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + ALT + comma\", \"Dismiss notification\", \"omarchy-shell notifications dismissOne\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + SHIFT + comma\", \"Dismiss all notifications\", \"omarchy-shell notifications dismissAll\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + CTRL + ALT + comma\", \"Toggle Do Not Disturb\", \"omarchy-shell notifications toggleDnd\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + CTRL + comma\", \"Notification center\", \"omarchy-shell shell toggle runeshell.notifications\")"
+            .to_owned(),
+        "o.rebind(\"SUPER + SHIFT + ALT + comma\", \"Notification history\", \"omarchy-shell notifications showHistory\")"
             .to_owned(),
         "-- runeshell: bindings end".to_owned(),
     ] {
@@ -1006,8 +1053,8 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
         "missing escaped Environment in:\n{unit_text}"
     );
     assert!(
-        unit_text.contains("Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"),
-        "missing RUNESHELL_HOKUM_CONFIG_HOME in:\n{unit_text}"
+        !unit_text.contains("RUNESHELL_HOKUM_CONFIG_HOME"),
+        "rendered unit must not contain legacy RUNESHELL_HOKUM_CONFIG_HOME:\n{unit_text}"
     );
     assert!(
         unit_text.contains("Environment=MALLOC_ARENA_MAX=2"),
@@ -1016,6 +1063,16 @@ fn install_local_handles_spaces_and_special_chars_in_paths() {
     assert!(
         unit_text.contains("Environment=MALLOC_MMAP_THRESHOLD_=131072"),
         "missing MALLOC_MMAP_THRESHOLD_=131072 in:\n{unit_text}"
+    );
+    let dbus_text = fs::read_to_string(
+        sb.data_home
+            .join("dbus-1/services/org.runeshell.Notifications.service"),
+    )
+    .expect("read rendered dbus service");
+    let expected_posix_bin = installed_bin.display().to_string().replace('\'', "'\\''");
+    assert!(
+        dbus_text.contains(&format!("Exec='{expected_posix_bin}' daemon")),
+        "missing shell-quoted Exec in D-Bus activation file:\n{dbus_text}"
     );
     assert!(
         !sb.config_home.join("hokum/config.kdl").exists(),
@@ -1111,6 +1168,7 @@ fn install_local_initializes_shell_json_from_omarchy_default_when_absent_and_fal
             { "id": "runeshell.agents" },
             { "id": "runeshell.bluetooth" },
             { "id": "runeshell.audio" },
+            { "id": "runeshell.notifications" },
             { "id": "omarchy.network" }
         ])
     );
@@ -1309,6 +1367,7 @@ fn uninstall_local_restores_full_default_omarchy_stack_string_and_object_entries
                         "local.omarchy-startmenu",
                         { "id": "runeshell.audio" },
                         "runeshell.bluetooth",
+                        { "id": "runeshell.notifications" },
                         {
                             "id": "runeshell.agents",
                             "providers": { "codex": { "enabled": false } }
@@ -1430,6 +1489,7 @@ local kc_file = io.open(kc_path, \"r\")
             "omarchy.menu",
             { "id": "omarchy.audio" },
             "omarchy.bluetooth",
+            { "id": "omarchy.notifications" },
             {
                 "id": "omarchy.agents",
                 "providers": { "codex": { "enabled": false } }
@@ -1929,6 +1989,7 @@ o.rebind(\"SUPER + CTRL + B\", \"Bluetooth\", \"/home/user/.local/bin/hokum bt\"
             { "id": "omarchy.network" },
             { "id": "omarchy.audio" },
             { "id": "omarchy.bluetooth" },
+            { "id": "omarchy.notifications" },
             { "id": "omarchy.agents", "providers": { "grok": { "enabled": false } } }
         ])
     );
@@ -2056,6 +2117,8 @@ require(\"hypr.bindings\")
         "runeshell.bluetooth",
         "runeshell.clipboard",
         "runeshell.agents",
+        "runeshell.notifications",
+        "omarchy-shell notifications",
     ] {
         assert!(
             !keep_bindings.contains(forbidden),
@@ -2323,9 +2386,9 @@ fn render_systemd_unit_handles_section_boundaries_and_commented_directives() {
         String::from_utf8(out.stdout).expect("utf8 stdout")
     };
 
-    // 1. Commented RUNESHELL_HOKUM_CONFIG_HOME / MALLOC_ARENA_MAX / MALLOC_MMAP_THRESHOLD_ in
-    //    [Service] without RUNESHELL_EXTENSIONS_DIR must still inject all active directives inside
-    //    [Service] (before [Install]).
+    // 1. Commented MALLOC_ARENA_MAX / MALLOC_MMAP_THRESHOLD_ in [Service] without
+    //    RUNESHELL_EXTENSIONS_DIR must still inject both active malloc directives inside
+    //    [Service] (before [Install]) and never inject legacy RUNESHELL_HOKUM_CONFIG_HOME.
     let out1 = run_render(
         "commented.service",
         "\
@@ -2334,9 +2397,8 @@ Description=Test
 
 [Service]
 ExecStart=\"@BIN@\" daemon
-# Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
-; Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config
 # Environment=MALLOC_ARENA_MAX=2
+; Environment=MALLOC_ARENA_MAX=2
 # Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 [Install]
@@ -2344,9 +2406,6 @@ WantedBy=graphical-session.target
 ",
     );
     let pos_service = out1.find("[Service]").expect("[Service]");
-    let pos_env = out1
-        .find("\nEnvironment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\n")
-        .expect("active env inserted");
     let pos_malloc = out1
         .find("\nEnvironment=MALLOC_ARENA_MAX=2\n")
         .expect("active MALLOC_ARENA_MAX inserted");
@@ -2355,10 +2414,11 @@ WantedBy=graphical-session.target
         .expect("active MALLOC_MMAP_THRESHOLD_ inserted");
     let pos_install = out1.find("[Install]").expect("[Install]");
     assert!(
-        pos_service < pos_env
-            && pos_env < pos_malloc
-            && pos_malloc < pos_mmap
-            && pos_mmap < pos_install,
+        !out1.contains("RUNESHELL_HOKUM_CONFIG_HOME"),
+        "must never inject RUNESHELL_HOKUM_CONFIG_HOME:\n{out1}"
+    );
+    assert!(
+        pos_service < pos_malloc && pos_malloc < pos_mmap && pos_mmap < pos_install,
         "must insert inside [Service] before [Install]:\n{out1}"
     );
 
@@ -2375,10 +2435,11 @@ ExecStart=\"@BIN@\" daemon
     );
     assert!(
         out2.ends_with(
-            "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\nEnvironment=MALLOC_ARENA_MAX=2\nEnvironment=MALLOC_MMAP_THRESHOLD_=131072\n"
+            "Environment=MALLOC_ARENA_MAX=2\nEnvironment=MALLOC_MMAP_THRESHOLD_=131072\n"
         ),
         "expected directives appended at EOF inside [Service]:\n{out2}"
     );
+    assert!(!out2.contains("RUNESHELL_HOKUM_CONFIG_HOME"));
 
     // 3. Existing active directives inside [Service] are never duplicated.
     let out3 = run_render(
@@ -2386,7 +2447,6 @@ ExecStart=\"@BIN@\" daemon
         "\
 [Service]
 Environment=\"RUNESHELL_EXTENSIONS_DIR=@EXTENSIONS_DIR@\"
-Environment=\"RUNESHELL_HOKUM_CONFIG_HOME=%h/.config\"
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072
 
@@ -2394,11 +2454,7 @@ Environment=MALLOC_MMAP_THRESHOLD_=131072
 WantedBy=graphical-session.target
 ",
     );
-    assert_eq!(
-        out3.matches("RUNESHELL_HOKUM_CONFIG_HOME=").count(),
-        1,
-        "must not duplicate active RUNESHELL_HOKUM_CONFIG_HOME:\n{out3}"
-    );
+    assert!(!out3.contains("RUNESHELL_HOKUM_CONFIG_HOME"));
     assert_eq!(
         out3.matches("MALLOC_ARENA_MAX=").count(),
         1,
@@ -2436,5 +2492,463 @@ fn quickshell_instance_alive_escapes_shell_dir_without_gawk_errors() {
         }),
         "expected quickshell_instance_alive to run pgrep with escaped shell_dir, got: {:?}",
         sb.invocations()
+    );
+}
+
+#[test]
+fn hokum_cutover_masks_idempotently_swaps_dbus_activation_and_restores_on_uninstall() {
+    let sb = TestSandbox::new();
+
+    // Stateful systemctl stub tracking hokum.service state (`enabled` -> `masked` -> `disabled` -> `enabled`).
+    let state_file = sb._temp.path().join("hokum-unit-state");
+    write_file(&state_file, "enabled");
+    let log = sb.log_file.display();
+    write_executable(
+        &sb.fake_bin.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             printf 'systemctl %s\\n' \"$*\" >> '{log}'\n\
+             if [[ \"${{1:-}}\" == \"--user\" && \"${{2:-}}\" == \"is-enabled\" && \"${{3:-}}\" == \"hokum.service\" ]]; then\n\
+               st=\"$(cat '{st}')\"\n\
+               printf '%s\\n' \"$st\"\n\
+               [[ \"$st\" == \"enabled\" ]] && exit 0 || exit 1\n\
+             elif [[ \"${{1:-}}\" == \"--user\" && \"${{2:-}}\" == \"mask\" && \"${{3:-}}\" == \"hokum.service\" ]]; then\n\
+               printf 'masked' > '{st}'\n\
+             elif [[ \"${{1:-}}\" == \"--user\" && \"${{2:-}}\" == \"unmask\" && \"${{3:-}}\" == \"hokum.service\" ]]; then\n\
+               printf 'disabled' > '{st}'\n\
+             elif [[ \"${{1:-}}\" == \"--user\" && \"${{2:-}}\" == \"enable\" && \"$*\" == *\"hokum.service\"* ]]; then\n\
+               printf 'enabled' > '{st}'\n\
+             fi\n\
+             exit 0\n",
+            st = state_file.display(),
+        ),
+    );
+
+    // Seed user Hokum config (must NEVER be modified or deleted by install or uninstall --purge-config)
+    let hokum_config = sb.config_home.join("hokum/config.kdl");
+    let hokum_theme = sb.config_home.join("hokum/themes/strata.kdl");
+    let hokum_config_body = "// user hokum config\ntheme \"strata\"\n";
+    let hokum_theme_body = "// user strata theme\n";
+    write_file(&hokum_config, hokum_config_body);
+    write_file(&hokum_theme, hokum_theme_body);
+
+    // Seed pre-existing Hokum D-Bus activation file and original user Hokum bindings.
+    let hokum_dbus = sb
+        .data_home
+        .join("dbus-1/services/app.hokum.Notifications.service");
+    let hokum_dbus_bak = sb
+        .data_home
+        .join("dbus-1/services/app.hokum.Notifications.service.runeshell-bak");
+    let runeshell_dbus = sb
+        .data_home
+        .join("dbus-1/services/org.runeshell.Notifications.service");
+    let hokum_dbus_body = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/home/u/.local/bin/hokum service\nSystemdService=hokum.service\n";
+    write_file(&hokum_dbus, hokum_dbus_body);
+
+    let orig_bindings = "\
+-- User Hokum notification bindings
+o.rebind(\"SUPER + comma\", \"Hokum act\", \"/home/u/.local/bin/hokum invoke\")
+o.rebind(\"SUPER + CTRL + comma\", \"Hokum center\", \"/home/u/.local/bin/hokum notifications\")
+";
+    write_file(&sb.bindings_lua_path(), orig_bindings);
+
+    // 1. First install: records `hokum-was-enabled`, stops/disables/masks hokum.service before
+    //    starting runeshell.service, backs up app.hokum.Notifications.service, installs managed
+    //    org.runeshell.Notifications.service, and produces zero stderr.
+    let out1 = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out1.status.success(),
+        "install 1 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).trim().is_empty(),
+        "expected zero stderr on clean install, got:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let marker = sb.state_home.join("runeshell/hokum-was-enabled");
+    assert!(
+        marker.is_file(),
+        "expected hokum-was-enabled marker to be recorded"
+    );
+    assert_eq!(file_mode(&marker), 0o644);
+    assert!(!hokum_dbus.exists(), "Hokum D-Bus service should be moved");
+    assert_eq!(
+        fs::read_to_string(&hokum_dbus_bak).expect("read hokum dbus backup"),
+        hokum_dbus_body
+    );
+    assert!(runeshell_dbus.is_file());
+    assert_eq!(file_mode(&runeshell_dbus), 0o644);
+    let rs_dbus_text = fs::read_to_string(&runeshell_dbus).expect("read runeshell dbus service");
+    assert!(rs_dbus_text.contains("# managed-by: runeshell"));
+    assert!(rs_dbus_text.contains("Name=org.freedesktop.Notifications"));
+    assert!(rs_dbus_text.contains(&format!(
+        "Exec={} daemon",
+        sb.bin_dir.join("runeshell").display()
+    )));
+    assert!(rs_dbus_text.contains("SystemdService=runeshell.service"));
+
+    let calls1 = sb.invocations();
+    let pos_stop = calls1
+        .iter()
+        .position(|c| c == "systemctl --user stop hokum.service")
+        .unwrap_or_else(|| panic!("missing stop hokum.service in {calls1:?}"));
+    let pos_disable = calls1
+        .iter()
+        .position(|c| c == "systemctl --user disable hokum.service")
+        .unwrap_or_else(|| panic!("missing disable hokum.service in {calls1:?}"));
+    let pos_mask = calls1
+        .iter()
+        .position(|c| c == "systemctl --user mask hokum.service")
+        .unwrap_or_else(|| panic!("missing mask hokum.service in {calls1:?}"));
+    let pos_restart = calls1
+        .iter()
+        .position(|c| c == "systemctl --user restart runeshell.service")
+        .unwrap_or_else(|| panic!("missing restart runeshell.service in {calls1:?}"));
+    assert!(
+        pos_stop < pos_disable && pos_disable < pos_mask && pos_mask < pos_restart,
+        "hokum.service must be stopped, disabled, and masked before runeshell.service starts: {calls1:?}"
+    );
+
+    // 2. Second install while hokum.service is already `masked`: marker, backup, and managed
+    //    D-Bus file remain intact and idempotent.
+    let marker_before = fs::read_to_string(&marker).expect("read marker 1");
+    let out2 = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out2.status.success(),
+        "install 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).trim().is_empty(),
+        "expected zero stderr on idempotent re-install, got:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&marker).expect("read marker 2"),
+        marker_before,
+        "re-running install while hokum.service is masked must preserve hokum-was-enabled marker"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_dbus_bak).expect("read hokum dbus backup 2"),
+        hokum_dbus_body
+    );
+    assert_eq!(
+        fs::read_to_string(&runeshell_dbus).expect("read runeshell dbus service 2"),
+        rs_dbus_text
+    );
+
+    // 2b. If a Hokum upgrade recreates app.hokum.Notifications.service while `.runeshell-bak`
+    //     already exists, re-running install removes the duplicate while preserving the original
+    //     `.runeshell-bak` untouched so D-Bus never sees duplicate org.freedesktop.Notifications.
+    write_file(
+        &hokum_dbus,
+        "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/upgraded/hokum service\n",
+    );
+    let out2b = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out2b.status.success(),
+        "install 2b failed: {}",
+        String::from_utf8_lossy(&out2b.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out2b.stderr).trim().is_empty(),
+        "expected zero stderr when removing duplicate Hokum D-Bus service, got:\n{}",
+        String::from_utf8_lossy(&out2b.stderr)
+    );
+    assert!(
+        !hokum_dbus.exists(),
+        "duplicate app.hokum.Notifications.service must be removed when .runeshell-bak already exists"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_dbus_bak).expect("read preserved hokum dbus backup"),
+        hokum_dbus_body,
+        "existing app.hokum.Notifications.service.runeshell-bak must be preserved untouched"
+    );
+
+    // 3. Uninstall (even with --purge-config): removes managed D-Bus file, restores
+    //    app.hokum.Notifications.service, unmasks & re-enables hokum.service, restores user
+    //    Hokum bindings, and NEVER touches ~/.config/hokum/.
+    sb.clear_log();
+    let uninst = sb.run_script("uninstall-local.sh", &["--purge-config"], None);
+    assert!(
+        uninst.status.success(),
+        "uninstall failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&uninst.stdout),
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(
+        !runeshell_dbus.exists(),
+        "managed org.runeshell.Notifications.service must be removed on uninstall"
+    );
+    assert!(
+        !hokum_dbus_bak.exists(),
+        "hokum D-Bus backup file should be moved back"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_dbus).expect("read restored hokum dbus service"),
+        hokum_dbus_body
+    );
+    assert!(!marker.exists(), "state dir & marker removed on uninstall");
+    assert_eq!(
+        fs::read_to_string(&hokum_config).expect("read hokum config after purge"),
+        hokum_config_body,
+        "uninstall --purge-config must NEVER mutate ~/.config/hokum/config.kdl"
+    );
+    assert_eq!(
+        fs::read_to_string(&hokum_theme).expect("read hokum theme after purge"),
+        hokum_theme_body,
+        "uninstall --purge-config must NEVER mutate ~/.config/hokum/themes/strata.kdl"
+    );
+    assert_eq!(
+        fs::read_to_string(sb.bindings_lua_path()).expect("read restored bindings.lua"),
+        orig_bindings
+    );
+
+    let ucalls = sb.invocations();
+    let pos_disable_rs = ucalls
+        .iter()
+        .position(|c| {
+            c == "systemctl --user disable --now runeshell.service omarchy-startmenu.service"
+        })
+        .unwrap_or_else(|| panic!("missing disable runeshell in {ucalls:?}"));
+    let pos_unmask = ucalls
+        .iter()
+        .position(|c| c == "systemctl --user unmask hokum.service")
+        .unwrap_or_else(|| panic!("missing unmask hokum.service in {ucalls:?}"));
+    let pos_reenable = ucalls
+        .iter()
+        .position(|c| c == "systemctl --user enable --now hokum.service")
+        .unwrap_or_else(|| panic!("missing enable --now hokum.service in {ucalls:?}"));
+    assert!(
+        pos_disable_rs < pos_unmask && pos_unmask < pos_reenable,
+        "uninstall must stop runeshell -> unmask hokum -> enable --now hokum: {ucalls:?}"
+    );
+
+    // 4. When hokum.service was NOT previously enabled (`disabled`), install must NOT create
+    //    `hokum-was-enabled`, and uninstall must unmask WITHOUT running `enable --now hokum.service`.
+    write_file(&state_file, "disabled");
+    let inst_disabled = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(inst_disabled.status.success());
+    assert!(
+        !marker.exists(),
+        "hokum-was-enabled must not be created when hokum.service was disabled"
+    );
+
+    sb.clear_log();
+    let uninst_disabled = sb.run_script("uninstall-local.sh", &[], None);
+    assert!(uninst_disabled.status.success());
+    let ucalls2 = sb.invocations();
+    assert!(
+        ucalls2
+            .iter()
+            .any(|c| c == "systemctl --user unmask hokum.service"),
+        "expected unmask hokum.service in {ucalls2:?}"
+    );
+    assert!(
+        !ucalls2
+            .iter()
+            .any(|c| c == "systemctl --user enable --now hokum.service"),
+        "must not re-enable hokum.service when it was not previously enabled: {ucalls2:?}"
+    );
+
+    // 5. Unmanaged org.runeshell.Notifications.service (missing `# managed-by: runeshell`) is
+    //    neither clobbered on install nor removed on uninstall.
+    let custom_dbus = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/custom/bin\n";
+    write_file(&runeshell_dbus, custom_dbus);
+    let inst_unmanaged = sb.run_script(
+        "install-local.sh",
+        &["--binary", sb.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(inst_unmanaged.status.success());
+    assert_eq!(
+        fs::read_to_string(&runeshell_dbus).expect("read unmanaged dbus after install"),
+        custom_dbus
+    );
+    let uninst_unmanaged = sb.run_script("uninstall-local.sh", &[], None);
+    assert!(uninst_unmanaged.status.success());
+    assert_eq!(
+        fs::read_to_string(&runeshell_dbus).expect("read unmanaged dbus after uninstall"),
+        custom_dbus
+    );
+}
+
+#[test]
+fn notifications_bell_auto_insert_rename_dedup_and_tray_hokum_pruning() {
+    // 1. Existing `omarchy.notifications` in `centerEnd` with custom config is renamed in place
+    //    and NOT duplicated into `bar.layout.right`; `"hokum"` is pruned from tray pinned list.
+    let sb1 = TestSandbox::new();
+    write_file(
+        &sb1.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "disabledPlugins": ["omarchy.notifications", "omarchy.osd"],
+            "pluginSettings": {
+                "omarchy.tray": {
+                    "pinned": ["hokum", "nm-applet", "hokum"]
+                }
+            },
+            "bar": {
+                "layout": {
+                    "centerEnd": [
+                        { "id": "omarchy.notifications", "showUnreadCount": true }
+                    ],
+                    "right": [
+                        { "id": "omarchy.network" },
+                        { "id": "omarchy.power" }
+                    ]
+                }
+            }
+        }))
+        .expect("serialize sb1 shell.json"),
+    );
+
+    let out1 = sb1.run_script(
+        "install-local.sh",
+        &["--binary", sb1.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(
+        out1.status.success(),
+        "sb1 install failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out1.stderr).trim().is_empty());
+
+    let val1 = sb1.read_shell_json();
+    assert_eq!(val1["disabledPlugins"], json!(["omarchy.osd"]));
+    assert_eq!(
+        val1["pluginSettings"]["omarchy.tray"]["pinned"],
+        json!(["nm-applet"])
+    );
+    assert_eq!(
+        val1["bar"]["layout"]["centerEnd"],
+        json!([{ "id": "runeshell.notifications", "showUnreadCount": true }])
+    );
+    assert_eq!(
+        val1["bar"]["layout"]["right"],
+        json!([
+            { "id": "omarchy.network" },
+            { "id": "runeshell.audio" },
+            { "id": "runeshell.bluetooth" },
+            { "id": "omarchy.power" }
+        ])
+    );
+
+    // Re-running install must remain byte-for-byte identical without duplicating notifications.
+    let raw1 = fs::read_to_string(sb1.shell_json_path()).expect("read sb1 shell.json 1");
+    let out1b = sb1.run_script(
+        "install-local.sh",
+        &["--binary", sb1.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(out1b.status.success());
+    assert_eq!(
+        fs::read_to_string(sb1.shell_json_path()).expect("read sb1 shell.json 2"),
+        raw1
+    );
+
+    // 2. When `runeshell.audio` and `runeshell.bluetooth` live in `left` (not `right`),
+    //    `runeshell.notifications` is inserted right before `omarchy.indicators` in `right`.
+    let sb2 = TestSandbox::new();
+    write_file(
+        &sb2.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "bar": {
+                "layout": {
+                    "left": [
+                        { "id": "runeshell.audio" },
+                        { "id": "runeshell.bluetooth" }
+                    ],
+                    "right": [
+                        { "id": "omarchy.network" },
+                        { "id": "omarchy.indicators" },
+                        { "id": "omarchy.power" }
+                    ]
+                }
+            }
+        }))
+        .expect("serialize sb2 shell.json"),
+    );
+
+    let out2 = sb2.run_script(
+        "install-local.sh",
+        &["--binary", sb2.dummy_binary.to_str().expect("utf8 path")],
+        None,
+    );
+    assert!(out2.status.success());
+    assert_eq!(
+        sb2.read_shell_json()["bar"]["layout"]["right"],
+        json!([
+            { "id": "omarchy.network" },
+            { "id": "runeshell.notifications" },
+            { "id": "omarchy.indicators" },
+            { "id": "omarchy.power" }
+        ])
+    );
+
+    // 3. In `--keep-quickshell` mode, when `omarchy.notifications` was NOT previously disabled,
+    //    it is tracked in `runeshellOwnedPlugins` + `disabledPlugins` and restored on uninstall.
+    let sb3 = TestSandbox::new();
+    write_file(
+        &sb3.shell_json_path(),
+        &serde_json::to_string_pretty(&json!({
+            "disabledPlugins": ["omarchy.osd"],
+            "bar": { "layout": { "right": [{ "id": "omarchy.notifications" }] } }
+        }))
+        .expect("serialize sb3 shell.json"),
+    );
+
+    let out3 = sb3.run_script(
+        "install-local.sh",
+        &[
+            "--keep-quickshell",
+            "--binary",
+            sb3.dummy_binary.to_str().expect("utf8 path"),
+        ],
+        None,
+    );
+    assert!(out3.status.success());
+    let val3 = sb3.read_shell_json();
+    assert!(
+        val3["runeshellOwnedPlugins"]
+            .as_array()
+            .expect("owned array")
+            .iter()
+            .any(|v| v == "omarchy.notifications"),
+        "expected omarchy.notifications in runeshellOwnedPlugins: {val3}"
+    );
+    assert!(
+        val3["disabledPlugins"]
+            .as_array()
+            .expect("disabled array")
+            .iter()
+            .any(|v| v == "omarchy.notifications"),
+        "expected omarchy.notifications in disabledPlugins: {val3}"
+    );
+
+    let uninst3 = sb3.run_script("uninstall-local.sh", &[], None);
+    assert!(uninst3.status.success());
+    assert_eq!(
+        sb3.read_shell_json()["disabledPlugins"],
+        json!(["omarchy.osd"])
     );
 }

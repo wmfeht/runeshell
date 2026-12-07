@@ -7,10 +7,12 @@ usage() {
 Usage: install-local.sh [OPTIONS]
 
 Build (unless skipped) and install RuneShell locally for the current user,
-configure the systemd user service, install the bundled Hyprland key-visualizer
-hook, cut over to Quickshell-free mode by default (or preserve side-by-side
-Quickshell coexistence with --keep-quickshell), clean shell.json for first-party
-runeshell.* extensions, and rebind Hyprland shortcuts.
+configure the systemd user service, take over org.freedesktop.Notifications
+(masking hokum.service and installing RuneShell D-Bus activation), install
+the bundled Hyprland key-visualizer hook, cut over to Quickshell-free mode by
+default (or preserve side-by-side Quickshell coexistence with --keep-quickshell),
+clean shell.json for first-party runeshell.* extensions, and rebind Hyprland
+shortcuts.
 
 Options:
   --dry-run          Print every planned action without modifying disk or invoking services
@@ -89,6 +91,12 @@ startmenu_link="$bin_dir/omarchy-startmenu"
 launch_shell_shim="$bin_dir/omarchy-launch-shell"
 restart_shell_shim="$bin_dir/omarchy-restart-shell"
 data_dir="$data_home/runeshell"
+state_dir="$state_home/runeshell"
+hokum_was_enabled_marker="$state_dir/hokum-was-enabled"
+dbus_services_dir="$data_home/dbus-1/services"
+hokum_dbus_service="$dbus_services_dir/app.hokum.Notifications.service"
+hokum_dbus_backup="$dbus_services_dir/app.hokum.Notifications.service.runeshell-bak"
+runeshell_dbus_service="$dbus_services_dir/org.runeshell.Notifications.service"
 extensions_dest="$data_dir/extensions"
 types_dest="$data_dir/types/runeshell.d.luau"
 hooks_dest_dir="$data_dir/hooks"
@@ -103,7 +111,7 @@ quickshell_bar_dest="$omarchy_plugins_dir/$quickshell_bar_id"
 # Non-bar Quickshell plugins (panel/service kinds) that RuneShell natively replaces in
 # `--keep-quickshell` coexistence mode and suppresses in Quickshell via `.disabledPlugins` while
 # keeping enabled in RuneShell via `.runeshellOwnedPlugins`.
-runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb","omarchy.image-picker"]'
+runeshell_owned_candidates='["felixzsh.key-visualizer","io.github.ilkaydnc.omargb","omarchy.image-picker","omarchy.notifications"]'
 # Stale/dropped third-party Quickshell plugins cleaned from shell.json in Quickshell-free mode.
 dropped_plugins='["wmfeht.border-fx","com.omastorm.radar","omakade.guide"]'
 bar_off_toggle="$state_home/omarchy/toggles/bar-off"
@@ -221,6 +229,49 @@ install_managed_shim() {
   fi
 }
 
+install_managed_file() {
+  local target="$1"
+  local content="$2"
+
+  if [[ -e "$target" || -L "$target" ]]; then
+    if ! is_runeshell_managed_shim "$target"; then
+      printf 'warning: refusing to overwrite unmanaged user file at %s\n' "$target" >&2
+      return 0
+    fi
+  fi
+
+  local target_dir target_base tmp_file
+  target_dir="$(dirname "$target")"
+  target_base="${target##*/}"
+  install -d "$target_dir"
+  tmp_file="$(mktemp "$target_dir/.${target_base}.tmp.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp_file")
+  printf '%s\n' "$content" > "$tmp_file"
+  set_temp_mode "$target" "$tmp_file"
+  if [[ ! -f "$target" ]] || ! cmp -s "$target" "$tmp_file"; then
+    mv "$tmp_file" "$target"
+  fi
+}
+
+wait_for_hokum_shutdown() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  local max_iters=30
+  local iter=0
+  while ((iter < max_iters)); do
+    if ! pgrep -f '(^|/)hokum[[:space:]]+service([[:space:]]|$)' >/dev/null 2>&1; then
+      return 0
+    fi
+    if command -v sleep >/dev/null 2>&1; then
+      sleep 0.1
+    fi
+    iter=$((iter + 1))
+  done
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -f '(^|/)hokum[[:space:]]+service([[:space:]]|$)' 2>/dev/null || true
+  fi
+  return 0
+}
+
 remove_managed_shim() {
   local target="$1"
   if is_runeshell_managed_shim "$target"; then
@@ -298,10 +349,9 @@ wait_for_quickshell_shutdown() {
 }
 
 # Render systemd/runeshell.service substituting @BIN@ and @EXTENSIONS_DIR@ and exporting
-# RUNESHELL_HOKUM_CONFIG_HOME=%h/.config, MALLOC_ARENA_MAX=2, and MALLOC_MMAP_THRESHOLD_=131072 so
-# the live user service syncs Hokum's runeshell.kdl without mutating host configs during isolated
-# tests, avoids per-thread 64 MB glibc malloc arena bloat, and returns >=128 KiB image decode
-# buffers directly via munmap() on drop instead of pinning them on the main [heap] brk.
+# MALLOC_ARENA_MAX=2 and MALLOC_MMAP_THRESHOLD_=131072 so the live user service avoids per-thread
+# 64 MB glibc malloc arena bloat and returns >=128 KiB image decode buffers directly via munmap()
+# on drop instead of pinning them on the main [heap] brk.
 render_systemd_unit() {
   local template="$1"
   local systemd_bin="$2"
@@ -321,10 +371,6 @@ render_systemd_unit() {
       return str
     }
     function print_missing_service_envs() {
-      if (!has_hokum_env && !inserted_hokum) {
-        print "Environment=RUNESHELL_HOKUM_CONFIG_HOME=%h/.config"
-        inserted_hokum = 1
-      }
       if (!has_malloc_arena_env && !inserted_malloc_arena) {
         print "Environment=MALLOC_ARENA_MAX=2"
         inserted_malloc_arena = 1
@@ -341,9 +387,6 @@ render_systemd_unit() {
       if (trimmed ~ /^\[[^]]+\][[:space:]]*$/) {
         in_service = (trimmed ~ /^\[Service\][[:space:]]*$/)
       } else if (in_service && trimmed !~ /^[#;]/ && trimmed ~ /^Environment=/) {
-        if (trimmed ~ /(^|[="[:space:]])RUNESHELL_HOKUM_CONFIG_HOME=/) {
-          has_hokum_env = 1
-        }
         if (trimmed ~ /(^|[="[:space:]])MALLOC_ARENA_MAX=/) {
           has_malloc_arena_env = 1
         }
@@ -355,7 +398,6 @@ render_systemd_unit() {
     }
     END {
       in_service = 0
-      inserted_hokum = 0
       inserted_malloc_arena = 0
       inserted_malloc_mmap = 0
       for (i = 1; i <= n; i++) {
@@ -470,17 +512,59 @@ else
   install -Dm644 "$key_visualizer_hook_src" "$key_visualizer_hook_dest"
 fi
 
-# 4. Stop & disable standalone omarchy-startmenu.service if present.
+# 4. Stop & disable standalone omarchy-startmenu.service and cut over from hokum.service
+#    (stop/disable/mask + D-Bus activation takeover) without ever touching ~/.config/hokum/.
 if ((dry_run)); then
   dry "Would run: systemctl --user disable --now omarchy-startmenu.service"
+  dry "Would record prior hokum.service enabled state in $hokum_was_enabled_marker (if enabled and not already masked)"
+  dry "Would run: systemctl --user stop hokum.service"
+  dry "Would run: systemctl --user disable hokum.service"
+  dry "Would run: systemctl --user mask hokum.service"
+  dry "Would back up $hokum_dbus_service -> $hokum_dbus_backup (or remove duplicate $hokum_dbus_service if backup already exists)"
+  dry "Would install managed D-Bus activation file: $runeshell_dbus_service (Name=org.freedesktop.Notifications, Exec=$(shell_quote_if_needed "$bin_path") daemon, SystemdService=runeshell.service)"
 else
   log "Disabling standalone omarchy-startmenu.service (if present)"
   systemctl --user disable --now omarchy-startmenu.service 2>/dev/null || true
+
+  hokum_enabled_state="$(systemctl --user is-enabled hokum.service 2>/dev/null || true)"
+  hokum_enabled_state="${hokum_enabled_state%%$'\n'*}"
+  if [[ "$hokum_enabled_state" != "masked" && "$hokum_enabled_state" == "enabled" ]]; then
+    log "Recording prior enabled state of hokum.service in $hokum_was_enabled_marker"
+    install -d "$state_dir"
+    tmp_marker="$(mktemp "$state_dir/.hokum-was-enabled.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_marker")
+    printf 'enabled\n' > "$tmp_marker"
+    set_temp_mode "$hokum_was_enabled_marker" "$tmp_marker"
+    if [[ ! -f "$hokum_was_enabled_marker" ]] || ! cmp -s "$hokum_was_enabled_marker" "$tmp_marker"; then
+      mv "$tmp_marker" "$hokum_was_enabled_marker"
+    fi
+  fi
+
+  log "Stopping, disabling, and masking hokum.service (if present)"
+  systemctl --user stop hokum.service 2>/dev/null || true
+  systemctl --user disable hokum.service 2>/dev/null || true
+  systemctl --user mask hokum.service 2>/dev/null || true
+  wait_for_hokum_shutdown
+
+  if [[ -e "$hokum_dbus_service" || -L "$hokum_dbus_service" ]]; then
+    if [[ ! ( -e "$hokum_dbus_backup" || -L "$hokum_dbus_backup" ) ]]; then
+      log "Backing up Hokum D-Bus activation file to $hokum_dbus_backup"
+      mv "$hokum_dbus_service" "$hokum_dbus_backup"
+    else
+      log "Removing duplicate Hokum D-Bus activation file $hokum_dbus_service (preserving existing backup $hokum_dbus_backup)"
+      rm -f "$hokum_dbus_service"
+    fi
+  fi
+
+  log "Installing RuneShell D-Bus activation file to $runeshell_dbus_service"
+  dbus_exec_bin="$(shell_quote_if_needed "$bin_path")"
+  dbus_service_content="$(printf '%s\n[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=%s daemon\nSystemdService=runeshell.service' "$SHIM_MARKER" "$dbus_exec_bin")"
+  install_managed_file "$runeshell_dbus_service" "$dbus_service_content"
 fi
 
 # 5. Render systemd/runeshell.service into $XDG_CONFIG_HOME/systemd/user/runeshell.service.
 if ((dry_run)); then
-  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest, RUNESHELL_HOKUM_CONFIG_HOME=%h/.config, MALLOC_ARENA_MAX=2, MALLOC_MMAP_THRESHOLD_=131072) -> $unit_dest"
+  dry "Would render $service_template (@BIN@=$bin_path, @EXTENSIONS_DIR@=$extensions_dest, MALLOC_ARENA_MAX=2, MALLOC_MMAP_THRESHOLD_=131072) -> $unit_dest"
 else
   log "Rendering systemd user unit to $unit_dest"
   install -d "$unit_dir"
@@ -598,7 +682,7 @@ else
     if [[ ! -f "$shell_json" ]]; then
       dry "Would initialize $shell_json from $default_shell (or empty JSON if absent)"
     fi
-    dry "Would clean $shell_json (clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins, drop $dropped_plugins, migrate omarchy.agents/audio/bluetooth -> runeshell.*, and ensure runeshell.audio & runeshell.bluetooth are wired in .bar.layout)"
+    dry "Would clean $shell_json (clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins, un-disable omarchy.notifications, prune \"hokum\" from omarchy.tray.pinned, drop $dropped_plugins, migrate omarchy.agents/audio/bluetooth/notifications -> runeshell.*, and ensure runeshell.audio, runeshell.bluetooth & runeshell.notifications are wired in .bar.layout)"
     dry "Would remove $bar_off_toggle if present"
     dry "Would stop live Quickshell: pkill -TERM -f '/omarchy-launch-shell$' && quickshell kill -p $omarchy_path/shell --any-display (and wait for shutdown + omarchy-shell socket release)"
   else
@@ -679,17 +763,35 @@ EOF
             end
         end;
 
+      def insert_notifications:
+        ([to_entries[] | select((.value | entry_id) == "runeshell.bluetooth" or (.value | entry_id) == "runeshell.audio") | .key] | max) as $media_idx
+        | ([to_entries[] | select((.value | entry_id) == "omarchy.indicators") | .key] | first) as $ind_idx
+        | if $media_idx != null then
+            .[:($media_idx + 1)] + [{"id": "runeshell.notifications"}] + .[($media_idx + 1):]
+          elif $ind_idx != null then
+            .[:$ind_idx] + [{"id": "runeshell.notifications"}] + .[$ind_idx:]
+          else
+            . + [{"id": "runeshell.notifications"}]
+          end;
+
       $dropped_plugins as $dropped
       | (if (.runeshellOwnedPlugins | type) == "array" then .runeshellOwnedPlugins else [] end) as $prev_owned
       | (if (.bar | type) == "object" and .bar.id == $bar_id then del(.bar.id) else . end)
       | (if (.disabledPlugins | type) == "array" then
           .disabledPlugins |= map(select(
             . != "omarchy.bar"
+            and . != "omarchy.notifications"
             and (. as $p | ($prev_owned | index($p)) == null)
             and (. as $p | ($dropped | index($p)) == null)
           ))
         else . end)
       | del(.runeshellOwnedPlugins)
+      | (if (.pluginSettings | type) == "object"
+            and (.pluginSettings["omarchy.tray"] | type) == "object"
+            and (.pluginSettings["omarchy.tray"].pinned | type) == "array"
+         then
+           .pluginSettings["omarchy.tray"].pinned |= map(select(. != "hokum"))
+         else . end)
       | (if (.plugins | type) == "array" then
           .plugins |= map(select((entry_id as $id | $id == null or ($dropped | index($id)) == null)))
         else . end)
@@ -697,6 +799,7 @@ EOF
           (layout_has("runeshell.agents")) as $has_rs_agents
           | (layout_has("runeshell.audio")) as $has_rs_audio
           | (layout_has("runeshell.bluetooth")) as $has_rs_bt
+          | (layout_has("runeshell.notifications")) as $has_rs_notif
           | .bar.layout |= with_entries(
               if (.value | type) == "array" then
                 .value |= (
@@ -705,6 +808,7 @@ EOF
                       (if $has_rs_agents then . else rename_entry("omarchy.agents"; "runeshell.agents") end)
                       | (if $has_rs_audio then . else rename_entry("omarchy.audio"; "runeshell.audio") end)
                       | (if $has_rs_bt then . else rename_entry("omarchy.bluetooth"; "runeshell.bluetooth") end)
+                      | (if $has_rs_notif then . else rename_entry("omarchy.notifications"; "runeshell.notifications") end)
                     )
                 )
               else . end
@@ -714,12 +818,20 @@ EOF
           (if layout_has("runeshell.audio") then empty else {"id": "runeshell.audio"} end),
           (if layout_has("runeshell.bluetooth") then empty else {"id": "runeshell.bluetooth"} end)
         ]) as $missing_widgets
-      | if ($missing_widgets | length) > 0 then
+      | (if ($missing_widgets | length) > 0 then
           .bar = (if (.bar | type) == "object" then .bar else {} end)
           | .bar.layout = (if (.bar.layout | type) == "object" then .bar.layout else {} end)
           | .bar.layout.right = (
               (if (.bar.layout.right | type) == "array" then .bar.layout.right else [] end)
               | insert_widgets($missing_widgets)
+            )
+        else . end)
+      | if (layout_has("runeshell.notifications") or layout_has("omarchy.notifications")) | not then
+          .bar = (if (.bar | type) == "object" then .bar else {} end)
+          | .bar.layout = (if (.bar.layout | type) == "object" then .bar.layout else {} end)
+          | .bar.layout.right = (
+              (if (.bar.layout.right | type) == "array" then .bar.layout.right else [] end)
+              | insert_notifications
             )
         else . end
     '
@@ -786,7 +898,7 @@ if ((dry_run)); then
     dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background"
   else
     dry "Would ensure $bin_dir precedes \$OMARCHY_PATH/bin in Hyprland PATH via $hyprland_lua (if present)"
-    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents"
+    dry "Would update $bindings_file to replace old startmenu/runeshell blocks and bind SUPER + SPACE -> $quoted_bin ipc call shell toggle-launcher, SUPER + ALT + SPACE -> $quoted_startmenu toggle apps, SUPER + CTRL + T / SUPER + SHIFT + CTRL + SPACE -> $quoted_bin picker theme, SUPER + CTRL + W / SUPER + CTRL + SPACE -> $quoted_bin picker background, SUPER + CTRL + A -> omarchy-shell shell toggle runeshell.audio, SUPER + CTRL + B -> omarchy-shell shell toggle runeshell.bluetooth, SUPER + CTRL + V -> $quoted_bin ipc call shell toggle-modal runeshell.clipboard, SUPER + CTRL + X -> omarchy-shell shell toggle runeshell.agents, and SUPER + [ALT|SHIFT|CTRL|CTRL+ALT|SHIFT+ALT] + comma -> omarchy-shell notifications / runeshell.notifications"
   fi
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
     dry "Would run: hyprctl reload && hyprctl configerrors"
@@ -938,6 +1050,12 @@ o.rebind("SUPER + CTRL + A", "Audio", "omarchy-shell shell toggle runeshell.audi
 o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell shell toggle runeshell.bluetooth")
 o.rebind("SUPER + CTRL + V", "Clipboard manager", "$lua_clipboard_cmd")
 o.rebind("SUPER + CTRL + X", "Agents", "omarchy-shell shell toggle runeshell.agents")
+o.rebind("SUPER + comma", "Invoke newest notification", "omarchy-shell notifications act")
+o.rebind("SUPER + ALT + comma", "Dismiss notification", "omarchy-shell notifications dismissOne")
+o.rebind("SUPER + SHIFT + comma", "Dismiss all notifications", "omarchy-shell notifications dismissAll")
+o.rebind("SUPER + CTRL + ALT + comma", "Toggle Do Not Disturb", "omarchy-shell notifications toggleDnd")
+o.rebind("SUPER + CTRL + comma", "Notification center", "omarchy-shell shell toggle runeshell.notifications")
+o.rebind("SUPER + SHIFT + ALT + comma", "Notification history", "omarchy-shell notifications showHistory")
 $end_marker
 EOF
   fi

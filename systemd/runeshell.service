@@ -1,12 +1,14 @@
 # RuneShell — Single Unified Wayland Desktop Shell Service (`WI-23`)
 #
-# Replaces BOTH:
+# Replaces:
 #   - `quickshell -n -p /usr/share/omarchy/shell` (Omarchy Quickshell bar & panels)
 #   - `omarchy-startmenu.service` (separate Start Menu daemon)
+#   - `hokum.service` / standalone `org.freedesktop.Notifications` daemons
 #
 # Install & cutover notes:
 #   Recommended local install (renders @BIN@ and @EXTENSIONS_DIR@, disables Quickshell's
-#   omarchy.bar, and rebinds SUPER + SPACE):
+#   omarchy.bar, masks hokum.service, installs D-Bus notification activation, and rebinds
+#   Hyprland shortcuts):
 #     mise run install-local
 #     # or: ./scripts/install-local.sh
 #
@@ -20,14 +22,16 @@
 #        (or `/usr/lib/systemd/user/runeshell.service`).
 #     4. Disable legacy services and enable `runeshell.service`:
 #          systemctl --user disable --now omarchy-startmenu.service 2>/dev/null || true
+#          systemctl --user mask --now hokum.service 2>/dev/null || true
 #          systemctl --user daemon-reload
 #          systemctl --user enable --now runeshell.service
 
 [Unit]
-Description=RuneShell — Unified Wayland Desktop Shell (Luau Bar, Panels, Start Menu & Settings)
+Description=RuneShell — Unified Wayland Desktop Shell (Luau Bar, Panels, Notifications, Start Menu & Settings)
 Documentation=https://github.com/wmfeht/runeshell
 PartOf=graphical-session.target
 After=graphical-session.target
+Conflicts=hokum.service mako.service dunst.service swaync.service
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]

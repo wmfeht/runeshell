@@ -6,10 +6,11 @@ usage() {
   cat <<'EOF'
 Usage: uninstall-local.sh [OPTIONS]
 
-Remove the local RuneShell installation, managed Omarchy shell shims, bundled
-key-visualizer hook, and runeshell.service / legacy omarchy-startmenu.service,
-revert Hyprland key-visualizer hook and RuneShell bindings, and restore the
-full default Omarchy Quickshell bar, menu, and pickers.
+Remove the local RuneShell installation, managed Omarchy shell shims, managed
+D-Bus notification activation, bundled key-visualizer hook, and runeshell.service
+/ legacy omarchy-startmenu.service, restore Hokum D-Bus activation and service
+state (if previously enabled), revert Hyprland key-visualizer hook and RuneShell
+bindings, and restore the full default Omarchy Quickshell bar, menu, and pickers.
 
 Options:
   --dry-run        Print every planned action without modifying disk or invoking services
@@ -64,6 +65,11 @@ restart_shell_shim="$bin_dir/omarchy-restart-shell"
 data_dir="$data_home/runeshell"
 key_visualizer_hook_dest="$data_dir/hooks/key-visualizer.lua"
 state_dir="$state_home/runeshell"
+hokum_was_enabled_marker="$state_dir/hokum-was-enabled"
+dbus_services_dir="$data_home/dbus-1/services"
+runeshell_dbus_service="$dbus_services_dir/org.runeshell.Notifications.service"
+hokum_dbus_service="$dbus_services_dir/app.hokum.Notifications.service"
+hokum_dbus_backup="$dbus_services_dir/app.hokum.Notifications.service.runeshell-bak"
 config_dir="$config_home/runeshell"
 unit_dir="$config_home/systemd/user"
 runeshell_unit="$unit_dir/runeshell.service"
@@ -137,16 +143,50 @@ if ((!dry_run)) && [[ -f "$shell_json" ]] && ! command -v jq >/dev/null 2>&1; th
   exit 1
 fi
 
-# 1. Stop, disable, and remove systemd user units.
+# Check prior Hokum enabled marker BEFORE removing $state_dir.
+restore_hokum=0
+if [[ -f "$hokum_was_enabled_marker" ]]; then
+  restore_hokum=1
+fi
+
+# 1. Stop, disable, and remove systemd user units, revert D-Bus notification activation,
+#    and unmask / restore hokum.service (never touching ~/.config/hokum/).
 if ((dry_run)); then
   dry "Would run: systemctl --user disable --now runeshell.service omarchy-startmenu.service"
   dry "Would remove: $runeshell_unit $startmenu_unit"
+  dry "Would remove managed D-Bus activation file (only if carrying '$SHIM_MARKER'): $runeshell_dbus_service"
+  dry "Would restore Hokum D-Bus activation backup: $hokum_dbus_backup -> $hokum_dbus_service (if present)"
+  dry "Would run: systemctl --user unmask hokum.service"
   dry "Would run: systemctl --user daemon-reload"
+  if ((restore_hokum)); then
+    dry "Would run: systemctl --user enable --now hokum.service (prior enabled state recorded in $hokum_was_enabled_marker)"
+  else
+    dry "Would run: systemctl --user enable --now hokum.service (only if $hokum_was_enabled_marker exists)"
+  fi
 else
   log "Stopping and disabling runeshell.service and omarchy-startmenu.service"
   systemctl --user disable --now runeshell.service omarchy-startmenu.service 2>/dev/null || true
   rm -f "$runeshell_unit" "$startmenu_unit"
+
+  if is_runeshell_managed_shim "$runeshell_dbus_service"; then
+    log "Removing RuneShell-managed D-Bus activation file $runeshell_dbus_service"
+    rm -f "$runeshell_dbus_service"
+  elif [[ -e "$runeshell_dbus_service" || -L "$runeshell_dbus_service" ]]; then
+    log "Preserving unmanaged D-Bus activation file $runeshell_dbus_service"
+  fi
+
+  if [[ -e "$hokum_dbus_backup" || -L "$hokum_dbus_backup" ]]; then
+    log "Restoring Hokum D-Bus activation file $hokum_dbus_service"
+    mv "$hokum_dbus_backup" "$hokum_dbus_service"
+  fi
+
+  log "Unmasking hokum.service (if masked)"
+  systemctl --user unmask hokum.service 2>/dev/null || true
   systemctl --user daemon-reload 2>/dev/null || true
+  if ((restore_hokum)); then
+    log "Re-enabling and starting hokum.service (previously enabled)"
+    systemctl --user enable --now hokum.service 2>/dev/null || true
+  fi
 fi
 
 # 2. Remove binaries, RuneShell-managed shims (BEFORE restarting stock Omarchy shell),
@@ -283,7 +323,7 @@ fi
 # 4. Restore full default Omarchy bar & menu in shell.json, remove Quickshell bar placeholder,
 #    legacy plugin, and bar-off toggle, and re-launch stock Omarchy shell.
 if ((dry_run)); then
-  dry "Would clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins out of .disabledPlugins, remove any legacy \"omarchy.bar\" from .disabledPlugins, replace \"local.omarchy-startmenu\" -> \"omarchy.menu\", and restore runeshell.agents/audio/bluetooth -> omarchy.* in $shell_json (if present)"
+  dry "Would clear .bar.id = \"$quickshell_bar_id\", restore .runeshellOwnedPlugins out of .disabledPlugins, remove any legacy \"omarchy.bar\" from .disabledPlugins, replace \"local.omarchy-startmenu\" -> \"omarchy.menu\", and restore runeshell.agents/audio/bluetooth/notifications -> omarchy.* in $shell_json (if present)"
   dry "Would remove Quickshell bar placeholder directory: $quickshell_bar_dir"
   dry "Would remove legacy plugin directory: $legacy_plugin_dir"
   dry "Would remove bar-off toggle: $bar_off_toggle"
@@ -328,6 +368,7 @@ else
         (layout_has("omarchy.agents")) as $has_om_agents
         | (layout_has("omarchy.audio")) as $has_om_audio
         | (layout_has("omarchy.bluetooth")) as $has_om_bt
+        | (layout_has("omarchy.notifications")) as $has_om_notif
         | .bar.layout |= with_entries(
             if (.value | type) == "array" then
               .value |= map(
@@ -335,6 +376,7 @@ else
                 | (if $has_om_agents then . else rename_entry("runeshell.agents"; "omarchy.agents") end)
                 | (if $has_om_audio then . else rename_entry("runeshell.audio"; "omarchy.audio") end)
                 | (if $has_om_bt then . else rename_entry("runeshell.bluetooth"; "omarchy.bluetooth") end)
+                | (if $has_om_notif then . else rename_entry("runeshell.notifications"; "omarchy.notifications") end)
               )
             else . end
           )

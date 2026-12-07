@@ -10,8 +10,6 @@ floating=0
 theme_arg=""
 resolution="${RUNESHELL_DEV_RES:-1440x900@60}"
 extensions_dir="${RUNESHELL_EXTENSIONS_DIR:-$repo_root/extensions}"
-hokum_bin="${RUNESHELL_HOKUM_BIN:-}"
-disable_hokum=0
 
 usage() {
   cat <<'EOF'
@@ -19,8 +17,7 @@ Usage: scripts/hyprland-dev.sh [options]
 
 Launches an isolated, windowed development instance of Hyprland (Aquamarine WAYLAND-1)
 with its own private D-Bus session hosting the single unified `runeshell daemon`
-(Luau bar, panels, HUD, in-process Start Menu, Unified Settings) and Anomalyco's
-Hokum (notifications, sound, Bluetooth).
+(Luau bar, panels, native notifications, HUD, in-process Start Menu, Unified Settings).
 
 Options:
   --release                  Build and run the release binary instead of debug
@@ -29,8 +26,6 @@ Options:
   --theme <id|omarchy>       Override the initial theme source
   --res <WxH@Hz>             Nested Hyprland window mode (default: 1440x900@60)
   --extensions-dir <path>    Bundled .luau extensions dir (default: ./extensions)
-  --hokum-bin <path>         Explicit path to the hokum binary
-  --no-hokum                 Do not launch Hokum notification/control center service
   -h, --help                 Show this help text
 EOF
 }
@@ -64,15 +59,6 @@ while (( $# > 0 )); do
       fi
       extensions_dir="$1"
       ;;
-    --hokum-bin)
-      shift
-      if (( $# == 0 )); then
-        echo "--hokum-bin requires a binary path" >&2
-        exit 2
-      fi
-      hokum_bin="$1"
-      ;;
-    --no-hokum) disable_hokum=1 ;;
     -h|--help)
       usage
       exit 0
@@ -131,36 +117,6 @@ dev_dir="$(mktemp -d "$runtime_base/runeshell-hypr-dev.XXXXXX")"
 dev_socket="$dev_dir/runeshell.sock"
 pointer_file="$runtime_base/runeshell-dev.socket"
 
-hokum_config_home=""
-if (( disable_hokum )); then
-  hokum_bin=""
-elif [[ -z "$hokum_bin" ]]; then
-  for candidate in \
-    "$repo_root/.cache/hokum/hokum" \
-    "$repo_root/../hokum/target/release/hokum" \
-    "$repo_root/../hokum/target/debug/hokum"
-  do
-    if [[ -x "$candidate" ]]; then
-      hokum_bin="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$hokum_bin" ]] && command -v hokum >/dev/null 2>&1; then
-    hokum_bin="$(command -v hokum)"
-  fi
-fi
-
-if [[ -n "$hokum_bin" ]]; then
-  if [[ ! -x "$hokum_bin" ]]; then
-    echo "Specified hokum binary is not executable: $hokum_bin" >&2
-    exit 1
-  fi
-  hokum_config_home="$dev_dir/hokum-config"
-  mkdir -p "$hokum_config_home/hokum/themes"
-  cp "$repo_root/dev/hokum/config.kdl" "$hokum_config_home/hokum/config.kdl"
-  cp "$repo_root/dev/hokum/themes/runeshell.kdl" "$hokum_config_home/hokum/themes/runeshell.kdl"
-fi
-
 cleanup() {
   if [[ -f "$pointer_file" ]] && [[ "$(cat "$pointer_file" 2>/dev/null || true)" == "$dev_socket" ]]; then
     rm -f "$pointer_file"
@@ -180,11 +136,10 @@ Starting isolated nested Hyprland dev instance:
   Binary:     $runeshell_bin (unified daemon + embedded Start Menu)
   Extensions: $extensions_dir
   IPC socket: $dev_socket
-  Hokum:      ${hokum_bin:-"(disabled/not found — run mise run fetch-hokum)"}
   Terminal:   $terminal_bin
   Keybinds:   Alt+Space Start Menu | Alt+Shift+Space All Apps | Alt+S Unified Settings
               Alt+D Quick Panel    | Alt+T Theme | Alt+F Float | Alt+R Reload
-              Alt+N Hokum Notif    | Alt+V Sound | Alt+B BT   | Alt+Shift+N Test Card
+              Alt+N Notif Center   | Alt+V Sound | Alt+B BT   | Alt+Shift+N Test Card
               Alt+, Dismiss | Alt+Ctrl+, DND | Alt+1..5 WS    | Alt+Shift+E quit
   Host IPC:   mise run hypr-ipc -- status
               mise run hypr-ipc -- call shell settings
@@ -197,8 +152,8 @@ if command -v dbus-run-session >/dev/null 2>&1; then
 fi
 
 # Unset host compositor session identifiers so Aquamarine opens a clean nested window with a
-# private D-Bus session (allowing Hokum to own org.freedesktop.Notifications without touching the
-# host desktop).
+# private D-Bus session (allowing runeshell to own org.freedesktop.Notifications without touching
+# the host desktop).
 env \
   -u HYPRLAND_INSTANCE_SIGNATURE \
   -u HYPRLAND_CMD \
@@ -210,8 +165,6 @@ env \
   RUNESHELL_EXTENSIONS_DIR="$extensions_dir" \
   RUNESHELL_FLOATING="$floating" \
   RUNESHELL_THEME="$theme_arg" \
-  RUNESHELL_HOKUM_BIN="$hokum_bin" \
-  RUNESHELL_HOKUM_CONFIG_HOME="$hokum_config_home" \
   RUNESHELL_TERMINAL="$terminal_bin" \
   RUST_LOG="${RUST_LOG:-runeshell=info,runeshell_core=info,runeshell_services=info,runeshell_luau=info}" \
   "${hypr_cmd[@]}"
