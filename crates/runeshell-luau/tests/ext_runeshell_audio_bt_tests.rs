@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -119,8 +119,11 @@ struct MockState {
     timers_cancelled: Vec<String>,
     pipewire_snapshot: Value,
     pipewire_calls: Vec<(String, Value)>,
+    fail_pipewire_methods: HashSet<String>,
     bluetooth_snapshot: Value,
     bluetooth_calls: Vec<(String, Value)>,
+    fail_bluetooth_methods: HashSet<String>,
+    async_bluetooth_mutations: bool,
     next_timer_id: u64,
 }
 
@@ -193,6 +196,37 @@ impl MockAudioBtHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .bluetooth_calls
             .clear();
+    }
+
+    fn set_fail_pipewire_method(&self, method: &str, should_fail: bool) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if should_fail {
+            s.fail_pipewire_methods.insert(method.to_owned());
+        } else {
+            s.fail_pipewire_methods.remove(method);
+        }
+    }
+
+    fn set_fail_bluetooth_method(&self, method: &str, should_fail: bool) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if should_fail {
+            s.fail_bluetooth_methods.insert(method.to_owned());
+        } else {
+            s.fail_bluetooth_methods.remove(method);
+        }
+    }
+
+    fn set_async_bluetooth_mutations(&self, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .async_bluetooth_mutations = enabled;
     }
 
     fn ui_commands(&self) -> Vec<UiCommand> {
@@ -317,6 +351,11 @@ impl HostBridge for MockAudioBtHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.pipewire_calls.push((method.to_owned(), params.clone()));
+        if s.fail_pipewire_methods.contains(method) {
+            return Err(HostError::OperationFailed(format!(
+                "mock pipewire failure: {method}"
+            )));
+        }
 
         match method {
             "audio_status" | "state" | "snapshot" => Ok(s.pipewire_snapshot.clone()),
@@ -432,12 +471,18 @@ impl HostBridge for MockAudioBtHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.bluetooth_calls.push((method.to_owned(), params.clone()));
+        if s.fail_bluetooth_methods.contains(method) {
+            return Err(HostError::OperationFailed(format!(
+                "mock bluetooth failure: {method}"
+            )));
+        }
 
         match method {
             "status" | "state" => Ok(s.bluetooth_snapshot.clone()),
             "set_powered" => {
                 let powered = params.as_bool().unwrap_or(false);
-                if let Some(adapters) = s.bluetooth_snapshot["adapters"].as_array_mut()
+                if !s.async_bluetooth_mutations
+                    && let Some(adapters) = s.bluetooth_snapshot["adapters"].as_array_mut()
                     && let Some(first) = adapters.first_mut()
                 {
                     first["powered"] = json!(powered);
@@ -449,7 +494,8 @@ impl HostBridge for MockAudioBtHost {
             }
             "set_discovery" => {
                 let discovering = params.as_bool().unwrap_or(false);
-                if let Some(adapters) = s.bluetooth_snapshot["adapters"].as_array_mut()
+                if !s.async_bluetooth_mutations
+                    && let Some(adapters) = s.bluetooth_snapshot["adapters"].as_array_mut()
                     && let Some(first) = adapters.first_mut()
                 {
                     first["discovering"] = json!(discovering);
@@ -687,7 +733,7 @@ fn audio_manifest_and_zero_idle_timers() {
     assert!(manifest.has_capability(Capability::PipeWire));
     assert!(manifest.has_capability(Capability::Ui));
     assert!(manifest.has_capability(Capability::Ipc));
-    assert!(manifest.has_capability(Capability::Timer));
+    assert!(!manifest.has_capability(Capability::Timer));
 
     let host = MockAudioBtHost::new();
     let mut mgr = load_extension(Arc::clone(&host), AUDIO_EXT_ID);
@@ -1074,7 +1120,7 @@ fn bluetooth_manifest_and_zero_idle_timers() {
     assert!(manifest.has_capability(Capability::Bluetooth));
     assert!(manifest.has_capability(Capability::Ui));
     assert!(manifest.has_capability(Capability::Ipc));
-    assert!(manifest.has_capability(Capability::Timer));
+    assert!(!manifest.has_capability(Capability::Timer));
 
     let host = MockAudioBtHost::new();
     let mut mgr = load_extension(Arc::clone(&host), BT_EXT_ID);
@@ -1617,5 +1663,371 @@ fn bluetooth_device_type_icons_multi_badge_and_external_discovery() {
             .iter()
             .any(|(m, p)| m == "set_discovery" && p == &json!(false)),
         "closing panel externally should stop owned discovery"
+    );
+}
+
+#[test]
+fn audio_slider_dedup_rollback_cli_ipc_and_styling_tokens() {
+    let host = MockAudioBtHost::new();
+    let mut mgr = load_extension(Arc::clone(&host), AUDIO_EXT_ID);
+
+    // Per-monitor active highlight tracks monitor_ctx.panel_open, not global panel_open
+    let bar_open = mgr
+        .render_bar(
+            AUDIO_EXT_ID,
+            &MonitorCtx {
+                monitor_name: "DP-1".to_owned(),
+                panel_open: true,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("bar open on DP-1");
+    let bar_closed = mgr
+        .render_bar(
+            AUDIO_EXT_ID,
+            &MonitorCtx {
+                monitor_name: "HDMI-1".to_owned(),
+                panel_open: false,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("bar closed on HDMI-1");
+    assert!(matches!(
+        bar_open,
+        ViewNode::BarIconButton { active: true, .. }
+    ));
+    assert!(matches!(
+        bar_closed,
+        ViewNode::BarIconButton { active: false, .. }
+    ));
+
+    // Active sink pill uses readable text.inverse on accent bg
+    let panel = mgr
+        .render_panel(
+            AUDIO_EXT_ID,
+            &PanelCtx {
+                width: 360.0,
+                max_height: 520.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("audio panel");
+    match find_by_key(&panel, "sink_active_pill:42") {
+        Some(ViewNode::Box {
+            props, children, ..
+        }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("accent"));
+            let inner = children.first().expect("active pill text");
+            assert_eq!(
+                node_props(inner).style.color.as_deref(),
+                Some("text.inverse")
+            );
+        }
+        other => panic!("expected sink_active_pill:42 Box, got {other:?}"),
+    }
+
+    // Slider on_change + on_commit at the same value issues only ONE PipeWire call
+    host.clear_pipewire_calls();
+    mgr.on_action(AUDIO_EXT_ID, "output_volume_change", json!({ "value": 80 }))
+        .expect("output change");
+    mgr.on_action(AUDIO_EXT_ID, "output_volume_commit", json!({ "value": 80 }))
+        .expect("output commit");
+    mgr.on_action(AUDIO_EXT_ID, "input_volume_change", json!({ "value": 60 }))
+        .expect("input change");
+    mgr.on_action(AUDIO_EXT_ID, "input_volume_commit", json!({ "value": 60 }))
+        .expect("input commit");
+    mgr.on_action(
+        AUDIO_EXT_ID,
+        "stream_volume_change",
+        json!({ "id": 77, "value": 55 }),
+    )
+    .expect("stream change");
+    mgr.on_action(
+        AUDIO_EXT_ID,
+        "stream_volume_commit",
+        json!({ "id": 77, "value": 55 }),
+    )
+    .expect("stream commit");
+    assert_eq!(
+        host.pipewire_calls(),
+        vec![
+            ("set_volume".to_owned(), json!([42, 0.8])),
+            ("set_volume".to_owned(), json!([55, 0.6])),
+            ("set_stream_volume".to_owned(), json!([77, 0.55])),
+        ],
+        "pointer release on_change + on_commit must deduplicate redundant PipeWire writes"
+    );
+
+    // Failed PipeWire mutations must not leave corrupted optimistic state
+    host.set_fail_pipewire_method("set_volume", true);
+    host.set_fail_pipewire_method("toggle_mute", true);
+    host.set_fail_pipewire_method("set_default_sink", true);
+    let failed_up = mgr
+        .on_ipc(AUDIO_EXT_ID, "volume_up", vec![])
+        .expect("ipc failed volume_up");
+    assert_eq!(failed_up["ok"], json!(false));
+    assert_eq!(failed_up["volume_pct"], json!(80));
+
+    mgr.on_action(AUDIO_EXT_ID, "toggle_output_mute", Value::Null)
+        .expect("failed mute");
+    mgr.on_action(AUDIO_EXT_ID, "set_default_sink", json!({ "id": 43 }))
+        .expect("failed sink switch");
+    let status_after_fail = mgr
+        .on_ipc(AUDIO_EXT_ID, "status", vec![])
+        .expect("status after fail");
+    assert_eq!(status_after_fail["output_volume_pct"], json!(80));
+    assert_eq!(status_after_fail["output_muted"], json!(false));
+    assert_eq!(status_after_fail["default_sink_id"], json!(42));
+
+    host.set_fail_pipewire_method("set_volume", false);
+    host.set_fail_pipewire_method("toggle_mute", false);
+    host.set_fail_pipewire_method("set_default_sink", false);
+
+    // CLI string arguments in IPC mute & volume_up/volume_down
+    host.clear_pipewire_calls();
+    let mute_on = mgr
+        .on_ipc(AUDIO_EXT_ID, "mute", vec![json!("true")])
+        .expect("ipc mute string true");
+    assert_eq!(mute_on["ok"], json!(true));
+    assert_eq!(mute_on["muted"], json!(true));
+    let mute_off = mgr
+        .on_ipc(AUDIO_EXT_ID, "mute", vec![json!("false")])
+        .expect("ipc mute string false");
+    assert_eq!(mute_off["ok"], json!(true));
+    assert_eq!(mute_off["muted"], json!(false));
+
+    let up_str = mgr
+        .on_ipc(AUDIO_EXT_ID, "volume_up", vec![json!("10")])
+        .expect("ipc volume_up string 10");
+    assert_eq!(up_str["ok"], json!(true));
+    assert_eq!(up_str["volume_pct"], json!(90));
+
+    let down_str = mgr
+        .on_ipc(AUDIO_EXT_ID, "volume_down", vec![json!("0.15")])
+        .expect("ipc volume_down string 0.15");
+    assert_eq!(down_str["ok"], json!(true));
+    assert_eq!(down_str["volume_pct"], json!(75));
+}
+
+#[test]
+fn bluetooth_optimistic_async_bluez_discovery_and_render_bar_race() {
+    let host = MockAudioBtHost::new();
+    // Simulate real BlueZ async PropertiesChanged: set_discovery/set_powered do NOT immediately mutate snapshot
+    host.set_async_bluetooth_mutations(true);
+    let mut mgr = load_extension(Arc::clone(&host), BT_EXT_ID);
+
+    // Verify battery badge uses valid "surface" token (never "surface.base")
+    let initial_panel = mgr
+        .render_panel(
+            BT_EXT_ID,
+            &PanelCtx {
+                width: 350.0,
+                max_height: 520.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("bt panel");
+    match find_by_key(&initial_panel, "bt_battery:11:22:33:44:55:66") {
+        Some(ViewNode::Box { props, .. }) => {
+            assert_eq!(props.style.bg.as_deref(), Some("surface"));
+        }
+        other => panic!("expected battery badge Box, got {other:?}"),
+    }
+
+    // Open panel -> starts discovery optimistically even though snapshot still reports discovering=false
+    host.clear_bluetooth_calls();
+    mgr.on_action(BT_EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" }))
+        .expect("open panel");
+    assert!(
+        host.bluetooth_calls()
+            .iter()
+            .any(|(m, p)| m == "set_discovery" && p == &json!(true))
+    );
+    // set_discovery must NOT immediately poll stale status() afterwards
+    assert_eq!(
+        host.bluetooth_calls().last(),
+        Some(&("set_discovery".to_owned(), json!(true)))
+    );
+
+    // Panel renders pulsing scan bar optimistically
+    let open_panel = mgr
+        .render_panel(
+            BT_EXT_ID,
+            &PanelCtx {
+                width: 350.0,
+                max_height: 520.0,
+                ..PanelCtx::default()
+            },
+        )
+        .expect("open panel");
+    assert!(find_by_key(&open_panel, "bt_scan_progress").is_some());
+
+    // Race check: render_bar with panel_open=false BEFORE host opens popout must NOT stop discovery!
+    host.clear_bluetooth_calls();
+    let bar_pre = mgr
+        .render_bar(
+            BT_EXT_ID,
+            &MonitorCtx {
+                monitor_name: "DP-1".to_owned(),
+                panel_open: false,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("pre-open render_bar");
+    assert!(matches!(
+        bar_pre,
+        ViewNode::BarIconButton { active: false, .. }
+    ));
+    assert!(
+        !host
+            .bluetooth_calls()
+            .iter()
+            .any(|(m, _)| m == "set_discovery"),
+        "render_bar before host marks panel_open=true must not stop owned discovery"
+    );
+
+    // Host opens popout on DP-1 (active=true on DP-1, active=false on HDMI-1)
+    let bar_dp1_open = mgr
+        .render_bar(
+            BT_EXT_ID,
+            &MonitorCtx {
+                monitor_name: "DP-1".to_owned(),
+                panel_open: true,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("DP-1 open");
+    let bar_hdmi_closed = mgr
+        .render_bar(
+            BT_EXT_ID,
+            &MonitorCtx {
+                monitor_name: "HDMI-1".to_owned(),
+                panel_open: false,
+                ..MonitorCtx::default()
+            },
+        )
+        .expect("HDMI-1 closed");
+    assert!(matches!(
+        bar_dp1_open,
+        ViewNode::BarIconButton { active: true, .. }
+    ));
+    assert!(matches!(
+        bar_hdmi_closed,
+        ViewNode::BarIconButton { active: false, .. }
+    ));
+    assert!(host.bluetooth_calls().is_empty());
+
+    // Host closes popout on DP-1 (true -> false) -> owned discovery is cleanly stopped even if snapshot was stale!
+    mgr.render_bar(
+        BT_EXT_ID,
+        &MonitorCtx {
+            monitor_name: "DP-1".to_owned(),
+            panel_open: false,
+            ..MonitorCtx::default()
+        },
+    );
+    assert!(
+        host.bluetooth_calls()
+            .iter()
+            .any(|(m, p)| m == "set_discovery" && p == &json!(false)),
+        "true -> false host close must stop owned discovery"
+    );
+
+    // Optimistic set_powered(false) persists without being overwritten by stale snapshot
+    host.clear_bluetooth_calls();
+    let pow_res = mgr
+        .on_ipc(BT_EXT_ID, "power", vec![json!(false)])
+        .expect("ipc power off");
+    assert_eq!(pow_res["ok"], json!(true));
+    assert_eq!(pow_res["powered"], json!(false));
+    assert_eq!(
+        host.bluetooth_calls(),
+        vec![("set_powered".to_owned(), json!(false))],
+        "set_powered must not immediately poll stale status()"
+    );
+}
+
+#[test]
+fn bluetooth_action_error_handling_and_status_banner() {
+    let host = MockAudioBtHost::new();
+    let mut mgr = load_extension(Arc::clone(&host), BT_EXT_ID);
+    let panel_ctx = PanelCtx {
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+
+    // Failure in set_trusted during pair_device must abort before connect() and show banner
+    host.set_fail_bluetooth_method("set_trusted", true);
+    host.clear_bluetooth_calls();
+    mgr.on_action(
+        BT_EXT_ID,
+        "pair_device",
+        json!({ "address": "33:44:55:66:77:88" }),
+    )
+    .expect("pair with trust failure");
+    let non_status_calls: Vec<String> = host
+        .bluetooth_calls()
+        .into_iter()
+        .filter(|(m, _)| m != "status")
+        .map(|(m, _)| m)
+        .collect();
+    assert_eq!(
+        non_status_calls,
+        vec!["pair".to_owned(), "set_trusted".to_owned()],
+        "pair_device must not call connect() when set_trusted() fails"
+    );
+
+    let panel_trust_err = mgr
+        .render_panel(BT_EXT_ID, &panel_ctx)
+        .expect("panel with trust error");
+    assert!(find_by_key(&panel_trust_err, "bt_status_banner").is_some());
+    if let Some(ViewNode::Text { text, .. }) = find_by_key(&panel_trust_err, "bt_status_message") {
+        assert!(text.contains("failed to trust"), "status message: {text}");
+    } else {
+        panic!("expected bt_status_message text");
+    }
+
+    // Failure in connect during pair_device surfaces actionable message
+    host.set_fail_bluetooth_method("set_trusted", false);
+    host.set_fail_bluetooth_method("connect", true);
+    mgr.on_action(
+        BT_EXT_ID,
+        "pair_device",
+        json!({ "address": "33:44:55:66:77:88" }),
+    )
+    .expect("pair with connect failure");
+    let panel_conn_err = mgr
+        .render_panel(BT_EXT_ID, &panel_ctx)
+        .expect("panel with connect error");
+    if let Some(ViewNode::Text { text, .. }) = find_by_key(&panel_conn_err, "bt_status_message") {
+        assert!(text.contains("failed to connect"), "status message: {text}");
+    } else {
+        panic!("expected bt_status_message text");
+    }
+
+    // Failure in connect_device shows error, then closing panel clears status banner
+    mgr.on_action(
+        BT_EXT_ID,
+        "connect_device",
+        json!({ "address": "22:33:44:55:66:77" }),
+    )
+    .expect("connect failure");
+    let panel_dev_err = mgr
+        .render_panel(BT_EXT_ID, &panel_ctx)
+        .expect("panel with device connect error");
+    if let Some(ViewNode::Text { text, .. }) = find_by_key(&panel_dev_err, "bt_status_message") {
+        assert!(text.contains("Keychron K2"), "status message: {text}");
+    } else {
+        panic!("expected bt_status_message text");
+    }
+
+    mgr.on_ipc(BT_EXT_ID, "close", vec![]).expect("ipc close");
+    let panel_cleared = mgr
+        .render_panel(BT_EXT_ID, &panel_ctx)
+        .expect("panel after close");
+    assert!(
+        find_by_key(&panel_cleared, "bt_status_banner").is_none(),
+        "closing panel should clear bt_status_banner"
     );
 }

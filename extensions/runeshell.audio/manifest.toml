@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "PipeWire volume bar widget and popup mixer panel for outputs, microphones, and per-app audio streams"
 entry = "init.luau"
 kinds = ["bar-widget", "panel"]
-capabilities = ["pipewire", "ui", "ipc", "timer"]
+capabilities = ["pipewire", "ui", "ipc"]
 
 [panel]
 kind = "popup_card"

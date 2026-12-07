@@ -202,13 +202,14 @@ function Panel.render_bar(state: AudioState, monitor_ctx: any): any
 	local glyph = Panel.volume_glyph(pct, muted)
 	local label: string? = if state.show_percentage and sink ~= nil then string.format("%d%%", pct) else nil
 	local monitor_name = if type(monitor_ctx) == "table" then monitor_ctx.monitor_name else nil
+	local active_on_monitor = type(monitor_ctx) == "table" and monitor_ctx.panel_open == true
 
 	return ui.bar_icon_button({
 		key = "audio_bar_btn",
 		glyph = glyph,
 		label = label,
 		slot = "icon",
-		active = state.panel_open,
+		active = active_on_monitor,
 		opacity = if muted then 0.6 else 1.0,
 		color = if (not muted) and pct > 100 then "accent" else nil,
 		tooltip = Panel.bar_tooltip(state),
@@ -263,7 +264,7 @@ local function build_device_row(
 			ui.text("Active", {
 				font_size = 9.5,
 				font_weight = "semibold",
-				color = "accent.fg",
+				color = "text.inverse",
 			}),
 		})
 	else

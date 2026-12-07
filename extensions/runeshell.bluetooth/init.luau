@@ -128,14 +128,32 @@ local function apply_snapshot(state: BluetoothState, snap: any): boolean
 	end
 
 	local adapter = Panel.default_adapter(state)
-	if adapter == nil or not adapter.powered or not adapter.discovering then
+	if adapter == nil or not adapter.powered then
 		state.owns_discovery = false
+		state.discovery_confirmed = false
+	elseif adapter.discovering then
+		state.discovery_confirmed = true
+	else
+		-- Only clear owns_discovery once BlueZ transitions discovering from true back to false.
+		if state.discovery_confirmed then
+			state.owns_discovery = false
+		end
+		state.discovery_confirmed = false
 	end
 
 	local next_fp = compute_fingerprint(state)
 	local changed = next_fp ~= state.fingerprint
 	state.fingerprint = next_fp
 	return changed
+end
+
+local function device_name_for(state: BluetoothState, address: string): string
+	for _, dev in ipairs(state.devices) do
+		if dev.address == address then
+			return Panel.device_display_name(dev)
+		end
+	end
+	return address
 end
 
 local function refresh_status(state: BluetoothState): boolean
@@ -150,24 +168,20 @@ local function set_discovery(state: BluetoothState, enable: boolean): boolean
 	local adapter = Panel.default_adapter(state)
 	if not state.available or adapter == nil or not adapter.powered then
 		state.owns_discovery = false
+		state.discovery_confirmed = false
 		return false
 	end
 	local ok = pcall(shell.bluetooth.set_discovery, enable)
 	if ok then
+		-- Keep optimistic state; BlueZ updates Discovering asynchronously via bluetooth.changed.
 		adapter.discovering = enable
 		state.owns_discovery = enable
+		state.discovery_confirmed = false
+		state.status_message = nil
 		state.fingerprint = compute_fingerprint(state)
-		refresh_status(state)
-		if enable then
-			local refreshed = Panel.default_adapter(state)
-			if refreshed ~= nil and refreshed.discovering then
-				state.owns_discovery = true
-			end
-		else
-			state.owns_discovery = false
-		end
 		return true
 	end
+	state.status_message = if enable then "Failed to start Bluetooth scan" else "Failed to stop Bluetooth scan"
 	return false
 end
 
@@ -176,6 +190,7 @@ local function stop_owned_discovery(state: BluetoothState)
 		return
 	end
 	state.owns_discovery = false
+	state.discovery_confirmed = false
 	local adapter = Panel.default_adapter(state)
 	if state.available and adapter ~= nil and adapter.powered then
 		pcall(shell.bluetooth.set_discovery, false)
@@ -186,6 +201,7 @@ end
 
 local function handle_panel_opened(state: BluetoothState)
 	state.panel_open = true
+	state.status_message = nil
 	refresh_status(state)
 	local adapter = Panel.default_adapter(state)
 	if state.auto_scan_on_open and state.available and adapter ~= nil and adapter.powered and not adapter.discovering then
@@ -195,6 +211,8 @@ end
 
 local function handle_panel_closed(state: BluetoothState)
 	state.panel_open = false
+	state.panel_open_by_monitor = {}
+	state.status_message = nil
 	stop_owned_discovery(state)
 end
 
@@ -203,19 +221,20 @@ local function set_powered(state: BluetoothState, desired: boolean): boolean
 	if not state.available or adapter == nil then
 		return false
 	end
-	if not desired then
-		state.owns_discovery = false
-	end
 	local ok = pcall(shell.bluetooth.set_powered, desired)
 	if ok then
+		-- Keep optimistic state; BlueZ updates Powered asynchronously via bluetooth.changed.
 		adapter.powered = desired
 		if not desired then
 			adapter.discovering = false
+			state.owns_discovery = false
+			state.discovery_confirmed = false
 		end
+		state.status_message = nil
 		state.fingerprint = compute_fingerprint(state)
-		refresh_status(state)
 		return true
 	end
+	state.status_message = if desired then "Failed to turn on Bluetooth" else "Failed to turn off Bluetooth"
 	return false
 end
 
@@ -245,6 +264,7 @@ function M.init(ctx: any): BluetoothState
 		panel_open = false,
 		panel_open_by_monitor = {},
 		owns_discovery = false,
+		discovery_confirmed = false,
 		status_message = nil,
 		fingerprint = "",
 		destroyed = false,
@@ -264,7 +284,15 @@ function M.render_bar(state: BluetoothState, monitor_ctx: any): any
 		local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 			then monitor_ctx.monitor_name
 			else "primary"
-		local was_open = state.panel_open
+		-- Compute previous open state strictly from observed monitor_ctx.panel_open values
+		-- so a render_bar call before the host opens the popout never prematurely stops discovery.
+		local was_any_open = false
+		for _, open in pairs(state.panel_open_by_monitor) do
+			if open then
+				was_any_open = true
+				break
+			end
+		end
 		state.panel_open_by_monitor[mon] = monitor_ctx.panel_open == true
 		local any_open = false
 		for _, open in pairs(state.panel_open_by_monitor) do
@@ -273,9 +301,10 @@ function M.render_bar(state: BluetoothState, monitor_ctx: any): any
 				break
 			end
 		end
-		state.panel_open = any_open
-		if was_open and not any_open then
-			stop_owned_discovery(state)
+		if any_open then
+			state.panel_open = true
+		elseif was_any_open then
+			handle_panel_closed(state)
 		end
 	end
 	return Panel.render_bar(state, monitor_ctx)
@@ -323,29 +352,59 @@ function M.on_action(state: BluetoothState, action_id: string, payload: any)
 	elseif action_id == "connect_device" then
 		local address = if type(payload) == "table" then payload.address else payload
 		if type(address) == "string" and address ~= "" then
-			pcall(shell.bluetooth.connect, address)
+			local ok, res = pcall(shell.bluetooth.connect, address)
+			if not ok or res == false then
+				state.status_message = "Failed to connect to " .. device_name_for(state, address)
+			else
+				state.status_message = nil
+			end
 			refresh_status(state)
 		end
 	elseif action_id == "disconnect_device" then
 		local address = if type(payload) == "table" then payload.address else payload
 		if type(address) == "string" and address ~= "" then
-			pcall(shell.bluetooth.disconnect, address)
+			local ok, res = pcall(shell.bluetooth.disconnect, address)
+			if not ok or res == false then
+				state.status_message = "Failed to disconnect " .. device_name_for(state, address)
+			else
+				state.status_message = nil
+			end
 			refresh_status(state)
 		end
 	elseif action_id == "pair_device" then
 		local address = if type(payload) == "table" then payload.address else payload
 		if type(address) == "string" and address ~= "" then
+			local name = device_name_for(state, address)
 			local ok_pair, pair_res = pcall(shell.bluetooth.pair, address)
-			if ok_pair and pair_res ~= false then
-				pcall(shell.bluetooth.set_trusted, address, true)
-				pcall(shell.bluetooth.connect, address)
+			if not ok_pair or pair_res == false then
+				state.status_message = "Failed to pair with " .. name
+				refresh_status(state)
+				return
+			end
+			local ok_trust, trust_res = pcall(shell.bluetooth.set_trusted, address, true)
+			if not ok_trust or trust_res == false then
+				state.status_message = "Paired " .. name .. ", but failed to trust device"
+				refresh_status(state)
+				return
+			end
+			local ok_conn, conn_res = pcall(shell.bluetooth.connect, address)
+			if not ok_conn or conn_res == false then
+				state.status_message = "Paired " .. name .. ", but failed to connect"
+			else
+				state.status_message = nil
 			end
 			refresh_status(state)
 		end
 	elseif action_id == "remove_device" then
 		local address = if type(payload) == "table" then payload.address else payload
 		if type(address) == "string" and address ~= "" then
-			pcall(shell.bluetooth.remove, address)
+			local name = device_name_for(state, address)
+			local ok, res = pcall(shell.bluetooth.remove, address)
+			if not ok or res == false then
+				state.status_message = "Failed to forget " .. name
+			else
+				state.status_message = nil
+			end
 			refresh_status(state)
 		end
 	elseif action_id == "panel_key" or action_id == "key" then

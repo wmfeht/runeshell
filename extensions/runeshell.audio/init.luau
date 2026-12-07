@@ -237,12 +237,34 @@ local function find_stream(state: AudioState, id: number): AudioStream?
 	return nil
 end
 
-local function apply_mutation_result(state: AudioState, ok: boolean, res: any)
-	if ok and is_audio_snapshot(res) then
+local function parse_bool_arg(val: any): boolean?
+	if type(val) == "boolean" then
+		return val
+	elseif type(val) == "string" then
+		local lower = string.lower(val)
+		if lower == "true" or lower == "on" or lower == "1" or lower == "yes" then
+			return true
+		elseif lower == "false" or lower == "off" or lower == "0" or lower == "no" then
+			return false
+		end
+	end
+	return nil
+end
+
+local function apply_mutation_result(state: AudioState, ok: boolean, res: any, on_fallback: (() -> ())?): boolean
+	if not ok then
+		refresh_status(state)
+		return false
+	end
+	if is_audio_snapshot(res) then
 		apply_snapshot(state, res)
 	else
+		if on_fallback ~= nil then
+			on_fallback()
+		end
 		state.fingerprint = compute_fingerprint(state)
 	end
+	return true
 end
 
 local function set_output_volume(state: AudioState, linear: number): boolean
@@ -251,11 +273,15 @@ local function set_output_volume(state: AudioState, linear: number): boolean
 		return false
 	end
 	local vol = round_vol(linear, OUTPUT_VOLUME_MAX)
-	sink.volume = vol
-	sink.volume_pct = math.floor(vol * 100 + 0.5)
+	local cur = round_vol(sink.volume, OUTPUT_VOLUME_MAX)
+	if math.abs(vol - cur) < 1e-6 then
+		return true
+	end
 	local ok, res = pcall(shell.pipewire.set_volume, sink.id, vol)
-	apply_mutation_result(state, ok, res)
-	return true
+	return apply_mutation_result(state, ok, res, function()
+		sink.volume = vol
+		sink.volume_pct = math.floor(vol * 100 + 0.5)
+	end)
 end
 
 local function set_input_volume(state: AudioState, linear: number): boolean
@@ -264,11 +290,15 @@ local function set_input_volume(state: AudioState, linear: number): boolean
 		return false
 	end
 	local vol = round_vol(linear, INPUT_VOLUME_MAX)
-	src.volume = vol
-	src.volume_pct = math.floor(vol * 100 + 0.5)
+	local cur = round_vol(src.volume, INPUT_VOLUME_MAX)
+	if math.abs(vol - cur) < 1e-6 then
+		return true
+	end
 	local ok, res = pcall(shell.pipewire.set_volume, src.id, vol)
-	apply_mutation_result(state, ok, res)
-	return true
+	return apply_mutation_result(state, ok, res, function()
+		src.volume = vol
+		src.volume_pct = math.floor(vol * 100 + 0.5)
+	end)
 end
 
 local function toggle_output_mute(state: AudioState): boolean
@@ -276,10 +306,11 @@ local function toggle_output_mute(state: AudioState): boolean
 	if sink == nil then
 		return false
 	end
-	sink.muted = not sink.muted
+	local next_muted = not sink.muted
 	local ok, res = pcall(shell.pipewire.toggle_mute, sink.id)
-	apply_mutation_result(state, ok, res)
-	return true
+	return apply_mutation_result(state, ok, res, function()
+		sink.muted = next_muted
+	end)
 end
 
 local function toggle_input_mute(state: AudioState): boolean
@@ -287,10 +318,11 @@ local function toggle_input_mute(state: AudioState): boolean
 	if src == nil then
 		return false
 	end
-	src.muted = not src.muted
+	local next_muted = not src.muted
 	local ok, res = pcall(shell.pipewire.toggle_mute, src.id)
-	apply_mutation_result(state, ok, res)
-	return true
+	return apply_mutation_result(state, ok, res, function()
+		src.muted = next_muted
+	end)
 end
 
 local function parse_wheel_steps(payload: any): number
@@ -440,23 +472,25 @@ function M.on_action(state: AudioState, action_id: string, payload: any)
 		local id = if type(payload) == "table" then tonumber(payload.id) else tonumber(payload)
 		if id ~= nil then
 			local sink_id = math.floor(id)
-			state.default_sink_id = sink_id
-			for _, s in ipairs(state.sinks) do
-				s.is_default = (s.id == sink_id)
-			end
 			local ok, res = pcall(shell.pipewire.set_default_sink, sink_id)
-			apply_mutation_result(state, ok, res)
+			apply_mutation_result(state, ok, res, function()
+				state.default_sink_id = sink_id
+				for _, s in ipairs(state.sinks) do
+					s.is_default = (s.id == sink_id)
+				end
+			end)
 		end
 	elseif action_id == "set_default_source" then
 		local id = if type(payload) == "table" then tonumber(payload.id) else tonumber(payload)
 		if id ~= nil then
 			local source_id = math.floor(id)
-			state.default_source_id = source_id
-			for _, src in ipairs(state.sources) do
-				src.is_default = (src.id == source_id)
-			end
 			local ok, res = pcall(shell.pipewire.set_default_source, source_id)
-			apply_mutation_result(state, ok, res)
+			apply_mutation_result(state, ok, res, function()
+				state.default_source_id = source_id
+				for _, src in ipairs(state.sources) do
+					src.is_default = (src.id == source_id)
+				end
+			end)
 		end
 	elseif action_id == "stream_volume_change" or action_id == "stream_volume_commit" then
 		if type(payload) == "table" then
@@ -466,12 +500,16 @@ function M.on_action(state: AudioState, action_id: string, payload: any)
 				local stream_id = math.floor(id)
 				local vol = round_vol(pct / 100, OUTPUT_VOLUME_MAX)
 				local st = find_stream(state, stream_id)
-				if st ~= nil then
-					st.volume = vol
-					st.volume_pct = math.floor(vol * 100 + 0.5)
+				if st ~= nil and math.abs(vol - round_vol(st.volume, OUTPUT_VOLUME_MAX)) < 1e-6 then
+					return
 				end
 				local ok, res = pcall(shell.pipewire.set_stream_volume, stream_id, vol)
-				apply_mutation_result(state, ok, res)
+				apply_mutation_result(state, ok, res, function()
+					if st ~= nil then
+						st.volume = vol
+						st.volume_pct = math.floor(vol * 100 + 0.5)
+					end
+				end)
 			end
 		end
 	elseif action_id == "toggle_stream_mute" then
@@ -480,11 +518,12 @@ function M.on_action(state: AudioState, action_id: string, payload: any)
 			local stream_id = math.floor(id)
 			local st = find_stream(state, stream_id)
 			local next_muted = if st ~= nil then not st.muted else true
-			if st ~= nil then
-				st.muted = next_muted
-			end
 			local ok, res = pcall(shell.pipewire.set_stream_muted, stream_id, next_muted)
-			apply_mutation_result(state, ok, res)
+			apply_mutation_result(state, ok, res, function()
+				if st ~= nil then
+					st.muted = next_muted
+				end
+			end)
 		end
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then (payload.key or "") else tostring(payload or "")
@@ -540,16 +579,19 @@ function M.on_ipc(state: AudioState, action: string, args: { any }): any
 		if sink == nil then
 			return { ok = false, error = "no default output sink" }
 		end
-		if args and type(args[1]) == "boolean" then
-			sink.muted = args[1]
-			local ok, res = pcall(shell.pipewire.set_muted, sink.id, args[1])
-			apply_mutation_result(state, ok, res)
+		local explicit = if args then parse_bool_arg(args[1]) else nil
+		local mutated_ok: boolean
+		if explicit ~= nil then
+			local ok, res = pcall(shell.pipewire.set_muted, sink.id, explicit)
+			mutated_ok = apply_mutation_result(state, ok, res, function()
+				sink.muted = explicit
+			end)
 		else
-			toggle_output_mute(state)
+			mutated_ok = toggle_output_mute(state)
 		end
 		local updated = Panel.default_sink(state)
 		return {
-			ok = true,
+			ok = mutated_ok,
 			sink_id = if updated then updated.id else sink.id,
 			muted = if updated then updated.muted else sink.muted,
 		}
@@ -559,14 +601,15 @@ function M.on_ipc(state: AudioState, action: string, args: { any }): any
 			return { ok = false, error = "no default output sink" }
 		end
 		local step = WHEEL_STEP
-		if args and type(args[1]) == "number" and args[1] > 0 then
-			step = if args[1] > 1.5 then args[1] / 100 else args[1]
+		local parsed_step = if args then tonumber(args[1]) else nil
+		if parsed_step ~= nil and parsed_step > 0 then
+			step = if parsed_step > 1.5 then parsed_step / 100 else parsed_step
 		end
 		local delta = if action == "volume_up" then step else -step
-		set_output_volume(state, sink.volume + delta)
+		local mutated_ok = set_output_volume(state, sink.volume + delta)
 		local updated = Panel.default_sink(state)
 		return {
-			ok = true,
+			ok = mutated_ok,
 			volume = if updated then updated.volume else sink.volume,
 			volume_pct = Panel.volume_pct(updated or sink),
 		}

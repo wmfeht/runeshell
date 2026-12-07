@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "BlueZ Bluetooth status bar widget and popup panel with device pairing, battery readouts, and discovery controls"
 entry = "init.luau"
 kinds = ["bar-widget", "panel"]
-capabilities = ["bluetooth", "ui", "ipc", "timer"]
+capabilities = ["bluetooth", "ui", "ipc"]
 
 [panel]
 kind = "popup_card"

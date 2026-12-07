@@ -33,6 +33,7 @@ export type BluetoothState = {
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 	owns_discovery: boolean,
+	discovery_confirmed: boolean,
 	status_message: string?,
 	fingerprint: string,
 	destroyed: boolean,
@@ -241,13 +242,14 @@ function Panel.render_bar(state: BluetoothState, monitor_ctx: any): any
 	end
 
 	local monitor_name = if type(monitor_ctx) == "table" then monitor_ctx.monitor_name else nil
+	local active_on_monitor = type(monitor_ctx) == "table" and monitor_ctx.panel_open == true
 
 	return ui.bar_icon_button({
 		key = "bt_bar_btn",
 		glyph = glyph,
 		label = label,
 		slot = "icon",
-		active = state.panel_open,
+		active = active_on_monitor,
 		color = color,
 		opacity = opacity,
 		tooltip = Panel.bar_tooltip(state, connected),
@@ -266,7 +268,7 @@ local function battery_badge(dev: BluetoothDevice): any?
 		key = "bt_battery:" .. dev.address,
 		padding = { h = 6, v = 2 },
 		radius = 999,
-		bg = if low then "urgent.bg" else "surface.base",
+		bg = if low then "urgent.bg" else "surface",
 		border_color = if low then "urgent" else "border.muted",
 		border_width = 1,
 	}, {
@@ -558,6 +560,33 @@ function Panel.render(state: BluetoothState, panel_ctx: any): any
 		)
 	else
 		table.insert(root_children, ui.separator({ width = inner_width }))
+	end
+
+	if type(state.status_message) == "string" and state.status_message ~= "" then
+		table.insert(
+			root_children,
+			ui.row({
+				key = "bt_status_banner",
+				width = inner_width,
+				align = "center",
+				gap = 6,
+				padding = { v = 6, h = 10 },
+				bg = "urgent.bg",
+				border_color = "urgent",
+				border_width = 1,
+				radius = 6,
+			}, {
+				ui.icon({ glyph = "󰀦", size = 13, color = "urgent" }),
+				ui.text(state.status_message, {
+					key = "bt_status_message",
+					flex = 1,
+					min_width = 0,
+					font_size = 11,
+					color = "text.strong",
+					wrap = true,
+				}),
+			})
+		)
 	end
 
 	if not has_adapter then
