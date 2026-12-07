@@ -46,7 +46,7 @@ use crate::overlay_host::{
     BarAnchorRegistry, BarHitTarget, BarSection, FOCUS_PRIME_DURATION, KeyboardPanelSpec,
     LogicalRect, PopoutKind, PopupCardSpec, PopupCoordinator, TOOLTIP_BORDER_WIDTH, TooltipManager,
     TooltipRequest, bar_surface_origin, bar_zone_to_section, display_target_for_output,
-    fallback_anchor_for_section, translate_bar_rect_to_monitor,
+    fallback_anchor_for_section, translate_bar_rect_to_monitor_with_bleed,
 };
 use crate::settings_host::{RuntimeShellSettings, ShellControllerSettingsHost};
 use crate::surface::{
@@ -715,11 +715,16 @@ impl ShellController {
         let visible_surfaces = self.visible_set();
         let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
         let active_popout_owner = self.effective_active_popout_owner();
-        let passthrough_enabled = self
-            .runtime_settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fullscreen_passthrough;
+        let (passthrough_enabled, floating_margins) = {
+            let rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                rt.fullscreen_passthrough,
+                (rt.floating_margin_x, rt.floating_margin_y),
+            )
+        };
 
         let monitor_name = monitor
             .map(|m| m.connector_name.clone())
@@ -775,6 +780,7 @@ impl ShellController {
                 monitor_name: monitor_name.clone(),
                 monitor_global_id,
                 monitor_size,
+                floating_margins,
                 bar_hidden,
                 under_fullscreen,
                 active_popout_owner,
@@ -1735,11 +1741,16 @@ impl ShellController {
         let visible_surfaces = self.visible_set();
         let bar_hidden = self.bar_hidden.load(Ordering::Acquire);
         let drag_active = self.bar_drag_active.load(Ordering::Acquire);
-        let passthrough_enabled = self
-            .runtime_settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fullscreen_passthrough;
+        let (passthrough_enabled, floating_margins) = {
+            let rt = self
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                rt.fullscreen_passthrough,
+                (rt.floating_margin_x, rt.floating_margin_y),
+            )
+        };
         let active_popout_owner = self.effective_active_popout_owner();
         let bar_bleed = snapshot.theme.effects.for_bar().max_bleed_px();
         let mounted = self.component_surfaces();
@@ -1877,6 +1888,7 @@ impl ShellController {
                 host.ctx.monitor_name = monitor_name;
                 host.ctx.monitor_global_id = mon_gid;
                 host.ctx.monitor_size = monitor_size;
+                host.ctx.floating_margins = floating_margins;
                 host.ctx.bar_hidden = bar_hidden;
                 host.ctx.under_fullscreen = under_fullscreen;
                 host.ctx.active_popout_owner = next_popout;
@@ -2193,12 +2205,13 @@ impl ShellController {
                     let bar_local = LogicalRect::from_array(anchor_rect);
                     let bar_bleed = snap.theme.effects.for_bar().max_bleed_px();
                     let resolved_anchor = if bar_local.width > 0.0 && bar_local.height > 0.0 {
-                        let translated = translate_bar_rect_to_monitor(
+                        let translated = translate_bar_rect_to_monitor_with_bleed(
                             bar_local,
                             bar_edge,
-                            bar_thickness + bar_bleed,
+                            bar_thickness,
                             floating_margins,
                             resolved.size,
+                            bar_bleed,
                         );
                         align_tooltip_anchor_to_bar(
                             translated,
@@ -3033,6 +3046,13 @@ impl ShellHost {
             .collect();
 
         let initial_bar_bleed = initial_snap.theme.effects.for_bar().max_bleed_px();
+        let initial_floating_margins = {
+            let rt = controller
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (rt.floating_margin_x, rt.floating_margin_y)
+        };
         let mut start_visible = Vec::new();
         for component in self.components {
             let spec = component.spec();
@@ -3074,6 +3094,7 @@ impl ShellHost {
                     monitor_name: focused_monitor_name.clone(),
                     monitor_global_id: None,
                     monitor_size,
+                    floating_margins: initial_floating_margins,
                     bar_hidden: initial_bar_hidden,
                     under_fullscreen: false,
                     active_popout_owner: None,
@@ -3433,6 +3454,13 @@ impl ShellController {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatcher.clone());
 
         let initial_bar_bleed = initial_snap.theme.effects.for_bar().max_bleed_px();
+        let initial_floating_margins = {
+            let rt = controller
+                .runtime_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (rt.floating_margin_x, rt.floating_margin_y)
+        };
         for component in components {
             let spec = component.spec();
             let (_, mut options) =
@@ -3469,6 +3497,7 @@ impl ShellController {
                     monitor_name: Some("DP-1".to_owned()),
                     monitor_global_id: None,
                     monitor_size: (1920.0, 1080.0),
+                    floating_margins: initial_floating_margins,
                     bar_hidden: false,
                     under_fullscreen: false,
                     active_popout_owner: None,

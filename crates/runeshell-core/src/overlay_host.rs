@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use strata_kit::look::Look;
 
 use crate::exclusive_zone::OutputInfo;
-use crate::surface::BarEdge;
+use crate::surface::{BarEdge, compute_bar_bleed_insets};
 
 /// Initial hover delay before a bar tooltip opens (Omarchy parity: 400ms).
 pub const TOOLTIP_INITIAL_DELAY: Duration = Duration::from_millis(400);
@@ -1157,11 +1157,27 @@ pub fn bar_surface_origin(
     floating_margins: Option<(f32, f32)>,
     monitor_size: (f32, f32),
 ) -> (f32, f32) {
+    bar_surface_origin_with_bleed(edge, bar_thickness, floating_margins, monitor_size, 0.0)
+}
+
+/// Computes the top-left `(x, y)` origin of a bar overlay surface in monitor-local logical
+/// coordinates, accounting for bar edge, optional floating island `(margin_x, margin_y)` insets,
+/// and active `shadow_bleed` expansion (inward on docked bars; inward + outer + side on floating
+/// bars).
+#[must_use]
+pub fn bar_surface_origin_with_bleed(
+    edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+    shadow_bleed: f32,
+) -> (f32, f32) {
     let mon_w = monitor_size.0.max(320.0);
     let mon_h = monitor_size.1.max(240.0);
     let thickness = bar_thickness.max(0.0);
     let floating = floating_margins.is_some();
     let (fx, fy) = floating_margins.map_or((0.0, 0.0), |(mx, my)| (mx.max(0.0), my.max(0.0)));
+    let insets = compute_bar_bleed_insets(edge, (mon_w, mon_h), floating_margins, shadow_bleed);
 
     match edge {
         BarEdge::Top => {
@@ -1170,7 +1186,11 @@ pub fn bar_surface_origin(
             } else {
                 mon_w
             };
-            (((mon_w - bar_w) * 0.5).max(0.0), fy)
+            let surface_w = bar_w + 2.0 * insets.side;
+            (
+                ((mon_w - surface_w) * 0.5).max(0.0),
+                (fy - insets.outer).max(0.0),
+            )
         }
         BarEdge::Bottom => {
             let bar_w = if floating {
@@ -1178,13 +1198,38 @@ pub fn bar_surface_origin(
             } else {
                 mon_w
             };
+            let surface_w = bar_w + 2.0 * insets.side;
+            let surface_h = thickness + insets.outer + insets.inward;
+            let margin_bottom = (fy - insets.outer).max(0.0);
             (
-                ((mon_w - bar_w) * 0.5).max(0.0),
-                (mon_h - thickness - fy).max(0.0),
+                ((mon_w - surface_w) * 0.5).max(0.0),
+                (mon_h - surface_h - margin_bottom).max(0.0),
             )
         }
-        BarEdge::Left => (fx, fy),
-        BarEdge::Right => ((mon_w - thickness - fx).max(0.0), fy),
+        BarEdge::Left => {
+            let bar_h = if floating {
+                (mon_h - 2.0 * fy).max(240.0).min(mon_h)
+            } else {
+                mon_h
+            };
+            let surface_h = bar_h + 2.0 * insets.side;
+            (
+                (fx - insets.outer).max(0.0),
+                ((mon_h - surface_h) * 0.5).max(0.0),
+            )
+        }
+        BarEdge::Right => {
+            let bar_h = if floating {
+                (mon_h - 2.0 * fy).max(240.0).min(mon_h)
+            } else {
+                mon_h
+            };
+            let surface_h = bar_h + 2.0 * insets.side;
+            (
+                (mon_w - thickness - insets.inward - fx).max(0.0),
+                ((mon_h - surface_h) * 0.5).max(0.0),
+            )
+        }
     }
 }
 
@@ -1198,7 +1243,34 @@ pub fn translate_bar_rect_to_monitor(
     floating_margins: Option<(f32, f32)>,
     monitor_size: (f32, f32),
 ) -> LogicalRect {
-    let (ox, oy) = bar_surface_origin(edge, bar_thickness, floating_margins, monitor_size);
+    translate_bar_rect_to_monitor_with_bleed(
+        bar_local_rect,
+        edge,
+        bar_thickness,
+        floating_margins,
+        monitor_size,
+        0.0,
+    )
+}
+
+/// Translates a bar-surface-local bounding box (from `El::on_layout`) into monitor-local logical
+/// coordinates, accounting for active `shadow_bleed` expansion on both docked and floating bars.
+#[must_use]
+pub fn translate_bar_rect_to_monitor_with_bleed(
+    bar_local_rect: LogicalRect,
+    edge: BarEdge,
+    bar_thickness: f32,
+    floating_margins: Option<(f32, f32)>,
+    monitor_size: (f32, f32),
+    shadow_bleed: f32,
+) -> LogicalRect {
+    let (ox, oy) = bar_surface_origin_with_bleed(
+        edge,
+        bar_thickness,
+        floating_margins,
+        monitor_size,
+        shadow_bleed,
+    );
     LogicalRect {
         x: bar_local_rect.x + ox,
         y: bar_local_rect.y + oy,

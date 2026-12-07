@@ -233,12 +233,17 @@ impl LuauPanelSurface {
             section,
             edge,
             bar_thickness,
-            ctx.prefs.floating_bar.then_some((10.0, 8.0)),
+            ctx.prefs.floating_bar.then_some(ctx.floating_margins),
             gaps_out,
             mon_size,
         );
         let bar_clearance = if ctx.prefs.floating_bar {
-            bar_thickness + if edge.is_horizontal() { 8.0 } else { 10.0 }
+            bar_thickness
+                + if edge.is_horizontal() {
+                    ctx.floating_margins.1.max(0.0)
+                } else {
+                    ctx.floating_margins.0.max(0.0)
+                }
         } else {
             bar_thickness
         };
@@ -832,6 +837,7 @@ mod tests {
             monitor_name: Some("DP-1".to_owned()),
             monitor_global_id: Some(7),
             monitor_size,
+            floating_margins: (10.0, 8.0),
             bar_hidden: false,
             under_fullscreen: false,
             active_popout_owner: active_owner.map(str::to_owned),

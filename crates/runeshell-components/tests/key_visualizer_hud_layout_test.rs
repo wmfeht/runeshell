@@ -93,6 +93,7 @@ fn surface_context(monitor_size: (f32, f32)) -> SurfaceContext {
         monitor_name: Some("DP-1".to_owned()),
         monitor_global_id: Some(1),
         monitor_size,
+        floating_margins: (10.0, 8.0),
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,

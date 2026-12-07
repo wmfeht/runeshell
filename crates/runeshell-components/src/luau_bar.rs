@@ -13,7 +13,8 @@ use rune::{Cx, El, ImageCache, KeyPolicy, OverlayInput, OverlayLevel, col, row};
 use runeshell_core::{
     BarAnchorRegistry, BarEdge, BarSection, BarWidgetAnchor, DisplayCutouts, LogicalRect,
     ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceHost, SurfacePlacement,
-    SurfaceSpec, bar_zone_to_section, translate_bar_rect_to_monitor,
+    SurfaceSpec, bar_zone_to_section, compute_bar_bleed_insets,
+    translate_bar_rect_to_monitor_with_bleed,
 };
 use runeshell_luau::{ExtensionKind, ExtensionManager, MonitorCtx, NodeProps, ViewNode};
 use runeshell_services::{BarBackground, BarPosition, BarZone, WidgetEntry};
@@ -417,6 +418,13 @@ impl LuauStatusBar {
 
         let bar_fx = ctx.snapshot.theme.effects.for_bar();
         let shadow_bleed = bar_fx.max_bleed_px();
+        let floating_margins = ctx.prefs.floating_bar.then_some(ctx.floating_margins);
+        let bleed_insets = compute_bar_bleed_insets(
+            rendered.edge,
+            (ctx.monitor_width(), ctx.monitor_height()),
+            floating_margins,
+            shadow_bleed,
+        );
 
         compose_five_zone_bar(
             FiveZoneBarOptions {
@@ -430,7 +438,9 @@ impl LuauStatusBar {
                 notch_floor: rendered.notch_floor,
                 item_gap: 2.0 * rendered.metrics.font_scale,
                 effects: Some(bar_fx),
-                shadow_bleed,
+                shadow_bleed: bleed_insets.inward,
+                shadow_bleed_outer: bleed_insets.outer,
+                shadow_bleed_side: bleed_insets.side,
                 show_border: bar_fx.bar_border,
             },
             zones,
@@ -550,9 +560,6 @@ pub const fn bar_background_to_mode(bg: BarBackground) -> BarBackgroundMode {
     }
 }
 
-const DEFAULT_FLOATING_MARGIN_X: f32 = 10.0;
-const DEFAULT_FLOATING_MARGIN_Y: f32 = 8.0;
-
 #[derive(Clone)]
 struct BarAnchorCaptureCtx {
     edge: BarEdge,
@@ -596,15 +603,15 @@ fn wrap_bar_widget_anchor(
             .ctx
             .prefs
             .floating_bar
-            .then_some((DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y));
-        let surface_thickness =
-            thickness + host.ctx.snapshot.theme.effects.for_bar().max_bleed_px();
-        let monitor_rect = translate_bar_rect_to_monitor(
+            .then_some(host.ctx.floating_margins);
+        let shadow_bleed = host.ctx.snapshot.theme.effects.for_bar().max_bleed_px();
+        let monitor_rect = translate_bar_rect_to_monitor_with_bleed(
             local,
             edge,
-            surface_thickness,
+            thickness,
             floating_margins,
             monitor_size,
+            shadow_bleed,
         );
         let monitor_name = host
             .ctx
@@ -988,6 +995,7 @@ mod tests {
             monitor_name: Some(mon_name.to_owned()),
             monitor_global_id: Some(mon_gid),
             monitor_size: (1920.0, 1080.0),
+            floating_margins: (10.0, 8.0),
             bar_hidden: false,
             under_fullscreen: false,
             active_popout_owner: None,
