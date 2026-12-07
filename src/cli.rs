@@ -5,8 +5,61 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
+use runeshell_core::{MAX_PASSWORD_CHARS, MAX_TARGET_RENDER_DIM};
 use runeshell_ipc::Request;
+use runeshell_services::ThemeSource;
 use runeshell_services::config::runeshell_config_dir;
+
+/// Default width (in pixels) for the `runeshell debug-lock` preview window and PNG export.
+pub const DEFAULT_DEBUG_LOCK_WIDTH: u32 = 1280;
+
+/// Default height (in pixels) for the `runeshell debug-lock` preview window and PNG export.
+pub const DEFAULT_DEBUG_LOCK_HEIGHT: u32 = 720;
+
+/// Parsed CLI options for `runeshell debug-lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugLockOptions {
+    pub width: u32,
+    pub height: u32,
+    pub bullets: usize,
+    pub error: Option<String>,
+    pub authenticating: bool,
+    pub caps_lock: bool,
+    pub out: Option<PathBuf>,
+    pub theme: ThemeSource,
+    pub wallpaper: Option<PathBuf>,
+    pub no_wallpaper: bool,
+    pub secondary: bool,
+    pub username: Option<String>,
+}
+
+/// Result of parsing `runeshell debug-lock` CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugLockCommand {
+    /// `-h` or `--help` appeared in flag position.
+    Help,
+    /// Run the interactive preview or headless PNG export with the parsed options.
+    Run(DebugLockOptions),
+}
+
+impl Default for DebugLockOptions {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_DEBUG_LOCK_WIDTH,
+            height: DEFAULT_DEBUG_LOCK_HEIGHT,
+            bullets: 0,
+            error: None,
+            authenticating: false,
+            caps_lock: false,
+            out: None,
+            theme: ThemeSource::OmarchyLive,
+            wallpaper: None,
+            no_wallpaper: false,
+            secondary: false,
+            username: None,
+        }
+    }
+}
 
 /// Parsed IPC request with an optional `--socket` override.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +264,164 @@ pub fn parse_ipc_args(args: &[String]) -> Result<ParsedIpcInvocation> {
     };
 
     Ok(ParsedIpcInvocation { socket, request })
+}
+
+/// Parses `runeshell debug-lock` CLI flags into a [`DebugLockCommand`].
+///
+/// Supported flags:
+/// `-h`, `--help`, `--width <px>`, `--height <px>`, `--size <WxH>`, `--bullets <N>`,
+/// `--error <msg>`, `--authenticating`, `--caps-lock`, `--out <path.png>`,
+/// `--theme <id|omarchy>`, `--wallpaper <path>`, `--no-wallpaper`, `--secondary`,
+/// `--username <name>`.
+///
+/// `-h` and `--help` are recognized only in flag position, so values such as `--error -h` or
+/// `--username --help` are preserved verbatim.
+///
+/// # Errors
+/// Returns an error if a flag is unknown, missing its value, or has an invalid/out-of-bounds value.
+pub fn parse_debug_lock_args(args: &[String]) -> Result<DebugLockCommand> {
+    let mut opts = DebugLockOptions::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(DebugLockCommand::Help),
+            "--width" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--width requires a pixel value"))?;
+                opts.width = parse_debug_lock_dimension(raw, "--width")?;
+            }
+            "--height" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--height requires a pixel value"))?;
+                opts.height = parse_debug_lock_dimension(raw, "--height")?;
+            }
+            "--size" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--size requires a WxH value (e.g. 1280x720)"))?;
+                let (w, h) = parse_debug_lock_size(raw)?;
+                opts.width = w;
+                opts.height = h;
+            }
+            "--bullets" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--bullets requires a count argument"))?;
+                let count: usize = raw
+                    .parse()
+                    .map_err(|_| anyhow!("invalid --bullets count `{raw}`"))?;
+                if count > MAX_PASSWORD_CHARS {
+                    bail!("--bullets count `{count}` exceeds maximum ({MAX_PASSWORD_CHARS})");
+                }
+                opts.bullets = count;
+            }
+            "--error" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--error requires a message argument"))?;
+                if raw.trim().is_empty() {
+                    bail!("--error message must not be empty");
+                }
+                opts.error = Some(raw.clone());
+            }
+            "--authenticating" => {
+                opts.authenticating = true;
+            }
+            "--caps-lock" => {
+                opts.caps_lock = true;
+            }
+            "--out" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--out requires a PNG output path"))?;
+                if raw.trim().is_empty() {
+                    bail!("--out path must not be empty");
+                }
+                opts.out = Some(PathBuf::from(raw));
+            }
+            "--theme" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--theme requires a theme id (or `omarchy`)"))?;
+                if raw.trim().is_empty() {
+                    bail!("--theme id must not be empty");
+                }
+                opts.theme = if raw == "omarchy" {
+                    ThemeSource::OmarchyLive
+                } else {
+                    ThemeSource::Bundled { id: raw.clone() }
+                };
+            }
+            "--wallpaper" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--wallpaper requires an image file path"))?;
+                if raw.trim().is_empty() {
+                    bail!("--wallpaper path must not be empty");
+                }
+                opts.wallpaper = Some(PathBuf::from(raw));
+                opts.no_wallpaper = false;
+            }
+            "--no-wallpaper" => {
+                opts.no_wallpaper = true;
+                opts.wallpaper = None;
+            }
+            "--secondary" => {
+                opts.secondary = true;
+            }
+            "--username" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--username requires a non-empty value"))?;
+                if raw.trim().is_empty() {
+                    bail!("--username must not be empty");
+                }
+                opts.username = Some(raw.clone());
+            }
+            other => bail!("unknown debug-lock flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    Ok(DebugLockCommand::Run(opts))
+}
+
+fn parse_debug_lock_dimension(raw: &str, flag: &str) -> Result<u32> {
+    let px: u32 = raw
+        .parse()
+        .map_err(|_| anyhow!("invalid {flag} value `{raw}` (expected positive integer)"))?;
+    if px == 0 || px > MAX_TARGET_RENDER_DIM {
+        bail!("{flag} must be between 1 and {MAX_TARGET_RENDER_DIM} pixels (got {px})");
+    }
+    Ok(px)
+}
+
+fn parse_debug_lock_size(raw: &str) -> Result<(u32, u32)> {
+    let mut parts = raw.split(['x', 'X']);
+    let Some(w_str) = parts.next() else {
+        bail!("invalid --size `{raw}` (expected WxH, e.g. 1280x720)");
+    };
+    let Some(h_str) = parts.next() else {
+        bail!("invalid --size `{raw}` (expected WxH, e.g. 1280x720)");
+    };
+    if parts.next().is_some() {
+        bail!("invalid --size `{raw}` (expected WxH, e.g. 1280x720)");
+    }
+    let w = parse_debug_lock_dimension(w_str, "--size width")?;
+    let h = parse_debug_lock_dimension(h_str, "--size height")?;
+    Ok((w, h))
 }
 
 /// Discovers the bundled `.luau` extensions directory using standard precedence:
@@ -420,5 +631,159 @@ mod tests {
         assert!(parse_picker_args(&s(&["theme", "--theme", "nord"])).is_err());
         assert!(parse_picker_args(&s(&["background", "--filter", "nord"])).is_err());
         assert!(parse_picker_args(&s(&["theme", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_debug_lock_args_defaults_and_full_flags() {
+        let DebugLockCommand::Run(defaults) =
+            parse_debug_lock_args(&s(&[])).expect("default debug-lock args")
+        else {
+            panic!("expected DebugLockCommand::Run for empty args");
+        };
+        assert_eq!(defaults, DebugLockOptions::default());
+        assert_eq!(defaults.width, DEFAULT_DEBUG_LOCK_WIDTH);
+        assert_eq!(defaults.height, DEFAULT_DEBUG_LOCK_HEIGHT);
+        assert_eq!(defaults.bullets, 0);
+        assert_eq!(defaults.error, None);
+        assert!(!defaults.authenticating);
+        assert!(!defaults.caps_lock);
+        assert_eq!(defaults.out, None);
+        assert_eq!(defaults.theme, ThemeSource::OmarchyLive);
+        assert_eq!(defaults.wallpaper, None);
+        assert!(!defaults.no_wallpaper);
+        assert!(!defaults.secondary);
+        assert_eq!(defaults.username, None);
+
+        let DebugLockCommand::Run(full) = parse_debug_lock_args(&s(&[
+            "--size",
+            "1920x1080",
+            "--bullets",
+            "8",
+            "--error",
+            "Authentication failed",
+            "--authenticating",
+            "--caps-lock",
+            "--out",
+            "/tmp/lock-preview.png",
+            "--theme",
+            "tokyo-night",
+            "--wallpaper",
+            "/tmp/bg.png",
+            "--secondary",
+            "--username",
+            "alice",
+        ]))
+        .expect("full debug-lock args") else {
+            panic!("expected DebugLockCommand::Run for full args");
+        };
+        assert_eq!(full.width, 1920);
+        assert_eq!(full.height, 1080);
+        assert_eq!(full.bullets, 8);
+        assert_eq!(full.error.as_deref(), Some("Authentication failed"));
+        assert!(full.authenticating);
+        assert!(full.caps_lock);
+        assert_eq!(full.out, Some(PathBuf::from("/tmp/lock-preview.png")));
+        assert_eq!(
+            full.theme,
+            ThemeSource::Bundled {
+                id: "tokyo-night".to_owned(),
+            }
+        );
+        assert_eq!(full.wallpaper, Some(PathBuf::from("/tmp/bg.png")));
+        assert!(!full.no_wallpaper);
+        assert!(full.secondary);
+        assert_eq!(full.username.as_deref(), Some("alice"));
+
+        let DebugLockCommand::Run(explicit_dims) = parse_debug_lock_args(&s(&[
+            "--size",
+            "1600X900",
+            "--width",
+            "1440",
+            "--height",
+            "810",
+            "--theme",
+            "omarchy",
+            "--no-wallpaper",
+        ]))
+        .expect("explicit width/height overrides --size") else {
+            panic!("expected DebugLockCommand::Run for explicit dims");
+        };
+        assert_eq!(explicit_dims.width, 1440);
+        assert_eq!(explicit_dims.height, 810);
+        assert_eq!(explicit_dims.theme, ThemeSource::OmarchyLive);
+        assert!(explicit_dims.no_wallpaper);
+        assert_eq!(explicit_dims.wallpaper, None);
+    }
+
+    #[test]
+    fn parse_debug_lock_args_recognizes_help_only_in_flag_position() {
+        assert_eq!(
+            parse_debug_lock_args(&s(&["-h"])).expect("-h"),
+            DebugLockCommand::Help
+        );
+        assert_eq!(
+            parse_debug_lock_args(&s(&["--help"])).expect("--help"),
+            DebugLockCommand::Help
+        );
+        assert_eq!(
+            parse_debug_lock_args(&s(&["--size", "640x360", "--help"])).expect("trailing --help"),
+            DebugLockCommand::Help
+        );
+
+        let DebugLockCommand::Run(opts) =
+            parse_debug_lock_args(&s(&["--error", "-h", "--username", "--help"]))
+                .expect("flag values matching -h / --help must be preserved")
+        else {
+            panic!("expected DebugLockCommand::Run when -h/--help are flag values");
+        };
+        assert_eq!(opts.error.as_deref(), Some("-h"));
+        assert_eq!(opts.username.as_deref(), Some("--help"));
+    }
+
+    #[test]
+    fn parse_debug_lock_args_rejects_invalid_flags_and_bounds() {
+        let too_large = (MAX_TARGET_RENDER_DIM + 1).to_string();
+        let too_many_bullets = (MAX_PASSWORD_CHARS + 1).to_string();
+        let bad_cases = [
+            s(&["--width"]),
+            s(&["--width", "0"]),
+            s(&["--width", "abc"]),
+            s(&["--width", &too_large]),
+            s(&["--height"]),
+            s(&["--height", "0"]),
+            s(&["--height", "-10"]),
+            s(&["--height", &too_large]),
+            s(&["--size"]),
+            s(&["--size", "1280"]),
+            s(&["--size", "1280x"]),
+            s(&["--size", "x720"]),
+            s(&["--size", "0x720"]),
+            s(&["--size", "1280x0"]),
+            s(&["--size", "1280x720x2"]),
+            s(&["--size", &format!("{too_large}x720")]),
+            s(&["--bullets"]),
+            s(&["--bullets", "-1"]),
+            s(&["--bullets", "abc"]),
+            s(&["--bullets", &too_many_bullets]),
+            s(&["--error"]),
+            s(&["--error", "   "]),
+            s(&["--out"]),
+            s(&["--out", ""]),
+            s(&["--theme"]),
+            s(&["--theme", ""]),
+            s(&["--wallpaper"]),
+            s(&["--wallpaper", ""]),
+            s(&["--username"]),
+            s(&["--username", "  "]),
+            s(&["--bogus"]),
+            s(&["positional"]),
+        ];
+
+        for case in &bad_cases {
+            assert!(
+                parse_debug_lock_args(case).is_err(),
+                "expected error for invalid debug-lock args: {case:?}"
+            );
+        }
     }
 }

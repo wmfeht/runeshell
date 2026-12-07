@@ -123,6 +123,16 @@ description = "Run the standalone Rune component preview window"
 raw_args = true
 run = "cargo run -- preview"
 
+[tasks.debug-lock]
+description = "Preview the native lock screen in a regular window without locking the desktop"
+raw_args = true
+run = "cargo run -- debug-lock"
+
+[tasks.lock-preview]
+description = "Alias for debug-lock: preview the native lock screen without locking the desktop"
+raw_args = true
+run = "cargo run -- debug-lock"
+
 [tasks.hypr-dev]
 description = "Launch an isolated windowed dev Hyprland instance hosting runeshell"
 raw_args = true

@@ -3328,6 +3328,8 @@ name = "runeshell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "image",
  "rune",
  "runeshell-components",
  "runeshell-core",
@@ -3336,6 +3338,7 @@ dependencies = [
  "runeshell-services",
  "serde_json",
  "startmenu-app",
+ "strata-kit",
  "tempfile",
  "tracing",
  "tracing-subscriber",
