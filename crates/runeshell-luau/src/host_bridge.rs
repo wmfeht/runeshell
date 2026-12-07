@@ -102,6 +102,9 @@ pub const MIN_EVERY_MS: u64 = 1000;
 pub const MIN_WALL_CLOCK_MS: u64 = 1000;
 /// Minimum delay (ms) allowed for `shell.timer.after_ms`.
 pub const MIN_AFTER_MS: u64 = 50;
+/// Maximum duration (ms) allowed for any `shell.timer.*` call (7 days), preventing
+/// `tokio::time::sleep` overflow panics on extreme values such as `u64::MAX`.
+pub const MAX_TIMER_MS: u64 = 7 * 86_400_000;
 /// Maximum simultaneous active timers permitted per extension.
 pub const MAX_TIMERS_PER_EXT: usize = 8;
 
@@ -109,70 +112,67 @@ pub const MAX_TIMERS_PER_EXT: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimerSpec {
-    /// Fires once after `delay_ms` milliseconds (clamped to `>= MIN_AFTER_MS`).
+    /// Fires once after `delay_ms` milliseconds (clamped to `MIN_AFTER_MS..=MAX_TIMER_MS`).
     AfterMs { delay_ms: u64, topic: String },
-    /// Fires repeatedly every `interval_ms` milliseconds (clamped to `>= MIN_EVERY_MS`).
+    /// Fires repeatedly every `interval_ms` milliseconds (clamped to `MIN_EVERY_MS..=MAX_TIMER_MS`).
     EveryMs { interval_ms: u64, topic: String },
-    /// Fires aligned to wall-clock boundaries (clamped to `>= MIN_WALL_CLOCK_MS`).
+    /// Fires aligned to wall-clock boundaries (clamped to `MIN_WALL_CLOCK_MS..=MAX_TIMER_MS`).
     WallClock { step_ms: u64, topic: String },
 }
 
 impl TimerSpec {
-    /// Clamps sub-floor timer durations up to their policy floor, logging a warning with the
-    /// offending extension ID and topic so third-party scripts never crash while preventing
-    /// Luau frame-pumping loops.
+    /// Clamps timer durations to their policy bounds (`MIN_*..=MAX_TIMER_MS`), logging a warning
+    /// with the offending extension ID and topic so third-party scripts never crash or panic
+    /// Tokio's timer wheel while preventing Luau frame-pumping loops.
     #[must_use]
     pub fn clamp_with_warn(self, ext_id: &str) -> Self {
         match self {
             Self::AfterMs { delay_ms, topic } => {
-                if delay_ms < MIN_AFTER_MS {
+                let clamped = delay_ms.clamp(MIN_AFTER_MS, MAX_TIMER_MS);
+                if clamped != delay_ms {
                     tracing::warn!(
                         extension = %ext_id,
                         topic = %topic,
                         requested_ms = delay_ms,
-                        clamped_ms = MIN_AFTER_MS,
-                        "clamping shell.timer.after_ms delay to policy floor"
+                        clamped_ms = clamped,
+                        "clamping shell.timer.after_ms delay to policy bounds"
                     );
-                    Self::AfterMs {
-                        delay_ms: MIN_AFTER_MS,
-                        topic,
-                    }
-                } else {
-                    Self::AfterMs { delay_ms, topic }
+                }
+                Self::AfterMs {
+                    delay_ms: clamped,
+                    topic,
                 }
             }
             Self::EveryMs { interval_ms, topic } => {
-                if interval_ms < MIN_EVERY_MS {
+                let clamped = interval_ms.clamp(MIN_EVERY_MS, MAX_TIMER_MS);
+                if clamped != interval_ms {
                     tracing::warn!(
                         extension = %ext_id,
                         topic = %topic,
                         requested_ms = interval_ms,
-                        clamped_ms = MIN_EVERY_MS,
-                        "clamping shell.timer.every_ms interval to policy floor"
+                        clamped_ms = clamped,
+                        "clamping shell.timer.every_ms interval to policy bounds"
                     );
-                    Self::EveryMs {
-                        interval_ms: MIN_EVERY_MS,
-                        topic,
-                    }
-                } else {
-                    Self::EveryMs { interval_ms, topic }
+                }
+                Self::EveryMs {
+                    interval_ms: clamped,
+                    topic,
                 }
             }
             Self::WallClock { step_ms, topic } => {
-                if step_ms < MIN_WALL_CLOCK_MS {
+                let clamped = step_ms.clamp(MIN_WALL_CLOCK_MS, MAX_TIMER_MS);
+                if clamped != step_ms {
                     tracing::warn!(
                         extension = %ext_id,
                         topic = %topic,
                         requested_ms = step_ms,
-                        clamped_ms = MIN_WALL_CLOCK_MS,
-                        "clamping shell.timer.wall_clock step to policy floor"
+                        clamped_ms = clamped,
+                        "clamping shell.timer.wall_clock step to policy bounds"
                     );
-                    Self::WallClock {
-                        step_ms: MIN_WALL_CLOCK_MS,
-                        topic,
-                    }
-                } else {
-                    Self::WallClock { step_ms, topic }
+                }
+                Self::WallClock {
+                    step_ms: clamped,
+                    topic,
                 }
             }
         }

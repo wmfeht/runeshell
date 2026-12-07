@@ -381,7 +381,7 @@ impl LuauStatusBar {
             Arc::clone(&self.image_cache),
         );
         if ctx.bar_hidden || ctx.under_fullscreen {
-            render_ctx.reduce_motion = true;
+            render_ctx.suppress_loops = true;
         }
         if !tray_nodes.is_empty() {
             render_ctx

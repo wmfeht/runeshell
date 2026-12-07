@@ -4576,7 +4576,12 @@ fn omarchy_media_marquee_uses_native_rune_slide_loop_in_headless_runtime() {
         "native Rune marquee slide must advance with ZERO steady-state view() rebuilds"
     );
 
-    // 2. Hovering pauses the marquee -> omits .looping() (1 copy, cools naturally to idle).
+    // 2. Hovering pauses the marquee -> switches track_key from `:run` -> `:rest`, omits .looping(),
+    //    and drops the old LoopTrack immediately (no blank-gap cool-down; next frame is 0-FPS idle!).
+    assert!(
+        track_key.ends_with(":run"),
+        "active marquee track key must carry :run tag, got {track_key}"
+    );
     extensions
         .lock()
         .expect("lock")
@@ -4584,11 +4589,19 @@ fn omarchy_media_marquee_uses_native_rune_slide_loop_in_headless_runtime() {
         .expect("hover enter");
     rt.update(|_, _| {});
     rt.frame(0.0);
-    assert_eq!(count_copies(&rt, &long_label), 1);
-    rt.frame(2.0);
+    let paused_track_key = find_track_key(&rt).expect("paused marquee track key");
     assert!(
-        !rt.frame(0.05),
-        "hovered marquee must settle to zero active loops"
+        paused_track_key.ends_with(":rest"),
+        "paused marquee track key must switch to :rest tag, got {paused_track_key}"
+    );
+    assert_ne!(track_key, paused_track_key);
+    assert_eq!(count_copies(&rt, &long_label), 1);
+    // Switching `:run` -> `:rest` with `Transition::none()` drops the LoopTrack and avoids
+    // enter/exit fades, settling to 0-FPS idle immediately (no 180ms cool-down!).
+    rt.frame(0.016);
+    assert!(
+        !rt.frame(0.016),
+        "hovered marquee must be immediately 0-FPS idle without cool-down"
     );
 
     extensions
@@ -4852,29 +4865,36 @@ fn node_style_declarative_loops_and_sequences_lower_to_rune_and_honor_reduce_mot
     assert!(!rt_rot_rm.frame(0.0));
     assert_eq!(rt_rot_rm.wake_deadline(), None);
 
-    // 3. effect_sequence presets: shake (one-shot release), jitter (repeating), pop-up (hold), none (idle)
-    let make_seq = |preset: EffectSequencePreset, amp: Option<f32>| ViewNode::Box {
-        props: NodeProps {
-            style: NodeStyle {
-                width: Some(40.0),
-                height: Some(20.0),
-                bg: Some("accent".to_owned()),
-                effect_sequence: Some(EffectSequenceSpec {
-                    preset,
-                    amplitude: amp,
-                }),
-                ..NodeStyle::default()
+    // 3. effect_sequence presets: shake (one-shot release + in-place trigger replay),
+    //    jitter (repeating), pop-up (hold + reduced-motion terminal opacity 0.0), none (idle)
+    let make_seq =
+        |preset: EffectSequencePreset, amp: Option<f32>, trigger: Option<u32>| ViewNode::Box {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(40.0),
+                    height: Some(20.0),
+                    bg: Some("accent".to_owned()),
+                    effect_sequence: Some(EffectSequenceSpec {
+                        preset,
+                        amplitude: amp,
+                        trigger,
+                    }),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("seq-box".to_owned()),
+                    ..ActionBinding::default()
+                },
             },
-            events: ActionBinding {
-                key: Some("seq-box".to_owned()),
-                ..ActionBinding::default()
-            },
-        },
-        children: vec![],
-    };
+            children: vec![],
+        };
 
-    // Shake: active during 0.12s, translates away from 0, then releases back to idle.
-    let mut rt_shake = run_node(make_seq(EffectSequencePreset::Shake, Some(4.5)), false);
+    // Shake: active during 0.12s, translates away from 0, releases back to idle, AND incrementing
+    // `trigger` on the exact same keyed node replays the shake in-place without unmounting!
+    let mut rt_shake = run_node(
+        make_seq(EffectSequencePreset::Shake, Some(4.5), Some(1)),
+        false,
+    );
     assert!(rt_shake.frame(0.0));
     let shake_start = rt_shake
         .presented("test.anim:seq-box")
@@ -4890,17 +4910,33 @@ fn node_style_declarative_loops_and_sequences_lower_to_rune_and_honor_reduce_mot
         shake_end[0].abs() < 0.01 && shake_end[1].abs() < 0.01,
         "released shake must return to origin, got {shake_end:?}"
     );
+    // Increment trigger 1 -> 2 on the SAME key `test.anim:seq-box` -> replays in-place!
+    rt_shake.update(|s, _| {
+        s.node = make_seq(EffectSequencePreset::Shake, Some(4.5), Some(2));
+    });
+    assert!(
+        rt_shake.frame(0.0),
+        "incrementing trigger on same keyed node must replay finite shake in-place"
+    );
+    let shake_replay = rt_shake
+        .presented("test.anim:seq-box")
+        .expect("shake replay")
+        .0;
+    assert!(
+        shake_replay[0].abs() > 1.0 && shake_replay[0].signum() != shake_start[0].signum(),
+        "replayed shake must translate in alternating direction (start={shake_start:?}, replay={shake_replay:?})"
+    );
 
     // Jitter: repeating paced sequence stays active; omitted under reduce_motion.
-    let mut rt_jitter = run_node(make_seq(EffectSequencePreset::Jitter, None), false);
+    let mut rt_jitter = run_node(make_seq(EffectSequencePreset::Jitter, None, None), false);
     rt_jitter.frame(0.0);
     assert!(rt_jitter.wake_deadline().is_some());
-    let mut rt_jitter_rm = run_node(make_seq(EffectSequencePreset::Jitter, None), true);
+    let mut rt_jitter_rm = run_node(make_seq(EffectSequencePreset::Jitter, None, None), true);
     assert!(!rt_jitter_rm.frame(0.0));
     assert_eq!(rt_jitter_rm.wake_deadline(), None);
 
     // Pop-up: rises and fades out to 0.0 and holds invisible pose after 0.50s.
-    let mut rt_pop = run_node(make_seq(EffectSequencePreset::PopUp, None), false);
+    let mut rt_pop = run_node(make_seq(EffectSequencePreset::PopUp, None, Some(1)), false);
     assert!(rt_pop.frame(0.0));
     let (_, pop_alpha_0) = rt_pop.presented("test.anim:seq-box").expect("pop at t=0");
     assert!((pop_alpha_0 - 1.0).abs() < 0.05);
@@ -4914,10 +4950,93 @@ fn node_style_declarative_loops_and_sequences_lower_to_rune_and_honor_reduce_mot
         "pop-up must hold transparent final pose, got {pop_alpha_end}"
     );
 
+    // Pop-up under reduce_motion = true: lands immediately at terminal opacity 0.0 with zero loops!
+    let mut rt_pop_rm = run_node(make_seq(EffectSequencePreset::PopUp, None, Some(1)), true);
+    assert!(!rt_pop_rm.frame(0.0));
+    assert_eq!(rt_pop_rm.wake_deadline(), None);
+    let (_, pop_rm_alpha) = rt_pop_rm
+        .presented("test.anim:seq-box")
+        .expect("pop under reduce_motion");
+    assert!(
+        pop_rm_alpha < 0.01,
+        "pop-up under reduce_motion must land at terminal opacity 0.0, got {pop_rm_alpha}"
+    );
+
     // None preset -> idle.
-    let mut rt_none = run_node(make_seq(EffectSequencePreset::None, None), false);
+    let mut rt_none = run_node(make_seq(EffectSequencePreset::None, None, None), false);
     assert!(!rt_none.frame(0.0));
     assert_eq!(rt_none.wake_deadline(), None);
+
+    // 4. `suppress_loops = true` suppresses continuous ambient loops (loop_opacity, loop_rotate,
+    //    repeating jitter) while preserving normal `motion` springs (unlike `reduce_motion`).
+    let mut rt_suppressed_loop = rune::Runtime::new(
+        AnimState {
+            node: make_loop_opacity(Some(20.0)),
+            ctx: RenderViewCtx {
+                reduce_motion: false,
+                suppress_loops: true,
+                ..RenderViewCtx::default()
+            },
+            look: look.clone(),
+            sink: Arc::clone(&sink),
+        },
+        render_anim_state,
+        (200.0, 80.0),
+        rune::Env::new(true, 1.0),
+    );
+    assert!(!rt_suppressed_loop.frame(0.0));
+    assert_eq!(rt_suppressed_loop.wake_deadline(), None);
+
+    let spring_box = |width: f32, opacity: f32| ViewNode::Row {
+        props: NodeProps::default(),
+        children: vec![ViewNode::Box {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(width),
+                    height: Some(20.0),
+                    opacity: Some(opacity),
+                    bg: Some("accent".to_owned()),
+                    motion: Some(runeshell_luau::SpringSpec::Preset("glide".to_owned())),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("spring-box".to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            children: vec![],
+        }],
+    };
+    let mut rt_spring = rune::Runtime::new(
+        AnimState {
+            node: spring_box(40.0, 0.2),
+            ctx: RenderViewCtx {
+                reduce_motion: false,
+                suppress_loops: true,
+                ..RenderViewCtx::default()
+            },
+            look,
+            sink,
+        },
+        render_anim_state,
+        (200.0, 80.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt_spring.frame(0.0);
+    rt_spring.update(|s, _| s.node = spring_box(120.0, 1.0));
+    assert!(
+        rt_spring.frame(0.05),
+        "suppress_loops must NOT disable normal motion springs"
+    );
+    let (spring_rect, spring_alpha) = rt_spring
+        .presented("test.anim:spring-box")
+        .expect("spring-box mid-flight");
+    assert!(
+        spring_rect[2] > 40.0 && spring_rect[2] < 120.0 && spring_alpha > 0.2 && spring_alpha < 1.0,
+        "motion spring must animate smoothly while suppress_loops is true (w={}, a={})",
+        spring_rect[2],
+        spring_alpha
+    );
 }
 
 #[test]

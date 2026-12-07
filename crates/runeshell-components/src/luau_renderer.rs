@@ -801,6 +801,9 @@ pub struct RenderViewCtx {
     /// Effective Hyprland / surface corner radius (`0.0` forces strict square corners).
     pub corner_radius: f32,
     pub reduce_motion: bool,
+    /// Suppresses continuous ambient loops (marquees, pulsing indicators, repeating loops)
+    /// when a surface is hidden or covered by fullscreen, without disabling normal motion springs.
+    pub suppress_loops: bool,
     /// Shared per-node layout rect cache populated by `El::on_layout` for tooltip anchoring.
     pub layout_rects: Arc<Mutex<HashMap<String, LogicalRect>>>,
     /// Shared per-node touchpad wheel step accumulators.
@@ -836,6 +839,7 @@ impl Default for RenderViewCtx {
             scale: 1.0,
             corner_radius: 8.0,
             reduce_motion: false,
+            suppress_loops: false,
             layout_rects: Arc::new(Mutex::new(HashMap::new())),
             wheel_accum: Arc::new(Mutex::new(HashMap::new())),
             image_cache: Some(default_image_cache()),
@@ -984,6 +988,7 @@ impl RenderViewCtx {
             scale,
             corner_radius,
             reduce_motion: !ctx.snapshot.geometry.animations_enabled,
+            suppress_loops: false,
             layout_rects,
             wheel_accum,
             image_cache: Some(image_cache),
@@ -1329,7 +1334,7 @@ const OPACITY_CYCLE_STOPS: &[(f32, &[(f32, f32)])] = &[
     (1.0, &[(0.0, 1.0), (1.0, 1.0)]),
 ];
 
-const SHAKE_SMALL_BEATS: &[Beat] = &[
+const SHAKE_SMALL_EVEN: &[Beat] = &[
     Beat::new(0.0).translate(2.0, 0.0),
     Beat::new(0.03).translate(0.0, -2.0).easing(Easing::LINEAR),
     Beat::new(0.06).translate(-2.0, 0.0).easing(Easing::LINEAR),
@@ -1337,7 +1342,15 @@ const SHAKE_SMALL_BEATS: &[Beat] = &[
     Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
 ];
 
-const SHAKE_MEDIUM_BEATS: &[Beat] = &[
+const SHAKE_SMALL_ODD: &[Beat] = &[
+    Beat::new(0.0).translate(-2.0, 0.0),
+    Beat::new(0.03).translate(0.0, 2.0).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(2.0, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, -2.0).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const SHAKE_MEDIUM_EVEN: &[Beat] = &[
     Beat::new(0.0).translate(3.2, 0.0),
     Beat::new(0.03).translate(0.0, -3.2).easing(Easing::LINEAR),
     Beat::new(0.06).translate(-3.2, 0.0).easing(Easing::LINEAR),
@@ -1345,11 +1358,27 @@ const SHAKE_MEDIUM_BEATS: &[Beat] = &[
     Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
 ];
 
-const SHAKE_LARGE_BEATS: &[Beat] = &[
+const SHAKE_MEDIUM_ODD: &[Beat] = &[
+    Beat::new(0.0).translate(-3.2, 0.0),
+    Beat::new(0.03).translate(0.0, 3.2).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(3.2, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, -3.2).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const SHAKE_LARGE_EVEN: &[Beat] = &[
     Beat::new(0.0).translate(4.8, 0.0),
     Beat::new(0.03).translate(0.0, -4.8).easing(Easing::LINEAR),
     Beat::new(0.06).translate(-4.8, 0.0).easing(Easing::LINEAR),
     Beat::new(0.09).translate(0.0, 4.8).easing(Easing::LINEAR),
+    Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const SHAKE_LARGE_ODD: &[Beat] = &[
+    Beat::new(0.0).translate(-4.8, 0.0),
+    Beat::new(0.03).translate(0.0, 4.8).easing(Easing::LINEAR),
+    Beat::new(0.06).translate(4.8, 0.0).easing(Easing::LINEAR),
+    Beat::new(0.09).translate(0.0, -4.8).easing(Easing::LINEAR),
     Beat::new(0.12).translate(0.0, 0.0).easing(Easing::EASE_OUT),
 ];
 
@@ -1362,7 +1391,7 @@ const JITTER_BEATS: &[Beat] = &[
     Beat::new(0.40).translate(0.0, 0.0).easing(Easing::LINEAR),
 ];
 
-const POP_UP_BEATS: &[Beat] = &[
+const POP_UP_EVEN: &[Beat] = &[
     Beat::new(0.0).opacity(1.0).scale(0.92).translate(0.0, 0.0),
     Beat::new(0.08)
         .opacity(1.0)
@@ -1373,6 +1402,20 @@ const POP_UP_BEATS: &[Beat] = &[
         .opacity(0.0)
         .scale(1.0)
         .translate(0.0, -20.0)
+        .easing(Easing::EASE_OUT),
+];
+
+const POP_UP_ODD: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0).scale(0.92).translate(0.0, 0.0),
+    Beat::new(0.08)
+        .opacity(1.0)
+        .scale(1.08)
+        .translate(0.0, -4.0)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.50)
+        .opacity(0.0)
+        .scale(1.0)
+        .translate(0.0, -20.5)
         .easing(Easing::EASE_OUT),
 ];
 
@@ -1455,6 +1498,7 @@ fn select_opacity_cycle_stops(low_ratio: f32) -> &'static [(f32, f32)] {
 }
 
 fn build_effect_sequence(spec: EffectSequenceSpec) -> Option<Sequence> {
+    let odd = spec.trigger.unwrap_or(0) % 2 == 1;
     match spec.preset {
         EffectSequencePreset::None => None,
         EffectSequencePreset::Shake => {
@@ -1464,16 +1508,29 @@ fn build_effect_sequence(spec: EffectSequenceSpec) -> Option<Sequence> {
                 .unwrap_or(3.0)
                 .clamp(0.0, 32.0);
             let beats = if amp <= 2.2 {
-                SHAKE_SMALL_BEATS
+                if odd {
+                    SHAKE_SMALL_ODD
+                } else {
+                    SHAKE_SMALL_EVEN
+                }
             } else if amp <= 3.6 {
-                SHAKE_MEDIUM_BEATS
+                if odd {
+                    SHAKE_MEDIUM_ODD
+                } else {
+                    SHAKE_MEDIUM_EVEN
+                }
+            } else if odd {
+                SHAKE_LARGE_ODD
             } else {
-                SHAKE_LARGE_BEATS
+                SHAKE_LARGE_EVEN
             };
             Some(Sequence::new(beats).release())
         }
         EffectSequencePreset::Jitter => Some(Sequence::new(JITTER_BEATS).repeating().fps(30.0)),
-        EffectSequencePreset::PopUp => Some(Sequence::new(POP_UP_BEATS)),
+        EffectSequencePreset::PopUp => {
+            let beats = if odd { POP_UP_ODD } else { POP_UP_EVEN };
+            Some(Sequence::new(beats))
+        }
     }
 }
 
@@ -2994,27 +3051,37 @@ fn render_marquee_node(
     let speed = speed_px_per_sec
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(28.0);
+    let loops_suppressed = ctx.reduce_motion || ctx.suppress_loops;
     let overflows = text_w > max_w;
     let loop_spec =
-        build_marquee_loop_spec(text_w, max_w, speed, paused, safe_gap, ctx.reduce_motion);
+        build_marquee_loop_spec(text_w, max_w, speed, paused, safe_gap, loops_suppressed);
     let actively_scrolling = loop_spec.is_some();
 
     let node_key = props.events.key.as_deref().unwrap_or("marquee");
     let track_key = format!(
-        "{node_key}:track:{content}:{speed_bits}:{gap_bits}",
+        "{node_key}:track:{content}:{speed_bits}:{gap_bits}:{state_tag}",
         speed_bits = speed.to_bits(),
-        gap_bits = safe_gap.to_bits()
+        gap_bits = safe_gap.to_bits(),
+        state_tag = if actively_scrolling { "run" } else { "rest" },
     );
+    let make_copy = || {
+        text(content)
+            .font(ts)
+            .color(ink)
+            .nowrap()
+            .transition(Transition::none())
+    };
     let mut track = row()
         .key(track_key)
+        .transition(Transition::none())
         .items_center()
-        .child(text(content).font(ts).color(ink).nowrap());
+        .child(make_copy());
     if let Some(spec) = loop_spec {
         let track_w = 2.0 * text_w + safe_gap;
         track = track
             .w(track_w)
             .gap(safe_gap)
-            .child(text(content).font(ts).color(ink).nowrap())
+            .child(make_copy())
             .looping(spec);
     }
 
@@ -4252,7 +4319,7 @@ fn render_progress_node(
             .h(rail_h)
             .radius(rail_radius)
             .fill(bar_fill);
-        if pulsing && !ctx.reduce_motion {
+        if pulsing && !ctx.reduce_motion && !ctx.suppress_loops {
             fill_bar = fill_bar.a11y_hidden().cycle(Cycle {
                 period: 2.094,
                 phase: 0.0,
@@ -5095,62 +5162,93 @@ fn apply_node_style(
     if let Some(opacity) = style.opacity {
         element = element.opacity(opacity.clamp(0.0, 1.0));
     }
-    if !ctx.reduce_motion {
-        if let Some(loop_op) = style.loop_opacity {
-            let period = if loop_op.period.is_finite() {
-                loop_op.period.clamp(0.1, 3600.0)
-            } else {
-                1.5
-            };
-            let lo = if loop_op.low.is_finite() {
-                loop_op.low.clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let hi = if loop_op.high.is_finite() {
-                loop_op.high.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let (low, high) = (lo.min(hi), lo.max(hi));
-            if let Some(fps) = loop_op.fps.filter(|f| f.is_finite()) {
-                let hz = fps.clamp(1.0, 60.0);
-                if high > 0.0 {
-                    let ratio = (low / high).clamp(0.0, 1.0);
-                    if high < 1.0 {
-                        let base = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
-                        element = element.opacity(base * high);
-                    }
-                    element = element.cycle(Cycle {
-                        period,
-                        phase: 0.0,
-                        stops: select_opacity_cycle_stops(ratio),
-                        still: 1.0,
-                        fps: hz,
-                    });
+
+    let anim_slots = usize::from(style.loop_opacity.is_some())
+        + usize::from(style.loop_rotate.is_some())
+        + usize::from(
+            style
+                .effect_sequence
+                .is_some_and(|s| s.preset != EffectSequencePreset::None),
+        );
+    if anim_slots > 1 {
+        tracing::warn!(
+            "ViewNode specifies multiple mutually exclusive native animation slots \
+             (loop_opacity / loop_rotate / effect_sequence); only the last one applies"
+        );
+    }
+
+    if ctx.reduce_motion {
+        // Under reduced motion, one-shot `PopUp` lands immediately at its terminal invisible
+        // hold pose (`opacity = 0.0`) rather than remaining permanently stuck at `opacity = 1.0`.
+        if matches!(
+            style.effect_sequence,
+            Some(EffectSequenceSpec {
+                preset: EffectSequencePreset::PopUp,
+                ..
+            })
+        ) {
+            element = element.opacity(0.0);
+        }
+    } else {
+        if !ctx.suppress_loops {
+            if let Some(loop_op) = style.loop_opacity {
+                let period = if loop_op.period.is_finite() {
+                    loop_op.period.clamp(0.1, 3600.0)
                 } else {
-                    element = element.opacity(0.0);
+                    1.5
+                };
+                let lo = if loop_op.low.is_finite() {
+                    loop_op.low.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let hi = if loop_op.high.is_finite() {
+                    loop_op.high.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let (low, high) = (lo.min(hi), lo.max(hi));
+                if let Some(fps) = loop_op.fps.filter(|f| f.is_finite()) {
+                    let hz = fps.clamp(1.0, 60.0);
+                    if high > 0.0 {
+                        let ratio = (low / high).clamp(0.0, 1.0);
+                        if high < 1.0 {
+                            let base = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+                            element = element.opacity(base * high);
+                        }
+                        element = element.cycle(Cycle {
+                            period,
+                            phase: 0.0,
+                            stops: select_opacity_cycle_stops(ratio),
+                            still: 1.0,
+                            fps: hz,
+                        });
+                    } else {
+                        element = element.opacity(0.0);
+                    }
+                } else {
+                    element = element.looping(LoopSpec::opacity(f64::from(period), 0.0, low, high));
                 }
-            } else {
-                element = element.looping(LoopSpec::opacity(f64::from(period), 0.0, low, high));
+            }
+            if let Some(loop_rot) = style.loop_rotate {
+                let period = if loop_rot.period.is_finite() {
+                    loop_rot.period.clamp(0.1, 3600.0)
+                } else {
+                    1.0
+                };
+                let mut spec = LoopSpec::rotation(f64::from(period));
+                if let Some(fps) = loop_rot.fps.filter(|f| f.is_finite()) {
+                    spec = spec.fps(fps.clamp(1.0, 60.0));
+                }
+                element = element.looping(spec);
             }
         }
-        if let Some(loop_rot) = style.loop_rotate {
-            let period = if loop_rot.period.is_finite() {
-                loop_rot.period.clamp(0.1, 3600.0)
-            } else {
-                1.0
-            };
-            let mut spec = LoopSpec::rotation(f64::from(period));
-            if let Some(fps) = loop_rot.fps.filter(|f| f.is_finite()) {
-                spec = spec.fps(fps.clamp(1.0, 60.0));
+        if let Some(seq_spec) = style.effect_sequence {
+            let suppressed_repeating =
+                ctx.suppress_loops && seq_spec.preset == EffectSequencePreset::Jitter;
+            if !suppressed_repeating && let Some(seq) = build_effect_sequence(seq_spec) {
+                element = element.sequence(seq);
             }
-            element = element.looping(spec);
-        }
-        if let Some(seq_spec) = style.effect_sequence
-            && let Some(seq) = build_effect_sequence(seq_spec)
-        {
-            element = element.sequence(seq);
         }
     }
     if apply_bg

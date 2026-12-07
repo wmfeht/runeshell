@@ -95,6 +95,9 @@ export type EffectSequenceSpec =
 	| {
 		preset: EffectSequencePreset,
 		amplitude: number?,
+		-- Monotonic counter that replays one-shot sequences in-place on the same keyed node
+		-- without changing any ancestor key.
+		trigger: number?,
 	}
 
 export type BoxShadowSpec = {
@@ -164,6 +167,8 @@ export type NodeStyleBase = {
 	matched_id: string?,
 	matched_in_place: boolean?,
 	enter_delay: number?,
+	-- Note: `loop_opacity`, `loop_rotate`, and `effect_sequence` share a single native Rune
+	-- animation slot per node and are mutually exclusive on the same element.
 	loop_opacity: LoopOpacitySpec?,
 	loop_rotate: LoopRotateSpec?,
 	effect_sequence: EffectSequenceSpec?,
@@ -868,10 +873,10 @@ export type ShellIpcModule = {
 	call: (target: string, action: string, args: { JsonValue }?) -> JsonValue,
 }
 
--- Policy floors: after_ms >= 50 ms, every_ms >= 1000 ms, wall_clock >= 1000 ms
--- (lower values are clamped with a host warning). Up to 8 simultaneous active timers
--- per extension; all timers owned by an extension are automatically cancelled on
--- disable, reload, or destroy.
+-- Policy bounds: after_ms >= 50 ms, every_ms >= 1000 ms, wall_clock >= 1000 ms,
+-- and all durations <= 7 days (604,800,000 ms); out-of-range values are clamped with
+-- a host warning. Up to 8 simultaneous active timers per extension; all timers owned
+-- by an extension are automatically cancelled on disable, reload, or destroy.
 export type ShellTimerModule = {
 	after_ms: (delay_ms: number, topic: string, cb: TopicCallback?) -> string,
 	every_ms: (interval_ms: number, topic: string, cb: TopicCallback?) -> string,

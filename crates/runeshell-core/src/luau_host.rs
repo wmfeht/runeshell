@@ -20,8 +20,9 @@ use rune::OverlayInput;
 use runeshell_ipc::Response;
 use runeshell_luau::{
     ExtensionManager, ExtensionWatcher, HostBridge, HostError, HostResult, HttpRequest,
-    HttpResponse, MAX_TIMERS_PER_EXT, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
-    ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+    HttpResponse, MAX_TIMER_MS, MAX_TIMERS_PER_EXT, MIN_WALL_CLOCK_MS, OverlayInputMode,
+    ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand,
+    XdgPaths,
 };
 use runeshell_services::{
     HttpHostRequest, NotificationRecord, ProcessRunSpec, ProcessSpawnSpec, ServiceError,
@@ -199,6 +200,7 @@ impl Drop for ExtensionEventGuard {
 
 struct OwnedTimer {
     ext_id: String,
+    cancelled: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -398,6 +400,7 @@ impl RealHostBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
         {
+            owned.cancelled.store(true, Ordering::Release);
             owned.handle.abort();
         }
         self.fs_watches
@@ -1093,6 +1096,8 @@ impl HostBridge for RealHostBridge {
         let timer_id = self.next_id("timer", ext_id);
         let id_for_task = timer_id.clone();
         let running = Arc::clone(&self.running);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_for_task = Arc::clone(&cancelled);
         let timers_map = Arc::clone(&self.timers);
         let event_tx = self.event_tx.clone();
 
@@ -1100,13 +1105,17 @@ impl HostBridge for RealHostBridge {
         let handle = match spec {
             TimerSpec::AfterMs { delay_ms, topic } => rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                // Remove before emitting so a callback re-arming at the per-extension cap
-                // never collides with its own completed one-shot slot.
-                timers_map
+                // Remove under the map lock BEFORE emitting so (a) a concurrent cancel wins
+                // atomically and suppresses delivery, and (b) a callback re-arming at the
+                // per-extension cap never collides with its own completed one-shot slot.
+                let removed = timers_map
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&id_for_task);
-                if running.load(Ordering::Acquire) {
+                if removed.is_some()
+                    && !cancelled_for_task.load(Ordering::Acquire)
+                    && running.load(Ordering::Acquire)
+                {
                     let _ = event_tx.send(ExtensionDispatchMsg::Event {
                         topic,
                         payload: json!({ "timer_id": id_for_task, "kind": "after_ms" }),
@@ -1115,9 +1124,12 @@ impl HostBridge for RealHostBridge {
             }),
             TimerSpec::EveryMs { interval_ms, topic } => rt.spawn(async move {
                 let step = Duration::from_millis(interval_ms);
-                while running.load(Ordering::Acquire) {
+                while running.load(Ordering::Acquire) && !cancelled_for_task.load(Ordering::Acquire)
+                {
                     tokio::time::sleep(step).await;
-                    if !running.load(Ordering::Acquire) {
+                    if !running.load(Ordering::Acquire)
+                        || cancelled_for_task.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     let _ = event_tx.send(ExtensionDispatchMsg::Event {
@@ -1127,9 +1139,12 @@ impl HostBridge for RealHostBridge {
                 }
             }),
             TimerSpec::WallClock { step_ms, topic } => rt.spawn(async move {
-                while running.load(Ordering::Acquire) {
+                while running.load(Ordering::Acquire) && !cancelled_for_task.load(Ordering::Acquire)
+                {
                     tokio::time::sleep(duration_until_next_wall_clock(step_ms)).await;
-                    if !running.load(Ordering::Acquire) {
+                    if !running.load(Ordering::Acquire)
+                        || cancelled_for_task.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     let unix_ms = current_unix_ms();
@@ -1149,6 +1164,7 @@ impl HostBridge for RealHostBridge {
             timer_id.clone(),
             OwnedTimer {
                 ext_id: ext_id.to_owned(),
+                cancelled,
                 handle,
             },
         );
@@ -1163,6 +1179,7 @@ impl HostBridge for RealHostBridge {
         match timers.get(timer_id) {
             Some(entry) if entry.ext_id == ext_id => {
                 if let Some(owned) = timers.remove(timer_id) {
+                    owned.cancelled.store(true, Ordering::Release);
                     owned.handle.abort();
                     return Ok(true);
                 }
@@ -1194,6 +1211,7 @@ impl HostBridge for RealHostBridge {
         let mut cancelled = 0;
         for id in to_remove {
             if let Some(owned) = timers.remove(&id) {
+                owned.cancelled.store(true, Ordering::Release);
                 owned.handle.abort();
                 cancelled += 1;
             }
@@ -2495,11 +2513,12 @@ fn current_unix_ms() -> u64 {
 }
 
 fn duration_until_next_wall_clock(step_ms: u64) -> Duration {
-    let step = step_ms.max(100);
+    let step = step_ms.clamp(MIN_WALL_CLOCK_MS, MAX_TIMER_MS);
     let now_ms = current_unix_ms();
     let rem = step.saturating_sub(now_ms % step).max(20);
-    // Add 10ms grace so wall-clock formatting sees the rolled-over boundary cleanly.
-    Duration::from_millis(rem.saturating_add(10))
+    // Add 10ms grace so wall-clock formatting sees the rolled-over boundary cleanly,
+    // capped at MAX_TIMER_MS so `tokio::time::sleep` can never overflow.
+    Duration::from_millis(rem.saturating_add(10).min(MAX_TIMER_MS))
 }
 
 fn is_loopback_host(host: &str) -> bool {

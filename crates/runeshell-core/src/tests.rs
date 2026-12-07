@@ -4730,7 +4730,7 @@ fn real_host_bridge_timer_floors_cap_ownership_and_lifecycle_reaping() {
     use std::time::{Duration, Instant};
 
     use runeshell_luau::{
-        ExtensionManager, HostBridge, MAX_TIMERS_PER_EXT, MIN_AFTER_MS, MIN_EVERY_MS,
+        ExtensionManager, HostBridge, MAX_TIMER_MS, MAX_TIMERS_PER_EXT, MIN_AFTER_MS, MIN_EVERY_MS,
         MIN_WALL_CLOCK_MS, ManifestSource, TimerSpec,
     };
     use runeshell_services::{ServiceHub, ThemeSource};
@@ -4781,6 +4781,61 @@ fn real_host_bridge_timer_floors_cap_ownership_and_lifecycle_reaping() {
             topic: "t".to_owned(),
         }
     );
+    // Upper-bound clamping (u64::MAX must clamp to MAX_TIMER_MS and never panic tokio::time::sleep).
+    assert_eq!(
+        TimerSpec::AfterMs {
+            delay_ms: u64::MAX,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::AfterMs {
+            delay_ms: MAX_TIMER_MS,
+            topic: "t".to_owned(),
+        }
+    );
+    assert_eq!(
+        TimerSpec::EveryMs {
+            interval_ms: u64::MAX,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::EveryMs {
+            interval_ms: MAX_TIMER_MS,
+            topic: "t".to_owned(),
+        }
+    );
+    assert_eq!(
+        TimerSpec::WallClock {
+            step_ms: u64::MAX,
+            topic: "t".to_owned(),
+        }
+        .clamp_with_warn("ext.a"),
+        TimerSpec::WallClock {
+            step_ms: MAX_TIMER_MS,
+            topic: "t".to_owned(),
+        }
+    );
+    // Scheduling u64::MAX directly on RealHostBridge must succeed without panicking Tokio's sleep wheel.
+    let max_after = bridge
+        .timer_schedule(
+            "ext.max",
+            TimerSpec::AfterMs {
+                delay_ms: u64::MAX,
+                topic: "t.max".to_owned(),
+            },
+        )
+        .expect("u64::MAX after_ms clamped safely");
+    let max_wall = bridge
+        .timer_schedule(
+            "ext.max",
+            TimerSpec::WallClock {
+                step_ms: u64::MAX,
+                topic: "t.wall_max".to_owned(),
+            },
+        )
+        .expect("u64::MAX wall_clock clamped safely");
+    assert!(bridge.timer_cancel("ext.max", &max_after).expect("cancel"));
+    assert!(bridge.timer_cancel("ext.max", &max_wall).expect("cancel"));
 
     // 2. Per-extension cap: 8 simultaneous timers succeed, 9th fails, while another extension can still schedule.
     let mut ext_a_ids = Vec::new();
@@ -4919,10 +4974,19 @@ return M
         "set_enabled(false) must reap all extension timers"
     );
 
-    // Re-enable and reload -> old timers reaped and replaced cleanly without accumulating.
+    // Re-enable -> re-instantiates M.init() so recurring timers restart immediately!
     {
         let mut mgr = ext_mgr.lock().expect("lock");
         mgr.set_enabled("test.timer_reap", true).expect("enable");
+    }
+    assert!(
+        bridge.active_timer_count_for("test.timer_reap") >= 1,
+        "set_enabled(true) must restart extension recurring timers via M.init()"
+    );
+
+    // Reload -> old timers reaped and replaced cleanly without accumulating.
+    {
+        let mut mgr = ext_mgr.lock().expect("lock");
         mgr.reload_extension("test.timer_reap").expect("reload 1");
         mgr.reload_extension("test.timer_reap").expect("reload 2");
         mgr.reload_extension("test.timer_reap").expect("reload 3");

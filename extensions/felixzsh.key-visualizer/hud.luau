@@ -5,6 +5,7 @@
 local combo = require("combo")
 
 export type KeyEntry = {
+	id: number,
 	keys: { string },
 	released_at_ms: number,
 }
@@ -405,6 +406,11 @@ function M.applyKeys(
 
 	local entries: { KeyEntry } = state.entries
 	local outcome: combo.PressOutcome? = nil
+	local function allocId(): number
+		local nextId = (state.next_entry_id or 0) + 1
+		state.next_entry_id = nextId
+		return nextId
+	end
 
 	if #nextKeys == 0 then
 		-- All keys released -> complete top held chord
@@ -415,6 +421,7 @@ function M.applyKeys(
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -423,6 +430,7 @@ function M.applyKeys(
 		end
 	elseif #entries > 0 and M.sameKeys(entries[1].keys, nextKeys) then
 		entries[1] = {
+			id = entries[1].id,
 			keys = entries[1].keys,
 			released_at_ms = 0,
 		}
@@ -430,6 +438,7 @@ function M.applyKeys(
 	elseif #entries > 0 and entries[1].released_at_ms == 0 and M.isSupersetOf(entries[1].keys, nextKeys) then
 		-- Growing chord: replace in place so partial combos do not pollute history
 		entries[1] = {
+			id = entries[1].id,
 			keys = nextKeys,
 			released_at_ms = 0,
 		}
@@ -441,6 +450,7 @@ function M.applyKeys(
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -448,6 +458,7 @@ function M.applyKeys(
 			end
 		end
 		table.insert(entries, 1, {
+			id = allocId(),
 			keys = nextKeys,
 			released_at_ms = 0,
 		})
@@ -472,6 +483,7 @@ function M.pruneHistory(state: any, nowMs: number, nowSec: number): boolean
 				table.remove(entries, 1)
 			else
 				entries[1] = {
+					id = entries[1].id,
 					keys = entries[1].keys,
 					released_at_ms = nowMs,
 				}
@@ -572,12 +584,13 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 
 	local rowNodes: { ViewNode } = {}
 	for rowIdx, item in ipairs(rows) do
+		local entryId = item.entry.id or rowIdx
 		local chipNodes: { ViewNode } = {}
 		for chipIdx, keyLabel in ipairs(item.entry.keys) do
 			table.insert(
 				chipNodes,
 				ui.box({
-					key = "kv-chip:" .. tostring(rowIdx) .. ":" .. tostring(chipIdx),
+					key = "kv-chip:" .. tostring(entryId) .. ":" .. tostring(chipIdx),
 					padding = { v = 4, h = 9 },
 					radius = 4,
 					bg = "#ffffff1a",
@@ -595,7 +608,7 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 		table.insert(
 			rowNodes,
 			ui.row({
-				key = "kv-row:" .. tostring(rowIdx),
+				key = "kv-row:" .. tostring(entryId),
 				gap = 8,
 				align = "center",
 				opacity = M.entryOpacity(item.pos),
@@ -623,17 +636,32 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	if showBanner then
 		local bannerColor = combo.bannerColor(state.combo)
 		local bannerItems: { ViewNode } = {}
+		local popSlotChildren: { ViewNode } = {}
 		if state.combo.pop_visible and state.combo.pop_text ~= "" and state.combo.pop_gen > 0 then
 			table.insert(
-				bannerItems,
+				popSlotChildren,
 				ui.text(state.combo.pop_text, {
-					key = "kv-score-pop-" .. tostring(state.combo.pop_gen),
+					key = "kv-score-pop",
 					color = state.combo.pop_color,
 					font_weight = "bold",
-					effect_sequence = "pop-up",
+					effect_sequence = {
+						preset = "pop-up",
+						trigger = state.combo.pop_gen,
+					},
 				})
 			)
 		end
+		-- Fixed-height slot prevents `kv-combo-banner` from jumping vertically when pop text
+		-- toggles or fades out.
+		table.insert(
+			bannerItems,
+			ui.box({
+				key = "kv-score-pop-slot",
+				height = 18,
+				align = horizontalAlign(state.config.position),
+				justify = "center",
+			}, popSlotChildren)
+		)
 		local bannerProps: { [string]: any } = {
 			key = "kv-combo-banner",
 			bg = "popup.bg",
@@ -710,36 +738,21 @@ function M.renderOverlay(state: any, overlayCtx: OverlayCtx): ViewNode?
 	if not topHalf then
 		table.insert(rootChildren, ui.spacer())
 	end
-	local groupNode: ViewNode
+	local groupProps: { [string]: any } = {
+		key = "kv-group",
+		gap = 8,
+		align = horizontalAlign(state.config.position),
+	}
 	if state.combo.count >= 20 then
-		groupNode = ui.col({
-			key = "kv-group",
-			gap = 8,
-			align = horizontalAlign(state.config.position),
-			effect_sequence = "jitter",
-		}, groupChildren)
+		groupProps.effect_sequence = "jitter"
 	elseif state.combo.shake_gen > 0 and state.combo.shake_amp > 0 then
-		groupNode = ui.box({
-			key = "kv-shake-" .. tostring(state.combo.shake_gen),
-			effect_sequence = {
-				preset = "shake",
-				amplitude = state.combo.shake_amp,
-			},
-		}, {
-			ui.col({
-				key = "kv-group",
-				gap = 8,
-				align = horizontalAlign(state.config.position),
-			}, groupChildren),
-		})
-	else
-		groupNode = ui.col({
-			key = "kv-group",
-			gap = 8,
-			align = horizontalAlign(state.config.position),
-		}, groupChildren)
+		groupProps.effect_sequence = {
+			preset = "shake",
+			amplitude = state.combo.shake_amp,
+			trigger = state.combo.shake_gen,
+		}
 	end
-	table.insert(rootChildren, groupNode)
+	table.insert(rootChildren, ui.col(groupProps, groupChildren))
 
 	return ui.col({
 		key = "kv-overlay-root",

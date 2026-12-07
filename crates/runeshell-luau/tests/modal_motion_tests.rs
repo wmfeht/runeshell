@@ -1581,13 +1581,14 @@ fn node_style_parses_and_clamps_declarative_animation_specs() {
         })
     );
 
-    // effect_sequence: string form & table form across all 4 presets
+    // effect_sequence: string form & table form across all 4 presets (including `trigger`)
     for (lua_expr, expected) in [
         (
             r#""shake""#,
             EffectSequenceSpec {
                 preset: EffectSequencePreset::Shake,
                 amplitude: None,
+                trigger: None,
             },
         ),
         (
@@ -1595,6 +1596,7 @@ fn node_style_parses_and_clamps_declarative_animation_specs() {
             EffectSequenceSpec {
                 preset: EffectSequencePreset::Jitter,
                 amplitude: None,
+                trigger: None,
             },
         ),
         (
@@ -1602,6 +1604,7 @@ fn node_style_parses_and_clamps_declarative_animation_specs() {
             EffectSequenceSpec {
                 preset: EffectSequencePreset::PopUp,
                 amplitude: None,
+                trigger: None,
             },
         ),
         (
@@ -1609,20 +1612,23 @@ fn node_style_parses_and_clamps_declarative_animation_specs() {
             EffectSequenceSpec {
                 preset: EffectSequencePreset::None,
                 amplitude: None,
+                trigger: None,
             },
         ),
         (
-            r#"{ preset = "shake", amplitude = 4.2 }"#,
+            r#"{ preset = "shake", amplitude = 4.2, trigger = 7 }"#,
             EffectSequenceSpec {
                 preset: EffectSequencePreset::Shake,
                 amplitude: Some(4.2),
+                trigger: Some(7),
             },
         ),
         (
-            r#"{ preset = "shake", amplitude = 999 }"#,
+            r#"{ preset = "shake", amplitude = 999, trigger = -3 }"#,
             EffectSequenceSpec {
                 preset: EffectSequencePreset::Shake,
                 amplitude: Some(32.0),
+                trigger: Some(0),
             },
         ),
     ] {
@@ -1631,9 +1637,17 @@ fn node_style_parses_and_clamps_declarative_animation_specs() {
         assert_eq!(box_style(node).effect_sequence, Some(expected));
     }
 
-    // Invalid specs rejected cleanly
+    // Invalid specs and non-finite opacity/trigger rejected cleanly
     assert!(eval_view_node(r#"return ui.box({ loop_opacity = {} })"#).is_err());
     assert!(eval_view_node(r#"return ui.box({ loop_rotate = "fast" })"#).is_err());
     assert!(eval_view_node(r#"return ui.box({ effect_sequence = "bounce" })"#).is_err());
     assert!(eval_view_node(r#"return ui.box({ effect_sequence = {} })"#).is_err());
+    assert!(
+        eval_view_node(
+            r#"return ui.box({ effect_sequence = { preset = "shake", trigger = 0/0 } })"#
+        )
+        .is_err()
+    );
+    assert!(eval_view_node(r#"return ui.box({ opacity = 0/0 })"#).is_err());
+    assert!(eval_view_node(r#"return ui.box({ opacity = math.huge })"#).is_err());
 }

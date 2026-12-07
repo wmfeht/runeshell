@@ -760,6 +760,16 @@ fn build_ipc_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     Ok(t)
 }
 
+fn sanitize_luau_timer_ms(raw: f64) -> u64 {
+    if raw.is_nan() || raw <= 0.0 {
+        0
+    } else if !raw.is_finite() || raw >= crate::host_bridge::MAX_TIMER_MS as f64 {
+        u64::MAX
+    } else {
+        raw.floor() as u64
+    }
+}
+
 fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     {
@@ -767,10 +777,10 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         t.set(
             "after_ms",
             lua.create_function(
-                move |lua, (delay_ms, topic, cb): (u64, String, Option<Function>)| {
+                move |lua, (delay_ms, topic, cb): (f64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.after_ms")?;
                     let spec = TimerSpec::AfterMs {
-                        delay_ms,
+                        delay_ms: sanitize_luau_timer_ms(delay_ms),
                         topic: topic.clone(),
                     }
                     .clamp_with_warn(&c.ext_id);
@@ -786,10 +796,10 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         t.set(
             "every_ms",
             lua.create_function(
-                move |lua, (interval_ms, topic, cb): (u64, String, Option<Function>)| {
+                move |lua, (interval_ms, topic, cb): (f64, String, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.every_ms")?;
                     let spec = TimerSpec::EveryMs {
-                        interval_ms,
+                        interval_ms: sanitize_luau_timer_ms(interval_ms),
                         topic: topic.clone(),
                     }
                     .clamp_with_warn(&c.ext_id);
@@ -805,11 +815,11 @@ fn build_timer_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
         t.set(
             "wall_clock",
             lua.create_function(
-                move |lua, (step_ms, topic, cb): (u64, Option<String>, Option<Function>)| {
+                move |lua, (step_ms, topic, cb): (f64, Option<String>, Option<Function>)| {
                     c.require_cap(Capability::Timer, "shell.timer.wall_clock")?;
                     let resolved_topic = topic.unwrap_or_else(|| "timer.wall_clock".to_owned());
                     let spec = TimerSpec::WallClock {
-                        step_ms,
+                        step_ms: sanitize_luau_timer_ms(step_ms),
                         topic: resolved_topic.clone(),
                     }
                     .clamp_with_warn(&c.ext_id);

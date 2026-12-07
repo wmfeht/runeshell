@@ -15,9 +15,9 @@ pub mod watcher;
 pub use api::ExtensionBindings;
 pub use error::{HostError, HostResult, LuauError};
 pub use host_bridge::{
-    HostBridge, HttpRequest, HttpResponse, MAX_TIMERS_PER_EXT, MIN_AFTER_MS, MIN_EVERY_MS,
-    MIN_WALL_CLOCK_MS, NoopHostBridge, OverlayInputMode, ProcessRunOutput, ProcessRunRequest,
-    ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
+    HostBridge, HttpRequest, HttpResponse, MAX_TIMER_MS, MAX_TIMERS_PER_EXT, MIN_AFTER_MS,
+    MIN_EVERY_MS, MIN_WALL_CLOCK_MS, NoopHostBridge, OverlayInputMode, ProcessRunOutput,
+    ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, TimerSpec, UiCommand, XdgPaths,
 };
 pub use manifest::{
     Capability, EnumOption, ExtensionKind, ExtensionManifest, ManifestSource, ModalChrome,

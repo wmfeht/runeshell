@@ -26,6 +26,7 @@ export type State = {
 	paused: boolean,
 	opened: boolean,
 	entries: { KeyEntry },
+	next_entry_id: number,
 	last_state_t: number,
 	last_active_ms: number,
 	combo: ComboState,
@@ -136,6 +137,13 @@ local function cancelTimer(id: string?): nil
 	return nil
 end
 
+local function isStaleTimer(expectedId: string?, payload: any): boolean
+	if type(payload) == "table" and type(payload.timer_id) == "string" then
+		return payload.timer_id ~= expectedId
+	end
+	return false
+end
+
 local function stopComboEffectTimers(state: State)
 	state.combo_window_timer = cancelTimer(state.combo_window_timer)
 end
@@ -235,6 +243,8 @@ local function setPaused(state: State, paused: boolean)
 		local wasOpened = state.opened
 		state.entries = {}
 		state.opened = false
+		stopComboEffectTimers(state)
+		combo.resetAll(state.combo)
 		syncOverlayVisibility(state, wasOpened)
 	end
 end
@@ -254,6 +264,8 @@ local function readPauseFile(state: State)
 		local wasOpened = state.opened
 		state.entries = {}
 		state.opened = false
+		stopComboEffectTimers(state)
+		combo.resetAll(state.combo)
 		syncOverlayVisibility(state, wasOpened)
 	end
 end
@@ -291,6 +303,10 @@ local function readConfigFile(state: State)
 		if prevCombo and not state.config.comboMode then
 			combo.expireWindow(state.combo)
 			stopComboEffectTimers(state)
+		end
+		hud.trimEntries(state.entries, state.config.historyCount)
+		if state.opened then
+			scheduleHistoryExpiry(state, os.clock() * 1000)
 		end
 	end
 end
@@ -428,6 +444,7 @@ function M.init(ctx: InitCtx): State
 		paused = false,
 		opened = false,
 		entries = {},
+		next_entry_id = 0,
 		last_state_t = 0,
 		last_active_ms = 0,
 		combo = combo.new(),
@@ -620,6 +637,9 @@ function M.on_event(state: State, topic: string, payload: JsonValue)
 	elseif topic == TOPIC_CONFIG_FILE then
 		readConfigFile(state)
 	elseif topic == TOPIC_HISTORY_TICK then
+		if isStaleTimer(state.history_timer, payload) then
+			return
+		end
 		state.history_timer = nil
 		local wasOpened = state.opened
 		local effectiveNowMs = nowMs or (os.clock() * 1000)
@@ -629,9 +649,15 @@ function M.on_event(state: State, topic: string, payload: JsonValue)
 		end
 		syncOverlayVisibility(state, wasOpened, effectiveNowMs)
 	elseif topic == TOPIC_COMBO_WINDOW then
+		if isStaleTimer(state.combo_window_timer, payload) then
+			return
+		end
 		state.combo_window_timer = nil
 		combo.expireWindow(state.combo)
 	elseif topic == TOPIC_NUDGE_RELEASE then
+		if isStaleTimer(state.nudge_release_timer, payload) then
+			return
+		end
 		state.nudge_release_timer = nil
 		if state.state_path ~= "" and state.state_path ~= "/tmp/omarchy-key-visualizer.json" then
 			local t = nowSec or os.time()
@@ -676,6 +702,10 @@ function M.on_config_changed(state: State, newConfig: JsonValue)
 	if prevCombo and not state.config.comboMode then
 		combo.expireWindow(state.combo)
 		stopComboEffectTimers(state)
+	end
+	hud.trimEntries(state.entries, state.config.historyCount)
+	if state.opened then
+		scheduleHistoryExpiry(state, os.clock() * 1000)
 	end
 end
 

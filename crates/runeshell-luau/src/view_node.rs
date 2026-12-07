@@ -284,6 +284,10 @@ pub struct EffectSequenceSpec {
     pub preset: EffectSequencePreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amplitude: Option<f32>,
+    /// Optional monotonic trigger counter used to replay one-shot sequences in-place on the
+    /// same keyed node without changing any ancestor key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<u32>,
 }
 
 /// Declarative box shadow specification lowered to Rune `El::box_shadow`.
@@ -1534,7 +1538,7 @@ fn lower_props(lua: &Lua, table: &Table, path: &str, kind: &str) -> Result<NodeP
         align,
         justify: lower_opt_justify(s, "justify", path)?,
         clip: get_opt_bool(s, "clip", path)?.unwrap_or(false),
-        opacity: get_opt_f32(s, "opacity", path)?,
+        opacity: get_opt_finite_f32(s, "opacity", path)?,
         bg: get_opt_string(s, "bg", path)?,
         border_color: get_opt_string(s, "border_color", path)?,
         border_width: get_opt_f32(s, "border_width", path)?,
@@ -1948,6 +1952,7 @@ fn lower_opt_effect_sequence(
             Ok(Some(EffectSequenceSpec {
                 preset,
                 amplitude: None,
+                trigger: None,
             }))
         }
         Value::Table(t) => {
@@ -1960,7 +1965,30 @@ fn lower_opt_effect_sequence(
             let preset = parse_effect_sequence_preset(&raw, &format!("{field_path}.preset"))?;
             let amplitude =
                 get_opt_finite_f32(&t, "amplitude", &field_path)?.map(|a| a.clamp(0.0, 32.0));
-            Ok(Some(EffectSequenceSpec { preset, amplitude }))
+            let trigger = match get_raw(&t, "trigger", &field_path)? {
+                Value::Nil => None,
+                Value::Integer(n) => Some(n.max(0) as u32),
+                Value::Number(n) if n.is_finite() => {
+                    Some(n.clamp(0.0, f64::from(u32::MAX)).floor() as u32)
+                }
+                Value::Number(_) => {
+                    return Err(err(
+                        &format!("{field_path}.trigger"),
+                        "expected finite number",
+                    ));
+                }
+                other => {
+                    return Err(err(
+                        &format!("{field_path}.trigger"),
+                        format!("expected number, got {}", other.type_name()),
+                    ));
+                }
+            };
+            Ok(Some(EffectSequenceSpec {
+                preset,
+                amplitude,
+                trigger,
+            }))
         }
         other => Err(err(
             &field_path,
