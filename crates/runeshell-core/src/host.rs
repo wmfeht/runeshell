@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rune::{
@@ -784,13 +784,18 @@ impl ShellController {
                 bar_hidden,
                 under_fullscreen,
                 active_popout_owner,
+                elapsed_secs: 0.0,
             },
             dispatcher,
+            animation_waker: None,
+            animation_armed: AtomicBool::new(false),
         };
 
         let handle = self.app.overlay(move || {
             let mut configured = OverlaySpec::new(namespace, adj_size, render_surface)
                 .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface)
                 .on_key(handle_surface_key);
             if fit_height {
                 configured = configured.fit_content_height();
@@ -1881,7 +1886,8 @@ impl ShellController {
                 }
             }
 
-            surface.handle.update(move |host, _| {
+            surface.handle.update(move |host, tx| {
+                let prev_anim = host.component.needs_animation(&host.ctx);
                 host.ctx.snapshot = next_snap;
                 host.ctx.prefs = next_prefs;
                 host.ctx.visible_surfaces = next_visible;
@@ -1892,6 +1898,10 @@ impl ShellController {
                 host.ctx.bar_hidden = bar_hidden;
                 host.ctx.under_fullscreen = under_fullscreen;
                 host.ctx.active_popout_owner = next_popout;
+                let next_anim = host.component.needs_animation(&host.ctx);
+                if next_anim && !prev_anim {
+                    tx.wake_after(Duration::from_millis(16));
+                }
             });
         }
     }
@@ -3077,6 +3087,8 @@ impl ShellHost {
 
             let mut configured = OverlaySpec::new(spec.namespace, size, render_surface)
                 .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface)
                 .on_key(handle_surface_key);
             if spec.fit_height {
                 configured = configured.fit_content_height();
@@ -3098,8 +3110,11 @@ impl ShellHost {
                     bar_hidden: initial_bar_hidden,
                     under_fullscreen: false,
                     active_popout_owner: None,
+                    elapsed_secs: 0.0,
                 },
                 dispatcher: dispatcher.clone(),
+                animation_waker: None,
+                animation_armed: AtomicBool::new(false),
             };
 
             let handle = app.overlay(configured, host_state);
@@ -3333,8 +3348,33 @@ impl ShellHost {
     }
 }
 
-fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
-    host.component.view(&host.ctx, cx)
+fn setup_surface(host: &mut SurfaceHost, waker: rune::Waker) {
+    host.animation_waker = Some(waker);
+}
+
+pub(crate) fn poll_surface(host: &mut SurfaceHost, clock: f64, tx: &mut Tx) -> bool {
+    if host.component.needs_animation(&host.ctx) {
+        host.animation_armed.store(true, Ordering::Relaxed);
+        host.ctx.elapsed_secs = if clock.is_finite() { clock as f32 } else { 0.0 };
+        tx.wake_after(Duration::from_millis(16));
+        true
+    } else {
+        host.animation_armed.store(false, Ordering::Relaxed);
+        false
+    }
+}
+
+pub(crate) fn render_surface(host: &SurfaceHost, cx: &mut rune::Cx<SurfaceHost>) -> rune::El {
+    let el = host.component.view(&host.ctx, cx);
+    let needs = host.component.needs_animation(&host.ctx);
+    let was_armed = host.animation_armed.swap(needs, Ordering::Relaxed);
+    if needs
+        && !was_armed
+        && let Some(wake) = &host.animation_waker
+    {
+        wake();
+    }
+    el
 }
 
 fn handle_surface_key(host: &mut SurfaceHost, key: &KeyEvent, tx: &mut Tx) -> bool {
@@ -3483,8 +3523,10 @@ impl ShellController {
             };
             options.placement = Some(resolved_place);
             options.input = initial_input;
-            let configured =
-                OverlaySpec::new(spec.namespace, size, render_surface).options(options);
+            let configured = OverlaySpec::new(spec.namespace, size, render_surface)
+                .options(options)
+                .setup(setup_surface)
+                .poll(poll_surface);
             let host_state = SurfaceHost {
                 component,
                 ctx: SurfaceContext {
@@ -3501,8 +3543,11 @@ impl ShellController {
                     bar_hidden: false,
                     under_fullscreen: false,
                     active_popout_owner: None,
+                    elapsed_secs: 0.0,
                 },
                 dispatcher: dispatcher.clone(),
+                animation_waker: None,
+                animation_armed: AtomicBool::new(false),
             };
             let handle = app.overlay(configured, host_state);
             controller

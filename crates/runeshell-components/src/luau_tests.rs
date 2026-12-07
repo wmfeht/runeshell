@@ -95,6 +95,7 @@ fn make_surface_ctx(config: ShellConfig, style: ShellStyleConfig) -> SurfaceCont
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,
+        elapsed_secs: 0.0,
     }
 }
 
@@ -3534,6 +3535,24 @@ fn network_and_monitor_panels_layout_cleanly_without_overflow_truncation_or_empt
         let card = card_el.rect;
         assert!((card[2] - 440.0).abs() < 0.5, "card width={}", card[2]);
 
+        // Wi-Fi AP rows inside `wifi_list_scroll` must reserve a 10px right scrollbar gutter.
+        let scroll_el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("omarchy.network:wifi_list_scroll"))
+            .expect("wifi_list_scroll element");
+        let ap_row_el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("omarchy.network:ap:HomeFiber"))
+            .expect("ap:HomeFiber row");
+        let right_gutter =
+            (scroll_el.rect[0] + scroll_el.rect[2]) - (ap_row_el.rect[0] + ap_row_el.rect[2]);
+        assert!(
+            right_gutter >= 9.5,
+            "expected >=10px right scrollbar gutter inside wifi_list_scroll, got {right_gutter:.2} (scroll={:?}, row={:?})",
+            scroll_el.rect,
+            ap_row_el.rect
+        );
+
         // Zero horizontal overflow for every descendant inside the card.
         for (idx, elem) in elements.iter().enumerate() {
             if is_descendant_of(&elements, idx, card_idx) && elem.rect[2] > 0.0 {
@@ -4367,4 +4386,295 @@ return M
     assert!((shadows_both[0].y - 10.0).abs() < 0.01);
     assert!((shadows_both[1].blur - 22.0).abs() < 0.01);
     assert!((shadows_both[1].spread - 2.0).abs() < 0.01);
+}
+
+#[test]
+fn omarchy_media_marquee_needs_animation_and_scrolls_smoothly_in_headless_runtime() {
+    use std::path::PathBuf;
+
+    use runeshell_core::ShellComponent;
+    use runeshell_luau::{HostBridge, HostResult, ManifestSource};
+
+    #[derive(Clone)]
+    struct MockPlayer {
+        title: String,
+        artist: String,
+        status: String,
+    }
+
+    struct DynamicMediaBridge {
+        player: Arc<Mutex<MockPlayer>>,
+    }
+
+    impl HostBridge for DynamicMediaBridge {
+        fn mpris_call(
+            &self,
+            _ext_id: &str,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HostResult<serde_json::Value> {
+            let p = self.player.lock().expect("player lock").clone();
+            let entry = json!({
+                "key": "spotify",
+                "identity": "Spotify",
+                "title": p.title,
+                "artist": p.artist,
+                "album": "Test Album",
+                "playback_status": p.status,
+                "can_play": true,
+                "can_pause": true,
+                "can_next": true,
+                "can_previous": true,
+            });
+            match method {
+                "players" => Ok(json!([entry])),
+                "active" => Ok(entry),
+                _ => Ok(serde_json::Value::Null),
+            }
+        }
+    }
+
+    let long_title = "An Extraordinarily Long Progressive Symphony Movement";
+    let long_artist = "The Endless Horizon Philharmonic Orchestra";
+    let long_label = format!("{long_title}  ·  {long_artist}");
+
+    let player_state = Arc::new(Mutex::new(MockPlayer {
+        title: long_title.to_owned(),
+        artist: long_artist.to_owned(),
+        status: "Playing".to_owned(),
+    }));
+    let bridge = Arc::new(DynamicMediaBridge {
+        player: Arc::clone(&player_state),
+    });
+
+    let ext_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/omarchy.media");
+    let mut mgr = ExtensionManager::new(bridge);
+    mgr.load_extension_dir(&ext_dir, ManifestSource::Bundled)
+        .expect("load bundled omarchy.media");
+    mgr.on_config_changed(
+        "omarchy.media",
+        json!({ "marqueeEnabled": true, "maxLabelWidth": 140 }),
+    )
+    .expect("apply media config");
+
+    let extensions = Arc::new(Mutex::new(mgr));
+    let sink: Arc<dyn LuauActionSink> = Arc::new(ExtensionActionSink::new(Arc::clone(&extensions)));
+    let bar = LuauStatusBar::new(Arc::clone(&extensions), sink);
+
+    let mut cfg = ShellConfig::default();
+    cfg.bar.layout.left.clear();
+    cfg.bar.layout.center_begin.clear();
+    cfg.bar.layout.center = vec![WidgetEntry::new("omarchy.media")];
+    cfg.bar.layout.center_end.clear();
+    cfg.bar.layout.right.clear();
+    cfg.bar.layout.tray.clear();
+
+    let mut ctx = make_surface_ctx(cfg, ShellStyleConfig::default());
+    ctx.snapshot.geometry.animations_enabled = true;
+
+    // 1. Long playing track -> needs_animation is true.
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "overflowing playing media marquee must request animation"
+    );
+
+    // 2. Hovering pauses the marquee -> needs_animation becomes false, unhovering resumes it.
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
+        .expect("hover enter");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        !bar.needs_animation(&ctx),
+        "hovered media marquee must pause animation"
+    );
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": false }))
+        .expect("hover leave");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "unhovered playing media marquee must resume animation"
+    );
+
+    // 3. Bar hidden, fullscreen, and reduced motion all suppress animation AND clear stale hover
+    //    state so hiding or covering the bar without a pointer-leave never traps the marquee paused.
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
+        .expect("hover enter before bar.visibility hide");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("bar.visibility", json!({ "hidden": true }));
+    ctx.bar_hidden = true;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(!bar.needs_animation(&ctx), "hidden bar must not animate");
+    // Re-show bar without emitting a synthetic hover-leave -> marquee must resume immediately!
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("bar.visibility", json!({ "hidden": false }));
+    ctx.bar_hidden = false;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "marquee must resume after bar.visibility restores without pointer-leave"
+    );
+
+    // Same invariant across fullscreen coverage without pointer-leave.
+    extensions
+        .lock()
+        .expect("lock")
+        .on_action("omarchy.media", "hover_change", json!({ "hovered": true }))
+        .expect("hover enter before fullscreen");
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(!bar.needs_animation(&ctx), "hovered bar must pause marquee");
+    ctx.under_fullscreen = true;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        !bar.needs_animation(&ctx),
+        "fullscreen-covered bar must not animate"
+    );
+    ctx.under_fullscreen = false;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        bar.needs_animation(&ctx),
+        "marquee must resume after fullscreen clears without pointer-leave"
+    );
+
+    ctx.snapshot.geometry.animations_enabled = false;
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        !bar.needs_animation(&ctx),
+        "reduced motion must disable marquee animation"
+    );
+    ctx.snapshot.geometry.animations_enabled = true;
+
+    // 4. Paused track -> needs_animation is false.
+    player_state.lock().expect("lock").status = "Paused".to_owned();
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("mpris.changed", serde_json::Value::Null);
+    let _ = bar.compose_bar_el(&ctx);
+    assert!(
+        !bar.needs_animation(&ctx),
+        "paused media player must not animate"
+    );
+
+    // Resume playing for headless scroll geometry verification.
+    player_state.lock().expect("lock").status = "Playing".to_owned();
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("mpris.changed", serde_json::Value::Null);
+
+    let sample_text_xs = |surface_ctx: &SurfaceContext, target_text: &str| -> (Vec<f32>, f32) {
+        let elements = layout_elements(bar.compose_bar_el(surface_ctx), (1920.0, 30.0));
+        let matches: Vec<&rune::ElementInfo> = elements
+            .iter()
+            .filter(|e| e.text.as_deref() == Some(target_text))
+            .collect();
+        let ts = matches
+            .first()
+            .and_then(|e| e.text_style.as_ref())
+            .expect("marquee text style");
+        let natural_w = rune::text::advance(target_text, rune::TextStyle::new(ts.size, ts.weight));
+        let xs = matches.into_iter().map(|e| e.rect[0]).collect();
+        (xs, natural_w)
+    };
+
+    // At t = 0.0 (initial 1.5s hold) and t = 1.0 (still in hold): offset is 0, 2 wrap copies exist.
+    ctx.elapsed_secs = 0.0;
+    let (xs_t0, measured_w) = sample_text_xs(&ctx, &long_label);
+    assert_eq!(
+        xs_t0.len(),
+        2,
+        "overflowing active marquee must render 2 copies for seamless loop"
+    );
+    assert!(measured_w > 140.0, "expected overflowing width > 140px");
+
+    ctx.elapsed_secs = 1.0;
+    let (xs_t1, _) = sample_text_xs(&ctx, &long_label);
+    assert!(
+        (xs_t1[0] - xs_t0[0]).abs() < 0.01,
+        "marquee must hold steady during initial 1.5s pause (t0={}, t1={})",
+        xs_t0[0],
+        xs_t1[0]
+    );
+
+    // At t = 3.5 (2.0s into scrolling at 28px/s => 56px left shift).
+    ctx.elapsed_secs = 3.5;
+    let (xs_t35, _) = sample_text_xs(&ctx, &long_label);
+    let shift_35 = xs_t0[0] - xs_t35[0];
+    assert!(
+        (shift_35 - 56.0).abs() < 1.0,
+        "expected ~56px horizontal shift at t=3.5s, got {shift_35}"
+    );
+
+    // At t = 5.5 (4.0s into scrolling => 112px left shift).
+    ctx.elapsed_secs = 5.5;
+    let (xs_t55, _) = sample_text_xs(&ctx, &long_label);
+    let shift_55 = xs_t0[0] - xs_t55[0];
+    assert!(
+        (shift_55 - 112.0).abs() < 1.0,
+        "expected ~112px horizontal shift at t=5.5s, got {shift_55}"
+    );
+
+    // Seamless cycle wrap: at cycle_secs + 0.5s (back in next cycle's 1.5s hold), returns to x0.
+    let cycle_secs = 1.5 + (measured_w + 28.0) / 28.0;
+    ctx.elapsed_secs = cycle_secs + 0.5;
+    let (xs_wrap, _) = sample_text_xs(&ctx, &long_label);
+    assert!(
+        (xs_wrap[0] - xs_t0[0]).abs() < 0.5,
+        "marquee must wrap back cleanly to initial x0 after one full cycle (x0={}, wrap={})",
+        xs_t0[0],
+        xs_wrap[0]
+    );
+
+    // 5. Short title fitting within max_width -> needs_animation is false, 1 copy, fixed at offset 0.
+    {
+        let mut p = player_state.lock().expect("lock");
+        p.title = "Short".to_owned();
+        p.artist = "Hit".to_owned();
+        p.status = "Playing".to_owned();
+    }
+    let _ = extensions
+        .lock()
+        .expect("lock")
+        .on_event("mpris.changed", serde_json::Value::Null);
+    let short_label = "Short  ·  Hit";
+
+    ctx.elapsed_secs = 0.0;
+    let (short_t0, short_w) = sample_text_xs(&ctx, short_label);
+    assert!(
+        short_w <= 140.0,
+        "short label should fit within 140px, got {short_w}"
+    );
+    assert_eq!(
+        short_t0.len(),
+        1,
+        "fitting marquee must render only 1 copy (no wrap duplicate)"
+    );
+    assert!(
+        !bar.needs_animation(&ctx),
+        "short fitting title must not request animation"
+    );
+
+    ctx.elapsed_secs = 4.0;
+    let (short_t4, _) = sample_text_xs(&ctx, short_label);
+    assert!(
+        (short_t4[0] - short_t0[0]).abs() < 0.01,
+        "short fitting title must stay fixed at offset 0 (t0={}, t4={})",
+        short_t0[0],
+        short_t4[0]
+    );
 }

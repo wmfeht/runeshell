@@ -13,6 +13,7 @@ type MediaState = {
 	panel_open: boolean,
 	saw_host_panel_open: boolean,
 	bar_hidden: boolean,
+	hovered: boolean,
 }
 
 local function trim(value: string?): string
@@ -180,6 +181,7 @@ function M.init(ctx: InitCtx): MediaState
 		panel_open = false,
 		saw_host_panel_open = false,
 		bar_hidden = false,
+		hovered = false,
 	}
 
 	shell.on("mpris.*")
@@ -208,6 +210,9 @@ function M.on_event(state: MediaState, topic: string, payload: JsonValue)
 		end
 	elseif topic == "bar.visibility" and type(payload) == "table" then
 		state.bar_hidden = (payload :: any).hidden == true
+		if state.bar_hidden then
+			state.hovered = false
+		end
 	end
 end
 
@@ -225,6 +230,7 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 
 	local player = resolve_active(state)
 	if player == nil then
+		state.hovered = false
 		return nil
 	end
 
@@ -234,9 +240,13 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 	local under_fullscreen = monitor_ctx.fullscreen == true
 	local bar_hidden = state.bar_hidden or ((monitor_ctx :: any).bar_hidden == true)
 	local reduce_motion = monitor_ctx.reduce_motion == true
+	if bar_hidden or under_fullscreen then
+		state.hovered = false
+	end
 
 	local running = state.marquee_enabled
 		and playing
+		and (not state.hovered)
 		and (not is_vertical)
 		and (not panel_open)
 		and (not bar_hidden)
@@ -253,6 +263,7 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		gap = 6,
 		padding = { h = 6 },
 		tooltip = tooltip,
+		on_hover_change = ui.action("hover_change"),
 		on_press = ui.action("play_pause"),
 		on_secondary_press = ui.action("toggle_panel"),
 		on_middle_press = ui.action("next"),
@@ -269,9 +280,9 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 			key = "media-marquee",
 			text = label,
 			max_width = state.max_label_width,
-			speed_px_per_sec = 30,
+			speed_px_per_sec = 28,
 			paused = not running,
-			gap = 24,
+			gap = 28,
 			opacity = if playing then 1.0 else 0.75,
 		}),
 	})
@@ -300,6 +311,8 @@ function M.on_action(state: MediaState, action_id: string, payload: JsonValue)
 	elseif action_id == "previous" then
 		pcall(shell.mpris.previous)
 		refresh_mpris(state)
+	elseif action_id == "hover_change" then
+		state.hovered = p.hovered == true
 	elseif action_id == "toggle_panel" then
 		state.panel_open = not state.panel_open
 		state.saw_host_panel_open = false

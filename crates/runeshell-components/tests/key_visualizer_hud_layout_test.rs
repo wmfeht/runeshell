@@ -97,6 +97,7 @@ fn surface_context(monitor_size: (f32, f32)) -> SurfaceContext {
         bar_hidden: false,
         under_fullscreen: false,
         active_popout_owner: None,
+        elapsed_secs: 0.0,
     }
 }
 

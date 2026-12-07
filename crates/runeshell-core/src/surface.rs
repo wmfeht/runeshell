@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rune::{
     Align, Cx, El, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions,
@@ -707,6 +708,8 @@ pub struct SurfaceContext {
     pub under_fullscreen: bool,
     /// ID of the bar widget currently owning an open popup or panel (renders 2px accent indicator).
     pub active_popout_owner: Option<String>,
+    /// Monotonic animation phase clock in seconds (updated only while `needs_animation` is `true`).
+    pub elapsed_secs: f32,
 }
 
 impl SurfaceContext {
@@ -770,6 +773,8 @@ pub struct SurfaceHost {
     pub component: Box<dyn ShellComponent>,
     pub ctx: SurfaceContext,
     pub dispatcher: ShellDispatcher,
+    pub(crate) animation_waker: Option<rune::Waker>,
+    pub(crate) animation_armed: AtomicBool,
 }
 
 impl SurfaceHost {
@@ -805,6 +810,12 @@ pub trait ShellComponent: Send + 'static {
 
     /// Renders this component's Rune element tree from the latest reactive [`SurfaceContext`].
     fn view(&self, ctx: &SurfaceContext, cx: &mut Cx<SurfaceHost>) -> El;
+
+    /// Returns `true` when this component currently has an active frame-paced animation (such as a
+    /// scrolling marquee or pulsing progress indicator) requiring smooth ~60fps polling ticks.
+    fn needs_animation(&self, _ctx: &SurfaceContext) -> bool {
+        false
+    }
 
     /// Optional keyboard handler for focusable overlays (`KeyPolicy::OnDemand` / `Exclusive`).
     fn on_key(
