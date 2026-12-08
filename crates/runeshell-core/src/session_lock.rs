@@ -32,12 +32,14 @@ use runeshell_services::{
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use serde::{Deserialize, Serialize};
+use startmenu_omarchy::SessionInfo;
+use startmenu_style::HyprlandBorder;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::{FontRef, Metrics};
 use tiny_skia::{
-    Color as SkiaColor, FillRule, GradientStop, LinearGradient, Paint, Path as SkiaPath,
-    PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform,
+    Color as SkiaColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
+    Path as SkiaPath, PathBuilder, Pixmap, Point, SpreadMode, Stroke, Transform,
 };
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -656,7 +658,8 @@ impl LockStateMachine {
 // Theme-Matched Lock Screen Renderer (`tiny-skia` + `swash` + `image`)
 // ================================================================================================
 
-/// Resolved sRGB color tokens and corner geometry for rendering lock surfaces.
+/// Resolved sRGB color tokens and corner geometry for rendering lock surfaces,
+/// derived from RuneShell's Super+Space Start Menu / Strata visual language.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockThemePalette {
     pub is_light: bool,
@@ -665,12 +668,27 @@ pub struct LockThemePalette {
     pub field_bg: [u8; 4],
     pub fg_primary: [u8; 4],
     pub fg_muted: [u8; 4],
+    pub text_weak: [u8; 4],
+    pub text_inverse: [u8; 4],
     pub accent: [u8; 4],
+    pub accent_tint: [u8; 4],
+    pub hairline: [u8; 4],
     pub border_subtle: [u8; 4],
     pub error: [u8; 4],
+    pub error_bg: [u8; 4],
+    pub error_border: [u8; 4],
     pub warning: [u8; 4],
+    pub warning_bg: [u8; 4],
+    pub warning_border: [u8; 4],
+    pub panel_border: bool,
+    pub hyprland_border: Option<HyprlandBorder>,
+    pub shadow_on: bool,
+    pub glow_on: bool,
+    pub glow_color: [u8; 4],
     pub corner_radius: f32,
+    pub chip_radius: f32,
     pub border_width: f32,
+    pub backdrop_dim: u8,
 }
 
 impl Default for LockThemePalette {
@@ -685,17 +703,32 @@ impl LockThemePalette {
     pub const fn dark_fallback() -> Self {
         Self {
             is_light: false,
-            bg_deep: [15, 18, 25, 255],
-            card_bg: [24, 29, 40, 224],
-            field_bg: [17, 21, 30, 236],
-            fg_primary: [236, 240, 248, 255],
-            fg_muted: [148, 160, 184, 255],
-            accent: [122, 162, 247, 255],
-            border_subtle: [62, 72, 92, 180],
-            error: [247, 118, 142, 255],
+            bg_deep: [8, 14, 17, 255],
+            card_bg: [9, 15, 18, 242],
+            field_bg: [16, 26, 31, 236],
+            fg_primary: [228, 238, 242, 255],
+            fg_muted: [148, 166, 174, 255],
+            text_weak: [116, 134, 142, 255],
+            text_inverse: [8, 14, 17, 255],
+            accent: [62, 224, 232, 255],
+            accent_tint: [62, 224, 232, 34],
+            hairline: [62, 86, 96, 86],
+            border_subtle: [62, 86, 96, 155],
+            error: [242, 117, 74, 255],
+            error_bg: [242, 117, 74, 34],
+            error_border: [242, 117, 74, 128],
             warning: [224, 175, 104, 255],
-            corner_radius: 14.0,
-            border_width: 2.0,
+            warning_bg: [224, 175, 104, 34],
+            warning_border: [224, 175, 104, 128],
+            panel_border: true,
+            hyprland_border: None,
+            shadow_on: true,
+            glow_on: true,
+            glow_color: [62, 224, 232, 255],
+            corner_radius: 0.0,
+            chip_radius: 0.0,
+            border_width: 1.5,
+            backdrop_dim: 42,
         }
     }
 
@@ -705,71 +738,154 @@ impl LockThemePalette {
         Self {
             is_light: true,
             bg_deep: [232, 236, 242, 255],
-            card_bg: [246, 248, 252, 232],
-            field_bg: [236, 240, 247, 242],
+            card_bg: [246, 248, 252, 244],
+            field_bg: [234, 238, 245, 240],
             fg_primary: [24, 30, 42, 255],
-            fg_muted: [92, 104, 126, 255],
+            fg_muted: [88, 100, 122, 255],
+            text_weak: [108, 120, 140, 255],
+            text_inverse: [246, 248, 252, 255],
             accent: [46, 108, 220, 255],
-            border_subtle: [184, 194, 210, 210],
+            accent_tint: [46, 108, 220, 28],
+            hairline: [164, 174, 192, 105],
+            border_subtle: [164, 174, 192, 185],
             error: [204, 48, 68, 255],
+            error_bg: [204, 48, 68, 26],
+            error_border: [204, 48, 68, 115],
             warning: [184, 120, 24, 255],
-            corner_radius: 14.0,
-            border_width: 2.0,
+            warning_bg: [184, 120, 24, 26],
+            warning_border: [184, 120, 24, 115],
+            panel_border: true,
+            hyprland_border: None,
+            shadow_on: true,
+            glow_on: false,
+            glow_color: [46, 108, 220, 255],
+            corner_radius: 0.0,
+            chip_radius: 0.0,
+            border_width: 1.5,
+            backdrop_dim: 28,
         }
     }
 
-    /// Derives a [`LockThemePalette`] directly from RuneShell's active [`ShellTheme`].
+    /// Derives a [`LockThemePalette`] directly from RuneShell's active [`ShellTheme`],
+    /// preserving the Super+Space Start Menu's exact surface colors, hairlines, and
+    /// multi-stop angled [`HyprlandBorder`] gradient.
     #[must_use]
     pub fn from_shell_theme(theme: &ShellTheme) -> Self {
         let c = &theme.look.kit.c;
         let bg_deep = linear_color_to_srgb_opaque(c.bg_deep.r, c.bg_deep.g, c.bg_deep.b);
-        let card_rgb =
-            linear_color_to_srgb_opaque(c.surface_raised.r, c.surface_raised.g, c.surface_raised.b);
-        let card_alpha = if theme.is_light { 232 } else { 222 };
-        let field_rgb = linear_color_to_srgb_opaque(c.bg_base.r, c.bg_base.g, c.bg_base.b);
-        let field_alpha = if theme.is_light { 244 } else { 236 };
-        let fg_primary =
-            linear_color_to_srgb_opaque(c.text_strong.r, c.text_strong.g, c.text_strong.b);
+        let base_rgb = linear_color_to_srgb_opaque(c.bg_base.r, c.bg_base.g, c.bg_base.b);
+        let base_alpha = linear_alpha_u8(c.bg_base.a).max(if theme.is_light { 242 } else { 238 });
+        let field_rgb = linear_color_to_srgb_opaque(c.layer_01.r, c.layer_01.g, c.layer_01.b);
+        let field_alpha = linear_alpha_u8(c.layer_01.a).max(if theme.is_light { 232 } else { 226 });
+        let fg_primary = linear_color_to_srgb_opaque(c.text_base.r, c.text_base.g, c.text_base.b);
         let fg_muted = linear_color_to_srgb_opaque(c.text_muted.r, c.text_muted.g, c.text_muted.b);
-        let border_subtle =
-            linear_color_to_srgb_opaque(c.border_muted.r, c.border_muted.g, c.border_muted.b);
-        let error = linear_color_to_srgb_opaque(c.danger.fg.r, c.danger.fg.g, c.danger.fg.b);
-        let warning = linear_color_to_srgb_opaque(c.warning.fg.r, c.warning.fg.g, c.warning.fg.b);
+        let text_weak = linear_color_to_srgb_opaque(c.text_weak.r, c.text_weak.g, c.text_weak.b);
+        let text_inverse =
+            linear_color_to_srgb_opaque(c.text_inverse.r, c.text_inverse.g, c.text_inverse.b);
+        let accent = linear_color_to_srgb_opaque(c.text_accent.r, c.text_accent.g, c.text_accent.b);
+        let accent_tint = [
+            accent[0],
+            accent[1],
+            accent[2],
+            if theme.is_light { 28 } else { 36 },
+        ];
 
-        let (accent, border_width) = if let Some(border) = &theme.hyprland_border {
-            let col = border.solid_color();
-            (
-                linear_color_to_srgb_opaque(col.r, col.g, col.b),
-                border.width.clamp(1.5, 3.5),
-            )
-        } else {
-            (
-                linear_color_to_srgb_opaque(
-                    c.border_active.r,
-                    c.border_active.g,
-                    c.border_active.b,
-                ),
-                2.0,
-            )
-        };
+        let hairline_rgb =
+            linear_color_to_srgb_opaque(c.border_muted.r, c.border_muted.g, c.border_muted.b);
+        let hairline_alpha = linear_alpha_u8(c.border_muted.a).clamp(58, 128);
+        let border_subtle_rgb =
+            linear_color_to_srgb_opaque(c.border_base.r, c.border_base.g, c.border_base.b);
+        let border_subtle_alpha = linear_alpha_u8(c.border_base.a).clamp(110, 210);
+
+        let error = linear_color_to_srgb_opaque(c.danger.fg.r, c.danger.fg.g, c.danger.fg.b);
+        let error_bg = [
+            error[0],
+            error[1],
+            error[2],
+            linear_alpha_u8(c.danger.bg.a).clamp(26, 48),
+        ];
+        let error_border = [
+            error[0],
+            error[1],
+            error[2],
+            linear_alpha_u8(c.danger.border.a).clamp(96, 168),
+        ];
+
+        let warning = linear_color_to_srgb_opaque(c.warning.fg.r, c.warning.fg.g, c.warning.fg.b);
+        let warning_bg = [
+            warning[0],
+            warning[1],
+            warning[2],
+            if theme.is_light { 28 } else { 36 },
+        ];
+        let warning_border = [
+            warning[0],
+            warning[1],
+            warning[2],
+            if theme.is_light { 120 } else { 138 },
+        ];
+
+        let border_width = theme
+            .hyprland_border
+            .as_ref()
+            .map_or(1.5, |b| b.width.clamp(1.0, 3.5));
+
+        let glow_color = linear_color_to_srgb_opaque(
+            theme.effects.glow_color.r,
+            theme.effects.glow_color.g,
+            theme.effects.glow_color.b,
+        );
 
         let corner_radius = theme.look.kit.radius.lg.clamp(0.0, 28.0);
+        let chip_radius = theme.look.kit.radius.sm.clamp(0.0, 10.0);
 
         Self {
             is_light: theme.is_light,
             bg_deep,
-            card_bg: [card_rgb[0], card_rgb[1], card_rgb[2], card_alpha],
+            card_bg: [base_rgb[0], base_rgb[1], base_rgb[2], base_alpha],
             field_bg: [field_rgb[0], field_rgb[1], field_rgb[2], field_alpha],
             fg_primary,
             fg_muted,
+            text_weak,
+            text_inverse,
             accent,
-            border_subtle: [border_subtle[0], border_subtle[1], border_subtle[2], 190],
+            accent_tint,
+            hairline: [
+                hairline_rgb[0],
+                hairline_rgb[1],
+                hairline_rgb[2],
+                hairline_alpha,
+            ],
+            border_subtle: [
+                border_subtle_rgb[0],
+                border_subtle_rgb[1],
+                border_subtle_rgb[2],
+                border_subtle_alpha,
+            ],
             error,
+            error_bg,
+            error_border,
             warning,
+            warning_bg,
+            warning_border,
+            panel_border: theme.effects.panel_border,
+            hyprland_border: theme.hyprland_border.clone(),
+            shadow_on: theme.effects.shadow_on,
+            glow_on: theme.effects.glow_on,
+            glow_color,
             corner_radius,
+            chip_radius,
             border_width,
+            backdrop_dim: theme.menu_backdrop_dim,
         }
     }
+}
+
+fn linear_alpha_u8(a: f32) -> u8 {
+    if !a.is_finite() {
+        return 255;
+    }
+    (a.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn linear_to_srgb_u8(v: f32) -> u8 {
@@ -817,31 +933,15 @@ pub struct LockFontEngine {
 }
 
 impl LockFontEngine {
-    /// Creates a font engine preferring an installed crisp UI/mono font (Inter / FiraCode /
-    /// JetBrainsMono) and falling back to Strata's bundled `JetBrainsMono[wght].ttf`.
+    /// Creates a font engine using Strata's variable-weight `JetBrainsMono[wght].ttf`, matching
+    /// the Super+Space Start Menu's `JetBrainsMono` typography with full continuous weight support.
     #[must_use]
     pub fn load_system_or_bundled() -> Self {
-        let candidates = [
-            "/usr/share/fonts/TTF/Inter-Regular.ttf",
-            "/usr/share/fonts/inter/InterVariable.ttf",
-            "/usr/share/fonts/TTF/FiraCodeNerdFont-Regular.ttf",
-            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        ];
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path)
-                && FontRef::from_index(&bytes, 0).is_some()
-            {
-                return Self {
-                    font_bytes: bytes,
-                    scale_ctx: ScaleContext::new(),
-                };
-            }
-        }
         Self::bundled()
     }
 
-    /// Creates a deterministic font engine backed strictly by Strata's embedded font bytes.
+    /// Creates a deterministic font engine backed strictly by Strata's embedded variable
+    /// `JetBrainsMono[wght].ttf` font bytes.
     #[must_use]
     pub fn bundled() -> Self {
         Self {
@@ -857,15 +957,27 @@ impl LockFontEngine {
     /// Measures the horizontal advance width (in pixels) of `text` at `size_px`.
     #[must_use]
     pub fn measure_text(&self, text: &str, size_px: f32) -> f32 {
+        self.measure_text_tracked(text, size_px, 0.0)
+    }
+
+    /// Measures the horizontal advance width (in pixels) of `text` at `size_px` with `tracking`
+    /// extra pixels inserted between adjacent characters.
+    #[must_use]
+    pub fn measure_text_tracked(&self, text: &str, size_px: f32, tracking: f32) -> f32 {
         let Some(font) = self.font_ref() else {
             return 0.0;
         };
         let charmap = font.charmap();
         let glyph_metrics = font.glyph_metrics(&[]).scale(size_px);
         let mut width = 0.0f32;
+        let mut count = 0usize;
         for ch in text.chars() {
             let gid = charmap.map(ch);
             width += glyph_metrics.advance_width(gid);
+            count += 1;
+        }
+        if count > 1 && tracking.is_finite() {
+            width += tracking * (count - 1) as f32;
         }
         width
     }
@@ -887,7 +999,38 @@ impl LockFontEngine {
     ) {
         let total_w = self.measure_text(text, size_px);
         let start_x = center_x - total_w * 0.5;
-        self.draw_text(pixmap, text, start_x, baseline_y, size_px, weight, color);
+        self.draw_text_tracked(
+            pixmap, text, start_x, baseline_y, size_px, weight, 0.0, color,
+        );
+    }
+
+    /// Draws `text` right-aligned so its trailing edge lands at `right_x`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text rasterization takes explicit position, size, weight, tracking, and RGBA color"
+    )]
+    pub fn draw_text_right(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        right_x: f32,
+        baseline_y: f32,
+        size_px: f32,
+        weight: f32,
+        tracking: f32,
+        color: [u8; 4],
+    ) {
+        let total_w = self.measure_text_tracked(text, size_px, tracking);
+        self.draw_text_tracked(
+            pixmap,
+            text,
+            right_x - total_w,
+            baseline_y,
+            size_px,
+            weight,
+            tracking,
+            color,
+        );
     }
 
     /// Draws `text` starting at `(start_x, baseline_y)` onto `pixmap` via `swash` alpha masks.
@@ -903,6 +1046,27 @@ impl LockFontEngine {
         baseline_y: f32,
         size_px: f32,
         weight: f32,
+        color: [u8; 4],
+    ) {
+        self.draw_text_tracked(
+            pixmap, text, start_x, baseline_y, size_px, weight, 0.0, color,
+        );
+    }
+
+    /// Draws `text` starting at `(start_x, baseline_y)` with optional inter-character `tracking`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text rasterization takes explicit position, size, weight, tracking, and RGBA color"
+    )]
+    pub fn draw_text_tracked(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        start_x: f32,
+        baseline_y: f32,
+        size_px: f32,
+        weight: f32,
+        tracking: f32,
         color: [u8; 4],
     ) {
         if text.is_empty() || size_px <= 0.5 {
@@ -926,6 +1090,7 @@ impl LockFontEngine {
         let pm_h = pixmap.height() as i32;
         let data = pixmap.data_mut();
         let mut pen_x = start_x;
+        let extra = if tracking.is_finite() { tracking } else { 0.0 };
 
         for ch in text.chars() {
             let gid = charmap.map(ch);
@@ -976,7 +1141,7 @@ impl LockFontEngine {
                     }
                 }
             }
-            pen_x += advance;
+            pen_x += advance + extra;
         }
     }
 
@@ -984,6 +1149,15 @@ impl LockFontEngine {
         self.font_ref()
             .map(|f| f.metrics(&[]).scale(size_px))
             .unwrap_or_default()
+    }
+
+    fn cap_center_offset(&self, size_px: f32) -> f32 {
+        let m = self.metrics(size_px);
+        if m.cap_height > 0.5 {
+            m.cap_height * 0.5
+        } else {
+            m.ascent * 0.36
+        }
     }
 }
 
@@ -1258,19 +1432,23 @@ fn box_blur_rgba(img: &mut image::RgbaImage, radius: usize) {
     }
 }
 
-/// Stateful lock screen renderer holding cached font scaler and pre-blurred wallpaper frames.
+/// Stateful lock screen renderer holding cached font scaler, session identity subtitle, and
+/// pre-blurred wallpaper frames.
 pub struct LockScreenRenderer {
     fonts: LockFontEngine,
     wallpaper: WallpaperBackdrop,
+    session_subtitle: String,
 }
 
 impl LockScreenRenderer {
-    /// Creates a renderer using system-or-bundled fonts and an optional wallpaper path.
+    /// Creates a renderer using Strata's variable JetBrains Mono font, live host/distro session
+    /// identity (`hostname · Omarchy`), and an optional wallpaper path.
     #[must_use]
     pub fn new(wallpaper_path: Option<PathBuf>) -> Self {
         Self {
             fonts: LockFontEngine::load_system_or_bundled(),
             wallpaper: WallpaperBackdrop::from_path(wallpaper_path),
+            session_subtitle: SessionInfo::discover().subtitle(),
         }
     }
 
@@ -1281,6 +1459,7 @@ impl LockScreenRenderer {
         Self {
             fonts: LockFontEngine::bundled(),
             wallpaper: WallpaperBackdrop::from_path(wallpaper_path),
+            session_subtitle: "omarchy · Omarchy".to_owned(),
         }
     }
 
@@ -1299,50 +1478,14 @@ impl LockScreenRenderer {
 
         let wf = w as f32;
         let hf = h as f32;
-        let cx = wf * 0.5;
 
-        // Responsive sizing for resolutions from 800x600 up to 5K displays.
-        let scale = (hf / 1080.0).clamp(0.65, 1.8);
-        let time_size = (88.0 * scale).round();
-        let date_size = (20.0 * scale).round();
+        // Responsive sizing tuned so 720p..5K displays match the Super+Space Start Menu's scale.
+        let scale = (hf / 1080.0).clamp(0.84, 1.75);
 
         if params.is_primary {
-            let card_w = (400.0 * scale).min(wf - 40.0).max(240.0);
-            let card_h = (224.0 * scale).min(hf * 0.45).max(168.0);
-            let card_x = (wf - card_w) * 0.5;
-            let card_y = (hf * 0.52 - card_h * 0.32).max(time_size + date_size + 56.0 * scale);
-
-            // Clock & date centered cleanly above the auth card.
-            let date_y = card_y - 34.0 * scale;
-            let time_y = date_y - date_size * 1.45;
-            self.draw_clock(
-                &mut pixmap,
-                cx,
-                time_y,
-                date_y,
-                time_size,
-                date_size,
-                &params.time_text,
-                &params.date_text,
-                &params.palette,
-            );
-
-            self.draw_auth_card(&mut pixmap, card_x, card_y, card_w, card_h, scale, params);
+            self.draw_primary_panel(&mut pixmap, wf, hf, scale, params);
         } else {
-            // Secondary monitor: clean dimmed/blurred wallpaper + subtle centered clock only.
-            let time_y = hf * 0.48;
-            let date_y = time_y + date_size * 1.8;
-            self.draw_clock(
-                &mut pixmap,
-                cx,
-                time_y,
-                date_y,
-                time_size * 0.9,
-                date_size * 0.95,
-                &params.time_text,
-                &params.date_text,
-                &params.palette,
-            );
+            self.draw_secondary_panel(&mut pixmap, wf, hf, scale, params);
         }
 
         Some(pixmap)
@@ -1362,8 +1505,13 @@ impl LockScreenRenderer {
         if let Some(bg) = self.wallpaper.get_or_prepare(w, h) {
             pixmap.data_mut().copy_from_slice(bg.data());
 
-            // Subtle tinted scrim so clock & card maintain high contrast over any wallpaper.
-            let scrim_alpha = if palette.is_light { 72 } else { 118 };
+            // Disciplined tinted scrim matching Super+Space's backdrop dim.
+            let base_dim = f32::from(palette.backdrop_dim.clamp(24, 72)) / 100.0;
+            let scrim_alpha = if palette.is_light {
+                (base_dim * 165.0).round().clamp(52.0, 128.0) as u8
+            } else {
+                (base_dim * 255.0).round().clamp(112.0, 184.0) as u8
+            };
             let scrim = [
                 palette.bg_deep[0],
                 palette.bg_deep[1],
@@ -1377,13 +1525,13 @@ impl LockScreenRenderer {
         // Theme-matched fallback gradient when wallpaper is missing or video.
         let top = palette.bg_deep;
         let bottom = if palette.is_light {
-            mix_rgb(palette.bg_deep, palette.accent, 0.10)
+            mix_rgb(palette.bg_deep, palette.accent, 0.08)
         } else {
-            mix_rgb(palette.bg_deep, palette.accent, 0.14)
+            mix_rgb(palette.bg_deep, palette.accent, 0.11)
         };
         if let Some(shader) = LinearGradient::new(
             Point::from_xy(0.0, 0.0),
-            Point::from_xy(wf * 0.35, hf),
+            Point::from_xy(wf * 0.4, hf),
             vec![
                 GradientStop::new(0.0, skia_color(top)),
                 GradientStop::new(1.0, skia_color(bottom)),
@@ -1404,266 +1552,573 @@ impl LockScreenRenderer {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "clock layout takes explicit center, baselines, sizes, strings, and theme palette"
-    )]
-    fn draw_clock(
+    /// Renders the Super+Space-styled primary lock panel:
+    /// 1. Clock & status band (tracked `OMARCHY` micro-header + status/CAPS chip, hero mono clock + date)
+    /// 2. 1px `border_muted` hairline
+    /// 3. Identity band (`[W]` accent monogram square, username, `hostname · Omarchy`, and subtle
+    ///    key hint / lock status)
+    /// 4. 1px `border_muted` hairline
+    /// 5. Password input bar (lock icon, accent caret, masked bullets/placeholder, Enter chip, plus
+    ///    optional `danger` alert banner directly beneath when PAM reports an error)
+    fn draw_primary_panel(
         &mut self,
         pixmap: &mut Pixmap,
-        cx: f32,
-        time_y: f32,
-        date_y: f32,
-        time_size: f32,
-        date_size: f32,
-        time_text: &str,
-        date_text: &str,
-        palette: &LockThemePalette,
-    ) {
-        // Subtle drop shadow behind clock numerals for crispness over bright wallpaper areas.
-        let shadow = if palette.is_light {
-            [255, 255, 255, 110]
-        } else {
-            [0, 0, 0, 120]
-        };
-        self.fonts.draw_text_centered(
-            pixmap,
-            time_text,
-            cx,
-            time_y + 2.0,
-            time_size,
-            650.0,
-            shadow,
-        );
-        self.fonts.draw_text_centered(
-            pixmap,
-            time_text,
-            cx,
-            time_y,
-            time_size,
-            650.0,
-            palette.fg_primary,
-        );
-
-        let date_color = [
-            palette.fg_muted[0],
-            palette.fg_muted[1],
-            palette.fg_muted[2],
-            235,
-        ];
-        self.fonts
-            .draw_text_centered(pixmap, date_text, cx, date_y, date_size, 450.0, date_color);
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "auth card layout receives explicit geometry, scale, and render parameters"
-    )]
-    fn draw_auth_card(
-        &mut self,
-        pixmap: &mut Pixmap,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        wf: f32,
+        hf: f32,
         scale: f32,
         params: &LockRenderParams,
     ) {
         let pal = &params.palette;
-        let radius = pal.corner_radius.min(h * 0.25);
         let has_error = params.error_message.is_some();
-        let active_border = if has_error { pal.error } else { pal.accent };
 
-        // Soft layered card shadow.
-        for (spread, alpha) in [(10.0, 26u8), (5.0, 42u8)] {
-            if let Some(shadow_path) = rounded_rect_path(
-                x - spread * 0.4,
-                y + spread * 0.6,
-                w + spread * 0.8,
-                h + spread * 0.5,
-                if radius > 0.0 {
-                    radius + spread * 0.3
-                } else {
-                    0.0
-                },
-            ) {
-                fill_path(pixmap, &shadow_path, [0, 0, 0, alpha]);
-            }
+        let panel_w = (560.0 * scale).min(wf - 36.0).max(280.0);
+        let pad_x = (20.0 * scale).round();
+
+        let identity_h = (54.0 * scale).round();
+        let input_row_h = (56.0 * scale).round();
+        let micro_size = (11.0 * scale).round().max(9.0);
+        let time_size = (64.0 * scale).round().max(32.0);
+        let date_size = (14.5 * scale).round().max(11.0);
+        let error_banner_h = (36.0 * scale).round();
+        let error_bottom_pad = (16.0 * scale).round();
+
+        let body_pad_top = (16.0 * scale).round();
+        let body_pad_bottom = (20.0 * scale).round();
+        let micro_row_h = (22.0 * scale).round();
+        let clock_top_gap = (12.0 * scale).round();
+        let date_gap = (12.0 * scale).round();
+
+        let time_metrics = self.fonts.metrics(time_size);
+        let time_cap_h = if time_metrics.cap_height > 1.0 {
+            time_metrics.cap_height
+        } else {
+            time_size * 0.72
+        };
+        let date_metrics = self.fonts.metrics(date_size);
+        let date_h = (date_metrics.ascent + date_metrics.descent).max(date_size);
+
+        let clock_band_h = (body_pad_top
+            + micro_row_h
+            + clock_top_gap
+            + time_cap_h
+            + date_gap
+            + date_h
+            + body_pad_bottom)
+            .round();
+
+        let input_band_h = if has_error {
+            (input_row_h + error_banner_h + error_bottom_pad).round()
+        } else {
+            input_row_h
+        };
+
+        let panel_h = (clock_band_h + 1.0 + identity_h + 1.0 + input_band_h).min(hf - 28.0);
+        let x = ((wf - panel_w) * 0.5).round();
+        let y = ((hf - panel_h) * 0.47).max(14.0).round();
+
+        // Outer shell: feathered drop shadow, subtle ambient glow, solid bg_base plane.
+        draw_panel_surface(pixmap, x, y, panel_w, panel_h, pal);
+
+        let inner_left = x + pad_x;
+        let inner_right = x + panel_w - pad_x;
+        let inner_w = (inner_right - inner_left).max(40.0);
+
+        // --- Zone 1: Clock & status band ---
+        let micro_cy = y + body_pad_top + micro_row_h * 0.5;
+        let micro_baseline = micro_cy + self.fonts.cap_center_offset(micro_size);
+        let micro_tracking = 1.4 * scale;
+
+        self.fonts.draw_text_tracked(
+            pixmap,
+            "OMARCHY",
+            inner_left,
+            micro_baseline,
+            micro_size,
+            600.0,
+            micro_tracking,
+            pal.text_weak,
+        );
+
+        if params.caps_lock {
+            self.draw_chip_right(
+                pixmap,
+                inner_right,
+                micro_cy,
+                "CAPS LOCK",
+                (10.5 * scale).round().max(8.5),
+                600.0,
+                0.8 * scale,
+                pal.warning,
+                pal.warning_bg,
+                pal.warning_border,
+                pal.chip_radius,
+                scale,
+            );
+        } else {
+            let (status_label, status_color) = if params.verifying {
+                ("AUTHENTICATING", pal.accent)
+            } else if has_error {
+                ("ACCESS DENIED", pal.error)
+            } else {
+                ("SESSION LOCKED", pal.text_weak)
+            };
+            self.fonts.draw_text_right(
+                pixmap,
+                status_label,
+                inner_right,
+                micro_baseline,
+                micro_size,
+                500.0,
+                1.0 * scale,
+                status_color,
+            );
         }
 
-        // Frosted translucent card body + theme accent border.
-        if let Some(card_path) = rounded_rect_path(x, y, w, h, radius) {
-            fill_path(pixmap, &card_path, pal.card_bg);
-            stroke_path(pixmap, &card_path, active_border, pal.border_width);
-        }
+        // Hero monospace time + date aligned cleanly to the left structural axis.
+        let time_baseline = y + body_pad_top + micro_row_h + clock_top_gap + time_cap_h;
+        self.fonts.draw_text(
+            pixmap,
+            &params.time_text,
+            inner_left,
+            time_baseline,
+            time_size,
+            600.0,
+            pal.fg_primary,
+        );
 
-        // User avatar badge + username header.
-        let header_y = y + 36.0 * scale;
-        let avatar_r = 16.0 * scale;
-        let user_font_size = (16.0 * scale).round();
+        let date_baseline = time_baseline + date_gap + date_metrics.ascent;
+        self.fonts.draw_text(
+            pixmap,
+            &params.date_text,
+            inner_left,
+            date_baseline,
+            date_size,
+            400.0,
+            pal.fg_muted,
+        );
+
+        // --- Hairline 1 ---
+        let div1_y = y + clock_band_h;
+        fill_rect(pixmap, x, div1_y, panel_w, 1.0, pal.hairline);
+
+        // --- Zone 2: Identity band (pixel-matched to Super+Space user identity bar) ---
+        let identity_y = div1_y + 1.0;
+        let identity_cy = identity_y + identity_h * 0.5;
+        let avatar_size = (28.0 * scale).round();
+        let avatar_y = (identity_cy - avatar_size * 0.5).round();
         let display_user = if params.username.trim().is_empty() {
             "user"
         } else {
             params.username.trim()
         };
-        let user_w = self.fonts.measure_text(display_user, user_font_size);
-        let gap = 10.0 * scale;
-        let total_header_w = avatar_r * 2.0 + gap + user_w;
-        let header_left = x + (w - total_header_w) * 0.5;
-        let avatar_cx = header_left + avatar_r;
-        let avatar_cy = header_y;
-
-        if let Some(circle) = circle_path(avatar_cx, avatar_cy, avatar_r) {
-            let badge_fill = [pal.accent[0], pal.accent[1], pal.accent[2], 56];
-            fill_path(pixmap, &circle, badge_fill);
-            stroke_path(pixmap, &circle, pal.accent, 1.5);
-        }
         let initial = display_user
             .chars()
             .next()
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "U".to_owned());
-        let initial_size = (15.0 * scale).round();
-        let initial_metrics = self.fonts.metrics(initial_size);
+
+        if let Some(avatar_path) = rounded_rect_path(
+            inner_left,
+            avatar_y,
+            avatar_size,
+            avatar_size,
+            pal.chip_radius.min(avatar_size * 0.4),
+        ) {
+            fill_path(pixmap, &avatar_path, pal.accent);
+        }
+        let initial_size = (12.5 * scale).round().max(9.0);
         self.fonts.draw_text_centered(
             pixmap,
             &initial,
-            avatar_cx,
-            avatar_cy + initial_metrics.ascent * 0.36,
+            inner_left + avatar_size * 0.5,
+            avatar_y + avatar_size * 0.5 + self.fonts.cap_center_offset(initial_size),
             initial_size,
-            650.0,
-            pal.fg_primary,
+            700.0,
+            pal.text_inverse,
         );
 
-        let user_metrics = self.fonts.metrics(user_font_size);
+        let user_x = inner_left + avatar_size + (10.0 * scale).round();
+        let user_size = (13.5 * scale).round().max(10.0);
+        let sub_size = (11.0 * scale).round().max(9.0);
+        let user_baseline = identity_cy - (2.5 * scale);
+        let sub_baseline = identity_cy + (12.5 * scale);
+
+        // Right side of identity band: `Esc Clear` hint when typing/error, subtle lock glyph when idle.
+        let right_reserved_w = if params.password_dot_count > 0 || has_error {
+            let clear_label = "Clear";
+            let clear_w = self.fonts.measure_text(clear_label, sub_size);
+            self.fonts.draw_text_right(
+                pixmap,
+                clear_label,
+                inner_right,
+                identity_cy + self.fonts.cap_center_offset(sub_size),
+                sub_size,
+                400.0,
+                0.0,
+                pal.text_weak,
+            );
+            let esc_right = inner_right - clear_w - (7.0 * scale).round();
+            let esc_w = self.draw_chip_right(
+                pixmap,
+                esc_right,
+                identity_cy,
+                "Esc",
+                (10.5 * scale).round().max(8.5),
+                400.0,
+                0.0,
+                pal.text_weak,
+                pal.field_bg,
+                pal.hairline,
+                pal.chip_radius,
+                scale,
+            );
+            clear_w + (7.0 * scale) + esc_w + (12.0 * scale)
+        } else {
+            let lock_glyph_size = (15.0 * scale).round();
+            draw_lock_icon(
+                pixmap,
+                inner_right - lock_glyph_size,
+                identity_cy - lock_glyph_size * 0.5,
+                lock_glyph_size,
+                pal.text_weak,
+            );
+            lock_glyph_size + (12.0 * scale)
+        };
+
+        let user_max_w = (inner_right - right_reserved_w - user_x).max(40.0);
+        let user_text = ellipsize_to_width(&self.fonts, display_user, user_size, user_max_w);
         self.fonts.draw_text(
             pixmap,
-            display_user,
-            header_left + avatar_r * 2.0 + gap,
-            avatar_cy + user_metrics.ascent * 0.36,
-            user_font_size,
+            &user_text,
+            user_x,
+            user_baseline,
+            user_size,
             550.0,
             pal.fg_primary,
         );
 
-        // Password input field.
-        let pad_x = 26.0 * scale;
-        let field_x = x + pad_x;
-        let field_w = w - pad_x * 2.0;
-        let field_h = 52.0 * scale;
-        let field_y = y + (h - field_h) * 0.52;
-        let field_radius = if radius > 0.0 {
-            (radius * 0.65).min(field_h * 0.5)
+        let subtitle_text =
+            ellipsize_to_width(&self.fonts, &self.session_subtitle, sub_size, user_max_w);
+        self.fonts.draw_text(
+            pixmap,
+            &subtitle_text,
+            user_x,
+            sub_baseline,
+            sub_size,
+            400.0,
+            pal.text_weak,
+        );
+
+        // --- Hairline 2 ---
+        let div2_y = identity_y + identity_h;
+        fill_rect(pixmap, x, div2_y, panel_w, 1.0, pal.hairline);
+
+        // --- Zone 3: Password input bar (below username, matching Super+Space input bar) ---
+        let input_band_y = div2_y + 1.0;
+        let input_cy = input_band_y + input_row_h * 0.5;
+        let icon_size = (17.0 * scale).round();
+        let icon_color = if has_error { pal.error } else { pal.accent };
+        draw_lock_icon(
+            pixmap,
+            inner_left,
+            input_cy - icon_size * 0.5,
+            icon_size,
+            icon_color,
+        );
+
+        // Right-aligned bordered keycap chip (`Enter` / `Verifying`).
+        let chip_font_size = (11.5 * scale).round().max(9.0);
+        let (chip_label, chip_fg, chip_fill, chip_stroke) = if params.verifying {
+            ("Verifying", pal.accent, pal.accent_tint, pal.accent)
+        } else if params.password_dot_count > 0 {
+            ("Enter", pal.accent, pal.accent_tint, pal.accent)
         } else {
-            0.0
+            ("Enter", pal.text_weak, pal.field_bg, pal.hairline)
         };
-
-        if let Some(field_path) =
-            rounded_rect_path(field_x, field_y, field_w, field_h, field_radius)
-        {
-            fill_path(pixmap, &field_path, pal.field_bg);
-            let field_border = if has_error {
-                pal.error
-            } else if params.verifying || params.password_dot_count > 0 {
-                pal.accent
+        let chip_w = self.draw_chip_right(
+            pixmap,
+            inner_right,
+            input_cy,
+            chip_label,
+            chip_font_size,
+            if params.password_dot_count > 0 || params.verifying {
+                550.0
             } else {
-                pal.border_subtle
-            };
-            stroke_path(
-                pixmap,
-                &field_path,
-                field_border,
-                if params.verifying || has_error || params.password_dot_count > 0 {
-                    2.0
-                } else {
-                    1.25
-                },
-            );
-        }
+                400.0
+            },
+            0.0,
+            chip_fg,
+            chip_fill,
+            chip_stroke,
+            pal.chip_radius,
+            scale,
+        );
 
-        let field_cx = field_x + field_w * 0.5;
-        let field_cy = field_y + field_h * 0.5;
-        let field_text_size = (15.0 * scale).round();
-        let field_metrics = self.fonts.metrics(field_text_size);
-        let field_baseline = field_cy + field_metrics.ascent * 0.36;
+        let input_x = inner_left + icon_size + (12.0 * scale).round();
+        let input_right = (inner_right - chip_w - (12.0 * scale)).max(input_x + 24.0);
+        let input_avail_w = (input_right - input_x).max(20.0);
+        let input_font_size = (15.5 * scale).round().max(11.0);
+        let input_baseline = input_cy + self.fonts.cap_center_offset(input_font_size);
+        let caret_w = (1.8 * scale).round().max(2.0);
+        let caret_h = (20.0 * scale).round();
+        let caret_y = (input_cy - caret_h * 0.5).round();
 
         if params.verifying {
-            self.fonts.draw_text_centered(
+            let status_txt = ellipsize_to_width(
+                &self.fonts,
+                "Verifying credentials...",
+                input_font_size,
+                input_avail_w,
+            );
+            self.fonts.draw_text(
                 pixmap,
-                "Verifying...",
-                field_cx,
-                field_baseline,
-                field_text_size,
-                550.0,
+                &status_txt,
+                input_x,
+                input_baseline,
+                input_font_size,
+                500.0,
                 pal.accent,
             );
         } else if params.password_dot_count > 0 {
             let dot_count = params.password_dot_count.min(MAX_DISPLAYED_PASSWORD_DOTS);
-            let avail_w = (field_w - 28.0 * scale).max(40.0);
-            let base_r = 5.2 * scale;
-            let base_step = 16.0 * scale;
+            let caret_gap = (8.0 * scale).round();
+            let dots_avail_w = (input_avail_w - caret_gap - caret_w).max(24.0);
+            let base_r = 3.8 * scale;
+            let base_step = 13.0 * scale;
             let raw_span = if dot_count > 1 {
                 (dot_count - 1) as f32 * base_step + base_r * 2.0
             } else {
                 base_r * 2.0
             };
-            let shrink = if raw_span > avail_w {
-                avail_w / raw_span
+            let shrink = if raw_span > dots_avail_w {
+                dots_avail_w / raw_span
             } else {
                 1.0
             };
-            let dot_r = (base_r * shrink).max(2.2);
+            let dot_r = (base_r * shrink).max(2.0);
             let step = base_step * shrink;
-            let span = (dot_count.saturating_sub(1) as f32) * step;
-            let start_cx = field_cx - span * 0.5;
+            let first_cx = input_x + dot_r + 1.0;
 
             for idx in 0..dot_count {
-                let dcx = start_cx + idx as f32 * step;
-                if let Some(dot) = circle_path(dcx, field_cy, dot_r) {
+                let dcx = first_cx + idx as f32 * step;
+                if let Some(dot) = circle_path(dcx, input_cy, dot_r) {
                     fill_path(pixmap, &dot, pal.fg_primary);
                 }
             }
+
+            let last_dot_right = first_cx + (dot_count - 1) as f32 * step + dot_r;
+            let caret_x = (last_dot_right + caret_gap)
+                .min(input_right - caret_w)
+                .round();
+            fill_rect(pixmap, caret_x, caret_y, caret_w, caret_h, pal.accent);
         } else {
-            self.fonts.draw_text_centered(
+            // Crisp Super+Space vertical accent caret + weak monospace placeholder.
+            fill_rect(
                 pixmap,
-                "Enter password",
-                field_cx,
-                field_baseline,
-                field_text_size,
+                input_x.round(),
+                caret_y,
+                caret_w,
+                caret_h,
+                pal.accent,
+            );
+            let placeholder_x = input_x + caret_w + (5.0 * scale).round();
+            let placeholder_w = (input_right - placeholder_x).max(16.0);
+            let placeholder = ellipsize_to_width(
+                &self.fonts,
+                "Enter password to unlock",
+                input_font_size,
+                placeholder_w,
+            );
+            self.fonts.draw_text(
+                pixmap,
+                &placeholder,
+                placeholder_x,
+                input_baseline,
+                input_font_size,
                 400.0,
-                pal.fg_muted,
+                pal.text_weak,
             );
         }
 
-        // Status area below input field: Caps Lock indicator and/or PAM error/faillock banner.
-        let status_size = (13.0 * scale).round();
-        let mut status_y = field_y + field_h + 24.0 * scale;
-
-        if params.caps_lock {
-            self.fonts.draw_text_centered(
-                pixmap,
-                "CAPS LOCK ON",
-                x + w * 0.5,
-                status_y,
-                status_size,
-                650.0,
-                pal.warning,
-            );
-            status_y += 20.0 * scale;
-        }
-
+        // Optional Super+Space-style danger banner row directly beneath the password input.
         if let Some(err) = &params.error_message {
-            let truncated = ellipsize_to_width(&self.fonts, err, status_size, w - 36.0 * scale);
-            self.fonts.draw_text_centered(
+            let banner_y = input_band_y + input_row_h;
+            let banner_r = pal.chip_radius.min(error_banner_h * 0.4);
+            if let Some(banner_path) =
+                rounded_rect_path(inner_left, banner_y, inner_w, error_banner_h, banner_r)
+            {
+                fill_path(pixmap, &banner_path, pal.error_bg);
+                stroke_path(pixmap, &banner_path, pal.error_border, 1.0);
+            }
+
+            let alert_size = (14.0 * scale).round();
+            let banner_cy = banner_y + error_banner_h * 0.5;
+            let alert_x = inner_left + (11.0 * scale).round();
+            draw_alert_icon(
+                pixmap,
+                alert_x,
+                banner_cy - alert_size * 0.5,
+                alert_size,
+                pal.error,
+            );
+
+            let err_font_size = (12.5 * scale).round().max(10.0);
+            let err_x = alert_x + alert_size + (9.0 * scale).round();
+            let err_max_w = (inner_right - (11.0 * scale) - err_x).max(24.0);
+            let truncated = ellipsize_to_width(&self.fonts, err, err_font_size, err_max_w);
+            self.fonts.draw_text(
                 pixmap,
                 &truncated,
-                x + w * 0.5,
-                status_y,
-                status_size,
+                err_x,
+                banner_cy + self.fonts.cap_center_offset(err_font_size),
+                err_font_size,
                 500.0,
                 pal.error,
             );
         }
+
+        // Crisp multi-stop Hyprland gradient border painted last so hairlines tuck cleanly inside.
+        draw_panel_border(pixmap, x, y, panel_w, panel_h, pal);
+    }
+
+    /// Renders a quiet, matching minimal clock card on secondary monitors.
+    fn draw_secondary_panel(
+        &mut self,
+        pixmap: &mut Pixmap,
+        wf: f32,
+        hf: f32,
+        scale: f32,
+        params: &LockRenderParams,
+    ) {
+        let pal = &params.palette;
+        let panel_w = (360.0 * scale).min(wf - 36.0).max(220.0);
+        let pad_x = (20.0 * scale).round();
+        let header_h = (38.0 * scale).round();
+        let time_size = (56.0 * scale).round().max(28.0);
+        let date_size = (13.5 * scale).round().max(10.0);
+        let micro_size = (10.5 * scale).round().max(8.5);
+
+        let time_metrics = self.fonts.metrics(time_size);
+        let time_cap_h = if time_metrics.cap_height > 1.0 {
+            time_metrics.cap_height
+        } else {
+            time_size * 0.72
+        };
+        let date_metrics = self.fonts.metrics(date_size);
+        let date_h = (date_metrics.ascent + date_metrics.descent).max(date_size);
+
+        let body_pad_v = (20.0 * scale).round();
+        let date_gap = (12.0 * scale).round();
+        let body_h = (body_pad_v * 2.0 + time_cap_h + date_gap + date_h).round();
+        let panel_h = (header_h + 1.0 + body_h).min(hf - 28.0);
+
+        let x = ((wf - panel_w) * 0.5).round();
+        let y = ((hf - panel_h) * 0.47).max(14.0).round();
+
+        draw_panel_surface(pixmap, x, y, panel_w, panel_h, pal);
+
+        let inner_left = x + pad_x;
+        let inner_right = x + panel_w - pad_x;
+
+        let header_cy = y + header_h * 0.5;
+        let header_baseline = header_cy + self.fonts.cap_center_offset(micro_size);
+        self.fonts.draw_text_tracked(
+            pixmap,
+            "OMARCHY",
+            inner_left,
+            header_baseline,
+            micro_size,
+            600.0,
+            1.4 * scale,
+            pal.text_weak,
+        );
+        self.fonts.draw_text_right(
+            pixmap,
+            "LOCKED",
+            inner_right,
+            header_baseline,
+            micro_size,
+            500.0,
+            1.0 * scale,
+            pal.text_weak,
+        );
+
+        let div_y = y + header_h;
+        fill_rect(pixmap, x, div_y, panel_w, 1.0, pal.hairline);
+
+        let time_baseline = div_y + 1.0 + body_pad_v + time_cap_h;
+        self.fonts.draw_text(
+            pixmap,
+            &params.time_text,
+            inner_left,
+            time_baseline,
+            time_size,
+            600.0,
+            pal.fg_primary,
+        );
+
+        let date_baseline = time_baseline + date_gap + date_metrics.ascent;
+        self.fonts.draw_text(
+            pixmap,
+            &params.date_text,
+            inner_left,
+            date_baseline,
+            date_size,
+            400.0,
+            pal.fg_muted,
+        );
+
+        draw_panel_border(pixmap, x, y, panel_w, panel_h, pal);
+    }
+
+    /// Draws a right-aligned bordered keycap/status chip matching Super+Space's `[ Super Space ]`
+    /// and `[ All apps > ]` chips, returning its total pixel width.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chip layout takes explicit anchor, label, typography, colors, radius, and scale"
+    )]
+    fn draw_chip_right(
+        &mut self,
+        pixmap: &mut Pixmap,
+        right_x: f32,
+        center_y: f32,
+        label: &str,
+        font_size: f32,
+        weight: f32,
+        tracking: f32,
+        fg: [u8; 4],
+        fill: [u8; 4],
+        border: [u8; 4],
+        radius: f32,
+        scale: f32,
+    ) -> f32 {
+        let pad_x = (8.0 * scale).round();
+        let chip_h = (22.0 * scale).round().max(font_size + 8.0);
+        let text_w = self.fonts.measure_text_tracked(label, font_size, tracking);
+        let chip_w = (text_w + pad_x * 2.0).round();
+        let chip_x = (right_x - chip_w).round();
+        let chip_y = (center_y - chip_h * 0.5).round();
+
+        if let Some(path) =
+            rounded_rect_path(chip_x, chip_y, chip_w, chip_h, radius.min(chip_h * 0.4))
+        {
+            fill_path(pixmap, &path, fill);
+            stroke_path(pixmap, &path, border, 1.0);
+        }
+
+        let baseline = chip_y + chip_h * 0.5 + self.fonts.cap_center_offset(font_size);
+        self.fonts.draw_text_tracked(
+            pixmap,
+            label,
+            chip_x + pad_x,
+            baseline,
+            font_size,
+            weight,
+            tracking,
+            fg,
+        );
+
+        chip_w
     }
 }
 
@@ -1730,13 +2185,247 @@ fn mix_rgb(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     ]
 }
 
+fn draw_panel_surface(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pal: &LockThemePalette) {
+    let radius = pal.corner_radius.min(h * 0.25);
+
+    // Smoothly feathered drop shadow (many low-alpha 1.5px rings avoid visible rectangular banding).
+    if pal.shadow_on {
+        const SHADOW_STEPS: usize = 14;
+        let max_spread = 22.0f32;
+        let base_alpha = if pal.is_light { 3.5f32 } else { 7.5f32 };
+        for i in (0..SHADOW_STEPS).rev() {
+            let t = (i + 1) as f32 / SHADOW_STEPS as f32;
+            let spread = max_spread * t;
+            let offset_y = 6.0 * t + 1.5;
+            let alpha = ((1.0 - t * 0.82).powi(2) * base_alpha).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            if let Some(shadow_path) = rounded_rect_path(
+                x - spread * 0.65,
+                y - spread * 0.25 + offset_y,
+                w + spread * 1.3,
+                h + spread * 0.85,
+                if radius > 0.0 {
+                    radius + spread * 0.35
+                } else {
+                    spread * 0.22
+                },
+            ) {
+                fill_path(pixmap, &shadow_path, [0, 0, 0, alpha]);
+            }
+        }
+    }
+
+    // Subtle feathered ambient accent glow (soft falloff without hard concentric steps).
+    if pal.glow_on {
+        const GLOW_STEPS: usize = 10;
+        let max_spread = 16.0f32;
+        for i in (0..GLOW_STEPS).rev() {
+            let t = (i + 1) as f32 / GLOW_STEPS as f32;
+            let spread = max_spread * t;
+            let alpha = ((1.0 - t * 0.85).powi(2) * 3.5).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            if let Some(glow_path) = rounded_rect_path(
+                x - spread,
+                y - spread,
+                w + spread * 2.0,
+                h + spread * 2.0,
+                if radius > 0.0 {
+                    radius + spread * 0.4
+                } else {
+                    spread * 0.25
+                },
+            ) {
+                fill_path(
+                    pixmap,
+                    &glow_path,
+                    [
+                        pal.glow_color[0],
+                        pal.glow_color[1],
+                        pal.glow_color[2],
+                        alpha,
+                    ],
+                );
+            }
+        }
+    }
+
+    if let Some(card_path) = rounded_rect_path(x, y, w, h, radius) {
+        fill_path(pixmap, &card_path, pal.card_bg);
+    }
+}
+
+fn draw_panel_border(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pal: &LockThemePalette) {
+    if !pal.panel_border {
+        return;
+    }
+
+    let bw = pal
+        .hyprland_border
+        .as_ref()
+        .map_or(1.0, |b| b.width.clamp(1.0, 3.5));
+    let half = bw * 0.5;
+    let bx = x + half;
+    let by = y + half;
+    let bw_rect = (w - bw).max(1.0);
+    let bh_rect = (h - bw).max(1.0);
+    let outer_r = pal.corner_radius.min(h * 0.25);
+    let inner_r = if outer_r > 0.01 {
+        (outer_r - half).max(0.0)
+    } else {
+        0.0
+    };
+
+    let Some(border_path) = rounded_rect_path(bx, by, bw_rect, bh_rect, inner_r) else {
+        return;
+    };
+
+    let stroke = Stroke {
+        width: bw,
+        line_join: if inner_r <= 0.01 {
+            LineJoin::Miter
+        } else {
+            LineJoin::Round
+        },
+        ..Stroke::default()
+    };
+
+    if let Some(border) = &pal.hyprland_border {
+        if border.is_gradient() {
+            let (sin, cos) = border.css_angle_radians().sin_cos();
+            let (dx, dy) = (sin, -cos);
+            let half_span = (0.5 * (dx.abs() * w + dy.abs() * h)).max(1.0);
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            let len = border.colors.len();
+            let denom = (len - 1) as f32;
+            let stops: Vec<GradientStop> = border
+                .colors
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    GradientStop::new(i as f32 / denom, SkiaColor::from_rgba8(c.r, c.g, c.b, c.a))
+                })
+                .collect();
+
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy(cx - dx * half_span, cy - dy * half_span),
+                Point::from_xy(cx + dx * half_span, cy + dy * half_span),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let paint = Paint {
+                    shader,
+                    anti_alias: inner_r > 0.01,
+                    ..Paint::default()
+                };
+                pixmap.stroke_path(&border_path, &paint, &stroke, Transform::identity(), None);
+                return;
+            }
+        }
+
+        if let Some(c) = border.colors.first() {
+            let mut paint = Paint::default();
+            paint.set_color(SkiaColor::from_rgba8(c.r, c.g, c.b, c.a));
+            paint.anti_alias = inner_r > 0.01;
+            pixmap.stroke_path(&border_path, &paint, &stroke, Transform::identity(), None);
+            return;
+        }
+    }
+
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(pal.border_subtle));
+    paint.anti_alias = inner_r > 0.01;
+    pixmap.stroke_path(&border_path, &paint, &stroke, Transform::identity(), None);
+}
+
+/// Draws a crisp Lucide-style padlock outline icon inside `(x, y, size, size)`.
+fn draw_lock_icon(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, color: [u8; 4]) {
+    let s = size / 24.0;
+    let sw = (1.8 * s).max(1.2);
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(color));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: sw,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    // Padlock body (`rect x=3 y=11 width=18 height=11 rx=2`).
+    if let Some(body) = rounded_rect_path(x + 3.5 * s, y + 11.0 * s, 17.0 * s, 10.5 * s, 2.0 * s) {
+        pixmap.stroke_path(&body, &paint, &stroke, Transform::identity(), None);
+    }
+
+    // Padlock shackle (`M7 11 V7 A5 5 0 0 1 17 7 V11`).
+    let k = 5.0 * s * 0.552_284_8;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + 7.0 * s, y + 11.0 * s);
+    pb.line_to(x + 7.0 * s, y + 7.5 * s);
+    pb.cubic_to(
+        x + 7.0 * s,
+        y + 7.5 * s - k,
+        x + 12.0 * s - k,
+        y + 2.5 * s,
+        x + 12.0 * s,
+        y + 2.5 * s,
+    );
+    pb.cubic_to(
+        x + 12.0 * s + k,
+        y + 2.5 * s,
+        x + 17.0 * s,
+        y + 7.5 * s - k,
+        x + 17.0 * s,
+        y + 7.5 * s,
+    );
+    pb.line_to(x + 17.0 * s, y + 11.0 * s);
+    if let Some(shackle) = pb.finish() {
+        pixmap.stroke_path(&shackle, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draws a crisp Lucide-style alert-circle icon inside `(x, y, size, size)`.
+fn draw_alert_icon(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, color: [u8; 4]) {
+    let s = size / 24.0;
+    let sw = (1.8 * s).max(1.2);
+    let mut paint = Paint::default();
+    paint.set_color(skia_color(color));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: sw,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    if let Some(ring) = circle_path(x + 12.0 * s, y + 12.0 * s, 9.5 * s) {
+        pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + 12.0 * s, y + 7.5 * s);
+    pb.line_to(x + 12.0 * s, y + 12.5 * s);
+    if let Some(bar) = pb.finish() {
+        pixmap.stroke_path(&bar, &paint, &stroke, Transform::identity(), None);
+    }
+    if let Some(dot) = circle_path(x + 12.0 * s, y + 16.3 * s, (1.1 * s).max(0.9)) {
+        fill_path(pixmap, &dot, color);
+    }
+}
+
 fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
-    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
+    let Some(rect) =
+        tiny_skia::Rect::from_xywh(x.round(), y.round(), w.round().max(1.0), h.round().max(1.0))
+    else {
         return;
     };
     let mut paint = Paint::default();
     paint.set_color(skia_color(color));
-    paint.anti_alias = true;
+    paint.anti_alias = false;
     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
@@ -3686,6 +4375,64 @@ mod tests {
                 pixels.iter().any(|&px| px != first),
                 "rendered frame ({w}x{h}, primary={is_primary}) should not be a flat single color"
             );
+        }
+    }
+
+    #[test]
+    fn gradient_hyprland_border_and_tracked_font_render_cleanly_square_and_rounded() {
+        let gradient = HyprlandBorder::parse_gradient(
+            "ff3ee0e8 ff27b2b9 ff108389 ff914208 ffc25c11 fff2751a 45deg",
+            2.0,
+        )
+        .expect("parse multi-stop Hyprland gradient");
+
+        let fonts = LockFontEngine::bundled();
+        let base_w = fonts.measure_text("OMARCHY", 11.0);
+        let tracked_w = fonts.measure_text_tracked("OMARCHY", 11.0, 1.4);
+        assert!(
+            ((tracked_w - base_w) - 1.4 * 6.0).abs() < 0.05,
+            "tracked width delta should equal tracking * (chars - 1)"
+        );
+
+        for (is_light, corner_radius, dots, caps, err) in [
+            (false, 0.0, 0usize, false, None),
+            (
+                false,
+                0.0,
+                8usize,
+                true,
+                Some("Authentication failed".to_owned()),
+            ),
+            (true, 10.0, 5usize, false, None),
+            (false, 12.0, 32usize, false, None),
+        ] {
+            let mut palette = if is_light {
+                LockThemePalette::light_fallback()
+            } else {
+                LockThemePalette::dark_fallback()
+            };
+            palette.corner_radius = corner_radius;
+            palette.chip_radius = if corner_radius > 0.0 { 4.0 } else { 0.0 };
+            palette.hyprland_border = Some(gradient.clone());
+
+            let params = LockRenderParams {
+                width: 1280,
+                height: 720,
+                is_primary: true,
+                time_text: "18:45".to_owned(),
+                date_text: "Monday, December 7".to_owned(),
+                username: "wmfeht".to_owned(),
+                password_dot_count: dots,
+                caps_lock: caps,
+                verifying: false,
+                error_message: err,
+                palette,
+            };
+
+            let pixmap = LockScreenRenderer::deterministic(None)
+                .render_pixmap(&params)
+                .expect("gradient-bordered lock frame should rasterize without panic");
+            assert_eq!((pixmap.width(), pixmap.height()), (1280, 720));
         }
     }
 
